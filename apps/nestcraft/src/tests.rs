@@ -1487,3 +1487,107 @@ use solidcraft_viewport::StandardView;
         assert!(!app.zoom_rect_mode);
         assert!(!app.color_picker_undo_pushed);
     }
+
+    #[test]
+    fn cleaning_sheet_renders_crisp_white_background_png_in_printing_orientation() {
+        use crate::cleaning_sheet::{
+            ISO_PITCH_RAD, ISO_YAW_RAD, PRINT_NEUTRAL_RGB, fit_ortho_camera, render_part_png,
+            trimesh_to_scene,
+        };
+        use nestcraft_core::model::transform_from_translation_euler_deg;
+
+        let mesh = create_sample_bracket_mesh(0).expect("sample mesh");
+        let tr = transform_from_translation_euler_deg([40.0, 50.0, 10.0], [35.0, 0.0, 90.0]);
+
+        let (scene, bounds) = trimesh_to_scene(&mesh, &tr, PRINT_NEUTRAL_RGB);
+        let positions = scene
+            .meshes
+            .first()
+            .map(|sm| sm.mesh.positions.as_slice())
+            .unwrap_or(&[]);
+        let cam = fit_ortho_camera(positions, &bounds, ISO_YAW_RAD, ISO_PITCH_RAD);
+        let canvas = solidcraft_viewport::render(&scene, &cam, 128, 128);
+        assert_eq!(canvas.rgba.len(), 128 * 128 * 4);
+        // Corner pixel (0, 0) must be pure white paper background
+        assert_eq!(&canvas.rgba[0..4], &[255, 255, 255, 255]);
+        // Interior must contain shaded part pixels (non-white)
+        let non_white = canvas
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 250 || px[1] < 250 || px[2] < 250)
+            .count();
+        assert!(non_white > 100, "expected shaded part pixels, found {non_white}");
+
+        let png_bytes = render_part_png(
+            None,
+            &mesh,
+            &tr,
+            PRINT_NEUTRAL_RGB,
+            ISO_YAW_RAD,
+            ISO_PITCH_RAD,
+            256,
+        );
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&png_bytes[12..16], b"IHDR");
+        let w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+        let h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+        assert_eq!((w, h), (256, 256));
+    }
+
+    #[test]
+    fn cleaning_sheet_end_to_end_groups_and_embeds_pngs() {
+        use crate::cleaning_sheet::render_cleaning_sheet_thumbnails;
+        use nestcraft_core::cleaning_sheet::{
+            CleaningSheet, CleaningSheetConfig, CleaningSheetScope, CleaningSheetViewMode,
+        };
+
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let i1 = app.selected.expect("i1");
+        let pid = app.job.instances[0].part_id;
+        let tr2 = nestcraft_core::model::transform_from_translation_euler_deg(
+            [60.0, 20.0, 0.0],
+            [0.0, 0.0, 90.0],
+        );
+        let i2 = app.job.add_instance(pid, tr2).expect("i2");
+        app.select_instance(Some(i1));
+        app.toggle_select_instance(i2);
+
+        let cfg = CleaningSheetConfig {
+            scope: CleaningSheetScope::Selected,
+            group_identical: true,
+            view_mode: CleaningSheetViewMode::DualIsoAndOpposite,
+            ..Default::default()
+        };
+        let mut sheet = CleaningSheet::collect(
+            &app.job,
+            &app.selected_set,
+            "TestBed".to_owned(),
+            cfg,
+        );
+        assert_eq!(sheet.total_instances, 2);
+        assert_eq!(sheet.items.len(), 1);
+        assert_eq!(sheet.items[0].qty, 2);
+
+        render_cleaning_sheet_thumbnails(
+            &mut sheet,
+            &app.job,
+            None,
+            (app.camera.yaw, app.camera.pitch),
+            None,
+        );
+        assert!(sheet.items[0].thumb_primary_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(
+            sheet.items[0]
+                .thumb_secondary_png
+                .as_ref()
+                .is_some_and(|p| p.starts_with(b"\x89PNG\r\n\x1a\n"))
+        );
+
+        let html = sheet.to_html();
+        assert!(html.contains("TestBed"));
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(html.contains("&times;2"));
+    }

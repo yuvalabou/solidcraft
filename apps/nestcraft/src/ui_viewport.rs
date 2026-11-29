@@ -535,6 +535,7 @@ impl NestCraftApp {
                 let mut shells_to_parts = false;
                 let mut merge_parts = false;
                 let mut export_sel = false;
+                let mut cleaning_sheet_sel = false;
                 let mut delete_sel = false;
 
                 let any_in_group = self
@@ -649,6 +650,18 @@ impl NestCraftApp {
                         export_sel = true;
                         ui.close();
                     }
+                    if icon_label_button(
+                        ui,
+                        "Cleaning Sheet (Selected)...",
+                        "sls_cleaning_sheet",
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        cleaning_sheet_sel = true;
+                        ui.close();
+                    }
                     if ui.button("Delete (Del)").clicked() {
                         delete_sel = true;
                         ui.close();
@@ -735,6 +748,9 @@ impl NestCraftApp {
                     self.viewport_ctx_menu = None;
                     self.export_stl_selected_only = true;
                     self.export_stl_dialog_open = true;
+                } else if cleaning_sheet_sel {
+                    self.viewport_ctx_menu = None;
+                    self.open_cleaning_sheet_dialog(true);
                 } else if delete_sel {
                     self.viewport_ctx_menu = None;
                     self.delete_selected();

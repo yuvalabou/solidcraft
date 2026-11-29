@@ -9,6 +9,7 @@
     clippy::unreachable
 )]
 
+pub mod cleaning_sheet;
 pub mod collision;
 pub mod compact;
 pub mod interlock;

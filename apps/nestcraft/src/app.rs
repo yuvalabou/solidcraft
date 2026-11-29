@@ -111,6 +111,12 @@ pub(crate) enum CalcOutcome {
     Nest2dFailed(String),
     Thermal(nestcraft_core::thermal::ThermalMapReport),
     Slice(nestcraft_core::slice::SliceDistribution),
+    CleaningSheetReady {
+        html: String,
+        save_path: Option<PathBuf>,
+        item_count: usize,
+        total_parts: usize,
+    },
 }
 
 pub(crate) struct BackgroundCalcTask {
@@ -330,6 +336,9 @@ pub(crate) struct NestCraftApp {
     pub(crate) export_stl_dialog_open: bool,
     pub(crate) report_dialog_open: bool,
     pub(crate) report_preview: Option<nestcraft_core::report::BuildReport>,
+    pub(crate) cleaning_sheet_dialog_open: bool,
+    pub(crate) cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig,
+    pub(crate) capturer: Option<Arc<solidcraft_viewport_gpu::capture::Capturer>>,
     pub(crate) failed_print_dialog_open: bool,
     pub(crate) failed_print_z_mm: f32,
     pub(crate) failed_print_filter: usize,
@@ -899,7 +908,14 @@ pub(crate) fn distribute_compact_grid(total: usize, enabled: [bool; 3]) -> [usiz
 
 
 impl NestCraftApp {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::new_with_capturer(None)
+    }
+
+    pub(crate) fn new_with_capturer(
+        capturer: Option<Arc<solidcraft_viewport_gpu::capture::Capturer>>,
+    ) -> Self {
         let machine_presets = nestcraft_data_dir()
             .and_then(|d| load_machine_presets_from_dir(&d))
             .unwrap_or_else(default_machine_presets);
@@ -984,6 +1000,9 @@ impl NestCraftApp {
             export_stl_dialog_open: false,
             report_dialog_open: false,
             report_preview: None,
+            cleaning_sheet_dialog_open: false,
+            cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig::default(),
+            capturer,
             failed_print_dialog_open: false,
             failed_print_z_mm: 0.0,
             failed_print_filter: 0,
@@ -1097,6 +1116,58 @@ impl NestCraftApp {
     pub(crate) fn open_report_dialog(&mut self) {
         self.report_preview = Some(nestcraft_core::report::BuildReport::generate(&self.job));
         self.report_dialog_open = true;
+    }
+
+    pub(crate) fn open_cleaning_sheet_dialog(&mut self, force_selected: bool) {
+        use nestcraft_core::cleaning_sheet::CleaningSheetScope;
+        self.cleaning_sheet_config.scope = if force_selected || !self.selected_set.is_empty() {
+            CleaningSheetScope::Selected
+        } else {
+            CleaningSheetScope::AllVisible
+        };
+        self.cleaning_sheet_dialog_open = true;
+    }
+
+    pub(crate) fn cleaning_sheet_job_title(&self) -> String {
+        self.current_bed_path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Untitled Bed")
+            .to_owned()
+    }
+
+    pub(crate) fn start_cleaning_sheet_generation(&mut self, save_path: Option<PathBuf>) {
+        let job = self.job.clone();
+        let selected = self.selected_set.clone();
+        let cfg = self.cleaning_sheet_config.clone();
+        let job_title = self.cleaning_sheet_job_title();
+        let capturer = self.capturer.clone();
+        let cam_angles = (self.camera.yaw, self.camera.pitch);
+        self.spawn_calc_task("Generating Cleaning Sheet", true, move |c, t| {
+            let mut sheet =
+                nestcraft_core::cleaning_sheet::CleaningSheet::collect(&job, &selected, job_title, cfg);
+            crate::cleaning_sheet::render_cleaning_sheet_thumbnails(
+                &mut sheet,
+                &job,
+                capturer.as_deref(),
+                cam_angles,
+                Some(&|done, tot| {
+                    c.store(done, Ordering::Relaxed);
+                    t.store(tot.max(1), Ordering::Relaxed);
+                }),
+            );
+            let item_count = sheet.items.len();
+            let total_parts = sheet.total_instances;
+            let html = sheet.to_html();
+            CalcOutcome::CleaningSheetReady {
+                html,
+                save_path,
+                item_count,
+                total_parts,
+            }
+        });
     }
 
     pub(crate) fn open_failed_print_dialog(&mut self) {
@@ -2100,6 +2171,7 @@ impl NestCraftApp {
             || self.color_picker_open
             || self.export_stl_dialog_open
             || self.report_dialog_open
+            || self.cleaning_sheet_dialog_open
             || self.failed_print_dialog_open
             || self.nest2d_dialog_open
             || self.nest3d_dialog_open
@@ -2882,6 +2954,28 @@ impl NestCraftApp {
                         self.slice_dist_cache = Some(dist);
                         self.slice_dist_dirty = false;
                         self.status = "Slice Distribution updated".to_owned();
+                    }
+                    CalcOutcome::CleaningSheetReady {
+                        html,
+                        save_path,
+                        item_count,
+                        total_parts,
+                    } => {
+                        let path = save_path
+                            .unwrap_or_else(|| std::env::temp_dir().join("nestcraft_cleaning_sheet.html"));
+                        match std::fs::write(&path, html)
+                            .and_then(|()| crate::ui_modals::open_file_in_default_app(&path))
+                        {
+                            Ok(()) => {
+                                self.status = format!(
+                                    "Opened cleaning sheet ({item_count} rows / {total_parts} parts): {}",
+                                    path.display()
+                                );
+                            }
+                            Err(e) => {
+                                self.status = format!("Failed to open cleaning sheet: {e}");
+                            }
+                        }
                     }
                 }
             }

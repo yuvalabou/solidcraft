@@ -90,6 +90,20 @@ impl NestCraftApp {
                             {
                                 self.open_report_dialog();
                             }
+                            if icon_label_button(
+                                ui,
+                                "Cleaning Sheet",
+                                "sls_cleaning_sheet",
+                                !self.job.instances.is_empty() && !running_3d && self.calc_task.is_none(),
+                                self.cleaning_sheet_dialog_open,
+                            )
+                            .backing_on_hover_text(
+                                "Generate a printable A4 HTML cleaning sheet with crisp 3D part thumbnails",
+                            )
+                            .clicked()
+                            {
+                                self.open_cleaning_sheet_dialog(false);
+                            }
                             if icon_label_button(ui, "Import", "sls_import_mesh", self.load_task.is_none() && !running_3d, false)
                                 .backing_on_hover_text("Import STL or 3MF meshes into the build chamber")
                                 .clicked()

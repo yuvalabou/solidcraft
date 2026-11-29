@@ -24,6 +24,7 @@ pub static NESTCRAFT_ICONS: IconSet = IconSet::extended(
             ("sls_zoom_all", "fit", ""),
             ("sls_zoom_selection", "zoom", ""),
             ("sls_view_ortho", "iso_analysis", ""),
+            ("sls_cleaning_sheet", "print_face", "mesh"),
         ],
         icon_accents: &[],
     },
@@ -63,6 +64,7 @@ mod tests {
             "sls_zoom_all",
             "sls_zoom_selection",
             "sls_view_ortho",
+            "sls_cleaning_sheet",
         ] {
             let entry = NESTCRAFT_ICONS
                 .extension()

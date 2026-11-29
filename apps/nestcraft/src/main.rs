@@ -12,6 +12,7 @@
 
 
 mod app;
+mod cleaning_sheet;
 mod icons;
 #[cfg(test)]
 mod tests;
@@ -47,7 +48,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             icons::install_look_and_icons(&cc.egui_ctx);
             solidcraft_theme::apply(&cc.egui_ctx);
-            if let Some(rs) = &cc.wgpu_render_state {
+            let capturer = if let Some(rs) = &cc.wgpu_render_state {
                 let window = GpuTarget {
                     format: rs.target_format,
                     depth: None,
@@ -64,8 +65,21 @@ fn main() -> eframe::Result<()> {
                 let _ = solidcraft_viewport_egui::install(rs, scene, window, false, false, |err| {
                     let _ = writeln!(std::io::stderr(), "nestcraft wgpu error: {err}");
                 });
-            }
-            Ok(Box::new(NestCraftApp::new()))
+                solidcraft_viewport_gpu::capture::Capturer::new(
+                    &rs.adapter,
+                    rs.device.clone(),
+                    rs.queue.clone(),
+                )
+                .ok()
+                .map(|c| {
+                    std::sync::Arc::new(
+                        c.watching(solidcraft_viewport_egui::window_device(rs).lost.flag()),
+                    )
+                })
+            } else {
+                None
+            };
+            Ok(Box::new(NestCraftApp::new_with_capturer(capturer)))
         }),
     )
 }
@@ -103,6 +117,7 @@ impl eframe::App for NestCraftApp {
         self.draw_color_picker_modal(&ctx);
         self.draw_export_stl_modal(&ctx);
         self.draw_report_modal(&ctx);
+        self.draw_cleaning_sheet_modal(&ctx);
         self.draw_failed_print_modal(&ctx);
         self.draw_nest2d_modal(&ctx);
         self.draw_nest3d_modal(&ctx);

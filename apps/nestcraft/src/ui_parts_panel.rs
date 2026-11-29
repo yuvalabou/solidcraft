@@ -63,6 +63,8 @@ impl NestCraftApp {
             OpenScale(InstanceId),
             OpenSinterbox(InstanceId),
             OpenSinterboxGroup(GroupId),
+            CleaningSheet(InstanceId),
+            CleaningSheetGroup(GroupId),
             SelectGroup(GroupId),
             MergeSelected,
         }
@@ -170,6 +172,10 @@ impl NestCraftApp {
                                     }
                                     if icon_label_button(ui, "Create Sinterbox for Group...", "sls_sinterbox", !members.is_empty(), false).clicked() {
                                         actions.push(TreeAction::OpenSinterboxGroup(group.id));
+                                        ui.close();
+                                    }
+                                    if icon_label_button(ui, "Cleaning Sheet for Group...", "sls_cleaning_sheet", !members.is_empty(), false).clicked() {
+                                        actions.push(TreeAction::CleaningSheetGroup(group.id));
                                         ui.close();
                                     }
                                     ui.separator();
@@ -319,6 +325,10 @@ impl NestCraftApp {
                                             let export_count = if is_sel { self.selected_set.len() } else { 1 };
                                             if ui.button(export_part_menu_label(export_count)).clicked() {
                                                 actions.push(TreeAction::ExportParts(inst.id));
+                                                ui.close();
+                                            }
+                                            if icon_label_button(ui, "Cleaning Sheet (Selected)...", "sls_cleaning_sheet", true, false).clicked() {
+                                                actions.push(TreeAction::CleaningSheet(inst.id));
                                                 ui.close();
                                             }
                                             if ui.button("Delete").clicked() {
@@ -726,6 +736,10 @@ impl NestCraftApp {
                                                 actions.push(TreeAction::ExportParts(inst.id));
                                                 ui.close();
                                             }
+                                            if icon_label_button(ui, "Cleaning Sheet (Selected)...", "sls_cleaning_sheet", true, false).clicked() {
+                                                actions.push(TreeAction::CleaningSheet(inst.id));
+                                                ui.close();
+                                            }
                                             if ui.button("Delete").clicked() {
                                                 actions.push(TreeAction::DeleteInstance(inst.id));
                                                 ui.close();
@@ -756,6 +770,8 @@ impl NestCraftApp {
                             | TreeAction::OpenScale(_)
                             | TreeAction::OpenSinterbox(_)
                             | TreeAction::OpenSinterboxGroup(_)
+                            | TreeAction::CleaningSheet(_)
+                            | TreeAction::CleaningSheetGroup(_)
                             | TreeAction::SelectGroup(_)
                             | TreeAction::MergeSelected
                             | TreeAction::GroupSelected(_)
@@ -907,6 +923,16 @@ impl NestCraftApp {
                         TreeAction::OpenSinterboxGroup(gid) => {
                             self.select_group_instances(gid);
                             self.open_sinterbox_dialog();
+                        }
+                        TreeAction::CleaningSheet(id) => {
+                            if !self.selected_set.contains(&id) {
+                                self.select_instance(Some(id));
+                            }
+                            self.open_cleaning_sheet_dialog(true);
+                        }
+                        TreeAction::CleaningSheetGroup(gid) => {
+                            self.select_group_instances(gid);
+                            self.open_cleaning_sheet_dialog(true);
                         }
                         TreeAction::SelectGroup(gid) => {
                             self.select_group_instances(gid);
