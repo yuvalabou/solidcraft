@@ -220,7 +220,7 @@ impl NestCraftApp {
                 continue;
             }
             if let Some(proto) = self.job.part(inst.part_id) {
-                Self::add_aabb_to_bounds(&mut bounds, inst.world_bounds(proto.mesh.bounds));
+                Self::add_aabb_to_bounds(&mut bounds, inst.mesh_world_bounds(&proto.mesh));
             }
         }
         bounds
@@ -233,7 +233,7 @@ impl NestCraftApp {
                 continue;
             }
             if let Some(proto) = self.job.part(inst.part_id) {
-                Self::add_aabb_to_bounds(&mut bounds, inst.world_bounds(proto.mesh.bounds));
+                Self::add_aabb_to_bounds(&mut bounds, inst.mesh_world_bounds(&proto.mesh));
             }
         }
         bounds

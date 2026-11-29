@@ -1541,7 +1541,7 @@ impl NestCraftApp {
             .and_then(|id| self.job.instances.iter().find(|i| i.id == id))
             .and_then(|inst| {
                 self.job.part(inst.part_id).map(|p| {
-                    let wb = inst.world_bounds(p.mesh.bounds);
+                    let wb = inst.mesh_world_bounds(&p.mesh);
                     [
                         (wb[1][0] - wb[0][0]).max(0.01),
                         (wb[1][1] - wb[0][1]).max(0.01),

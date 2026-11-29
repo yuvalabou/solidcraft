@@ -199,7 +199,7 @@ pub fn build_gpu_scene_with_exclude(
             edges: None,
         });
 
-        let wb = inst.world_bounds(proto.mesh.bounds);
+        let wb = inst.mesh_world_bounds(&proto.mesh);
         let above_floor = job.world_bounds_above_floor(wb);
         let in_nbz = job.instance_in_no_build_zone(inst);
         let in_collision = cache.collision_ids.contains(&inst.id);
@@ -301,7 +301,7 @@ pub fn build_moving_scene(
                     closed: true,
                     edges: None,
                 });
-                let wb = inst.world_bounds(proto.mesh.bounds);
+                let wb = inst.mesh_world_bounds(&proto.mesh);
                 let valid = job.world_bounds_above_floor(wb) && !job.instance_in_no_build_zone(inst);
                 let is_selected = selected.contains(&inst.id);
                 let color = instance_palette_color(
@@ -455,7 +455,7 @@ fn draw_free_floor_and_bed(
     let mut max_y = y1 + 300.0;
     for inst in &job.instances {
         if let Some(proto) = job.part(inst.part_id) {
-            let wb = inst.world_bounds(proto.mesh.bounds);
+            let wb = inst.mesh_world_bounds(&proto.mesh);
             min_x = min_x.min(wb[0][0] - 200.0);
             min_y = min_y.min(wb[0][1] - 200.0);
             max_x = max_x.max(wb[1][0] + 200.0);
@@ -641,7 +641,7 @@ pub fn pick_instance(
         let Some(proto) = job.part(inst.part_id) else {
             continue;
         };
-        let wb = inst.world_bounds(proto.mesh.bounds);
+        let wb = inst.mesh_world_bounds(&proto.mesh);
         if ray_aabb_intersect(ray_origin, ray_dir, wb).is_none() {
             continue;
         }
@@ -688,7 +688,7 @@ pub fn pick_face(
         let Some(proto) = job.part(inst.part_id) else {
             continue;
         };
-        let wb = inst.world_bounds(proto.mesh.bounds);
+        let wb = inst.mesh_world_bounds(&proto.mesh);
         if ray_aabb_intersect(ray_origin, ray_dir, wb).is_none() {
             continue;
         }
@@ -895,7 +895,7 @@ pub fn instances_in_screen_rect(
         let Some(proto) = job.part(inst.part_id) else {
             continue;
         };
-        let [lo, hi] = inst.world_bounds(proto.mesh.bounds);
+        let [lo, hi] = inst.mesh_world_bounds(&proto.mesh);
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -959,7 +959,7 @@ pub fn selected_centerpoints(
         let Some(proto) = job.part(inst.part_id) else {
             continue;
         };
-        let wb = inst.world_bounds(proto.mesh.bounds);
+        let wb = inst.mesh_world_bounds(&proto.mesh);
         let world_pos = [
             (wb[0][0] + wb[1][0]) * 0.5,
             (wb[0][1] + wb[1][1]) * 0.5,
@@ -1007,7 +1007,7 @@ pub fn selected_rotation_handle(
         let Some(proto) = job.part(inst.part_id) else {
             continue;
         };
-        let wb = inst.world_bounds(proto.mesh.bounds);
+        let wb = inst.mesh_world_bounds(&proto.mesh);
         for k in 0..3 {
             lo[k] = lo[k].min(wb[0][k]);
             hi[k] = hi[k].max(wb[1][k]);
@@ -1075,7 +1075,7 @@ pub fn project_rotation_gizmo(
         let Some(proto) = job.part(inst.part_id) else {
             continue;
         };
-        let wb = inst.world_bounds(proto.mesh.bounds);
+        let wb = inst.mesh_world_bounds(&proto.mesh);
         for k in 0..3 {
             lo[k] = lo[k].min(wb[0][k]);
             hi[k] = hi[k].max(wb[1][k]);

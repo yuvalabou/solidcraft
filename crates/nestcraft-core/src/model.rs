@@ -124,6 +124,41 @@ impl MachineProfile {
     }
 }
 
+/// Thread-safe bounded cache of tight rotated AABBs (before translation) keyed by normalized 3×3 matrix bits.
+#[derive(Default)]
+struct RotBoundsCache(std::sync::Mutex<Vec<([u32; 9], Aabb)>>);
+
+impl std::fmt::Debug for RotBoundsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RotBoundsCache").finish_non_exhaustive()
+    }
+}
+
+impl Clone for RotBoundsCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+fn is_axis_aligned_linear(m: &Transform3x4) -> bool {
+    (0..3).all(|r| m[r][..3].iter().filter(|v| v.abs() <= 1e-7).count() >= 2)
+}
+
+fn rotation_cache_key(m: &Transform3x4) -> [u32; 9] {
+    let norm = |v: f32| if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() };
+    [
+        norm(m[0][0]),
+        norm(m[0][1]),
+        norm(m[0][2]),
+        norm(m[1][0]),
+        norm(m[1][1]),
+        norm(m[1][2]),
+        norm(m[2][0]),
+        norm(m[2][1]),
+        norm(m[2][2]),
+    ]
+}
+
 /// Pure-Rust indexed triangle mesh in part-local coordinates (millimetres).
 #[derive(Debug, Clone)]
 pub struct TriMesh {
@@ -139,6 +174,7 @@ pub struct TriMesh {
     pub volume_mm3: f64,
     /// Total triangle surface area in square millimetres.
     pub surface_area_mm2: f64,
+    rot_bounds_cache: RotBoundsCache,
 }
 
 impl TriMesh {
@@ -185,6 +221,7 @@ impl TriMesh {
             bounds: [min, max],
             volume_mm3: (signed_vol6 / 6.0).abs(),
             surface_area_mm2,
+            rot_bounds_cache: RotBoundsCache::default(),
         })
     }
 
@@ -196,6 +233,55 @@ impl TriMesh {
             self.bounds[1][2] - self.bounds[0][2],
         ]
     }
+
+    /// Compute the exact tight world-space AABB of this mesh under transform `m`.
+    pub fn world_bounds(&self, m: &Transform3x4) -> Aabb {
+        if self.positions.is_empty() || is_axis_aligned_linear(m) {
+            return transform_aabb(self.bounds, m);
+        }
+
+        let key = rotation_cache_key(m);
+        if let Ok(guard) = self.rot_bounds_cache.0.lock()
+            && let Some((_, cached)) = guard.iter().find(|(k, _)| *k == key)
+        {
+            let rot_aabb = *cached;
+            drop(guard);
+            return translate_aabb(rot_aabb, [m[0][3], m[1][3], m[2][3]]);
+        }
+
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for p in &self.positions {
+            let rx = m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2];
+            let ry = m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2];
+            let rz = m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2];
+            min[0] = min[0].min(rx);
+            min[1] = min[1].min(ry);
+            min[2] = min[2].min(rz);
+            max[0] = max[0].max(rx);
+            max[1] = max[1].max(ry);
+            max[2] = max[2].max(rz);
+        }
+        let rot_aabb = [min, max];
+
+        if let Ok(mut guard) = self.rot_bounds_cache.0.lock()
+            && !guard.iter().any(|(k, _)| *k == key)
+        {
+            if guard.len() >= 32 {
+                guard.remove(0);
+            }
+            guard.push((key, rot_aabb));
+        }
+
+        translate_aabb(rot_aabb, [m[0][3], m[1][3], m[2][3]])
+    }
+}
+
+fn translate_aabb(aabb: Aabb, t: [f32; 3]) -> Aabb {
+    [
+        [aabb[0][0] + t[0], aabb[0][1] + t[1], aabb[0][2] + t[2]],
+        [aabb[1][0] + t[0], aabb[1][1] + t[1], aabb[1][2] + t[2]],
+    ]
 }
 
 /// Return `true` when `a` and `b` have identical vertex bit patterns and triangle index lists.
@@ -328,6 +414,11 @@ impl PartInstance {
         }
         [min, max]
     }
+
+    /// Compute the exact tight world-space AABB of `mesh` under this instance's transform.
+    pub fn mesh_world_bounds(&self, mesh: &TriMesh) -> Aabb {
+        mesh.world_bounds(&self.transform)
+    }
 }
 
 /// Apply a row-major 3x4 transform to a 3D point.
@@ -401,7 +492,7 @@ impl NoBuildZone {
 
     /// World-space axis-aligned bounding box of the transformed no-build zone.
     pub fn world_bounds(&self) -> Aabb {
-        transform_aabb(self.mesh.bounds, &self.transform())
+        self.mesh.world_bounds(&self.transform())
     }
 }
 
@@ -553,6 +644,11 @@ impl BuildJob {
         self.parts.iter().find(|p| p.id == id)
     }
 
+    /// Compute the exact tight world-space AABB for `inst` using its prototype mesh.
+    pub fn instance_world_bounds(&self, inst: &PartInstance) -> Option<Aabb> {
+        self.part(inst.part_id).map(|p| inst.mesh_world_bounds(&p.mesh))
+    }
+
     /// Count placed instances referencing `part_id`.
     pub fn instance_count_for_part(&self, part_id: PartId) -> usize {
         self.instances.iter().filter(|i| i.part_id == part_id).count()
@@ -631,7 +727,7 @@ impl BuildJob {
         let mut max_x = f32::NEG_INFINITY;
         for inst in &self.instances {
             if let Some(proto) = self.part(inst.part_id) {
-                let wb = inst.world_bounds(proto.mesh.bounds);
+                let wb = inst.mesh_world_bounds(&proto.mesh);
                 max_x = max_x.max(wb[1][0]);
             }
         }
@@ -695,11 +791,10 @@ impl BuildJob {
                 .find(|i| i.id == source_id)
                 .cloned()
                 .ok_or_else(|| NestCraftError::InvalidInput(format!("unknown instance id {}", source_id.0)))?;
-            let local_bounds = self
+            let wb = self
                 .part(src.part_id)
-                .map(|p| p.mesh.bounds)
-                .unwrap_or([[0.0; 3], [10.0; 3]]);
-            let wb = src.world_bounds(local_bounds);
+                .map(|p| src.mesh_world_bounds(&p.mesh))
+                .unwrap_or_else(|| src.world_bounds([[0.0; 3], [10.0; 3]]));
             for k in 0..3 {
                 combined_min[k] = combined_min[k].min(wb[0][k]);
                 combined_max[k] = combined_max[k].max(wb[1][k]);
@@ -756,7 +851,7 @@ impl BuildJob {
         let mut max_z = 0.0_f32;
         for inst in &self.instances {
             if let Some(proto) = self.part(inst.part_id) {
-                let wb = inst.world_bounds(proto.mesh.bounds);
+                let wb = inst.mesh_world_bounds(&proto.mesh);
                 max_z = max_z.max(wb[1][2]);
             }
         }
@@ -790,7 +885,7 @@ impl BuildJob {
         let Some(proto) = self.part(inst.part_id) else {
             return false;
         };
-        let [lo, hi] = inst.world_bounds(proto.mesh.bounds);
+        let [lo, hi] = inst.mesh_world_bounds(&proto.mesh);
         let ([x0, y0], [x1, y1]) = self.bed_xy_bounds();
         let [_, _, wz] = self.machine.size_mm();
         let m = self.wall_margin_mm.max(0.0);
@@ -811,7 +906,7 @@ impl BuildJob {
         let Some(proto) = self.part(inst.part_id) else {
             return false;
         };
-        self.world_bounds_above_floor(inst.world_bounds(proto.mesh.bounds))
+        self.world_bounds_above_floor(inst.mesh_world_bounds(&proto.mesh))
     }
 
     /// Check whether a world-space bounding box rests on or above `self.min_z_mm` (default `0.0`).
@@ -827,14 +922,14 @@ impl BuildJob {
         let Some(part_id) = self.instances.iter().find(|i| i.id == id).map(|i| i.part_id) else {
             return false;
         };
-        let Some(local_bounds) = self.part(part_id).map(|p| p.mesh.bounds) else {
+        let Some(mesh) = self.part(part_id).map(|p| Arc::clone(&p.mesh)) else {
             return false;
         };
         let floor_z = self.min_z_mm.max(0.0);
         let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) else {
             return false;
         };
-        let wb = inst.world_bounds(local_bounds);
+        let wb = inst.mesh_world_bounds(&mesh);
         if wb[0][2] < floor_z {
             inst.transform[2][3] += floor_z - wb[0][2];
             true
@@ -847,7 +942,7 @@ impl BuildJob {
     pub fn instance_min_z(&self, id: InstanceId) -> Option<f32> {
         let inst = self.instances.iter().find(|i| i.id == id)?;
         let proto = self.part(inst.part_id)?;
-        Some(inst.world_bounds(proto.mesh.bounds)[0][2])
+        Some(inst.mesh_world_bounds(&proto.mesh)[0][2])
     }
 
     /// Shift `id` vertically so its lowest world-space Z is `0.0`, keeping X and Y unchanged.
@@ -857,13 +952,13 @@ impl BuildJob {
         let Some(part_id) = self.instances.iter().find(|i| i.id == id).map(|i| i.part_id) else {
             return false;
         };
-        let Some(local_bounds) = self.part(part_id).map(|p| p.mesh.bounds) else {
+        let Some(mesh) = self.part(part_id).map(|p| Arc::clone(&p.mesh)) else {
             return false;
         };
         let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) else {
             return false;
         };
-        let min_z = inst.world_bounds(local_bounds)[0][2];
+        let min_z = inst.mesh_world_bounds(&mesh)[0][2];
         if min_z.abs() > 1e-6 {
             inst.transform[2][3] -= min_z;
             true
@@ -894,7 +989,7 @@ impl BuildJob {
         };
         let pad = zone.clearance_mm.max(0.0);
         let pad_sq = pad * pad;
-        let wb = inst.world_bounds(proto.mesh.bounds);
+        let wb = inst.mesh_world_bounds(&proto.mesh);
         let zb = zone.world_bounds();
         let wb_pad = [
             [wb[0][0] - pad, wb[0][1] - pad, wb[0][2] - pad],
@@ -992,14 +1087,14 @@ impl BuildJob {
         let Some(part_id) = self.instances.iter().find(|i| i.id == id).map(|i| i.part_id) else {
             return false;
         };
-        let Some(local_bounds) = self.part(part_id).map(|p| p.mesh.bounds) else {
+        let Some(mesh) = self.part(part_id).map(|p| Arc::clone(&p.mesh)) else {
             return false;
         };
         let floor_z = self.min_z_mm.max(0.0);
         let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) else {
             return false;
         };
-        let wb = inst.world_bounds(local_bounds);
+        let wb = inst.mesh_world_bounds(&mesh);
         inst.transform[2][3] += floor_z - wb[0][2];
         true
     }
@@ -1009,14 +1104,14 @@ impl BuildJob {
         let Some(part_id) = self.instances.iter().find(|i| i.id == id).map(|i| i.part_id) else {
             return false;
         };
-        let Some(local_bounds) = self.part(part_id).map(|p| p.mesh.bounds) else {
+        let Some(mesh) = self.part(part_id).map(|p| Arc::clone(&p.mesh)) else {
             return false;
         };
         let [tx_center, ty_center] = self.bed_center_xy();
         let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) else {
             return false;
         };
-        let wb = inst.world_bounds(local_bounds);
+        let wb = inst.mesh_world_bounds(&mesh);
         let cx = (wb[0][0] + wb[1][0]) * 0.5;
         let cy = (wb[0][1] + wb[1][1]) * 0.5;
         inst.transform[0][3] += tx_center - cx;
@@ -2046,5 +2141,134 @@ mod tests {
         let sz = m.size_mm();
         assert!(sz.iter().all(|v| v.is_finite()));
         assert_eq!(sz, [200.0, 200.0, 10.0]);
+    }
+
+    fn tilted_plate_45_deg_mesh() -> Arc<TriMesh> {
+        let (s, c) = std::f32::consts::FRAC_PI_4.sin_cos();
+        let raw = [
+            [-50.0_f32, -10.0, -3.0],
+            [50.0, -10.0, -3.0],
+            [50.0, 10.0, -3.0],
+            [-50.0, 10.0, -3.0],
+            [-50.0, -10.0, 3.0],
+            [50.0, -10.0, 3.0],
+            [50.0, 10.0, 3.0],
+            [-50.0, 10.0, 3.0],
+        ];
+        let positions: Vec<[f32; 3]> = raw
+            .into_iter()
+            .map(|[x, y, z]| [c * x + s * z, y, -s * x + c * z])
+            .collect();
+        let indices = vec![
+            [0, 2, 1], [0, 3, 2], // bottom (-Z before tilt)
+            [4, 5, 6], [4, 6, 7], // top (+Z before tilt)
+            [0, 1, 5], [0, 5, 4],
+            [1, 2, 6], [1, 6, 5],
+            [2, 3, 7], [2, 7, 6],
+            [3, 0, 4], [3, 4, 7],
+        ];
+        Arc::new(TriMesh::from_indexed(positions, indices).expect("valid tilted plate"))
+    }
+
+    fn right_triangular_prism_mesh() -> Arc<TriMesh> {
+        let positions = vec![
+            [0.0, 0.0, 0.0],
+            [40.0, 0.0, 0.0],
+            [0.0, 0.0, 40.0],
+            [0.0, 20.0, 0.0],
+            [40.0, 20.0, 0.0],
+            [0.0, 20.0, 40.0],
+        ];
+        let indices = vec![
+            [0, 1, 2], // y = 0 cap
+            [3, 5, 4], // y = 20 cap
+            [0, 3, 4], [0, 4, 1], // z = 0 bottom
+            [0, 2, 5], [0, 5, 3], // x = 0 side
+            [1, 4, 5], [1, 5, 2], // hypotenuse: outward normal (+1/sqrt(2), 0, +1/sqrt(2))
+        ];
+        Arc::new(TriMesh::from_indexed(positions, indices).expect("valid prism"))
+    }
+
+    #[test]
+    fn align_surface_recalculates_tight_world_bounds_and_floor_placement() {
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+
+        // 1) Tilted 100 x 20 x 6 mm plate baked at 45 deg around Y.
+        let plate_mesh = tilted_plate_45_deg_mesh();
+        let plate_pid = job.add_part("TiltedPlate", Arc::clone(&plate_mesh));
+        let plate_id = job.add_instance_centered_on_floor(plate_pid).expect("plate inst");
+        let bottom_normal = plate_mesh.tri_normals[0];
+        assert!(job.align_instance_face_to_neg_z(plate_id, bottom_normal));
+        job.drop_instance_to_floor(plate_id);
+
+        let plate_inst = job.instances.iter().find(|i| i.id == plate_id).expect("plate");
+        let tight_wb = plate_inst.mesh_world_bounds(&plate_mesh);
+        let loose_wb = plate_inst.world_bounds(plate_mesh.bounds);
+        let tight_dims = [
+            tight_wb[1][0] - tight_wb[0][0],
+            tight_wb[1][1] - tight_wb[0][1],
+            tight_wb[1][2] - tight_wb[0][2],
+        ];
+        let loose_dz = loose_wb[1][2] - loose_wb[0][2];
+
+        assert!((tight_dims[0] - 100.0).abs() < 1e-2, "expected width 100, got {}", tight_dims[0]);
+        assert!((tight_dims[1] - 20.0).abs() < 1e-2, "expected depth 20, got {}", tight_dims[1]);
+        assert!((tight_dims[2] - 6.0).abs() < 1e-2, "expected height 6, got {}", tight_dims[2]);
+        assert!(loose_dz > 50.0, "expected 8-corner bounds to be inflated, got {loose_dz}");
+        assert!(tight_dims[2] < loose_dz * 0.2);
+        assert!(job.instance_min_z(plate_id).expect("min_z").abs() < 1e-3);
+        assert!((job.max_z_mm() - 6.0).abs() < 1e-2);
+        for &p in &plate_mesh.positions {
+            let wp = transform_point(&plate_inst.transform, p);
+            assert!(wp[2] >= -1e-4, "vertex below floor: {wp:?}");
+        }
+
+        // Translating the rotated instance must shift cached mesh_world_bounds by exact delta.
+        let delta = [12.5_f32, -7.25, 4.0];
+        let mut shifted = plate_inst.clone();
+        shifted.transform[0][3] += delta[0];
+        shifted.transform[1][3] += delta[1];
+        shifted.transform[2][3] += delta[2];
+        let shifted_wb = shifted.mesh_world_bounds(&plate_mesh);
+        for k in 0..3 {
+            assert!((shifted_wb[0][k] - (tight_wb[0][k] + delta[k])).abs() < 1e-4);
+            assert!((shifted_wb[1][k] - (tight_wb[1][k] + delta[k])).abs() < 1e-4);
+        }
+
+        // 2) Right triangular prism (40 x 20 x 40 mm) aligned by its hypotenuse.
+        let mut prism_job = BuildJob::new(MachineProfile::FormigaP110);
+        let prism_mesh = right_triangular_prism_mesh();
+        let prism_pid = prism_job.add_part("Prism", Arc::clone(&prism_mesh));
+        let prism_id = prism_job.add_instance_centered_on_floor(prism_pid).expect("prism inst");
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(prism_job.align_instance_face_to_neg_z(prism_id, [inv_sqrt2, 0.0, inv_sqrt2]));
+        prism_job.clamp_instance_above_floor(prism_id);
+        prism_job.drop_instance_to_floor(prism_id);
+
+        let prism_inst = prism_job.instances.iter().find(|i| i.id == prism_id).expect("prism");
+        let p_wb = prism_inst.mesh_world_bounds(&prism_mesh);
+        let p_dx = p_wb[1][0] - p_wb[0][0];
+        let p_dy = p_wb[1][1] - p_wb[0][1];
+        let p_dz = p_wb[1][2] - p_wb[0][2];
+        let expected_hyp = 40.0 * std::f32::consts::SQRT_2;
+        let expected_h = 20.0 * std::f32::consts::SQRT_2;
+
+        assert!((p_dx - expected_hyp).abs() < 1e-2, "expected {expected_hyp}, got {p_dx}");
+        assert!((p_dy - 20.0).abs() < 1e-2, "expected 20, got {p_dy}");
+        assert!((p_dz - expected_h).abs() < 1e-2, "expected {expected_h}, got {p_dz}");
+        assert!(prism_job.instance_min_z(prism_id).expect("min_z").abs() < 1e-3);
+        assert!((prism_job.max_z_mm() - expected_h).abs() < 1e-2);
+        // Hypotenuse vertices (indices 1, 2, 4, 5) should now rest on Z = 0.
+        for vi in [1usize, 2, 4, 5] {
+            let wp = transform_point(&prism_inst.transform, prism_mesh.positions[vi]);
+            assert!(wp[2].abs() < 1e-3, "aligned face vertex not on floor: {wp:?}");
+        }
+
+        // 3) NoBuildZone::world_bounds must also return tight bounds when rotated.
+        let mut nbz = NoBuildZone::new("TiltedZone", Arc::clone(&plate_mesh));
+        let inst_euler = plate_inst.euler_deg();
+        nbz.rotation_deg = inst_euler;
+        let nbz_wb = nbz.world_bounds();
+        assert!(((nbz_wb[1][2] - nbz_wb[0][2]) - 6.0).abs() < 1e-2);
     }
 }

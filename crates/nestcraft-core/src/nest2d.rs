@@ -138,7 +138,7 @@ pub fn nest_2d_with_progress(
             for &idx in &movable_indices {
                 let inst = &job.instances[idx];
                 if let Some(proto) = job.part(inst.part_id) {
-                    let wb = inst.world_bounds(proto.mesh.bounds);
+                    let wb = inst.mesh_world_bounds(&proto.mesh);
                     ox = ox.min(wb[0][0]);
                     oy = oy.min(wb[0][1]);
                     let dx = (wb[1][0] - wb[0][0]).max(1.0) + min_dist;
@@ -189,7 +189,7 @@ pub fn nest_2d_with_progress(
             let inst = &job.instances[i];
             job.part(inst.part_id)
                 .map(|p| {
-                    let wb = inst.world_bounds(p.mesh.bounds);
+                    let wb = inst.mesh_world_bounds(&p.mesh);
                     (wb[1][0] - wb[0][0]) * (wb[1][1] - wb[0][1])
                 })
                 .unwrap_or(0.0)
@@ -405,7 +405,7 @@ pub fn nest_2d_with_progress(
         } else {
             // Overflow strip to +X outside the machine bed.
             let mut new_tr = orig_tr;
-            let wb = job.instances[idx].world_bounds(proto.mesh.bounds);
+            let wb = job.instances[idx].mesh_world_bounds(&proto.mesh);
             let pw = (wb[1][0] - wb[0][0]).max(1.0);
             let pd = (wb[1][1] - wb[0][1]).max(1.0);
             if overflow_y + pd > bed_max_y && overflow_row_h > 0.0 {
@@ -452,11 +452,7 @@ fn rotate_z_around_origin(tr: Transform3x4, angle_rad: f32) -> Transform3x4 {
 }
 
 fn world_z_min(mesh: &TriMesh, tr: Transform3x4) -> f32 {
-    let mut min_z = f32::INFINITY;
-    for p in &mesh.positions {
-        let z = tr[2][0] * p[0] + tr[2][1] * p[1] + tr[2][2] * p[2] + tr[2][3];
-        min_z = min_z.min(z);
-    }
+    let min_z = mesh.world_bounds(&tr)[0][2];
     if min_z.is_finite() { min_z } else { 0.0 }
 }
 

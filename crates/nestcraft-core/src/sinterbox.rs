@@ -200,7 +200,7 @@ pub fn analyze_sinterbox_inputs(
         if default_label.is_none() {
             default_label = Some(proto.name.clone());
         }
-        let wb = inst.world_bounds(proto.mesh.bounds);
+        let wb = inst.mesh_world_bounds(&proto.mesh);
         for k in 0..3 {
             comb_min[k] = comb_min[k].min(wb[0][k]);
             comb_max[k] = comb_max[k].max(wb[1][k]);
@@ -600,7 +600,7 @@ fn compute_tight_fit_occupancy(
             .collect();
 
         // Always mark the cell containing each instance's centroid so tiny meshes are covered.
-        let wb = inst.world_bounds(proto.mesh.bounds);
+        let wb = inst.mesh_world_bounds(&proto.mesh);
         let center = [
             0.5 * (wb[0][0] + wb[1][0]),
             0.5 * (wb[0][1] + wb[1][1]),

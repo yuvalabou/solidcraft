@@ -457,7 +457,7 @@ pub fn detect_interlocking(
             id: inst.id,
             mesh: &proto.mesh,
             transform: inst.transform,
-            world_bounds: inst.world_bounds(proto.mesh.bounds),
+            world_bounds: inst.mesh_world_bounds(&proto.mesh),
         });
     }
 

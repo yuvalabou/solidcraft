@@ -491,7 +491,7 @@ fn run_exact_clearance_rollback_pass(
             let Some(bvh_a) = bvh_map.get(&proto_a.id) else {
                 continue;
             };
-            let wb_a = inst.world_bounds(proto_a.mesh.bounds);
+            let wb_a = inst.mesh_world_bounds(&proto_a.mesh);
 
             let mut bad = !aabb_within_chamber(wb_a, bx0, bx1, by0, by1, min_z, ceiling_z, BOUND_TOL);
 
@@ -531,7 +531,7 @@ fn run_exact_clearance_rollback_pass(
                         &proto_f.mesh,
                         bvh_f,
                         &fx.transform,
-                        fx.world_bounds(proto_f.mesh.bounds),
+                        fx.mesh_world_bounds(&proto_f.mesh),
                         (half_f.0 + 1e-3, half_f.1 + 1e-3),
                     ) {
                         bad = true;
@@ -561,7 +561,7 @@ fn run_exact_clearance_rollback_pass(
                         &proto_b.mesh,
                         bvh_b,
                         &inst_b.transform,
-                        inst_b.world_bounds(proto_b.mesh.bounds),
+                        inst_b.mesh_world_bounds(&proto_b.mesh),
                         (d_other.half_xy_z.0 + 1e-3, d_other.half_xy_z.1 + 1e-3),
                     ) {
                         bad = true;
@@ -631,7 +631,7 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
         let Some(proto) = job.part(inst.part_id) else {
             continue;
         };
-        let wb = inst.world_bounds(proto.mesh.bounds);
+        let wb = inst.mesh_world_bounds(&proto.mesh);
         if wb[0][0] > raw_bx1 + 5.0 {
             continue;
         }
@@ -944,7 +944,7 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
         .iter()
         .filter_map(|d| {
             job.part(d.part_id)
-                .map(|proto| f64::from(job.instances[d.inst_idx].world_bounds(proto.mesh.bounds)[0][2]))
+                .map(|proto| f64::from(job.instances[d.inst_idx].mesh_world_bounds(&proto.mesh)[0][2]))
         })
         .sum();
     let mut steps_run = 0_u32;
@@ -1022,14 +1022,14 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
             if let Some(inst) = job.instances.get(idx)
                 && let Some(proto) = job.part(inst.part_id)
             {
-                step_max_z = step_max_z.max(inst.world_bounds(proto.mesh.bounds)[1][2]);
+                step_max_z = step_max_z.max(inst.mesh_world_bounds(&proto.mesh)[1][2]);
             }
         }
         for d in &dynamic_parts {
             if let Some(proto) = job.part(d.part_id) {
                 let mut probe = job.instances[d.inst_idx].clone();
                 probe.transform = d.current_tf;
-                let wb = probe.world_bounds(proto.mesh.bounds);
+                let wb = probe.mesh_world_bounds(&proto.mesh);
                 step_max_z = step_max_z.max(wb[1][2]);
                 sum_min_z += f64::from(wb[0][2]);
             }
@@ -1080,14 +1080,14 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
         if let Some(inst) = job.instances.get(idx)
             && let Some(proto) = job.part(inst.part_id)
         {
-            cur_max_z = cur_max_z.max(inst.world_bounds(proto.mesh.bounds)[1][2]);
+            cur_max_z = cur_max_z.max(inst.mesh_world_bounds(&proto.mesh)[1][2]);
         }
     }
     for d in &dynamic_parts {
         if let Some(proto) = job.part(d.part_id) {
             let mut probe = job.instances[d.inst_idx].clone();
             probe.transform = d.current_tf;
-            let wb = probe.world_bounds(proto.mesh.bounds);
+            let wb = probe.mesh_world_bounds(&proto.mesh);
             cur_max_z = cur_max_z.max(wb[1][2]);
         }
     }

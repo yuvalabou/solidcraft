@@ -31,7 +31,7 @@ impl NestCraftApp {
             if self.selected_set.contains(&i.id) && !i.locked {
                 drag_instances.push((i.id, i.translation()));
                 if let Some(proto) = self.job.part(i.part_id) {
-                    let cur_min_z = i.world_bounds(proto.mesh.bounds)[0][2];
+                    let cur_min_z = i.mesh_world_bounds(&proto.mesh)[0][2];
                     min_allowed_dz = min_allowed_dz.max(floor_z - cur_min_z);
                 }
             }

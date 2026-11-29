@@ -153,7 +153,7 @@ impl CleaningSheet {
                     if !job.is_instance_visible(inst) {
                         false
                     } else if let Some(proto) = job.part(inst.part_id) {
-                        let wb = inst.world_bounds(proto.mesh.bounds);
+                        let wb = inst.mesh_world_bounds(&proto.mesh);
                         is_bounds_inside_machine(job, wb)
                     } else {
                         false
@@ -180,7 +180,7 @@ impl CleaningSheet {
                 grouped_index.insert(key, items.len());
             }
 
-            let wb = inst.world_bounds(proto.mesh.bounds);
+            let wb = inst.mesh_world_bounds(&proto.mesh);
             let size_mm = [
                 (wb[1][0] - wb[0][0]).max(0.0),
                 (wb[1][1] - wb[0][1]).max(0.0),

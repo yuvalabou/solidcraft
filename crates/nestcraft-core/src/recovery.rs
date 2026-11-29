@@ -66,7 +66,7 @@ impl FailedPrintReport {
             let Some(proto) = job.part(inst.part_id) else {
                 continue;
             };
-            let wb = inst.world_bounds(proto.mesh.bounds);
+            let wb = inst.mesh_world_bounds(&proto.mesh);
             if !is_bounds_inside_machine(job, wb) {
                 continue;
             }

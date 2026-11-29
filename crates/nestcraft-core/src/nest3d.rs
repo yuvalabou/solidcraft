@@ -312,7 +312,7 @@ pub fn instance_inside_raw_machine(job: &BuildJob, inst: &PartInstance) -> bool 
     let Some(proto) = job.part(inst.part_id) else {
         return false;
     };
-    let wb = inst.world_bounds(proto.mesh.bounds);
+    let wb = inst.mesh_world_bounds(&proto.mesh);
     let ([bx0, by0], [bx1, by1]) = job.bed_xy_bounds();
     let [_, _, bz] = job.machine.size_mm();
     const EPS: f32 = 1e-3;
@@ -1002,21 +1002,7 @@ pub(crate) fn nbz_violated(
 }
 
 fn aabb_of_rotated_mesh(mesh: &TriMesh, tf: &Transform3x4) -> Aabb {
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for ix in 0..2 {
-        for iy in 0..2 {
-            for iz in 0..2 {
-                let p = [mesh.bounds[ix][0], mesh.bounds[iy][1], mesh.bounds[iz][2]];
-                let w = transform_point(tf, p);
-                for k in 0..3 {
-                    min[k] = min[k].min(w[k]);
-                    max[k] = max[k].max(w[k]);
-                }
-            }
-        }
-    }
-    [min, max]
+    mesh.world_bounds(tf)
 }
 
 fn place_overflow_strip(
@@ -2487,7 +2473,7 @@ pub fn nest_3d_with_callbacks(
             mesh: Arc::clone(&proto.mesh),
             bvh,
             transform: inst.transform,
-            world_bounds: inst.world_bounds(proto.mesh.bounds),
+            world_bounds: inst.mesh_world_bounds(&proto.mesh),
             half_xy_z: (hx, hz),
         });
     }
@@ -3462,7 +3448,7 @@ pub fn nest_3d_with_callbacks(
         if let Some(inst) = job.instances.get(idx)
             && let Some(proto) = job.part(inst.part_id)
         {
-            let wb = inst.world_bounds(proto.mesh.bounds);
+            let wb = inst.mesh_world_bounds(&proto.mesh);
             if wb[0][0] > bx1 + 5.0 {
                 overflow_id_set.insert(inst.id);
             }
@@ -3596,7 +3582,7 @@ pub fn nest_3d_with_callbacks(
             .get(&proto_a.id)
             .cloned()
             .unwrap_or_else(|| Arc::new(MeshBvh::build(&proto_a.mesh)));
-        let wb_a = inst_a.world_bounds(proto_a.mesh.bounds);
+        let wb_a = inst_a.mesh_world_bounds(&proto_a.mesh);
         let half_a = cfg.part_half_clearance_xy_z(proto_a.mesh.volume_mm3);
 
         let mut bad = false;
@@ -3637,7 +3623,7 @@ pub fn nest_3d_with_callbacks(
                     .get(&proto_b.id)
                     .cloned()
                     .unwrap_or_else(|| Arc::new(MeshBvh::build(&proto_b.mesh)));
-                let wb_b = inst_b.world_bounds(proto_b.mesh.bounds);
+                let wb_b = inst_b.mesh_world_bounds(&proto_b.mesh);
                 let half_b = cfg.part_half_clearance_xy_z(proto_b.mesh.volume_mm3);
                 if pair_violates_clearance(
                     &proto_a.mesh,

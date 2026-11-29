@@ -366,7 +366,7 @@ fn build_entries<'a>(job: &'a BuildJob, clearance: f32) -> Vec<Entry<'a>> {
         let Some(&mesh_arc) = part_map.get(&inst.part_id) else {
             continue;
         };
-        let wb = inst.world_bounds(mesh_arc.bounds);
+        let wb = inst.mesh_world_bounds(mesh_arc);
         let wb_pad = [
             [wb[0][0] - pad, wb[0][1] - pad, wb[0][2] - pad],
             [wb[1][0] + pad, wb[1][1] + pad, wb[1][2] + pad],

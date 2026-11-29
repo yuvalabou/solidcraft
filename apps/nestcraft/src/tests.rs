@@ -688,6 +688,56 @@ use solidcraft_viewport::StandardView;
     }
 
     #[test]
+    fn align_surface_recalculates_app_part_dimensions_and_z_span() {
+        let (s, c) = std::f32::consts::FRAC_PI_4.sin_cos();
+        let raw = [
+            [-50.0_f32, -10.0, -3.0],
+            [50.0, -10.0, -3.0],
+            [50.0, 10.0, -3.0],
+            [-50.0, 10.0, -3.0],
+            [-50.0, -10.0, 3.0],
+            [50.0, -10.0, 3.0],
+            [50.0, 10.0, 3.0],
+            [-50.0, 10.0, 3.0],
+        ];
+        let positions: Vec<[f32; 3]> = raw
+            .into_iter()
+            .map(|[x, y, z]| [c * x + s * z, y, -s * x + c * z])
+            .collect();
+        let indices = vec![
+            [0, 2, 1], [0, 3, 2],
+            [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4],
+            [1, 2, 6], [1, 6, 5],
+            [2, 3, 7], [2, 7, 6],
+            [3, 0, 4], [3, 4, 7],
+        ];
+        let mesh = Arc::new(TriMesh::from_indexed(positions, indices).expect("valid tilted plate"));
+        let bottom_normal = mesh.tri_normals[0];
+
+        let mut app = NestCraftApp::new();
+        app.job.min_z_mm = 0.0;
+        let pid = app.job.add_part("TiltedPlate", mesh);
+        let iid = app.job.add_instance_centered_on_floor(pid).expect("inst");
+        app.select_instance(Some(iid));
+
+        assert!(app.job.align_instance_face_to_neg_z(iid, bottom_normal));
+        app.job.clamp_instance_above_floor(iid);
+
+        let dims = app.selected_primary_dims();
+        assert!((dims[0] - 100.0).abs() < 1e-2, "expected 100, got {}", dims[0]);
+        assert!((dims[1] - 20.0).abs() < 1e-2, "expected 20, got {}", dims[1]);
+        assert!((dims[2] - 6.0).abs() < 1e-2, "expected 6, got {}", dims[2]);
+        let min_z = app.job.instance_min_z(iid).expect("min_z");
+        assert!(min_z >= -1e-3, "expected min_z >= 0, got {min_z}");
+        assert!(((app.job.max_z_mm() - min_z) - 6.0).abs() < 1e-2);
+
+        assert!(app.job.drop_instance_to_floor(iid));
+        assert!(app.job.instance_min_z(iid).expect("min_z").abs() < 1e-3);
+        assert!((app.job.max_z_mm() - 6.0).abs() < 1e-2);
+    }
+
+    #[test]
     fn scaling_part_supports_uniform_per_axis_and_imperial_metric_with_undo() {
         let mut app = NestCraftApp::new();
         app.add_sample_part();
