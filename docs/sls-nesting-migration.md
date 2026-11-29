@@ -25,7 +25,7 @@ solidcraft/
 │   ├── ui-kit/            # Shared (LICENSE-BRAND Clause 2a/2b) — Container, Panel, Ribbon, IconSet
 │   ├── look/              # Shared (LICENSE-BRAND Clause 2a/2b) — SVG icon masters, palette.toml, IBM Plex
 │   ├── theme/             # Shared (LICENSE-BRAND Clause 2a/2b) — light/dark Tokens & semantic ramps
-│   └── nestcraft-core/          # NEW (Class::Shared) — pure-Rust mesh I/O, BVH, 3D EDT voxelization, 2D/3D packing, interlocking, V-HACD settle, collision, Sinterbox
+│   └── nestcraft-core/          # NEW (Class::Shared) — pure-Rust mesh I/O, BVH, 3D EDT voxelization, 2D/3D packing, interlocking, V-HACD settle, collision, Sinterbox, reports & cleaning sheet
 ├── apps/
 │   ├── solidcraft/        # Untouched upstream CAD app
 │   └── nestcraft/    # NEW (Class::Exempt) — SolidCraft UI-kit SLS nesting app + `--mcp` headless server
@@ -65,6 +65,7 @@ Because this fork operates internally under `LICENSE-BRAND` Clause 2a (personal/
 | `sls_slice_z` | `section` | `mesh` |
 | `sls_collision` | `interference` | `constraint` |
 | `sls_thermal_map` | `curvature_map` | `surface` |
+| `sls_cleaning_sheet` | `print_face` | `mesh` |
 
 Register in `apps/nestcraft` without touching `crates/look`:
 
@@ -86,6 +87,7 @@ static NESTCRAFT_ICONS: IconSet = IconSet::extended(
             ("sls_slice_z", "section", "mesh"),
             ("sls_collision", "interference", "constraint"),
             ("sls_thermal_map", "curvature_map", "surface"),
+            ("sls_cleaning_sheet", "print_face", "mesh"),
         ],
         icon_accents: &[],
     },
@@ -155,9 +157,10 @@ Rather than writing geometry math from scratch or importing `jagua-rs` (2D), `ne
 - Scaffolded `apps/nestcraft` using `solidcraft_ui_kit::Container`, `solidcraft_look` themes/fonts/glyphs, and `&NESTCRAFT_ICONS` (`IconSet::extended`).
 - Rendered build volume wireframe, `Z = 0` floor grid, instanced parts via `InstancedMesh` (`Arc<Mesh>` + 3×4 affine matrix + selection/out-of-bounds/thermal/collision palettes), `MovingLayer` drag/rotate gizmo, 3D View Compass, compact fixed-width scrollable `3D Auto-Nest` (with `XY`/`Z` rotation step sliders including `0° (Locked)`) & `Gravity Settle` modals, and non-blocking bottom progress bar with `Stop & Apply Best` / `Cancel`.
 
-### Phase 3: SLS Production Tooling & `--mcp` Automation (`Partial` — Sinterbox, Thermal & Slice `Done`; `--mcp` & Nightly CI `Planned`)
+### Phase 3: SLS Production Tooling & `--mcp` Automation (`Partial` — Sinterbox, Thermal, Slice & Cleaning Sheet `Done`; `--mcp` & Nightly CI `Planned`)
 - **Sinterbox Generator (`sinterbox.rs` — `Done`):** Parametric perforated cage wrapper around grouped small parts (`Box` / `Tight Fit`, adaptive bars, 3D label).
 - **Thermal Density Heatmap & Slice Distribution (`thermal.rs`, `slice.rs` — `Done`):** `20×20×20 mm` sliding-box thermal map + `0.1–5.0 mm` interactive Z-slice sidebar (`Z`-clip plane pending).
+- **Printable A4 HTML Cleaning Sheet (`cleaning_sheet.rs` — `Done`):** Grouped `×Qty` Table / Card Grid HTML sheet with 512×512 px pure-white GPU thumbnails rendered in printing orientation (with CPU fallback).
 - **Headless MCP Server (`nestcraft --mcp` — `Planned`):** Expose `load_job`, `nest_job`, `split_builds`, and `export_3mf` over `solidcraft-mcp-server`.
 - **Upstream Path (Optional):** Keep `crates/nestcraft-core` (`Class::Shared`) UI-agnostic so it can integrate cleanly into `apps/solidcraft` as a `ws_additive` workspace tab alongside `ws_design`, `ws_drawing`, `ws_render`, and `ws_animate`.
 

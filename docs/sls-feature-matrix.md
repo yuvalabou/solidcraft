@@ -49,6 +49,7 @@ Related docs: [`docs/sls-3d-nesting-plan.md`](sls-3d-nesting-plan.md) · [`docs/
 | `3.2.3`        | File Preview Browser (dimensions, triangle count, thumbnail before import)               | **`P2`** | `Planned` | `apps/nestcraft`                                                                                |
 | `3.2.4, 6.2.4` | Split multi-shell STLs into separate parts (`Shells to Parts` with Keep/Delete Original prompt) | **`P1`** |  `Done`   | `crates/nestcraft-core/src/manifold.rs` + `apps/nestcraft` |
 | `3.2.5`        | Build Report Sheets (`.html` / `.csv` mockup with immediate open, inside-machine filter, selected machine & Build Chamber material selector; `.pdf` pending) | **`P1`** | `Partial` | `crates/nestcraft-core/src/report.rs` + `apps/nestcraft`                                                    |
+| `3.2.6`        | **Printable A4 HTML Cleaning Sheet** (`Cleaning Sheet` top-bar button + viewport/tree context menus; groups identical parts with `×Qty`, renders 512×512 px pure-white 3D thumbnails in printing orientation via GPU `Capturer` with 4× MSAA, AO, silhouette outlines & crease edges + CPU fallback; switchable Table View / 2–4-col Card Grid, Portrait/Landscape A4 `@page` print CSS, Dual Front+Back view, check-off boxes) | **`P1`** |  `Done`   | `crates/nestcraft-core/src/cleaning_sheet.rs` + `apps/nestcraft/src/cleaning_sheet.rs`                       |
 | `3.3`          | Export build job to 3MF & export individual/selected parts to STL (with context menu)    | **`P0`** |  `Done`   | `crates/nestcraft-core/src/io/{threemf,stl}.rs` + `apps/nestcraft`                                |
 | `3.4`          | High-resolution viewport screenshot capture                                              | **`P2`** | `Planned` | `apps/nestcraft`                                                                                |
 
@@ -137,7 +138,7 @@ Related docs: [`docs/sls-3d-nesting-plan.md`](sls-3d-nesting-plan.md) · [`docs/
 ```mermaid
 flowchart LR
     S1["Stage 1 (Done): Mesh I/O, Option C UI, 3D Viewport & Compass"] --> S2["Stage 2 (P0, Partial): 3D EDT BLBF, GA/Ruin, Interlock, V-HACD Settle & Collision (F5 Overview Planned)"]
-    S2 --> S3["Stage 3 (P1, Partial): Sinterbox, Thermal, Slice, Shells/Merge & HTML/CSV Reports Done; Z-Comp, Labels, Repair & --mcp Planned"]
+    S2 --> S3["Stage 3 (P1, Partial): Sinterbox, Thermal, Slice, Shells/Merge, Cleaning Sheet & HTML/CSV Reports Done; Z-Comp, Labels, Repair & --mcp Planned"]
     S3 --> S4["Stage 4 (P2): Hollowing, Plane Cut, Measure Tool & EOS .sli Export"]
 ```
 
@@ -166,7 +167,7 @@ flowchart LR
    - First-layer **Z-Compensation** (`§7.7.3`), Invert/Mirror/Unit conversion.
    - **CSV List Labeling** & text embossing/debossing for serialized production parts.
 4. **Thermal Density Heatmap & Interactive Z-Slice (`thermal.rs`, `slice.rs` — `Partial`: 3D Thermal Map & Slice Distribution sidebar `Done`; viewport clip plane `Planned`):** 3D sliding-box sintered density map (`20×20×20 mm`) + real-time Z-plane cross-section viewer.
-5. **Report Sheets & Headless `--mcp` (`report.rs` — `Partial`: HTML/CSV `Done`; PDF & `--mcp` `Planned`):** Exportable build report sheets (`.html` / `.pdf` / `.csv`) + `--mcp` JSON-RPC automation (`load_job`, `nest_job`, `split_builds`, `export_3mf`).
+5. **Report Sheets, Cleaning Sheet & Headless `--mcp` (`report.rs`, `cleaning_sheet.rs` — `Partial`: HTML/CSV Build Report & A4 Cleaning Sheet `Done`; PDF & `--mcp` `Planned`):** Exportable build report sheets (`.html` / `.pdf` / `.csv`), **Printable A4 HTML Cleaning Sheet** (`cleaning_sheet.rs` — `Done`, grouped `×Qty` table/grid with 512×512 px pure-white GPU thumbnails in printing orientation), + `--mcp` JSON-RPC automation (`load_job`, `nest_job`, `split_builds`, `export_3mf`).
    - *Build Report Status (`report.rs`, quoting reference in `C:\Users\Degamim-I9\Desktop\SLS_wiki\raw\tools\quoting_editor`):*
      1. Inside-machine filtering (excluding overflow/out-of-bounds parts) — **`Done`**.
      2. Machine-based report metrics, pricing & powder/build calculations (`data/machines.js`: `bedX`, `bedY`, `pillowZ`, `machineCost`, `defaultBuildRate`) + HTML/CSV export with immediate open — **`Done`** (`.pdf` & Netfabb XML export `Planned`).
