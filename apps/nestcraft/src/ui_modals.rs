@@ -270,7 +270,7 @@ impl NestCraftApp {
         if !self.dup_dialog_open {
             return;
         }
-        if self.selected.is_none() {
+        if self.selected_set.is_empty() && self.selected.is_none() {
             self.dup_dialog_open = false;
             return;
         }
@@ -343,11 +343,16 @@ impl NestCraftApp {
                 let nz = if self.dup_axes[2] { self.dup_counts[2].max(1) } else { 1 };
                 let final_total = if self.dup_exact_total { self.dup_total } else { nx * ny * nz };
                 let new_copies = final_total.saturating_sub(1);
-                status_line(
-                    ui,
-                    &format!("Grid: {nx} × {ny} × {nz} — creates {new_copies} new copy(s)"),
-                    StatusTone::Dim,
-                );
+                let sel_count = self.selected_set.len().max(usize::from(self.selected.is_some()));
+                let summary = if sel_count > 1 {
+                    format!(
+                        "Grid: {nx} × {ny} × {nz} for {sel_count} selected parts — creates {} new instance(s)",
+                        new_copies.saturating_mul(sel_count)
+                    )
+                } else {
+                    format!("Grid: {nx} × {ny} × {nz} — creates {new_copies} new copy(s)")
+                };
+                status_line(ui, &summary, StatusTone::Dim);
 
                 ui.separator();
                 ui.horizontal(|ui| {

@@ -821,7 +821,26 @@ impl NestCraftApp {
                             self.open_color_picker();
                         }
                         TreeAction::Duplicate(id) => {
-                            if let Ok(ids) = self.job.duplicate_instance(id, 1) {
+                            self.push_undo();
+                            if self.selected_set.contains(&id) && self.selected_set.len() > 1 {
+                                let mut sel_ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
+                                sel_ids.sort_by_key(|inst_id| inst_id.0);
+                                let gap = [self.job.clearance_mm; 3];
+                                if let Ok(ids) = self.job.duplicate_instances_grid(&sel_ids, [2, 1, 1], gap, None) {
+                                    if !ids.is_empty() {
+                                        self.selected_set = ids.iter().copied().collect();
+                                        self.selected = ids.last().copied();
+                                        self.selection_anchor = self.selected;
+                                        for &new_id in &ids {
+                                            if let Some(inst) = self.job.instances.iter().find(|i| i.id == new_id) {
+                                                self.euler_edit.insert(new_id, inst.euler_deg());
+                                            }
+                                        }
+                                    }
+                                    self.mark_dirty();
+                                    self.status = format!("Duplicated {} instance(s)", ids.len());
+                                }
+                            } else if let Ok(ids) = self.job.duplicate_instance(id, 1) {
                                 self.select_instance(ids.last().copied());
                                 self.mark_dirty();
                                 self.status = format!("Duplicated #{}", id.0);

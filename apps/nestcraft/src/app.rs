@@ -1656,7 +1656,7 @@ impl NestCraftApp {
     }
 
     pub(crate) fn open_duplicate_dialog(&mut self) {
-        if self.selected.is_none() {
+        if self.selected_set.is_empty() && self.selected.is_none() {
             return;
         }
         self.dup_gap_mm = [self.job.clearance_mm; 3];
@@ -1869,9 +1869,16 @@ impl NestCraftApp {
     }
 
     pub(crate) fn duplicate_selected(&mut self) {
-        let Some(sel) = self.selected else {
+        let mut sel_ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
+        if sel_ids.is_empty()
+            && let Some(sel) = self.selected
+        {
+            sel_ids.push(sel);
+        }
+        if sel_ids.is_empty() {
             return;
-        };
+        }
+        sel_ids.sort_by_key(|id| id.0);
         self.push_undo();
         let counts = [
             if self.dup_axes[0] { self.dup_counts[0].max(1) } else { 1 },
@@ -1879,9 +1886,22 @@ impl NestCraftApp {
             if self.dup_axes[2] { self.dup_counts[2].max(1) } else { 1 },
         ];
         let max_new = self.dup_exact_total.then(|| self.dup_total.saturating_sub(1));
-        if let Ok(ids) = self.job.duplicate_instance_grid(sel, counts, self.dup_gap_mm, max_new) {
-            if let Some(last) = ids.last().copied() {
-                self.select_instance(Some(last));
+        if let Ok(ids) = self.job.duplicate_instances_grid(&sel_ids, counts, self.dup_gap_mm, max_new) {
+            if !ids.is_empty() {
+                let tail = &ids[ids.len().saturating_sub(sel_ids.len())..];
+                if tail.len() == 1 {
+                    self.select_instance(Some(tail[0]));
+                } else {
+                    self.selected_set = tail.iter().copied().collect();
+                    self.selected = tail.last().copied();
+                    self.selection_anchor = self.selected;
+                    for &id in tail {
+                        if let Some(inst) = self.job.instances.iter().find(|i| i.id == id) {
+                            self.euler_edit.insert(id, inst.euler_deg());
+                        }
+                    }
+                    self.mark_dirty();
+                }
             } else {
                 self.mark_dirty();
             }

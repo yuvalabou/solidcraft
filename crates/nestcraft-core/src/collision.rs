@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::model::{
     Aabb, BuildJob, GroupId, InstanceId, PartId, Transform3x4, TriMesh, aabbs_overlap,
-    point_inside_mesh_x_ray, point_tri_dist_sq, transform_point, tri_aabb, tri_tri_closest_points,
+    point_tri_dist_sq, transform_point, tri_aabb, tri_tri_closest_points,
     tri_tri_intersect_segment,
 };
 
@@ -443,6 +443,57 @@ fn test_pairs_into(
     tested_pairs
 }
 
+/// Exact Van Oosterom & Strackee solid-angle generalized winding number test.
+/// Handles outward/inward/mirrored closed meshes and rejects open shells.
+fn point_inside_mesh_winding(p: [f32; 3], mesh: &TriMesh, tf: &Transform3x4) -> bool {
+    let px = p[0] as f64;
+    let py = p[1] as f64;
+    let pz = p[2] as f64;
+    let mut solid_angle = 0.0_f64;
+
+    for tri in &mesh.indices {
+        let va = transform_point(tf, mesh.positions[tri[0] as usize]);
+        let vb = transform_point(tf, mesh.positions[tri[1] as usize]);
+        let vc = transform_point(tf, mesh.positions[tri[2] as usize]);
+
+        let a = [va[0] as f64 - px, va[1] as f64 - py, va[2] as f64 - pz];
+        let b = [vb[0] as f64 - px, vb[1] as f64 - py, vb[2] as f64 - pz];
+        let c = [vc[0] as f64 - px, vc[1] as f64 - py, vc[2] as f64 - pz];
+
+        let la = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        let lb = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt();
+        let lc = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        if la <= 1e-9 || lb <= 1e-9 || lc <= 1e-9 {
+            return false;
+        }
+
+        let cross_bc = [
+            b[1] * c[2] - b[2] * c[1],
+            b[2] * c[0] - b[0] * c[2],
+            b[0] * c[1] - b[1] * c[0],
+        ];
+        let num = a[0] * cross_bc[0] + a[1] * cross_bc[1] + a[2] * cross_bc[2];
+        let dot_ab = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let dot_bc = b[0] * c[0] + b[1] * c[1] + b[2] * c[2];
+        let dot_ca = c[0] * a[0] + c[1] * a[1] + c[2] * a[2];
+        let den = la * lb * lc + dot_ab * lc + dot_bc * la + dot_ca * lb;
+        solid_angle += 2.0 * num.atan2(den);
+    }
+
+    solid_angle.abs() > std::f64::consts::TAU
+}
+
+fn any_vertex_strictly_inside(inner: &Entry<'_>, outer: &Entry<'_>) -> bool {
+    if !aabbs_overlap(inner.wb, outer.wb) {
+        return false;
+    }
+    let Some(p0) = inner.mesh.positions.first() else {
+        return false;
+    };
+    let wp = transform_point(&inner.tf, *p0);
+    aabbs_overlap([wp, wp], outer.wb) && point_inside_mesh_winding(wp, outer.mesh, &outer.tf)
+}
+
 fn test_single_pair(
     a: &Entry<'_>,
     b: &Entry<'_>,
@@ -481,7 +532,17 @@ fn test_single_pair(
     );
 
     if !vox_res.voxels.is_empty() {
-        let segments = if vox_res.has_hard {
+        if !vox_res.has_hard {
+            return Some(PairCollision {
+                is_hard_intersection: false,
+                voxels: vox_res.voxels,
+                quads: vox_res.quads,
+                segments: Vec::new(),
+                contact: vox_res.contact,
+            });
+        }
+
+        if aabbs_overlap(a.wb, b.wb) {
             let seam_box = if let Some(ob) = vox_res.occupied_bounds {
                 let pad = vox_res.step;
                 [
@@ -501,17 +562,48 @@ fn test_single_pair(
             };
             let tris_a = collect_tris_in_box(a.mesh, &a.tf, seam_box);
             let tris_b = collect_tris_in_box(b.mesh, &b.tf, seam_box);
-            collect_intersection_segments(&tris_a, &tris_b, seam_box, MAX_PAIR_SEGMENTS)
-        } else {
-            Vec::new()
-        };
-        return Some(PairCollision {
-            is_hard_intersection: vox_res.has_hard,
-            voxels: vox_res.voxels,
-            quads: vox_res.quads,
-            segments,
-            contact: vox_res.contact,
-        });
+            let mut segments = collect_intersection_segments(&tris_a, &tris_b, seam_box, MAX_PAIR_SEGMENTS);
+            if segments.is_empty() {
+                let ov_exact = [
+                    [
+                        a.wb[0][0].max(b.wb[0][0]),
+                        a.wb[0][1].max(b.wb[0][1]),
+                        a.wb[0][2].max(b.wb[0][2]),
+                    ],
+                    [
+                        a.wb[1][0].min(b.wb[1][0]),
+                        a.wb[1][1].min(b.wb[1][1]),
+                        a.wb[1][2].min(b.wb[1][2]),
+                    ],
+                ];
+                let covered = seam_box[0][0] <= ov_exact[0][0]
+                    && seam_box[0][1] <= ov_exact[0][1]
+                    && seam_box[0][2] <= ov_exact[0][2]
+                    && seam_box[1][0] >= ov_exact[1][0]
+                    && seam_box[1][1] >= ov_exact[1][1]
+                    && seam_box[1][2] >= ov_exact[1][2];
+                if !covered {
+                    let exact_tris_a = collect_tris_in_box(a.mesh, &a.tf, ov_exact);
+                    let exact_tris_b = collect_tris_in_box(b.mesh, &b.tf, ov_exact);
+                    segments =
+                        collect_intersection_segments(&exact_tris_a, &exact_tris_b, ov_exact, MAX_PAIR_SEGMENTS);
+                }
+            }
+            let contained = if segments.is_empty() {
+                any_vertex_strictly_inside(a, b) || any_vertex_strictly_inside(b, a)
+            } else {
+                false
+            };
+            if !segments.is_empty() || contained {
+                return Some(PairCollision {
+                    is_hard_intersection: true,
+                    voxels: vox_res.voxels,
+                    quads: vox_res.quads,
+                    segments,
+                    contact: vox_res.contact,
+                });
+            }
+        }
     }
 
     // Fallback: exact spatial-grid triangle-triangle distance for thin/grazing clearance violations.
@@ -525,18 +617,7 @@ fn test_single_pair(
     let (min_dist_sq, closest_pair) = spatial_min_tri_closest_points(&tris_a, &tris_b, ov_pad, clearance);
     let mut contained = false;
     if min_dist_sq > clearance_sq {
-        if let Some(p0) = a.mesh.positions.first() {
-            let wp = transform_point(&a.tf, *p0);
-            if aabbs_overlap([wp, wp], b.wb) && point_inside_mesh_x_ray(wp, b.mesh, &b.tf) {
-                contained = true;
-            }
-        }
-        if !contained && let Some(p0) = b.mesh.positions.first() {
-            let wp = transform_point(&b.tf, *p0);
-            if aabbs_overlap([wp, wp], a.wb) && point_inside_mesh_x_ray(wp, a.mesh, &a.tf) {
-                contained = true;
-            }
-        }
+        contained = any_vertex_strictly_inside(a, b) || any_vertex_strictly_inside(b, a);
     }
 
     if min_dist_sq <= clearance_sq + 1e-5 || contained {
@@ -1179,8 +1260,13 @@ fn fill_scanline_mask(
             }
             xs.sort_by(f32::total_cmp);
             for &[x0, x1] in xs.as_chunks::<2>().0 {
-                let ix0 = (((x0 - ov[0][0]) / step).floor().max(0.0) as usize).min(nx);
-                let ix1 = (((x1 - ov[0][0]) / step).ceil().max(0.0) as usize).min(nx);
+                let lo_f = ((x0 - ov[0][0]) / step - 0.5).ceil();
+                let hi_f = ((x1 - ov[0][0]) / step - 0.5).floor() + 1.0;
+                if hi_f <= lo_f {
+                    continue;
+                }
+                let ix0 = (lo_f.max(0.0) as usize).min(nx);
+                let ix1 = (hi_f.max(0.0) as usize).min(nx);
                 for ix in ix0..ix1 {
                     mask[(iz * ny + iy) * nx + ix] = true;
                 }
@@ -1429,5 +1515,92 @@ mod tests {
         let bad_rep = detect_collisions(&job, None, 3.0);
         assert_eq!(bad_rep.pairs.len(), 1);
         assert!(!bad_rep.pairs[0].is_hard_intersection);
+    }
+
+    #[test]
+    fn large_overlapping_aabbs_do_not_false_collide_when_clear() {
+        // Two 45-deg rotated 100 mm cubes create a large overlapping AABB (~71x71x102 mm)
+        // that triggers step_mul > 1 (step >= 6 mm).
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        job.clearance_mm = 2.5;
+        let pid = job.add_part("Cube100", cube_mesh(100.0));
+        let c = std::f32::consts::FRAC_1_SQRT_2;
+        let tf_a = [[c, -c, 0.0, 0.0], [c, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let tf_b_ok = [
+            [c, -c, 0.0, 102.8 * c],
+            [c, c, 0.0, 102.8 * c],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let _a = job.add_instance(pid, tf_a).expect("a");
+        let b = job.add_instance(pid, tf_b_ok).expect("b");
+
+        let ok_rep = detect_collisions(&job, None, 3.0);
+        assert!(
+            ok_rep.pairs.is_empty(),
+            "2.8 mm gap with 2.5 mm clearance must not collide even with upscaled step: {:?}",
+            ok_rep.pairs
+        );
+
+        // 2.0 mm gap -> 1 non-hard clearance violation.
+        if let Some(inst) = job.instances.iter_mut().find(|i| i.id == b) {
+            inst.set_translation([102.0 * c, 102.0 * c, 0.0]);
+        }
+        let clear_rep = detect_collisions(&job, None, 3.0);
+        assert_eq!(clear_rep.pairs.len(), 1);
+        assert!(!clear_rep.pairs[0].is_hard_intersection);
+
+        // Hard overlap -> 1 hard intersection.
+        if let Some(inst) = job.instances.iter_mut().find(|i| i.id == b) {
+            inst.set_translation([95.0 * c, 95.0 * c, 0.0]);
+        }
+        let hard_rep = detect_collisions(&job, None, 3.0);
+        assert_eq!(hard_rep.pairs.len(), 1);
+        assert!(hard_rep.pairs[0].is_hard_intersection);
+    }
+
+    #[test]
+    fn open_non_manifold_mesh_does_not_flood_empty_gap() {
+        // Two parallel open walls at x = 0 and x = 30 (no end caps).
+        let positions = vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 40.0, 0.0],
+            [0.0, 40.0, 40.0],
+            [0.0, 0.0, 40.0],
+            [30.0, 0.0, 0.0],
+            [30.0, 40.0, 0.0],
+            [30.0, 40.0, 40.0],
+            [30.0, 0.0, 40.0],
+        ];
+        let indices = vec![[0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6]];
+        let open_walls = Arc::new(TriMesh::from_indexed(positions, indices).expect("open walls"));
+
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        job.clearance_mm = 2.5;
+        let pid_walls = job.add_part("Walls", open_walls);
+        let pid_cube = job.add_part("Cube10", cube_mesh(10.0));
+        let _w = job.add_instance(pid_walls, translated(0.0, 0.0, 0.0)).expect("walls");
+        // Place closed 10 mm cube cleanly in the empty space x in [10, 20].
+        let _c = job.add_instance(pid_cube, translated(10.0, 15.0, 15.0)).expect("cube");
+
+        let rep = detect_collisions(&job, None, 3.0);
+        assert!(
+            rep.pairs.is_empty(),
+            "cube inside open-mesh empty gap must not trigger parity flood collision: {:?}",
+            rep.pairs
+        );
+    }
+
+    #[test]
+    fn complete_containment_is_detected_as_hard_intersection() {
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        job.clearance_mm = 2.5;
+        let outer = job.add_part("Outer20", cube_mesh(20.0));
+        let inner = job.add_part("Inner2", cube_mesh(2.0));
+        let _a = job.add_instance(outer, translated(0.0, 0.0, 0.0)).expect("outer");
+        let _b = job.add_instance(inner, translated(4.0, 4.0, 4.0)).expect("inner");
+
+        let rep = detect_collisions(&job, None, 3.0);
+        assert_eq!(rep.pairs.len(), 1);
+        assert!(rep.pairs[0].is_hard_intersection);
     }
 }

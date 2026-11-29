@@ -667,21 +667,49 @@ impl BuildJob {
         gap_mm: [f32; 3],
         max_new: Option<usize>,
     ) -> Result<Vec<InstanceId>> {
-        let src = self
-            .instances
-            .iter()
-            .find(|i| i.id == source_id)
-            .cloned()
-            .ok_or_else(|| NestCraftError::InvalidInput(format!("unknown instance id {}", source_id.0)))?;
-        let local_bounds = self
-            .part(src.part_id)
-            .map(|p| p.mesh.bounds)
-            .unwrap_or([[0.0; 3], [10.0; 3]]);
-        let wb = src.world_bounds(local_bounds);
+        self.duplicate_instances_grid(&[source_id], counts, gap_mm, max_new)
+    }
+
+    /// Duplicate a slice of existing instances together as a group into a compact 3D grid of
+    /// `counts = [nx, ny, nz]` cells (skipping `(0, 0, 0)` which holds the source instances),
+    /// spaced by their combined `world_dims[axis] + gap_mm[axis]`.
+    ///
+    /// When `max_new_sets` is `Some(n)`, stops after creating `n` duplicated sets.
+    pub fn duplicate_instances_grid(
+        &mut self,
+        source_ids: &[InstanceId],
+        counts: [usize; 3],
+        gap_mm: [f32; 3],
+        max_new_sets: Option<usize>,
+    ) -> Result<Vec<InstanceId>> {
+        if source_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sources = Vec::with_capacity(source_ids.len());
+        let mut combined_min = [f32::INFINITY; 3];
+        let mut combined_max = [f32::NEG_INFINITY; 3];
+        for &source_id in source_ids {
+            let src = self
+                .instances
+                .iter()
+                .find(|i| i.id == source_id)
+                .cloned()
+                .ok_or_else(|| NestCraftError::InvalidInput(format!("unknown instance id {}", source_id.0)))?;
+            let local_bounds = self
+                .part(src.part_id)
+                .map(|p| p.mesh.bounds)
+                .unwrap_or([[0.0; 3], [10.0; 3]]);
+            let wb = src.world_bounds(local_bounds);
+            for k in 0..3 {
+                combined_min[k] = combined_min[k].min(wb[0][k]);
+                combined_max[k] = combined_max[k].max(wb[1][k]);
+            }
+            sources.push(src);
+        }
         let dims = [
-            (wb[1][0] - wb[0][0]).max(0.1),
-            (wb[1][1] - wb[0][1]).max(0.1),
-            (wb[1][2] - wb[0][2]).max(0.1),
+            (combined_max[0] - combined_min[0]).max(0.1),
+            (combined_max[1] - combined_min[1]).max(0.1),
+            (combined_max[2] - combined_min[2]).max(0.1),
         ];
         let steps = [
             dims[0] + gap_mm[0].max(0.0),
@@ -691,8 +719,9 @@ impl BuildJob {
         let nx = counts[0].max(1);
         let ny = counts[1].max(1);
         let nz = counts[2].max(1);
-        let target_new = max_new.unwrap_or_else(|| nx.saturating_mul(ny).saturating_mul(nz).saturating_sub(1));
-        let mut created = Vec::with_capacity(target_new);
+        let target_new_sets = max_new_sets.unwrap_or_else(|| nx.saturating_mul(ny).saturating_mul(nz).saturating_sub(1));
+        let mut created = Vec::with_capacity(target_new_sets.saturating_mul(sources.len()));
+        let mut sets_created = 0usize;
 
         'outer: for iz in 0..nz {
             for iy in 0..ny {
@@ -700,16 +729,22 @@ impl BuildJob {
                     if ix == 0 && iy == 0 && iz == 0 {
                         continue;
                     }
-                    if created.len() >= target_new {
+                    if sets_created >= target_new_sets {
                         break 'outer;
                     }
-                    let mut transform = src.transform;
-                    transform[0][3] += steps[0] * ix as f32;
-                    transform[1][3] += steps[1] * iy as f32;
-                    transform[2][3] += steps[2] * iz as f32;
-                    let id = self.add_instance(src.part_id, transform)?;
-                    self.clamp_instance_above_floor(id);
-                    created.push(id);
+                    let dx = steps[0] * ix as f32;
+                    let dy = steps[1] * iy as f32;
+                    let dz = steps[2] * iz as f32;
+                    for src in &sources {
+                        let mut transform = src.transform;
+                        transform[0][3] += dx;
+                        transform[1][3] += dy;
+                        transform[2][3] += dz;
+                        let id = self.add_instance(src.part_id, transform)?;
+                        self.clamp_instance_above_floor(id);
+                        created.push(id);
+                    }
+                    sets_created += 1;
                 }
             }
         }
@@ -1841,6 +1876,44 @@ mod tests {
             .duplicate_instance_grid(iid, [3, 3, 1], [2.0, 2.0, 2.0], Some(6))
             .expect("capped");
         assert_eq!(capped.len(), 6);
+    }
+
+    #[test]
+    fn duplicate_instances_grid_duplicates_selection_preserving_relative_offsets() {
+        let cube = unit_cube();
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        let pid = job.add_part("cube", cube);
+        let i1 = job.add_instance(pid, IDENTITY_TRANSFORM).expect("i1");
+        let mut tf2 = IDENTITY_TRANSFORM;
+        tf2[0][3] = 15.0;
+        tf2[1][3] = 5.0;
+        let i2 = job.add_instance(pid, tf2).expect("i2");
+
+        // Combined AABB is [0..25, 0..15, 0..10] -> dims = [25, 15, 10].
+        // With gap [2, 3, 0] and counts [2, 2, 1], step_x = 27, step_y = 18.
+        let created = job
+            .duplicate_instances_grid(&[i1, i2], [2, 2, 1], [2.0, 3.0, 0.0], Some(2))
+            .expect("multi grid");
+        assert_eq!(created.len(), 4);
+        assert_eq!(job.instances.len(), 6);
+
+        let pos = |id: InstanceId| {
+            job.instances
+                .iter()
+                .find(|inst| inst.id == id)
+                .expect("inst")
+                .translation()
+        };
+        // Set 1 (ix=1, iy=0): shifted by +27 in X.
+        assert!((pos(created[0])[0] - 27.0).abs() < 1e-4);
+        assert!((pos(created[0])[1] - 0.0).abs() < 1e-4);
+        assert!((pos(created[1])[0] - (15.0 + 27.0)).abs() < 1e-4);
+        assert!((pos(created[1])[1] - 5.0).abs() < 1e-4);
+        // Set 2 (ix=0, iy=1): shifted by +18 in Y.
+        assert!((pos(created[2])[0] - 0.0).abs() < 1e-4);
+        assert!((pos(created[2])[1] - 18.0).abs() < 1e-4);
+        assert!((pos(created[3])[0] - 15.0).abs() < 1e-4);
+        assert!((pos(created[3])[1] - (5.0 + 18.0)).abs() < 1e-4);
     }
 
     #[test]

@@ -138,6 +138,35 @@ use solidcraft_viewport::StandardView;
     }
 
     #[test]
+    fn duplicate_selected_duplicates_all_parts_in_multi_selection_with_single_undo() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        app.add_sample_part();
+        let id0 = app.job.instances[0].id;
+        let id1 = app.job.instances[1].id;
+        app.job.instances[1].set_translation([40.0, 0.0, 0.0]);
+
+        app.select_instance(Some(id0));
+        app.toggle_select_instance(id1);
+        assert_eq!(app.selected_set.len(), 2);
+
+        app.open_duplicate_dialog();
+        assert!(app.dup_dialog_open);
+        app.dup_axes = [true, false, false];
+        app.dup_counts = [2, 1, 1];
+        app.dup_exact_total = false;
+        app.duplicate_selected();
+
+        assert_eq!(app.job.instances.len(), 4);
+        assert_eq!(app.selected_set.len(), 2);
+        assert!(!app.selected_set.contains(&id0));
+        assert!(!app.selected_set.contains(&id1));
+
+        assert!(app.undo());
+        assert_eq!(app.job.instances.len(), 2);
+    }
+
+    #[test]
     fn import_files_loads_multiple_stls_and_reports_partial_failures() {
         let dir = std::env::temp_dir().join(format!("nestcraft_multi_import_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);

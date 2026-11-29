@@ -406,8 +406,14 @@ impl NestCraftApp {
                                 {
                                     self.open_scale_dialog();
                                 }
-                                if icon_label_button(ui, "Duplicate", "sls_duplicate", self.selected.is_some(), false)
-                                    .backing_on_hover_text("Duplicate selected part in X/Y/Z grid (Ctrl+D)")
+                                if icon_label_button(
+                                    ui,
+                                    "Duplicate",
+                                    "sls_duplicate",
+                                    !self.selected_set.is_empty() || self.selected.is_some(),
+                                    false,
+                                )
+                                    .backing_on_hover_text("Duplicate selected part(s) in X/Y/Z grid (Ctrl+D)")
                                     .clicked()
                                 {
                                     self.open_duplicate_dialog();
