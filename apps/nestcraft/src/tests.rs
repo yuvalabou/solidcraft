@@ -1312,6 +1312,7 @@ use solidcraft_viewport::StandardView;
 
         app.open_nest3d_dialog();
         assert!(app.nest3d_dialog_open);
+        assert_eq!(app.nest3d_config.blbf_portfolios, 1);
         assert!(app.nest3d_sys_avail_ram_bytes > 0);
 
         // Tight RAM cap triggers auto-fit coarsening without panicking.

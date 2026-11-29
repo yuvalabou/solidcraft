@@ -96,6 +96,7 @@ pub struct Nest3dConfig {
     pub allow_open_cavities: bool,
     pub avoid_no_build_zone: bool,
     pub optimizer_mode: Nest3dOptimizerMode,
+    pub blbf_portfolios: usize,
     pub respect_part_constraints: bool,
     pub xy_rotation_step: XyRotationStep,
     pub z_rotation_step: ZRotationStep,
@@ -130,6 +131,7 @@ impl Default for Nest3dConfig {
             allow_open_cavities: true,
             avoid_no_build_zone: true,
             optimizer_mode: Nest3dOptimizerMode::HybridGaRuin,
+            blbf_portfolios: 1,
             respect_part_constraints: true,
             xy_rotation_step: XyRotationStep::Deg90,
             z_rotation_step: ZRotationStep::Deg45,
@@ -202,6 +204,11 @@ impl Nest3dConfig {
             }
             Nest3dPreset::Custom => {}
         }
+    }
+
+    /// Effective Stage 1 BLBF portfolio count clamped to `1..=MAX_BLBF_PORTFOLIOS` (`1..=6`).
+    pub fn effective_blbf_portfolios(&self) -> usize {
+        self.blbf_portfolios.clamp(1, MAX_BLBF_PORTFOLIOS)
     }
 
     /// Effective Z ceiling inside the machine envelope, clamped to `[min_z + 1.0, machine_z - wall_margin]`.
@@ -417,7 +424,7 @@ fn estimate_geometry_inputs(
         ((span[2] / pitch + 1e-4).floor().max(1.0) as usize) + 2 * pad_z,
     ];
     let max_clear_mm = (max_half_xy * 2.0).max(max_half_z * 2.0);
-    let workers = cfg.cpu_budget.resolve_workers().min(PORTFOLIO_COUNT);
+    let workers = cfg.cpu_budget.resolve_workers().min(cfg.effective_blbf_portfolios());
     (span, tray_dims, unique_boxes, max_clear_mm, workers)
 }
 
@@ -471,7 +478,8 @@ pub fn nest_3d(
 
 type CatalogKey = (PartId, u8, [u32; 9]);
 
-const PORTFOLIO_COUNT: usize = 6;
+/// Maximum number of deterministic Stage 1 BLBF part-ordering portfolios.
+pub const MAX_BLBF_PORTFOLIOS: usize = 6;
 
 #[derive(Clone)]
 struct CachedMaskEntry {
@@ -2566,8 +2574,9 @@ pub fn nest_3d_with_callbacks(
         });
     }
 
-    let mut orderings: Vec<Vec<usize>> = Vec::with_capacity(PORTFOLIO_COUNT);
-    for kind in 0..PORTFOLIO_COUNT {
+    let portfolio_count = cfg.effective_blbf_portfolios();
+    let mut orderings: Vec<Vec<usize>> = Vec::with_capacity(portfolio_count);
+    for kind in 0..portfolio_count {
         let mut perm: Vec<usize> = (0..base_items.len()).collect();
         match kind {
             0 => perm.sort_by(|&a, &b| {
@@ -2670,10 +2679,15 @@ pub fn nest_3d_with_callbacks(
         by1,
     };
 
-    let total_stage1_steps = (PORTFOLIO_COUNT * base_items.len()).max(1);
+    let total_stage1_steps = (portfolio_count * base_items.len()).max(1);
+    let portfolio_noun = if portfolio_count == 1 {
+        "portfolio"
+    } else {
+        "portfolios"
+    };
     emit(
         Nest3dPhase::Constructive,
-        format!("Running {PORTFOLIO_COUNT} 3D BLBF portfolios..."),
+        format!("Running {portfolio_count} 3D BLBF {portfolio_noun}..."),
         0,
         total_stage1_steps,
         job.max_z_mm(),
@@ -2866,7 +2880,7 @@ pub fn nest_3d_with_callbacks(
 
         emit(
             Nest3dPhase::Constructive,
-            format!("Constructive portfolio {d}/{PORTFOLIO_COUNT}..."),
+            format!("Constructive portfolio {d}/{portfolio_count}..."),
             stage1_steps_done.load(Ordering::Relaxed).min(total_stage1_steps),
             total_stage1_steps,
             inc_snapshot.0,
@@ -2912,7 +2926,9 @@ pub fn nest_3d_with_callbacks(
     };
 
     let indexed_orderings: Vec<(usize, &Vec<usize>)> = orderings.iter().enumerate().collect();
-    let mut outcomes: Vec<PortfolioOutcome> = if let Some(ref p) = pool {
+    let mut outcomes: Vec<PortfolioOutcome> = if portfolio_count > 1
+        && let Some(ref p) = pool
+    {
         p.install(|| indexed_orderings.par_iter().copied().map(run_portfolio).collect::<Result<Vec<_>>>())?
     } else {
         indexed_orderings
@@ -3009,7 +3025,7 @@ pub fn nest_3d_with_callbacks(
             .collect();
 
         stage1_states.sort_by(|a, b| a.0.metrics.fitness.total_cmp(&b.0.metrics.fitness));
-        let island_count = workers.min(stage1_states.len()).clamp(1, PORTFOLIO_COUNT);
+        let island_count = workers.min(stage1_states.len()).clamp(1, portfolio_count);
         let mut islands: Vec<IslandSlot> = stage1_states
             .into_iter()
             .take(island_count)
@@ -3067,11 +3083,12 @@ pub fn nest_3d_with_callbacks(
             let total_ms_budget = (stage2_budget_secs * 1000.0).round().max(1.0) as usize;
             let stagnation_limit = base_items.len().clamp(2, 36);
 
+            let island_noun = if island_count == 1 { "island" } else { "islands" };
             emit(
                 Nest3dPhase::Refining,
                 format!(
-                    "Refining ({:?}, {} islands)...",
-                    cfg.optimizer_mode, island_count
+                    "Refining ({:?}, {} {})...",
+                    cfg.optimizer_mode, island_count, island_noun
                 ),
                 0,
                 total_ms_budget,
@@ -4217,5 +4234,71 @@ mod tests {
             &job_z.instances.iter().find(|i| i.id == iid_z).expect("inst").transform,
         );
         assert!((rot_z[2][2] - 1.0).abs() < 1e-4, "expected Z-up, got {rot_z:?}");
+    }
+
+    #[test]
+    fn blbf_portfolios_defaults_to_one_clamps_and_controls_stage1_count() {
+        let mut job = BuildJob::new(MachineProfile::custom("PortfolioTray", [100.0, 100.0, 100.0]));
+        let pid = job.add_part("Cube", box_mesh([0.0, 0.0, 0.0], [18.0, 18.0, 18.0]));
+        for _ in 0..3 {
+            let _ = job.add_instance(pid, IDENTITY_TRANSFORM).expect("inst");
+        }
+
+        let def = Nest3dConfig::default();
+        assert_eq!(def.blbf_portfolios, 1);
+        assert_eq!(def.effective_blbf_portfolios(), 1);
+
+        let mut cfg = Nest3dConfig::from_job(&job);
+        assert_eq!(cfg.blbf_portfolios, 1);
+
+        cfg.blbf_portfolios = 0;
+        assert_eq!(cfg.effective_blbf_portfolios(), 1);
+        cfg.blbf_portfolios = 99;
+        assert_eq!(cfg.effective_blbf_portfolios(), MAX_BLBF_PORTFOLIOS);
+
+        // Memory estimate scales with blbf_portfolios when CPU budget allows >1 worker.
+        cfg.cpu_budget = CpuBudget::Custom(4);
+        cfg.blbf_portfolios = 1;
+        let mem_one = estimate_nest3d_memory(&job, &cfg, None);
+        cfg.blbf_portfolios = 3;
+        let mem_three = estimate_nest3d_memory(&job, &cfg, None);
+        assert!(mem_three.tray_bytes > mem_one.tray_bytes);
+
+        // Default (1 portfolio) emits Constructive portfolio 1/1 and skips 2+.
+        let mut job_one = job.clone();
+        let mut cfg_one = Nest3dConfig::from_job(&job_one);
+        cfg_one.resolution_mm = 2.0;
+        cfg_one.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
+        cfg_one.gravity_settle_after = false;
+        let msgs_one = Mutex::new(Vec::<String>::new());
+        let cb_one = |p: Nest3dProgress| {
+            if p.phase == Nest3dPhase::Constructive
+                && let Ok(mut g) = msgs_one.lock()
+            {
+                g.push(p.label.clone());
+            }
+        };
+        let res_one = nest_3d_with_callbacks(&mut job_one, &cfg_one, None, None, None, Some(&cb_one)).expect("1p");
+        assert_eq!(res_one.placed_count, 3);
+        let log_one = msgs_one.lock().expect("lock").clone();
+        assert!(log_one.iter().any(|m| m == "Constructive portfolio 1/1..."), "{log_one:?}");
+        assert!(!log_one.iter().any(|m| m.contains("/6")), "{log_one:?}");
+
+        // Explicit 3 portfolios runs exactly 3 constructive portfolios.
+        let mut job_three = job;
+        let mut cfg_three = cfg_one;
+        cfg_three.blbf_portfolios = 3;
+        let msgs_three = Mutex::new(Vec::<String>::new());
+        let cb_three = |p: Nest3dProgress| {
+            if p.phase == Nest3dPhase::Constructive
+                && let Ok(mut g) = msgs_three.lock()
+            {
+                g.push(p.label.clone());
+            }
+        };
+        let res_three = nest_3d_with_callbacks(&mut job_three, &cfg_three, None, None, None, Some(&cb_three)).expect("3p");
+        assert_eq!(res_three.placed_count, 3);
+        let log_three = msgs_three.lock().expect("lock").clone();
+        assert!(log_three.iter().any(|m| m == "Constructive portfolio 3/3..."), "{log_three:?}");
     }
 }

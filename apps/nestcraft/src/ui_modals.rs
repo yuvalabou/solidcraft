@@ -5,6 +5,7 @@ use crate::app::*;
 use nestcraft_core::model::{
     BedOrigin, InstanceId, MachineProfile,
 };
+use nestcraft_core::nest3d::MAX_BLBF_PORTFOLIOS;
 use nestcraft_core::sinterbox::{self};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
@@ -2536,6 +2537,22 @@ impl NestCraftApp {
                                             _ => Nest3dOptimizerMode::HybridGaRuin,
                                         };
                                         self.nest3d_config.preset = Nest3dPreset::Custom;
+                                    }
+                                });
+
+                                row(ui, "BLBF Portfolios", |ui| {
+                                    let mut count = self.nest3d_config.effective_blbf_portfolios();
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut count, 1..=MAX_BLBF_PORTFOLIOS)
+                                                .show_value(true),
+                                        )
+                                        .backing_on_hover_text(
+                                            "Number of Stage 1 BLBF part-ordering portfolios to evaluate (1–6; 1 = fastest volume-first ordering)",
+                                        )
+                                        .changed()
+                                    {
+                                        self.nest3d_config.blbf_portfolios = count;
                                     }
                                 });
 
