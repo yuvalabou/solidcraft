@@ -146,7 +146,7 @@ pub fn estimate_voxel_memory_bytes(
         .saturating_mul(std::mem::size_of::<f32>())
         .saturating_mul(edt_workers);
 
-    let total_bytes = tray_bytes.saturating_add(edt_scratch_bytes.max(mask_cache_bytes));
+    let total_bytes = tray_bytes.saturating_add(edt_scratch_bytes.saturating_add(mask_cache_bytes));
     MemoryEstimate {
         tray_bytes,
         edt_scratch_bytes,
@@ -299,7 +299,7 @@ impl BitGrid3D {
                     }
                     if bit_shift != 0 {
                         let hi = mw >> (64 - bit_shift);
-                        if hi != 0 && (s_row + wx + 1) < self.words.len() && (self.words[s_row + wx + 1] & hi) != 0 {
+                        if hi != 0 && word_off + wx + 1 < self.words_x && (self.words[s_row + wx + 1] & hi) != 0 {
                             return true;
                         }
                     }
@@ -369,6 +369,53 @@ impl BitGrid3D {
         }
     }
 
+    /// OR-stamp `mask` into `self` at a signed offset, clipping anything outside `self`.
+    ///
+    /// Word-level equivalent of a bit-by-bit stamp: each source word is split across at most two
+    /// destination words.
+    pub fn stamp_at_signed(&mut self, mask: &BitGrid3D, ox: isize, oy: isize, oz: isize) {
+        let clip = |o: isize, tray: usize, m: usize| -> (usize, usize) {
+            let lo = o.checked_neg().unwrap_or(isize::MAX).max(0) as usize;
+            let hi = (tray as isize).saturating_sub(o).clamp(0, m as isize) as usize;
+            (lo, hi)
+        };
+        let (z0, z1) = clip(oz, self.nz, mask.nz);
+        let (y0, y1) = clip(oy, self.ny, mask.ny);
+        let (x0, x1) = clip(ox, self.nx, mask.nx);
+        if x0 >= x1 || y0 >= y1 || z0 >= z1 {
+            return;
+        }
+        for iz in z0..z1 {
+            let tz = (oz + iz as isize) as usize;
+            for iy in y0..y1 {
+                let ty = (oy + iy as isize) as usize;
+                let s_row = (tz * self.ny + ty) * self.words_x;
+                let m_row = (iz * mask.ny + iy) * mask.words_x;
+                for wx in (x0 >> 6)..=((x1 - 1) >> 6) {
+                    let base = wx * 64;
+                    let mw = mask.words[m_row + wx]
+                        & bit_range_mask(x0.saturating_sub(base).min(64), x1.saturating_sub(base).min(64));
+                    if mw == 0 {
+                        continue;
+                    }
+                    let pos = ox + base as isize;
+                    let word = pos.div_euclid(64);
+                    let shift = pos.rem_euclid(64) as u32;
+                    let (lo, hi) = split_shift(mw, shift);
+                    for (w, bits) in [(word, lo), (word + 1, hi)] {
+                        if bits != 0
+                            && w >= 0
+                            && (w as usize) < self.words_x
+                            && let Some(dst) = self.words.get_mut(s_row + w as usize)
+                        {
+                            *dst |= bits;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Score floor, wall, and neighbor-voxel contact for `mask` placed at `(ox, oy, oz)`.
     pub fn contact_score_at(&self, mask: &BitGrid3D, ox: usize, oy: usize, oz: usize) -> u32 {
         if ox + mask.nx > self.nx || oy + mask.ny > self.ny || oz + mask.nz > self.nz {
@@ -407,18 +454,76 @@ impl BitGrid3D {
                             }
                         }
                     }
+                    let lo = mw << bit_shift;
+                    let hi = if bit_shift != 0 && word_off + wx + 1 < self.words_x {
+                        mw >> (64 - bit_shift)
+                    } else {
+                        0
+                    };
                     if y > 0 {
                         let ym_row = (z * self.ny + (y - 1)) * self.words_x + word_off + wx;
-                        score += (self.words[ym_row] & (mw << bit_shift)).count_ones();
+                        score += (self.words[ym_row] & lo).count_ones();
+                        if hi != 0 {
+                            score += (self.words[ym_row + 1] & hi).count_ones();
+                        }
                     }
                     if y + 1 < self.ny {
                         let yp_row = (z * self.ny + (y + 1)) * self.words_x + word_off + wx;
-                        score += (self.words[yp_row] & (mw << bit_shift)).count_ones();
+                        score += (self.words[yp_row] & lo).count_ones();
+                        if hi != 0 {
+                            score += (self.words[yp_row + 1] & hi).count_ones();
+                        }
                     }
                 }
             }
         }
         score
+    }
+}
+
+/// Mask with bits `[lo, hi)` set (`lo <= hi <= 64`).
+#[inline]
+fn bit_range_mask(lo: usize, hi: usize) -> u64 {
+    if hi <= lo {
+        return 0;
+    }
+    let upper = if hi >= 64 { !0_u64 } else { (1_u64 << hi) - 1 };
+    let lower = if lo == 0 { 0 } else { (1_u64 << lo) - 1 };
+    upper & !lower
+}
+
+/// Split `mw` shifted left by `bit_shift` (`0..64`) into `(low_word_part, carry_into_next_word)`.
+#[inline]
+fn split_shift(mw: u64, bit_shift: u32) -> (u64, u64) {
+    if bit_shift == 0 {
+        (mw, 0)
+    } else {
+        (mw << bit_shift, mw >> (64 - bit_shift))
+    }
+}
+
+/// For each X column in `[x_lo, x_hi)` of row `y`, call `emit(x, top_z + 1)` for columns that have
+/// at least one occupied voxel. Scans Z top-down 64 columns at a time.
+fn column_tops(grid: &BitGrid3D, y: usize, x_lo: usize, x_hi: usize, mut emit: impl FnMut(usize, usize)) {
+    if x_lo >= x_hi || y >= grid.ny {
+        return;
+    }
+    for wx in (x_lo >> 6)..=((x_hi - 1) >> 6) {
+        let base = wx * 64;
+        let mut remaining = bit_range_mask(x_lo.saturating_sub(base).min(64), x_hi.saturating_sub(base).min(64));
+        for z in (0..grid.nz).rev() {
+            if remaining == 0 {
+                break;
+            }
+            let hit = grid.words[(z * grid.ny + y) * grid.words_x + wx] & remaining;
+            let mut bits = hit;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                emit(base + b, z + 1);
+            }
+            remaining &= !hit;
+        }
     }
 }
 
@@ -453,19 +558,13 @@ impl HeightMap2D {
         let y_end = mask.ny.min(self.ny.saturating_sub(oy));
         for iy in 0..y_end {
             let row_off = (oy + iy) * self.nx + ox;
-            for ix in 0..x_end {
-                let mut col_top = 0_usize;
-                for iz in (0..mask.nz).rev() {
-                    if mask.get(ix, iy, iz) {
-                        col_top = oz + iz + 1;
-                        break;
-                    }
+            let heights = &mut self.heights;
+            column_tops(mask, iy, 0, x_end, |ix, top| {
+                let h = u16::try_from(oz + top).unwrap_or(u16::MAX);
+                if h > heights[row_off + ix] {
+                    heights[row_off + ix] = h;
                 }
-                let h = u16::try_from(col_top).unwrap_or(u16::MAX);
-                if h > self.heights[row_off + ix] {
-                    self.heights[row_off + ix] = h;
-                }
-            }
+            });
         }
     }
 
@@ -493,15 +592,11 @@ impl HeightMap2D {
         }
         for y in y_lo..y_hi {
             let row = y * self.nx;
-            for x in x_lo..x_hi {
-                self.heights[row + x] = 0;
-                for z in (0..grid.nz).rev() {
-                    if grid.get(x, y, z) {
-                        self.heights[row + x] = u16::try_from(z + 1).unwrap_or(u16::MAX);
-                        break;
-                    }
-                }
-            }
+            self.heights[row + x_lo..row + x_hi].fill(0);
+            let heights = &mut self.heights;
+            column_tops(grid, y, x_lo, x_hi, |x, top| {
+                heights[row + x] = u16::try_from(top).unwrap_or(u16::MAX);
+            });
         }
     }
 
@@ -583,50 +678,70 @@ pub fn tri_overlaps_voxel_box(a: [f32; 3], b: [f32; 3], c: [f32; 3], center: [f3
 
 /// Exact 13-axis SAT triangle-vs-axis-aligned-box overlap test with per-axis half extents.
 pub fn tri_overlaps_aabb(a: [f32; 3], b: [f32; 3], c: [f32; 3], center: [f32; 3], half: [f32; 3]) -> bool {
-    let v0 = [a[0] - center[0], a[1] - center[1], a[2] - center[2]];
-    let v1 = [b[0] - center[0], b[1] - center[1], b[2] - center[2]];
-    let v2 = [c[0] - center[0], c[1] - center[1], c[2] - center[2]];
+    TriSat::new(a, b, c).overlaps(center, half)
+}
 
-    // 1. Box face normals (X, Y, Z)
-    const SAT_EPS: f32 = 1e-5;
-    for k in 0..3 {
-        let lo = v0[k].min(v1[k]).min(v2[k]);
-        let hi = v0[k].max(v1[k]).max(v2[k]);
-        if lo > half[k] + SAT_EPS || hi < -half[k] - SAT_EPS {
-            return false;
+/// Triangle with edge vectors, plane normal and bounds precomputed for repeated SAT box tests.
+struct TriSat {
+    v: [[f32; 3]; 3],
+    edges: [[f32; 3]; 3],
+    normal: [f32; 3],
+    lo: [f32; 3],
+    hi: [f32; 3],
+}
+
+impl TriSat {
+    fn new(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Self {
+        let e0 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e1 = [c[0] - b[0], c[1] - b[1], c[2] - b[2]];
+        let e2 = [a[0] - c[0], a[1] - c[1], a[2] - c[2]];
+        let normal = [
+            e0[1] * e1[2] - e0[2] * e1[1],
+            e0[2] * e1[0] - e0[0] * e1[2],
+            e0[0] * e1[1] - e0[1] * e1[0],
+        ];
+        let mut lo = [0.0; 3];
+        let mut hi = [0.0; 3];
+        for k in 0..3 {
+            lo[k] = a[k].min(b[k]).min(c[k]);
+            hi[k] = a[k].max(b[k]).max(c[k]);
+        }
+        Self {
+            v: [a, b, c],
+            edges: [e0, e1, e2],
+            normal,
+            lo,
+            hi,
         }
     }
 
-    let e0 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-    let e1 = [v2[0] - v1[0], v2[1] - v1[1], v2[2] - v1[2]];
-    let e2 = [v0[0] - v2[0], v0[1] - v2[1], v0[2] - v2[2]];
+    fn overlaps(&self, center: [f32; 3], half: [f32; 3]) -> bool {
+        const SAT_EPS: f32 = 1e-5;
+        // 1. Box face normals (X, Y, Z) via the precomputed triangle bounds.
+        for k in 0..3 {
+            if self.lo[k] - center[k] > half[k] + SAT_EPS || self.hi[k] - center[k] < -half[k] - SAT_EPS {
+                return false;
+            }
+        }
+        let rel = |p: [f32; 3]| [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+        let (v0, v1, v2) = (rel(self.v[0]), rel(self.v[1]), rel(self.v[2]));
 
-    // 2. 9 edge cross-product axes
-    let edges = [e0, e1, e2];
-    for e in &edges {
-        // Cross with X = (0, -e[2], e[1])
-        if !sat_axis_test(0.0, -e[2], e[1], v0, v1, v2, half) {
-            return false;
+        // 2. 9 edge cross-product axes
+        for e in &self.edges {
+            if !sat_axis_test(0.0, -e[2], e[1], v0, v1, v2, half)
+                || !sat_axis_test(e[2], 0.0, -e[0], v0, v1, v2, half)
+                || !sat_axis_test(-e[1], e[0], 0.0, v0, v1, v2, half)
+            {
+                return false;
+            }
         }
-        // Cross with Y = (e[2], 0, -e[0])
-        if !sat_axis_test(e[2], 0.0, -e[0], v0, v1, v2, half) {
-            return false;
-        }
-        // Cross with Z = (-e[1], e[0], 0)
-        if !sat_axis_test(-e[1], e[0], 0.0, v0, v1, v2, half) {
-            return false;
-        }
+
+        // 3. Triangle plane normal
+        let n = self.normal;
+        let d = n[0] * v0[0] + n[1] * v0[1] + n[2] * v0[2];
+        let r = half[0] * n[0].abs() + half[1] * n[1].abs() + half[2] * n[2].abs();
+        d.abs() <= r + 1e-6
     }
-
-    // 3. Triangle plane normal
-    let n = [
-        e0[1] * e1[2] - e0[2] * e1[1],
-        e0[2] * e1[0] - e0[0] * e1[2],
-        e0[0] * e1[1] - e0[1] * e1[0],
-    ];
-    let d = n[0] * v0[0] + n[1] * v0[1] + n[2] * v0[2];
-    let r = half[0] * n[0].abs() + half[1] * n[1].abs() + half[2] * n[2].abs();
-    d.abs() <= r + 1e-6
 }
 
 #[inline]
@@ -663,107 +778,20 @@ pub fn voxelize_mesh_flood_fill(
     cancel: Option<&AtomicBool>,
 ) -> Result<(BitGrid3D, [f32; 3], [f32; 3])> {
     let pitch = pitch.clamp(0.1, 20.0);
-    let mut rmin = [f32::INFINITY; 3];
-    let mut rmax = [f32::NEG_INFINITY; 3];
-    let mut rot_verts = Vec::new();
-    rot_verts
-        .try_reserve_exact(mesh.positions.len())
-        .map_err(|_| NestCraftError::InvalidInput("out of memory rotating mesh vertices".to_owned()))?;
-    for &p in &mesh.positions {
-        let rp = rotate_vec3(rot, p);
-        for k in 0..3 {
-            rmin[k] = rmin[k].min(rp[k]);
-            rmax[k] = rmax[k].max(rp[k]);
-        }
-        rot_verts.push(rp);
-    }
-
-    let dims_mm = [
-        (rmax[0] - rmin[0]).max(0.0),
-        (rmax[1] - rmin[1]).max(0.0),
-        (rmax[2] - rmin[2]).max(0.0),
-    ];
-    let inner_nx = ((dims_mm[0] / pitch - 1e-4).ceil().max(1.0)) as usize;
-    let inner_ny = ((dims_mm[1] / pitch - 1e-4).ceil().max(1.0)) as usize;
-    let inner_nz = ((dims_mm[2] / pitch - 1e-4).ceil().max(1.0)) as usize;
-
-    // +1 exterior air shell on every side of the inner grid for flood-fill.
-    let wnx = inner_nx + 2;
-    let wny = inner_ny + 2;
-    let wnz = inner_nz + 2;
-    let mut surface = BitGrid3D::new(wnx, wny, wnz, max_bytes)?;
-    let half = pitch * 0.5;
-
-    for (tri_idx, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
-        if (tri_idx & 1023) == 0 {
-            check_cancel(cancel)?;
-        }
-        let a = rot_verts[i0 as usize];
-        let b = rot_verts[i1 as usize];
-        let c = rot_verts[i2 as usize];
-        let tmin = [
-            a[0].min(b[0]).min(c[0]),
-            a[1].min(b[1]).min(c[1]),
-            a[2].min(b[2]).min(c[2]),
-        ];
-        let tmax = [
-            a[0].max(b[0]).max(c[0]),
-            a[1].max(b[1]).max(c[1]),
-            a[2].max(b[2]).max(c[2]),
-        ];
-        let x0 = (((tmin[0] - rmin[0]) / pitch).floor().max(0.0) as usize).min(inner_nx - 1);
-        let y0 = (((tmin[1] - rmin[1]) / pitch).floor().max(0.0) as usize).min(inner_ny - 1);
-        let z0 = (((tmin[2] - rmin[2]) / pitch).floor().max(0.0) as usize).min(inner_nz - 1);
-        let x1 = (((tmax[0] - rmin[0]) / pitch).floor().max(0.0) as usize).min(inner_nx - 1);
-        let y1 = (((tmax[1] - rmin[1]) / pitch).floor().max(0.0) as usize).min(inner_ny - 1);
-        let z1 = (((tmax[2] - rmin[2]) / pitch).floor().max(0.0) as usize).min(inner_nz - 1);
-
-        for iz in z0..=z1 {
-            let cz = rmin[2] + (iz as f32 + 0.5) * pitch;
-            for iy in y0..=y1 {
-                let cy = rmin[1] + (iy as f32 + 0.5) * pitch;
-                for ix in x0..=x1 {
-                    let cx = rmin[0] + (ix as f32 + 0.5) * pitch;
-                    if tri_overlaps_voxel_box(a, b, c, [cx, cy, cz], half) {
-                        surface.set(ix + 1, iy + 1, iz + 1);
-                    }
-                }
-            }
-        }
-    }
+    let (surface, rmin, dims_mm) = rasterize_mesh_surface(mesh, rot, pitch, 1, max_bytes, cancel)?;
+    let (wnx, wny, wnz) = (surface.nx, surface.ny, surface.nz);
+    let (inner_nx, inner_ny, inner_nz) = (wnx - 2, wny - 2, wnz - 2);
 
     // 6-connected exterior BFS flood-fill starting from (0, 0, 0).
     let mut visited = BitGrid3D::new(wnx, wny, wnz, max_bytes)?;
-    let mut queue = VecDeque::new();
-    visited.set(0, 0, 0);
-    queue.push_back((0_u32, 0_u32, 0_u32));
-
-    let mut pops = 0_usize;
-    while let Some((x, y, z)) = queue.pop_front() {
-        pops += 1;
-        if (pops & 4095) == 0 {
-            check_cancel(cancel)?;
-        }
-        let xu = x as usize;
-        let yu = y as usize;
-        let zu = z as usize;
-        let neighbors = [
-            (xu.checked_sub(1), Some(yu), Some(zu)),
-            ((xu + 1 < wnx).then_some(xu + 1), Some(yu), Some(zu)),
-            (Some(xu), yu.checked_sub(1), Some(zu)),
-            (Some(xu), (yu + 1 < wny).then_some(yu + 1), Some(zu)),
-            (Some(xu), Some(yu), zu.checked_sub(1)),
-            (Some(xu), Some(yu), (zu + 1 < wnz).then_some(zu + 1)),
-        ];
-        for (nx_opt, ny_opt, nz_opt) in neighbors {
-            if let (Some(nx), Some(ny), Some(nz)) = (nx_opt, ny_opt, nz_opt)
-                && !surface.get(nx, ny, nz)
-                && !visited.get(nx, ny, nz)
-            {
-                visited.set(nx, ny, nz);
-                queue.push_back((nx as u32, ny as u32, nz as u32));
-            }
-        }
+    let fits_u32 = wnx
+        .checked_mul(wny)
+        .and_then(|v| v.checked_mul(wnz))
+        .is_some_and(|v| u32::try_from(v).is_ok());
+    if fits_u32 {
+        flood_exterior::<u32>(&surface, &mut visited, cancel)?;
+    } else {
+        flood_exterior::<u64>(&surface, &mut visited, cancel)?;
     }
 
     let solid_nx = inner_nx + 2 * pad_voxels[0];
@@ -791,6 +819,124 @@ pub fn voxelize_mesh_flood_fill(
         rmin[2] - (pad_voxels[2] as f32) * pitch,
     ];
     Ok((solid, origin, dims_mm))
+}
+
+/// Rotate `mesh` by `rot`, then SAT-rasterize its surface into a `BitGrid3D` with `pad` empty voxels
+/// on every side. Returns `(grid, rotated_min_corner_mm, rotated_dims_mm)`; voxel `(pad, pad, pad)`
+/// has its minimum corner at `rotated_min_corner_mm`.
+fn rasterize_mesh_surface(
+    mesh: &TriMesh,
+    rot: &[[f32; 3]; 3],
+    pitch: f32,
+    pad: usize,
+    max_bytes: Option<usize>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(BitGrid3D, [f32; 3], [f32; 3])> {
+    let mut rmin = [f32::INFINITY; 3];
+    let mut rmax = [f32::NEG_INFINITY; 3];
+    let mut rot_verts = Vec::new();
+    rot_verts
+        .try_reserve_exact(mesh.positions.len())
+        .map_err(|_| NestCraftError::InvalidInput("out of memory rotating mesh vertices".to_owned()))?;
+    for &p in &mesh.positions {
+        let rp = rotate_vec3(rot, p);
+        for k in 0..3 {
+            rmin[k] = rmin[k].min(rp[k]);
+            rmax[k] = rmax[k].max(rp[k]);
+        }
+        rot_verts.push(rp);
+    }
+    let dims_mm = [
+        (rmax[0] - rmin[0]).max(0.0),
+        (rmax[1] - rmin[1]).max(0.0),
+        (rmax[2] - rmin[2]).max(0.0),
+    ];
+    let inner = dims_mm.map(|d| ((d / pitch - 1e-4).ceil().max(1.0)) as usize);
+    let mut grid = BitGrid3D::new(inner[0] + 2 * pad, inner[1] + 2 * pad, inner[2] + 2 * pad, max_bytes)?;
+    let half = pitch * 0.5;
+
+    for (tri_idx, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
+        if (tri_idx & 1023) == 0 {
+            check_cancel(cancel)?;
+        }
+        let (Some(&a), Some(&b), Some(&c)) = (
+            rot_verts.get(i0 as usize),
+            rot_verts.get(i1 as usize),
+            rot_verts.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let tri = TriSat::new(a, b, c);
+        let mut lo = [0_usize; 3];
+        let mut hi = [0_usize; 3];
+        for k in 0..3 {
+            lo[k] = (((tri.lo[k] - rmin[k]) / pitch).floor().max(0.0) as usize).min(inner[k] - 1);
+            hi[k] = (((tri.hi[k] - rmin[k]) / pitch).floor().max(0.0) as usize).min(inner[k] - 1);
+        }
+        // Fast path: a triangle strictly inside one voxel needs no SAT test.
+        let eps = pitch * 1e-3;
+        if lo == hi
+            && (0..3).all(|k| {
+                let cell_lo = rmin[k] + lo[k] as f32 * pitch;
+                tri.lo[k] - cell_lo > eps && cell_lo + pitch - tri.hi[k] > eps
+            })
+        {
+            grid.set(lo[0] + pad, lo[1] + pad, lo[2] + pad);
+            continue;
+        }
+        for iz in lo[2]..=hi[2] {
+            let cz = rmin[2] + (iz as f32 + 0.5) * pitch;
+            for iy in lo[1]..=hi[1] {
+                let cy = rmin[1] + (iy as f32 + 0.5) * pitch;
+                for ix in lo[0]..=hi[0] {
+                    let cx = rmin[0] + (ix as f32 + 0.5) * pitch;
+                    if tri.overlaps([cx, cy, cz], [half; 3]) {
+                        grid.set(ix + pad, iy + pad, iz + pad);
+                    }
+                }
+            }
+        }
+    }
+    Ok((grid, rmin, dims_mm))
+}
+
+/// Mark every air voxel reachable from `(0, 0, 0)` through 6-connected non-surface voxels.
+/// The queue stores flat voxel indices in `I` (`u32` when the grid fits, else `u64`).
+fn flood_exterior<I>(surface: &BitGrid3D, visited: &mut BitGrid3D, cancel: Option<&AtomicBool>) -> Result<()>
+where
+    I: Copy + TryFrom<usize>,
+    usize: TryFrom<I>,
+{
+    let (wnx, wny, wnz) = (surface.nx, surface.ny, surface.nz);
+    let overflow = || NestCraftError::InvalidInput("flood-fill index overflow".to_owned());
+    let enc = |x: usize, y: usize, z: usize| I::try_from((z * wny + y) * wnx + x).map_err(|_| overflow());
+    let mut queue: VecDeque<I> = VecDeque::new();
+    visited.set(0, 0, 0);
+    queue.push_back(enc(0, 0, 0)?);
+    let mut pops = 0_usize;
+    while let Some(code) = queue.pop_front() {
+        pops += 1;
+        if (pops & 4095) == 0 {
+            check_cancel(cancel)?;
+        }
+        let flat = usize::try_from(code).map_err(|_| overflow())?;
+        let (x, y, z) = (flat % wnx, (flat / wnx) % wny, flat / (wnx * wny));
+        let neighbors = [
+            x.checked_sub(1).map(|v| (v, y, z)),
+            (x + 1 < wnx).then_some((x + 1, y, z)),
+            y.checked_sub(1).map(|v| (x, v, z)),
+            (y + 1 < wny).then_some((x, y + 1, z)),
+            z.checked_sub(1).map(|v| (x, y, v)),
+            (z + 1 < wnz).then_some((x, y, z + 1)),
+        ];
+        for (nx, ny, nz) in neighbors.into_iter().flatten() {
+            if !surface.get(nx, ny, nz) && !visited.get(nx, ny, nz) {
+                visited.set(nx, ny, nz);
+                queue.push_back(enc(nx, ny, nz)?);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Close open cavities/pockets/through-holes (voxels enclosed on >= 2 of 3 cardinal axes).
@@ -922,7 +1068,7 @@ impl EdtScratch {
 }
 
 /// 1D squared Euclidean distance transform via Felzenszwalb-Huttenlocher parabolic lower envelope.
-fn edt_1d_into(f: &[f32], n: usize, scale_sq: f32, v: &mut [usize], z: &mut [f32], out_fn: impl FnMut(usize, f32)) {
+pub(crate) fn edt_1d_into(f: &[f32], n: usize, scale_sq: f32, v: &mut [usize], z: &mut [f32], out_fn: impl FnMut(usize, f32)) {
     let mut write_out = out_fn;
     if n == 0 {
         return;
@@ -1081,10 +1227,17 @@ pub fn dilate_clearance_mask(
     for z in 0..solid.nz {
         for y in 0..solid.ny {
             let row = (z * solid.ny + y) * solid.nx;
-            for x in 0..solid.nx {
-                if scratch.dist[row + x] <= thresh {
-                    out.set(x, y, z);
+            let out_row = (z * solid.ny + y) * out.words_x;
+            for wx in 0..out.words_x {
+                let base = wx * 64;
+                let end = (base + 64).min(solid.nx);
+                let mut word = 0_u64;
+                for x in base..end {
+                    if scratch.dist[row + x] <= thresh {
+                        word |= 1_u64 << (x - base);
+                    }
                 }
+                out.words[out_row + wx] = word;
             }
         }
     }
@@ -1612,60 +1765,7 @@ fn coarse_surface_signature(
     max_bytes: Option<usize>,
 ) -> Result<(BitGrid3D, [f32; 3])> {
     let pitch = coarse_pitch_mm.clamp(1.0, 12.0);
-    let mut rmin = [f32::INFINITY; 3];
-    let mut rmax = [f32::NEG_INFINITY; 3];
-    let mut rot_verts = Vec::with_capacity(mesh.positions.len());
-    for &p in &mesh.positions {
-        let rp = rotate_vec3(rot, p);
-        for k in 0..3 {
-            rmin[k] = rmin[k].min(rp[k]);
-            rmax[k] = rmax[k].max(rp[k]);
-        }
-        rot_verts.push(rp);
-    }
-    let dims = [
-        (rmax[0] - rmin[0]).max(0.0),
-        (rmax[1] - rmin[1]).max(0.0),
-        (rmax[2] - rmin[2]).max(0.0),
-    ];
-    let nx = ((dims[0] / pitch - 1e-4).ceil().max(1.0)) as usize;
-    let ny = ((dims[1] / pitch - 1e-4).ceil().max(1.0)) as usize;
-    let nz = ((dims[2] / pitch - 1e-4).ceil().max(1.0)) as usize;
-    let mut grid = BitGrid3D::new(nx, ny, nz, max_bytes)?;
-    let half = pitch * 0.5;
-    for &[i0, i1, i2] in &mesh.indices {
-        let a = rot_verts[i0 as usize];
-        let b = rot_verts[i1 as usize];
-        let c = rot_verts[i2 as usize];
-        let tmin = [
-            a[0].min(b[0]).min(c[0]),
-            a[1].min(b[1]).min(c[1]),
-            a[2].min(b[2]).min(c[2]),
-        ];
-        let tmax = [
-            a[0].max(b[0]).max(c[0]),
-            a[1].max(b[1]).max(c[1]),
-            a[2].max(b[2]).max(c[2]),
-        ];
-        let x0 = (((tmin[0] - rmin[0]) / pitch).floor().max(0.0) as usize).min(nx - 1);
-        let y0 = (((tmin[1] - rmin[1]) / pitch).floor().max(0.0) as usize).min(ny - 1);
-        let z0 = (((tmin[2] - rmin[2]) / pitch).floor().max(0.0) as usize).min(nz - 1);
-        let x1 = (((tmax[0] - rmin[0]) / pitch).floor().max(0.0) as usize).min(nx - 1);
-        let y1 = (((tmax[1] - rmin[1]) / pitch).floor().max(0.0) as usize).min(ny - 1);
-        let z1 = (((tmax[2] - rmin[2]) / pitch).floor().max(0.0) as usize).min(nz - 1);
-        for iz in z0..=z1 {
-            let cz = rmin[2] + (iz as f32 + 0.5) * pitch;
-            for iy in y0..=y1 {
-                let cy = rmin[1] + (iy as f32 + 0.5) * pitch;
-                for ix in x0..=x1 {
-                    let cx = rmin[0] + (ix as f32 + 0.5) * pitch;
-                    if tri_overlaps_voxel_box(a, b, c, [cx, cy, cz], half) {
-                        grid.set(ix, iy, iz);
-                    }
-                }
-            }
-        }
-    }
+    let (grid, _, dims) = rasterize_mesh_surface(mesh, rot, pitch, 0, max_bytes, None)?;
     Ok((grid, dims))
 }
 
@@ -1835,6 +1935,29 @@ impl MeshBvh {
         Self { nodes, tri_order }
     }
 
+    /// Collect indices of triangles whose local bounds overlap `local_aabb` into `out_tris`.
+    /// `stack` is reusable scratch.
+    pub fn query_aabb(&self, local_aabb: Aabb, stack: &mut Vec<u32>, out_tris: &mut Vec<u32>) {
+        stack.clear();
+        if self.nodes.is_empty() {
+            return;
+        }
+        stack.push(0);
+        while let Some(idx) = stack.pop() {
+            let node = &self.nodes[idx as usize];
+            if aabb_min_dist_sq(node.bounds, local_aabb) > 0.0 {
+                continue;
+            }
+            if node.is_leaf {
+                let start = node.left_or_first as usize;
+                out_tris.extend_from_slice(&self.tri_order[start..start + node.count_or_right as usize]);
+            } else {
+                stack.push(node.left_or_first);
+                stack.push(node.count_or_right);
+            }
+        }
+    }
+
     /// Find the closest surface points `(point_a_world, point_b_world, dist_mm)` between `mesh_a`
     /// and `mesh_b` under world transforms `tf_a` and `tf_b`, pruning branches farther than `max_dist_mm`.
     pub fn min_distance_between(
@@ -1852,15 +1975,19 @@ impl MeshBvh {
         let mut best_d2 = max_dist_mm.max(0.0) * max_dist_mm.max(0.0) + 1e-6;
         let mut best_pts: Option<([f32; 3], [f32; 3])> = None;
 
+        let wb_a = world_aabb_of_box(bvh_a.nodes[0].bounds, tf_a);
+        let wb_b = world_aabb_of_box(bvh_b.nodes[0].bounds, tf_b);
         bvh_pair_query(
             bvh_a,
             mesh_a,
             tf_a,
             0,
+            wb_a,
             bvh_b,
             mesh_b,
             tf_b,
             0,
+            wb_b,
             &mut best_d2,
             &mut best_pts,
         );
@@ -1966,15 +2093,18 @@ fn aabb_min_dist_sq(a: Aabb, b: Aabb) -> f32 {
     d2
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bvh_pair_query(
     bvh_a: &MeshBvh,
     mesh_a: &TriMesh,
     tf_a: &Transform3x4,
     idx_a: u32,
+    wb_a: Aabb,
     bvh_b: &MeshBvh,
     mesh_b: &TriMesh,
     tf_b: &Transform3x4,
     idx_b: u32,
+    wb_b: Aabb,
     best_d2: &mut f32,
     best_pts: &mut Option<([f32; 3], [f32; 3])>,
 ) {
@@ -1983,8 +2113,6 @@ fn bvh_pair_query(
     }
     let na = &bvh_a.nodes[idx_a as usize];
     let nb = &bvh_b.nodes[idx_b as usize];
-    let wb_a = world_aabb_of_box(na.bounds, tf_a);
-    let wb_b = world_aabb_of_box(nb.bounds, tf_b);
     if aabb_min_dist_sq(wb_a, wb_b) >= *best_d2 {
         return;
     }
@@ -1994,6 +2122,17 @@ fn bvh_pair_query(
         let a_end = a_start + na.count_or_right as usize;
         let b_start = nb.left_or_first as usize;
         let b_end = b_start + nb.count_or_right as usize;
+        // Transform b's leaf triangles once instead of once per a-triangle.
+        let mut tb_cache = [[[0.0_f32; 3]; 3]; BVH_LEAF_MAX_TRIS];
+        let nb_tris = (b_end - b_start).min(BVH_LEAF_MAX_TRIS);
+        for (slot, &tb_idx) in tb_cache.iter_mut().zip(&bvh_b.tri_order[b_start..b_start + nb_tris]) {
+            let ib = mesh_b.indices[tb_idx as usize];
+            *slot = [
+                transform_point(tf_b, mesh_b.positions[ib[0] as usize]),
+                transform_point(tf_b, mesh_b.positions[ib[1] as usize]),
+                transform_point(tf_b, mesh_b.positions[ib[2] as usize]),
+            ];
+        }
         for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
             let ia = mesh_a.indices[ta_idx as usize];
             let ta = [
@@ -2001,13 +2140,7 @@ fn bvh_pair_query(
                 transform_point(tf_a, mesh_a.positions[ia[1] as usize]),
                 transform_point(tf_a, mesh_a.positions[ia[2] as usize]),
             ];
-            for &tb_idx in &bvh_b.tri_order[b_start..b_end] {
-                let ib = mesh_b.indices[tb_idx as usize];
-                let tb = [
-                    transform_point(tf_b, mesh_b.positions[ib[0] as usize]),
-                    transform_point(tf_b, mesh_b.positions[ib[1] as usize]),
-                    transform_point(tf_b, mesh_b.positions[ib[2] as usize]),
-                ];
+            for &tb in &tb_cache[..nb_tris] {
                 let (pa, pb, d2) = tri_tri_closest_points(ta, tb);
                 if d2 < *best_d2 {
                     *best_d2 = d2;
@@ -2024,26 +2157,32 @@ fn bvh_pair_query(
     if na.is_leaf || (!nb.is_leaf && aabb_volume(nb.bounds) >= aabb_volume(na.bounds)) {
         let bl = nb.left_or_first;
         let br = nb.count_or_right;
-        let dl = aabb_min_dist_sq(wb_a, world_aabb_of_box(bvh_b.nodes[bl as usize].bounds, tf_b));
-        let dr = aabb_min_dist_sq(wb_a, world_aabb_of_box(bvh_b.nodes[br as usize].bounds, tf_b));
-        if dl <= dr {
-            bvh_pair_query(bvh_a, mesh_a, tf_a, idx_a, bvh_b, mesh_b, tf_b, bl, best_d2, best_pts);
-            bvh_pair_query(bvh_a, mesh_a, tf_a, idx_a, bvh_b, mesh_b, tf_b, br, best_d2, best_pts);
+        let wl = world_aabb_of_box(bvh_b.nodes[bl as usize].bounds, tf_b);
+        let wr = world_aabb_of_box(bvh_b.nodes[br as usize].bounds, tf_b);
+        let order = if aabb_min_dist_sq(wb_a, wl) <= aabb_min_dist_sq(wb_a, wr) {
+            [(bl, wl), (br, wr)]
         } else {
-            bvh_pair_query(bvh_a, mesh_a, tf_a, idx_a, bvh_b, mesh_b, tf_b, br, best_d2, best_pts);
-            bvh_pair_query(bvh_a, mesh_a, tf_a, idx_a, bvh_b, mesh_b, tf_b, bl, best_d2, best_pts);
+            [(br, wr), (bl, wl)]
+        };
+        for (child, wb) in order {
+            bvh_pair_query(
+                bvh_a, mesh_a, tf_a, idx_a, wb_a, bvh_b, mesh_b, tf_b, child, wb, best_d2, best_pts,
+            );
         }
     } else {
         let al = na.left_or_first;
         let ar = na.count_or_right;
-        let dl = aabb_min_dist_sq(world_aabb_of_box(bvh_a.nodes[al as usize].bounds, tf_a), wb_b);
-        let dr = aabb_min_dist_sq(world_aabb_of_box(bvh_a.nodes[ar as usize].bounds, tf_a), wb_b);
-        if dl <= dr {
-            bvh_pair_query(bvh_a, mesh_a, tf_a, al, bvh_b, mesh_b, tf_b, idx_b, best_d2, best_pts);
-            bvh_pair_query(bvh_a, mesh_a, tf_a, ar, bvh_b, mesh_b, tf_b, idx_b, best_d2, best_pts);
+        let wl = world_aabb_of_box(bvh_a.nodes[al as usize].bounds, tf_a);
+        let wr = world_aabb_of_box(bvh_a.nodes[ar as usize].bounds, tf_a);
+        let order = if aabb_min_dist_sq(wl, wb_b) <= aabb_min_dist_sq(wr, wb_b) {
+            [(al, wl), (ar, wr)]
         } else {
-            bvh_pair_query(bvh_a, mesh_a, tf_a, ar, bvh_b, mesh_b, tf_b, idx_b, best_d2, best_pts);
-            bvh_pair_query(bvh_a, mesh_a, tf_a, al, bvh_b, mesh_b, tf_b, idx_b, best_d2, best_pts);
+            [(ar, wr), (al, wl)]
+        };
+        for (child, wb) in order {
+            bvh_pair_query(
+                bvh_a, mesh_a, tf_a, child, wb, bvh_b, mesh_b, tf_b, idx_b, wb_b, best_d2, best_pts,
+            );
         }
     }
 }
@@ -2330,6 +2469,65 @@ mod tests {
             false,
         );
         assert!(tilted_45.len() > 24);
+    }
+
+    #[test]
+    fn contact_score_at_counts_y_neighbors_across_64bit_word_boundary() {
+        let mut tray = BitGrid3D::new(130, 4, 2, None).unwrap();
+        for x in 63..=66 {
+            tray.set(x, 2, 1);
+        }
+        let mut mask = BitGrid3D::new(4, 1, 1, None).unwrap();
+        for x in 0..4 {
+            mask.set(x, 0, 0);
+        }
+        // Mask covers x = 61..=64 at y = 1; wall (y + 1) at x = 63 (low word) and 64 (high word).
+        assert_eq!(tray.contact_score_at(&mask, 61, 1, 1), 2);
+        // Mask covers x = 63..=66: all four wall voxels, three of them in the high word.
+        assert_eq!(tray.contact_score_at(&mask, 63, 1, 1), 4);
+    }
+
+    #[test]
+    fn stamp_at_signed_matches_bit_by_bit_for_negative_and_positive_offsets() {
+        let mut mask = BitGrid3D::new(70, 3, 3, None).unwrap();
+        for z in 0..3 {
+            for y in 0..3 {
+                for x in 0..70 {
+                    if (x * 7 + y * 3 + z * 5) % 3 != 0 {
+                        mask.set(x, y, z);
+                    }
+                }
+            }
+        }
+        for &(ox, oy, oz) in &[
+            (0_isize, 0_isize, 0_isize),
+            (5, 1, 1),
+            (60, 0, 2),
+            (-3, -1, 0),
+            (-64, 1, -1),
+            (-70, 0, 0),
+            (63, 2, 1),
+            (100, 0, 0),
+            (64, -2, 1),
+        ] {
+            let mut fast = BitGrid3D::new(130, 4, 4, None).unwrap();
+            let mut naive = fast.clone();
+            fast.stamp_at_signed(&mask, ox, oy, oz);
+            for z in 0..mask.nz {
+                for y in 0..mask.ny {
+                    for x in 0..mask.nx {
+                        if !mask.get(x, y, z) {
+                            continue;
+                        }
+                        let (tx, ty, tz) = (ox + x as isize, oy + y as isize, oz + z as isize);
+                        if tx >= 0 && ty >= 0 && tz >= 0 {
+                            naive.set(tx as usize, ty as usize, tz as usize);
+                        }
+                    }
+                }
+            }
+            assert_eq!(fast, naive, "offset ({ox},{oy},{oz})");
+        }
     }
 
     #[test]

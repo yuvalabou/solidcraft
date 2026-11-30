@@ -832,29 +832,6 @@ fn should_stop(cancel: Option<&AtomicBool>, stop_and_apply: Option<&AtomicBool>)
     is_cancelled(cancel) || is_cancelled(stop_and_apply)
 }
 
-fn stamp_at_signed(tray: &mut BitGrid3D, mask: &BitGrid3D, ox: isize, oy: isize, oz: isize) {
-    let z_start = (-oz).max(0) as usize;
-    let z_end = ((tray.nz as isize) - oz).clamp(0, mask.nz as isize) as usize;
-    let y_start = (-oy).max(0) as usize;
-    let y_end = ((tray.ny as isize) - oy).clamp(0, mask.ny as isize) as usize;
-    let x_start = (-ox).max(0) as usize;
-    let x_end = ((tray.nx as isize) - ox).clamp(0, mask.nx as isize) as usize;
-    if x_start >= x_end || y_start >= y_end || z_start >= z_end {
-        return;
-    }
-    for iz in z_start..z_end {
-        let tz = (oz + iz as isize) as usize;
-        for iy in y_start..y_end {
-            let ty = (oy + iy as isize) as usize;
-            for ix in x_start..x_end {
-                if mask.get(ix, iy, iz) {
-                    tray.set((ox + ix as isize) as usize, ty, tz);
-                }
-            }
-        }
-    }
-}
-
 fn update_hmap_from_signed(hmap: &mut HeightMap2D, mask: &BitGrid3D, ox: isize, oy: isize, oz: isize) {
     let x_start = (-ox).max(0) as usize;
     let x_end = ((hmap.nx as isize) - ox).clamp(0, mask.nx as isize) as usize;
@@ -2426,8 +2403,8 @@ pub fn nest_3d_with_callbacks(
         let oy = ((inst.transform[1][3] + origin_mm[1] - tray_world_origin[1]) / pitch).round() as isize;
         let oz = ((inst.transform[2][3] + origin_mm[2] - tray_world_origin[2]) / pitch).round() as isize;
 
-        stamp_at_signed(&mut base_tray_solid, &solid, ox, oy, oz);
-        stamp_at_signed(&mut base_tray_clearance, &clear, ox, oy, oz);
+        base_tray_solid.stamp_at_signed(&solid, ox, oy, oz);
+        base_tray_clearance.stamp_at_signed(&clear, ox, oy, oz);
         update_hmap_from_signed(&mut base_hmap, &clear, ox, oy, oz);
 
         if let Some(tight) = tight_solid_bounds(&solid) {
@@ -2493,8 +2470,8 @@ pub fn nest_3d_with_callbacks(
             let ox = ((nbz_tf[0][3] + origin_n[0] - tray_world_origin[0]) / pitch).round() as isize;
             let oy = ((nbz_tf[1][3] + origin_n[1] - tray_world_origin[1]) / pitch).round() as isize;
             let oz = ((nbz_tf[2][3] + origin_n[2] - tray_world_origin[2]) / pitch).round() as isize;
-            stamp_at_signed(&mut base_tray_solid, &solid_n, ox, oy, oz);
-            stamp_at_signed(&mut base_tray_clearance, &clear_n, ox, oy, oz);
+            base_tray_solid.stamp_at_signed(&solid_n, ox, oy, oz);
+            base_tray_clearance.stamp_at_signed(&clear_n, ox, oy, oz);
             update_hmap_from_signed(&mut base_hmap, &clear_n, ox, oy, oz);
             Some((
                 Arc::clone(&zone.mesh),
