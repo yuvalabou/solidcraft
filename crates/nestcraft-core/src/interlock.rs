@@ -4,7 +4,8 @@
 //! while topologically trapped configurations (e.g. linked rings or enclosed cages where no
 //! rigid translational escape path exists) are rejected or reported.
 
-use std::collections::{HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 
 use crate::model::{Aabb, BuildJob, InstanceId, aabbs_overlap};
@@ -88,25 +89,6 @@ pub fn tight_solid_bounds(mask: &BitGrid3D) -> Option<VoxelAabb> {
         }
     }
     any.then_some([lo, hi])
-}
-
-/// Crop `mask` tightly to `bounds = [min_inclusive, max_exclusive]`.
-pub fn crop_bitgrid(mask: &BitGrid3D, bounds: VoxelAabb, max_bytes: Option<usize>) -> Result<BitGrid3D> {
-    let [lo, hi] = bounds;
-    let nx = hi[0].saturating_sub(lo[0]).max(1);
-    let ny = hi[1].saturating_sub(lo[1]).max(1);
-    let nz = hi[2].saturating_sub(lo[2]).max(1);
-    let mut out = BitGrid3D::new(nx, ny, nz, max_bytes)?;
-    for iz in 0..nz {
-        for iy in 0..ny {
-            for ix in 0..nx {
-                if mask.get(lo[0] + ix, lo[1] + iy, lo[2] + iz) {
-                    out.set(ix, iy, iz);
-                }
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Bitwise overlap test allowing signed offsets (voxels outside `tray` bounds count as free air).
@@ -227,6 +209,19 @@ pub fn can_part_escape_tray(
     let Some(tight) = tight_solid_bounds(part_solid) else {
         return Ok(true);
     };
+    can_part_escape_tray_with_bounds(tray_solid, part_solid, tight, origin, existing_aabbs, cfg, cancel)
+}
+
+/// Like [`can_part_escape_tray`], but with precomputed tight bounds of `part_solid`.
+pub fn can_part_escape_tray_with_bounds(
+    tray_solid: &BitGrid3D,
+    part_solid: &BitGrid3D,
+    tight: VoxelAabb,
+    origin: [usize; 3],
+    existing_aabbs: &[VoxelAabb],
+    cfg: &InterlockConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool> {
     let part_world: VoxelAabb = [
         [origin[0] + tight[0][0], origin[1] + tight[0][1], origin[2] + tight[0][2]],
         [origin[0] + tight[1][0], origin[1] + tight[1][1], origin[2] + tight[1][2]],
@@ -290,13 +285,38 @@ pub fn can_part_escape_tray(
     if cfg.max_bfs_states == 0 {
         return Ok(false);
     }
-    let mut visited: HashSet<[i32; 3]> = HashSet::with_capacity(cfg.max_bfs_states.min(1024));
-    let mut queue: VecDeque<[i32; 3]> = VecDeque::with_capacity(256);
+    // Deltas outside `(lo, hi)` per axis have already escaped, so this box bounds every stored state.
+    let mut lo = [0_i32; 3];
+    let mut dims = [0_usize; 3];
+    for k in 0..3 {
+        let l = escape_box[0][k] as i64 - part_world[1][k] as i64;
+        let h = escape_box[1][k] as i64 - part_world[0][k] as i64;
+        let (Ok(l), Ok(h)) = (i32::try_from(l), i32::try_from(h)) else {
+            return Ok(false);
+        };
+        lo[k] = l;
+        dims[k] = (h - l + 1).max(1) as usize;
+    }
+    let mut visited = Visited::new(lo, dims);
+    let mut heap: BinaryHeap<Reverse<(u32, u32, [i32; 3])>> = BinaryHeap::new();
+    let mut seq = 0_u32;
     visited.insert([0, 0, 0]);
-    queue.push_back([0, 0, 0]);
+    heap.push(Reverse((0, seq, [0, 0, 0])));
+    let mut stored = 1_usize;
+
+    // Best-first: states closer to an escape face are expanded first.
+    let remaining = |p: [i32; 3]| -> u32 {
+        let mut best = u32::MAX;
+        for k in 0..3 {
+            let to_lo = (p[k] as i64 - lo[k] as i64).unsigned_abs();
+            let to_hi = (lo[k] as i64 + dims[k] as i64 - 1 - p[k] as i64).unsigned_abs();
+            best = best.min(to_lo.min(to_hi) as u32);
+        }
+        best
+    };
 
     let mut pops = 0_usize;
-    while let Some(cur) = queue.pop_front() {
+    while let Some(Reverse((_, _, cur))) = heap.pop() {
         pops += 1;
         if (pops & 255) == 0 {
             check_cancel(cancel)?;
@@ -311,7 +331,7 @@ pub fn can_part_escape_tray(
                 cur[1] + dir[1] as i32,
                 cur[2] + dir[2] as i32,
             ];
-            if visited.contains(&next) {
+            if visited.contains(next) {
                 continue;
             }
             let delta = [next[0] as isize, next[1] as isize, next[2] as isize];
@@ -324,14 +344,69 @@ pub fn can_part_escape_tray(
             if shifted_aabb_outside_box(part_world, delta, escape_box) {
                 return Ok(true);
             }
-            if visited.len() < cfg.max_bfs_states {
+            if stored < cfg.max_bfs_states {
                 visited.insert(next);
-                queue.push_back(next);
+                stored += 1;
+                seq += 1;
+                heap.push(Reverse((remaining(next), seq, next)));
             }
         }
     }
 
     Ok(false)
+}
+
+/// Visited-set for the BFS: flat bitset over the bounded delta box, `HashSet` if it is huge.
+enum Visited {
+    Flat { lo: [i32; 3], dims: [usize; 3], bits: Vec<u64> },
+    Hash(HashSet<[i32; 3]>),
+}
+
+impl Visited {
+    fn new(lo: [i32; 3], dims: [usize; 3]) -> Self {
+        match dims[0].checked_mul(dims[1]).and_then(|v| v.checked_mul(dims[2])) {
+            Some(total) if total <= (1 << 24) => Self::Flat {
+                lo,
+                dims,
+                bits: vec![0; total.div_ceil(64)],
+            },
+            _ => Self::Hash(HashSet::new()),
+        }
+    }
+
+    fn index(lo: [i32; 3], dims: [usize; 3], p: [i32; 3]) -> Option<usize> {
+        let mut idx = 0_usize;
+        for k in (0..3).rev() {
+            let c = usize::try_from(p[k] as i64 - lo[k] as i64).ok()?;
+            if c >= dims[k] {
+                return None;
+            }
+            idx = idx * dims[k] + c;
+        }
+        Some(idx)
+    }
+
+    fn contains(&self, p: [i32; 3]) -> bool {
+        match self {
+            Self::Flat { lo, dims, bits } => {
+                Self::index(*lo, *dims, p).is_some_and(|i| bits[i >> 6] & (1 << (i & 63)) != 0)
+            }
+            Self::Hash(h) => h.contains(&p),
+        }
+    }
+
+    fn insert(&mut self, p: [i32; 3]) {
+        match self {
+            Self::Flat { lo, dims, bits } => {
+                if let Some(i) = Self::index(*lo, *dims, p) {
+                    bits[i >> 6] |= 1 << (i & 63);
+                }
+            }
+            Self::Hash(h) => {
+                h.insert(p);
+            }
+        }
+    }
 }
 
 fn straight_sweep_escapes(
@@ -342,14 +417,44 @@ fn straight_sweep_escapes(
     escape_box: VoxelAabb,
     dir: [isize; 3],
 ) -> bool {
+    let blocked = |delta: [isize; 3]| {
+        overlaps_at_signed(
+            tray_solid,
+            part_solid,
+            origin[0] as isize + delta[0],
+            origin[1] as isize + delta[1],
+            origin[2] as isize + delta[2],
+        )
+    };
+    let diagonal = dir.iter().filter(|&&d| d != 0).count() > 1;
     let mut step = 1_isize;
     loop {
         let delta = [dir[0] * step, dir[1] * step, dir[2] * step];
-        let ox = origin[0] as isize + delta[0];
-        let oy = origin[1] as isize + delta[1];
-        let oz = origin[2] as isize + delta[2];
-        if overlaps_at_signed(tray_solid, part_solid, ox, oy, oz) {
+        if blocked(delta) {
             return false;
+        }
+        if diagonal {
+            // A diagonal voxel step must not tunnel through thin walls: require one
+            // 6-connected axis-by-axis path from the previous position to this one.
+            let prev = [dir[0] * (step - 1), dir[1] * (step - 1), dir[2] * (step - 1)];
+            let perms: [[usize; 3]; 6] =
+                [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+            let any_path = perms.iter().any(|perm| {
+                let mut p = prev;
+                for &k in &perm[..2] {
+                    if dir[k] == 0 {
+                        continue;
+                    }
+                    p[k] += dir[k];
+                    if blocked(p) {
+                        return false;
+                    }
+                }
+                true
+            });
+            if !any_path {
+                return false;
+            }
         }
         if shifted_aabb_outside_box(part_world, delta, escape_box) {
             return true;
@@ -440,6 +545,7 @@ pub fn detect_interlocking(
     let pitch = pitch_mm.clamp(0.25, 10.0);
     struct ActiveInst<'a> {
         id: InstanceId,
+        part_id: crate::model::PartId,
         mesh: &'a crate::model::TriMesh,
         transform: crate::model::Transform3x4,
         world_bounds: Aabb,
@@ -455,6 +561,7 @@ pub fn detect_interlocking(
         };
         active.push(ActiveInst {
             id: inst.id,
+            part_id: inst.part_id,
             mesh: &proto.mesh,
             transform: inst.transform,
             world_bounds: inst.mesh_world_bounds(&proto.mesh),
@@ -462,30 +569,53 @@ pub fn detect_interlocking(
     }
 
     let n = active.len();
-    let mut visited = vec![false; n];
     let mut trapped_ids = HashSet::new();
     let mut trapped_clusters = Vec::new();
     let mut peeling_order = Vec::with_capacity(n);
     let mut checked_components = 0_usize;
 
-    for start in 0..n {
-        if visited[start] {
-            continue;
+    // Sweep-and-prune over X + union-find: AABB-overlap components in O(N log N + pairs).
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
         }
+        x
+    }
+    let mut by_x: Vec<usize> = (0..n).collect();
+    by_x.sort_by(|&a, &b| active[a].world_bounds[0][0].total_cmp(&active[b].world_bounds[0][0]));
+    for (pos, &i) in by_x.iter().enumerate() {
         check_cancel(cancel)?;
-        let mut comp = Vec::new();
-        let mut queue = VecDeque::new();
-        visited[start] = true;
-        queue.push_back(start);
-        while let Some(u) = queue.pop_front() {
-            comp.push(u);
-            for v in 0..n {
-                if !visited[v] && aabbs_overlap(active[u].world_bounds, active[v].world_bounds) {
-                    visited[v] = true;
-                    queue.push_back(v);
+        let max_x = active[i].world_bounds[1][0];
+        for &j in &by_x[pos + 1..] {
+            if active[j].world_bounds[0][0] > max_x {
+                break;
+            }
+            if aabbs_overlap(active[i].world_bounds, active[j].world_bounds) {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[rj.max(ri)] = rj.min(ri);
                 }
             }
         }
+    }
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut comp_of_root: HashMap<usize, usize> = HashMap::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        let ci = *comp_of_root.entry(r).or_insert_with(|| {
+            components.push(Vec::new());
+            components.len() - 1
+        });
+        components[ci].push(i);
+    }
+
+    type ProtoKey = (crate::model::PartId, [i32; 9]);
+    let mut proto_cache: HashMap<ProtoKey, (BitGrid3D, [f32; 3], Option<VoxelAabb>)> = HashMap::new();
+
+    for comp in components {
+        check_cancel(cancel)?;
 
         if comp.len() == 1 {
             peeling_order.push(active[comp[0]].id);
@@ -506,8 +636,21 @@ pub fn detect_interlocking(
             check_cancel(cancel)?;
             let item = &active[idx];
             let rot = rotation_from_transform(&item.transform);
-            let (solid, grid_origin, _) =
-                voxelize_mesh_flood_fill(item.mesh, &rot, pitch, [0, 0, 0], false, max_bytes, cancel)?;
+            let mut qrot = [0_i32; 9];
+            for (i, q) in qrot.iter_mut().enumerate() {
+                *q = (rot[i / 3][i % 3] * 1000.0).round() as i32;
+            }
+            let key = (item.part_id, qrot);
+            if !proto_cache.contains_key(&key) {
+                let (solid, grid_origin, _) =
+                    voxelize_mesh_flood_fill(item.mesh, &rot, pitch, [0, 0, 0], false, max_bytes, cancel)?;
+                let tight = tight_solid_bounds(&solid);
+                proto_cache.insert(key, (solid, grid_origin, tight));
+            }
+            let Some((solid, grid_origin, tight)) = proto_cache.get(&key) else {
+                continue;
+            };
+            let solid = solid.clone();
             let world_origin = [
                 grid_origin[0] + item.transform[0][3],
                 grid_origin[1] + item.transform[1][3],
@@ -518,7 +661,7 @@ pub fn detect_interlocking(
                 ((world_origin[1] - comp_min[1]) / pitch).round().max(0.0) as usize,
                 ((world_origin[2] - comp_min[2]) / pitch).round().max(0.0) as usize,
             ];
-            let bounds = tight_solid_bounds(&solid).unwrap_or([[0, 0, 0], [solid.nx, solid.ny, solid.nz]]);
+            let bounds = tight.unwrap_or([[0, 0, 0], [solid.nx, solid.ny, solid.nz]]);
             let world_aabb = [
                 [origin[0] + bounds[0][0], origin[1] + bounds[0][1], origin[2] + bounds[0][2]],
                 [origin[0] + bounds[1][0], origin[1] + bounds[1][1], origin[2] + bounds[1][2]],
@@ -829,5 +972,32 @@ mod tests {
         // Cooperative cancellation aborts cleanly.
         let cancel = AtomicBool::new(true);
         assert!(verify_peeling_order([16, 16, 16], &placed, &InterlockConfig::default(), None, Some(&cancel)).is_err());
+    }
+
+    #[test]
+    fn diagonal_sweep_cannot_tunnel_through_thin_1_voxel_cage() {
+        let mut tray = BitGrid3D::new(16, 16, 16, None).expect("tray");
+        let mut cage = BitGrid3D::new(12, 12, 12, None).expect("cage");
+        for z in 0..12 {
+            for y in 0..12 {
+                for x in 0..12 {
+                    if [x, y, z].iter().any(|&c| c == 0 || c == 11) {
+                        cage.set(x, y, z);
+                    }
+                }
+            }
+        }
+        tray.stamp_at(&cage, 2, 2, 2);
+        let mut inner = BitGrid3D::new(2, 2, 2, None).expect("inner");
+        for z in 0..2 {
+            for y in 0..2 {
+                for x in 0..2 {
+                    inner.set(x, y, z);
+                }
+            }
+        }
+        let cfg = InterlockConfig { use_diagonals: true, ..InterlockConfig::default() };
+        let cage_aabb = [[2, 2, 2], [14, 14, 14]];
+        assert!(!can_part_escape_tray(&tray, &inner, [7, 7, 7], &[cage_aabb], &cfg, None).expect("checked"));
     }
 }

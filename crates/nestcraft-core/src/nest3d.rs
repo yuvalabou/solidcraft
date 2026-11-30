@@ -13,7 +13,7 @@ use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 
 use crate::collision;
-use crate::interlock::{InterlockConfig, VoxelAabb, can_part_escape_tray, tight_solid_bounds};
+use crate::interlock::{InterlockConfig, VoxelAabb, can_part_escape_tray_with_bounds, tight_solid_bounds};
 use crate::model::{
     Aabb, BuildJob, InstanceId, PartId, PartInstance, RotationConstraint, Transform3x4, TriMesh,
     aabbs_overlap, clamp_finite, point_inside_mesh_x_ray, transform_point,
@@ -1314,9 +1314,10 @@ fn place_single_item(
             }
 
             if env.cfg.prevent_interlocking
-                && !can_part_escape_tray(
+                && !can_part_escape_tray_with_bounds(
                     tray_solid,
                     &orient.solid_mask,
+                    [s_lo, s_hi],
                     [ox, oy, oz],
                     placed_voxel_aabbs,
                     &env.interlock_cfg,
