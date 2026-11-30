@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
@@ -205,13 +206,31 @@ fn encode_nmesh_with_flags(mesh: &TriMesh, flags: u16) -> Result<Vec<u8>> {
     out.extend_from_slice(&t_count.to_le_bytes());
 
     if (flags & NMESH_FLAG_POS_SHUFFLED) != 0 {
-        for axis in 0..3 {
-            for lane in 0..4 {
-                for p in &mesh.positions {
-                    let b = p[axis].to_bits().to_le_bytes();
-                    out.push(b[lane]);
-                }
-            }
+        let v = mesh.positions.len();
+        let start = out.len();
+        out.resize(start + v * 12, 0);
+        let region = &mut out[start..];
+        let (xs, rest) = region.split_at_mut(v * 4);
+        let (ys, zs) = rest.split_at_mut(v * 4);
+        let [x0, x1, x2, x3] = split4(xs, v);
+        let [y0, y1, y2, y3] = split4(ys, v);
+        let [z0, z1, z2, z3] = split4(zs, v);
+        for (i, p) in mesh.positions.iter().enumerate() {
+            let bx = p[0].to_bits().to_le_bytes();
+            let by = p[1].to_bits().to_le_bytes();
+            let bz = p[2].to_bits().to_le_bytes();
+            x0[i] = bx[0];
+            x1[i] = bx[1];
+            x2[i] = bx[2];
+            x3[i] = bx[3];
+            y0[i] = by[0];
+            y1[i] = by[1];
+            y2[i] = by[2];
+            y3[i] = by[3];
+            z0[i] = bz[0];
+            z1[i] = bz[1];
+            z2[i] = bz[2];
+            z3[i] = bz[3];
         }
     } else {
         for p in &mesh.positions {
@@ -241,6 +260,14 @@ fn encode_nmesh_with_flags(mesh: &TriMesh, flags: u16) -> Result<Vec<u8>> {
     }
 
     Ok(out)
+}
+
+/// Split a `4 * v` byte region into four byte planes of length `v`.
+fn split4(region: &mut [u8], v: usize) -> [&mut [u8]; 4] {
+    let (a, rest) = region.split_at_mut(v);
+    let (b, rest) = rest.split_at_mut(v);
+    let (c, d) = rest.split_at_mut(v);
+    [a, b, c, d]
 }
 
 fn write_uvarint(mut v: u64, out: &mut Vec<u8>) {
@@ -326,22 +353,27 @@ pub fn decode_nmesh(bytes: &[u8]) -> Result<TriMesh> {
         }
     }
 
-    let mut positions = Vec::with_capacity(v_count);
+    let mut positions = Vec::new();
+    positions
+        .try_reserve_exact(v_count)
+        .map_err(|_| NestCraftError::InvalidInput(".nmesh vertex allocation failed".to_owned()))?;
     if (flags & NMESH_FLAG_POS_SHUFFLED) != 0 {
         let axis_stride = v_count * 4;
-        let x_planes = pos_slice
-            .get(0..axis_stride)
-            .ok_or_else(|| NestCraftError::InvalidInput("truncated .nmesh X planes".to_owned()))?;
-        let y_planes = pos_slice
-            .get(axis_stride..axis_stride * 2)
-            .ok_or_else(|| NestCraftError::InvalidInput("truncated .nmesh Y planes".to_owned()))?;
-        let z_planes = pos_slice
-            .get(axis_stride * 2..axis_stride * 3)
-            .ok_or_else(|| NestCraftError::InvalidInput("truncated .nmesh Z planes".to_owned()))?;
+        let (x_planes, rest) = pos_slice.split_at(axis_stride);
+        let (y_planes, z_planes) = rest.split_at(axis_stride);
+        let (x0, xr) = x_planes.split_at(v_count);
+        let (x1, xr) = xr.split_at(v_count);
+        let (x2, x3) = xr.split_at(v_count);
+        let (y0, yr) = y_planes.split_at(v_count);
+        let (y1, yr) = yr.split_at(v_count);
+        let (y2, y3) = yr.split_at(v_count);
+        let (z0, zr) = z_planes.split_at(v_count);
+        let (z1, zr) = zr.split_at(v_count);
+        let (z2, z3) = zr.split_at(v_count);
         for i in 0..v_count {
-            let x = read_plane_f32(x_planes, v_count, i)?;
-            let y = read_plane_f32(y_planes, v_count, i)?;
-            let z = read_plane_f32(z_planes, v_count, i)?;
+            let x = f32::from_le_bytes([x0[i], x1[i], x2[i], x3[i]]);
+            let y = f32::from_le_bytes([y0[i], y1[i], y2[i], y3[i]]);
+            let z = f32::from_le_bytes([z0[i], z1[i], z2[i], z3[i]]);
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                 return Err(NestCraftError::InvalidInput(".nmesh contains non-finite vertex".to_owned()));
             }
@@ -359,7 +391,10 @@ pub fn decode_nmesh(bytes: &[u8]) -> Result<TriMesh> {
         }
     }
 
-    let mut indices = Vec::with_capacity(t_count);
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(t_count)
+        .map_err(|_| NestCraftError::InvalidInput(".nmesh index allocation failed".to_owned()))?;
     let v_limit = i64::from(
         u32::try_from(v_count)
             .map_err(|_| NestCraftError::InvalidInput(".nmesh vertex count exceeds u32".to_owned()))?,
@@ -402,22 +437,6 @@ pub fn decode_nmesh(bytes: &[u8]) -> Result<TriMesh> {
     TriMesh::from_indexed(positions, indices)
 }
 
-fn read_plane_f32(planes: &[u8], v_count: usize, idx: usize) -> Result<f32> {
-    let b0 = *planes
-        .get(idx)
-        .ok_or_else(|| NestCraftError::InvalidInput("truncated .nmesh plane 0".to_owned()))?;
-    let b1 = *planes
-        .get(v_count + idx)
-        .ok_or_else(|| NestCraftError::InvalidInput("truncated .nmesh plane 1".to_owned()))?;
-    let b2 = *planes
-        .get(v_count * 2 + idx)
-        .ok_or_else(|| NestCraftError::InvalidInput("truncated .nmesh plane 2".to_owned()))?;
-    let b3 = *planes
-        .get(v_count * 3 + idx)
-        .ok_or_else(|| NestCraftError::InvalidInput("truncated .nmesh plane 3".to_owned()))?;
-    Ok(f32::from_le_bytes([b0, b1, b2, b3]))
-}
-
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
@@ -428,7 +447,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn validate_mesh_ref(path: &str) -> Result<()> {
-    if !path.starts_with("meshes/") || !path.ends_with(".nmesh") || path.contains("..") {
+    if !path.starts_with("meshes/")
+        || !path.ends_with(".nmesh")
+        || path.contains("..")
+        || path.contains('\\')
+    {
         return Err(NestCraftError::InvalidInput(format!("invalid .nestc mesh_ref '{path}'")));
     }
     Ok(())
@@ -594,7 +617,9 @@ pub fn write_nestc_with_progress(
     let mut out = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut out);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(3));
 
         write_zip_entry_chunked(
             &mut zip,
@@ -627,44 +652,14 @@ pub fn write_nestc_with_progress(
 }
 
 fn encode_unique_meshes(unique_meshes: &[(usize, Arc<TriMesh>)]) -> Result<Vec<(usize, String, Vec<u8>)>> {
-    if unique_meshes.len() <= 1 {
-        let mut out = Vec::with_capacity(unique_meshes.len());
-        for (ptr, mesh) in unique_meshes {
+    unique_meshes
+        .par_iter()
+        .map(|(ptr, mesh)| {
             let blob = encode_nmesh(mesh)?;
             let mesh_ref = format!("meshes/{}.nmesh", sha256_hex(&blob));
-            out.push((*ptr, mesh_ref, blob));
-        }
-        return Ok(out);
-    }
-
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .min(unique_meshes.len())
-        .clamp(1, 16);
-    let chunk_size = unique_meshes.len().div_ceil(threads);
-
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(threads);
-        for chunk in unique_meshes.chunks(chunk_size) {
-            handles.push(s.spawn(move || -> Result<Vec<(usize, String, Vec<u8>)>> {
-                let mut local = Vec::with_capacity(chunk.len());
-                for (ptr, mesh) in chunk {
-                    let blob = encode_nmesh(mesh)?;
-                    let mesh_ref = format!("meshes/{}.nmesh", sha256_hex(&blob));
-                    local.push((*ptr, mesh_ref, blob));
-                }
-                Ok(local)
-            }));
-        }
-        let mut combined = Vec::with_capacity(unique_meshes.len());
-        for h in handles {
-            let part_res = h
-                .join()
-                .map_err(|_| NestCraftError::InvalidInput("mesh encoder worker panicked".to_owned()))?;
-            combined.extend(part_res?);
-        }
-        Ok(combined)
-    })
+            Ok((*ptr, mesh_ref, blob))
+        })
+        .collect()
 }
 
 fn write_zip_entry_chunked(
@@ -783,7 +778,9 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
             None => Arc::new(TriMesh::from_indexed(p.positions, p.indices)?),
         };
         let pid = PartId(p.id);
-        part_ids.insert(pid);
+        part_ids.insert(pid).then_some(()).ok_or_else(|| {
+            NestCraftError::InvalidInput(format!("duplicate part id {} in .nestc", p.id))
+        })?;
         job.parts.push(PartPrototype {
             id: pid,
             name: p.name,
@@ -797,7 +794,9 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
     for g in project.groups {
         max_group_id = max_group_id.max(g.id);
         let gid = GroupId(g.id);
-        group_ids.insert(gid);
+        if !group_ids.insert(gid) {
+            return Err(NestCraftError::InvalidInput(format!("duplicate group id {} in .nestc", g.id)));
+        }
         job.groups.push(PartGroup {
             id: gid,
             name: g.name,
@@ -806,7 +805,11 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
     }
 
     let mut max_inst_id = 0_u32;
+    let mut inst_ids = HashSet::with_capacity(project.instances.len());
     for i in project.instances {
+        if !inst_ids.insert(i.id) {
+            return Err(NestCraftError::InvalidInput(format!("duplicate instance id {} in .nestc", i.id)));
+        }
         max_inst_id = max_inst_id.max(i.id);
         let pid = PartId(i.part_id);
         if !part_ids.contains(&pid) {
@@ -893,37 +896,20 @@ fn decode_unique_mesh_refs(
         return Ok(map);
     }
 
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .min(unique_refs.len())
-        .clamp(1, 16);
-    let chunk_size = unique_refs.len().div_ceil(threads);
-
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(threads);
-        for chunk in unique_refs.chunks(chunk_size) {
-            handles.push(s.spawn(move || -> Result<Vec<(String, Arc<TriMesh>)>> {
-                let mut local_archive = ZipArchive::new(Cursor::new(bytes))
+    let pairs: Vec<(String, Arc<TriMesh>)> = unique_refs
+        .par_iter()
+        .map_init(
+            || ZipArchive::new(Cursor::new(bytes)),
+            |local_archive, path| {
+                let local_archive = local_archive
+                    .as_mut()
                     .map_err(|e| NestCraftError::InvalidInput(format!("invalid .nestc archive: {e}")))?;
-                let mut local = Vec::with_capacity(chunk.len());
-                for path in chunk {
-                    let mesh = read_and_decode_mesh_entry(&mut local_archive, path)?;
-                    local.push((path.clone(), mesh));
-                }
-                Ok(local)
-            }));
-        }
-        let mut map = HashMap::with_capacity(unique_refs.len());
-        for h in handles {
-            let chunk_res = h
-                .join()
-                .map_err(|_| NestCraftError::InvalidInput("mesh decoder worker panicked".to_owned()))?;
-            for (path, mesh) in chunk_res? {
-                map.insert(path, mesh);
-            }
-        }
-        Ok(map)
-    })
+                let mesh = read_and_decode_mesh_entry(local_archive, path)?;
+                Ok((path.clone(), mesh))
+            },
+        )
+        .collect::<Result<_>>()?;
+    Ok(pairs.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -1011,7 +997,9 @@ mod tests {
         let mut out = Cursor::new(Vec::new());
         {
             let mut zip = ZipWriter::new(&mut out);
-            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(3));
             zip.start_file(PROJECT_ENTRY, opts).expect("start entry");
             zip.write_all(&json).expect("write json");
             zip.finish().expect("finish zip");
@@ -1066,7 +1054,9 @@ mod tests {
         };
         let json = serde_json::to_vec(&project).expect("serialize");
         let mut zip = ZipWriter::new(&mut out);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(3));
         zip.start_file(PROJECT_ENTRY, opts).expect("start project");
         zip.write_all(&json).expect("write project");
         for (name, blob) in blobs {
@@ -1455,5 +1445,40 @@ mod tests {
             "no_build_zone": null
         }"#;
         assert!(read_nestc(&zip_project_json(bad_machine)).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_part_group_and_instance_ids() {
+        let part = r#"{"id": 1, "name": "T",
+            "positions": [[0.0,0.0,0.0],[10.0,0.0,0.0],[0.0,10.0,0.0],[0.0,0.0,10.0]],
+            "indices": [[0,2,1],[0,1,3],[1,2,3],[0,3,2]],
+            "default_constraint": "Free"}"#;
+        let inst = |id: u32| {
+            format!(
+                r#"{{"id": {id}, "part_id": 1,
+                "transform": [[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0]],
+                "constraint": "Free", "locked": false, "hidden": false,
+                "transparent": false, "color": null, "group_id": null}}"#
+            )
+        };
+        let group = |id: u32| format!(r#"{{"id": {id}, "name": "G", "hidden": false}}"#);
+        let project = |parts: &str, groups: &str, instances: &str| {
+            format!(
+                r#"{{"version": 2, "machine": "FormigaP110", "clearance_mm": 2.5,
+                "wall_margin_mm": 5.0, "min_z_mm": 0.0, "bed_origin": "FrontLeft",
+                "material_id": "pa2200", "parts": [{parts}], "groups": [{groups}],
+                "instances": [{instances}], "no_build_zone": null}}"#
+            )
+        };
+
+        let ok = project(part, &group(1), &inst(1));
+        assert!(read_nestc(&zip_project_json(&ok)).is_ok());
+
+        let dup_part = project(&format!("{part},{part}"), "", &inst(1));
+        assert!(read_nestc(&zip_project_json(&dup_part)).is_err());
+        let dup_group = project(part, &format!("{},{}", group(1), group(1)), &inst(1));
+        assert!(read_nestc(&zip_project_json(&dup_group)).is_err());
+        let dup_inst = project(part, "", &format!("{},{}", inst(1), inst(1)));
+        assert!(read_nestc(&zip_project_json(&dup_inst)).is_err());
     }
 }

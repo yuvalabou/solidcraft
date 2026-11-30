@@ -1,6 +1,8 @@
 //! Exact 2D cross-section (sintered area) distribution across Z layers.
 
-use crate::model::{BuildJob, Transform3x4};
+use rayon::prelude::*;
+
+use crate::model::{BuildJob, Transform3x4, transform_point};
 use crate::report::is_bounds_inside_machine;
 
 /// Single Z-slice sample in a layer distribution profile.
@@ -56,7 +58,7 @@ impl SliceDistribution {
         let bed_area_mm2 = (f64::from(bed_x) * f64::from(bed_y)).max(1.0);
 
         let mut excluded_oob_count = 0usize;
-        let mut active_parts: Vec<(&[ [f32; 3] ], &[[u32; 3]], Transform3x4, f32, f32)> = Vec::new();
+        let mut active_parts: Vec<ActivePart<'_>> = Vec::new();
         let mut global_min_z = f32::INFINITY;
         let mut global_max_z = f32::NEG_INFINITY;
 
@@ -74,13 +76,13 @@ impl SliceDistribution {
             }
             global_min_z = global_min_z.min(wb[0][2]);
             global_max_z = global_max_z.max(wb[1][2]);
-            active_parts.push((
-                &proto.mesh.positions,
-                &proto.mesh.indices,
-                inst.transform,
-                wb[0][2],
-                wb[1][2],
-            ));
+            active_parts.push(ActivePart {
+                positions: &proto.mesh.positions,
+                indices: &proto.mesh.indices,
+                tr: inst.transform,
+                min_z: wb[0][2],
+                max_z: wb[1][2],
+            });
         }
 
         if active_parts.is_empty() || !global_min_z.is_finite() || !global_max_z.is_finite() {
@@ -108,46 +110,46 @@ impl SliceDistribution {
             cb(0, total_parts);
         }
 
-        for (part_idx, (positions, indices, tr, p_min_z, p_max_z)) in active_parts.into_iter().enumerate() {
+        // Without a progress callback process everything in one parallel batch; with one,
+        // process thread-count sized batches so the (non-Sync) callback stays on this thread.
+        let batch = if progress.is_some() {
+            rayon::current_num_threads().max(1)
+        } else {
+            total_parts
+        };
+        let mut done = 0usize;
+        for chunk in active_parts.chunks(batch) {
+            let (areas, parts) = chunk
+                .par_iter()
+                .fold(
+                    || (Scratch::new(count), vec![0.0_f64; count], vec![0_usize; count]),
+                    |(mut scratch, mut areas, mut parts), part| {
+                        slice_single_part_into(part, start_z, step, count, &mut scratch, &mut areas, &mut parts);
+                        (scratch, areas, parts)
+                    },
+                )
+                .map(|(_, areas, parts)| (areas, parts))
+                .reduce(
+                    || (vec![0.0_f64; count], vec![0_usize; count]),
+                    |(mut a1, mut p1), (a2, p2)| {
+                        for (x, y) in a1.iter_mut().zip(a2) {
+                            *x += y;
+                        }
+                        for (x, y) in p1.iter_mut().zip(p2) {
+                            *x += y;
+                        }
+                        (a1, p1)
+                    },
+                );
+            for (x, y) in layer_areas.iter_mut().zip(areas) {
+                *x += y;
+            }
+            for (x, y) in layer_parts.iter_mut().zip(parts) {
+                *x += y;
+            }
+            done += chunk.len();
             if let Some(cb) = progress {
-                cb(part_idx + 1, total_parts);
-            }
-            let world_verts: Vec<[f32; 3]> = positions.iter().map(|p| transform_pt(tr, *p)).collect();
-            let mut per_part_signed = vec![0.0_f64; count];
-            let mut per_part_hit = vec![false; count];
-
-            for tri in indices {
-                let a = world_verts[tri[0] as usize];
-                let b = world_verts[tri[1] as usize];
-                let c = world_verts[tri[2] as usize];
-                let t_min_z = a[2].min(b[2]).min(c[2]);
-                let t_max_z = a[2].max(b[2]).max(c[2]);
-                if t_max_z <= start_z {
-                    continue;
-                }
-                let lo = ((t_min_z - start_z) / step).ceil().max(0.0) as usize;
-                let hi = ((t_max_z - start_z) / step).floor().min((count - 1) as f32) as usize;
-                if lo > hi || hi >= count {
-                    continue;
-                }
-                let n = tri_normal_raw(a, b, c);
-                for idx in lo..=hi {
-                    let z = start_z + idx as f32 * step;
-                    if let Some((p, q)) = slice_triangle_segment(a, b, c, n, z) {
-                        per_part_signed[idx] += 0.5 * (p[0] * q[1] - q[0] * p[1]);
-                        per_part_hit[idx] = true;
-                    }
-                }
-            }
-
-            // Fallback mark part count within Z bounds & accumulate non-negative part area.
-            let p_lo = ((p_min_z - start_z) / step).ceil().max(0.0) as usize;
-            let p_hi = ((p_max_z - start_z) / step).floor().min((count - 1) as f32) as usize;
-            for idx in p_lo.min(count)..=p_hi.min(count - 1) {
-                layer_areas[idx] += per_part_signed[idx].abs();
-                if per_part_hit[idx] || per_part_signed[idx].abs() > 1e-6 {
-                    layer_parts[idx] += 1;
-                }
+                cb(done, total_parts);
             }
         }
 
@@ -192,12 +194,92 @@ impl SliceDistribution {
     }
 }
 
-fn transform_pt(tr: Transform3x4, p: [f32; 3]) -> [f32; 3] {
-    [
-        tr[0][0] * p[0] + tr[0][1] * p[1] + tr[0][2] * p[2] + tr[0][3],
-        tr[1][0] * p[0] + tr[1][1] * p[1] + tr[1][2] * p[2] + tr[1][3],
-        tr[2][0] * p[0] + tr[2][1] * p[1] + tr[2][2] * p[2] + tr[2][3],
-    ]
+struct ActivePart<'a> {
+    positions: &'a [[f32; 3]],
+    indices: &'a [[u32; 3]],
+    tr: Transform3x4,
+    min_z: f32,
+    max_z: f32,
+}
+
+/// Reusable per-worker buffers; `signed`/`hit` are all-zero/false between parts.
+struct Scratch {
+    world: Vec<[f32; 3]>,
+    signed: Vec<f64>,
+    hit: Vec<bool>,
+}
+
+impl Scratch {
+    fn new(count: usize) -> Self {
+        Self {
+            world: Vec::new(),
+            signed: vec![0.0; count],
+            hit: vec![false; count],
+        }
+    }
+}
+
+/// Slice one part and add its non-negative area / hit count into `out_areas` / `out_parts`.
+fn slice_single_part_into(
+    part: &ActivePart<'_>,
+    start_z: f32,
+    step: f32,
+    count: usize,
+    scratch: &mut Scratch,
+    out_areas: &mut [f64],
+    out_parts: &mut [usize],
+) {
+    scratch.world.clear();
+    scratch.world.extend(part.positions.iter().map(|p| transform_point(&part.tr, *p)));
+    let mut touched_lo = usize::MAX;
+    let mut touched_hi = 0usize;
+
+    for tri in part.indices {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            scratch.world.get(tri[0] as usize),
+            scratch.world.get(tri[1] as usize),
+            scratch.world.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
+        let t_min_z = a[2].min(b[2]).min(c[2]);
+        let t_max_z = a[2].max(b[2]).max(c[2]);
+        if t_max_z <= start_z || (t_max_z - t_min_z) <= 1e-7 {
+            continue;
+        }
+        let lo = ((t_min_z - start_z) / step).ceil().max(0.0) as usize;
+        let hi = ((t_max_z - start_z) / step).floor().min((count - 1) as f32) as usize;
+        if lo > hi || hi >= count {
+            continue;
+        }
+        let n = tri_normal_raw(a, b, c);
+        for idx in lo..=hi {
+            let z = start_z + idx as f32 * step;
+            if let Some((p, q)) = slice_triangle_segment(a, b, c, n, z) {
+                scratch.signed[idx] += 0.5 * (p[0] * q[1] - q[0] * p[1]);
+                scratch.hit[idx] = true;
+                touched_lo = touched_lo.min(idx);
+                touched_hi = touched_hi.max(idx);
+            }
+        }
+    }
+
+    let p_lo = ((part.min_z - start_z) / step).ceil().max(0.0) as usize;
+    let p_hi = ((part.max_z - start_z) / step).floor().min((count - 1) as f32) as usize;
+    for idx in p_lo.min(count)..=p_hi.min(count - 1) {
+        out_areas[idx] += scratch.signed[idx].abs();
+        if scratch.hit[idx] || scratch.signed[idx].abs() > 1e-6 {
+            out_parts[idx] += 1;
+        }
+    }
+
+    // Reset only the touched span plus the part's Z-span.
+    let lo = touched_lo.min(p_lo.min(count - 1));
+    let hi = touched_hi.max(p_hi.min(count - 1));
+    if lo <= hi {
+        scratch.signed[lo..=hi].fill(0.0);
+        scratch.hit[lo..=hi].fill(false);
+    }
 }
 
 fn tri_normal_raw(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f64; 3] {
@@ -257,7 +339,7 @@ fn slice_triangle_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{MachineProfile, TriMesh};
+    use crate::model::{MachineProfile, TriMesh, transform_from_translation_euler_deg};
     use std::sync::Arc;
 
     fn box_mesh(wx: f32, wy: f32, wz: f32) -> Arc<TriMesh> {
@@ -303,5 +385,33 @@ mod tests {
         assert!((dist.peak_area_mm2 - 200.0).abs() < 1e-3, "got {}", dist.peak_area_mm2);
         assert!((dist.mean_area_mm2 - 200.0).abs() < 1e-3, "got {}", dist.mean_area_mm2);
         assert!(dist.layers.iter().all(|l| l.part_count == 1));
+    }
+
+    #[test]
+    fn slice_distribution_parallel_matches_single_threaded_multi_part() {
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        let pid = job.add_part("Box", box_mesh(12.0, 8.0, 6.0));
+        for i in 0..20_u32 {
+            let f = i as f32;
+            let tr = transform_from_translation_euler_deg(
+                [20.0 + (f % 5.0) * 30.0, 20.0 + (f / 5.0).floor() * 30.0, f * 2.5],
+                [f * 7.0, f * 3.0, f * 17.0],
+            );
+            job.add_instance(pid, tr).expect("instance");
+        }
+        let a = SliceDistribution::compute(&job, 0.5);
+        let seen = std::cell::Cell::new(0usize);
+        let b = SliceDistribution::compute_with_progress(&job, 0.5, Some(&|d, _| seen.set(d)));
+        assert_eq!(seen.get(), 20);
+        assert_eq!(a.layers.len(), b.layers.len());
+        assert!(!a.layers.is_empty());
+        for (x, y) in a.layers.iter().zip(&b.layers) {
+            assert!((x.area_mm2 - y.area_mm2).abs() < 1e-6);
+            assert_eq!(x.part_count, y.part_count);
+            assert!((x.z_mm - y.z_mm).abs() < 1e-6);
+        }
+        assert!((a.peak_area_mm2 - b.peak_area_mm2).abs() < 1e-6);
+        assert!((a.peak_z_mm - b.peak_z_mm).abs() < 1e-6);
+        assert!((a.mean_area_mm2 - b.mean_area_mm2).abs() < 1e-6);
     }
 }
