@@ -77,3 +77,35 @@ Eliminate OS thread spawning inside the placement loop, replace the $O(W \cdot H
 * \[ \] Add test **`nest_2d_high_resolution_many_angles_fast`**: 25 parts at `resolution_mm = 0.5`, `rotation_step_deg = 15`, `min_distance_mm = 2.5`; verify collision-free placement and fast completion.
 
 * \[ \] Run `cargo test` and `cargo clippy --all-targets`.
+
+
+
+## Review Amendments
+
+* \[ \] **Baseline first**: add a timed test or bench before any change, so the speed claims can be checked.
+* \[ \] **Pick one clearance model**: dilate each part by `half_clear_cells = 0.5 * min_dist / res + 0.5`. Stamp the dilated mask into the tray and test collisions with the dilated mask, so the clearance is not doubled or halved. Keep `solid_mask` for area stats.
+* \[ \] **Dilation**: make `voxel::edt_1d_into` `pub(crate)` (it is private today). A separable box dilation is conservative at diagonals, so use an exact disk via EDT if tight packing matters. Cap or bound the memory of per-rotation dilated masks (use local padded bounds).
+* \[ \] **Determinism**: do not share an `AtomicUsize` best-score across Rayon tasks. Use a deterministic reduction, or evaluate angles sequentially with a running bound.
+* \[ \] **`rot_key` Z-yaw dedup**: first verify the angle sweep uses absolute angles, not angles relative to the initial yaw. Otherwise results change.
+* \[ \] **Rasterizer filter**: after skipping near-zero-area triangles, test that thin walls are still covered.
+* \[ \] **Shared bit ops**: extract the shifted-word row helper. Do not wrap `BitGrid3D` with `nz = 1`.
+* \[ \] **Tests**: measure the gap with a defined metric and allow a `± resolution_mm` tolerance. Give the "fast" test a numeric time bound.
+* \[ \] **Scope**: `nestc.rs` also uses `thread::scope` (lines 646 and 902). Mark it in or out of scope.
+* \[ \] **Verification**: also run `cargo build -p nestcraft` and `cargo test -p nestcraft-core -p nestcraft`. Regenerate goldens only with a derivation.
+
+
+
+## Status (2026-11-30)
+
+**Done**
+* `std::thread::scope` replaced by rayon `par_iter` for mask rasterization and per-angle `find_first_fit`. Order-preserving, so the best-angle choice stays deterministic.
+* Clearance fix: `clearance_cells` dilates by `ceil(d / res) + 1` cells so the real gap is at least `min_distance_mm`.
+* `BitGrid::stamp_dilated` now works per solid run and per `dy` with word-level `set_range`. It is an exact disk, so `voxel::edt_1d_into` was not reused.
+* The area sort computes areas once.
+* Tests added: `nest_2d_respects_exact_min_distance_mm`, `nest_2d_high_resolution_many_angles_fast`.
+
+**Deferred (not done)**
+* Early abort and row skipping in `find_first_fit` (a shared `AtomicUsize` would make results non-deterministic).
+* Scanline rasterization and vertical-wall triangle skipping (it could erase thin vertical plates; needs a conservative-coverage test first).
+* `rot_key` Z-yaw dedup (first verify the angle sweep is absolute, not relative to the initial yaw).
+* Shared bit-row helper with `voxel::BitGrid3D`.

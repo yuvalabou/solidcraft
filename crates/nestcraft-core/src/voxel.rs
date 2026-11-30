@@ -520,8 +520,69 @@ impl HeightMap2D {
     }
 }
 
-/// Exact 13-axis SAT triangle-vs-axis-aligned-box overlap test (`center`, `half_extent`).
+/// Reusable 3D inclusion-exclusion prefix sum (summed-volume table) over `u32` cell values.
+///
+/// Shared by thermal density analysis and the nest3d coarse thermal grid.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PrefixSum3D {
+    sx: usize,
+    sy: usize,
+    buf: Vec<u32>,
+}
+
+impl PrefixSum3D {
+    /// Build a table for an `nx * ny * nz` grid from `get(x, y, z)`.
+    pub(crate) fn from_fn(nx: usize, ny: usize, nz: usize, get: impl Fn(usize, usize, usize) -> u32) -> Self {
+        let mut s = Self::default();
+        s.rebuild(nx, ny, nz, get);
+        s
+    }
+
+    /// Rebuild in place, reusing the allocation.
+    pub(crate) fn rebuild(&mut self, nx: usize, ny: usize, nz: usize, get: impl Fn(usize, usize, usize) -> u32) {
+        self.sx = nx + 1;
+        self.sy = ny + 1;
+        let needed = self.sx * self.sy * (nz + 1);
+        self.buf.clear();
+        self.buf.resize(needed, 0);
+        let (sx, sy) = (self.sx, self.sy);
+        let p = |x: usize, y: usize, z: usize| (z * sy + y) * sx + x;
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let sum = get(x, y, z)
+                        + self.buf[p(x, y + 1, z + 1)]
+                        + self.buf[p(x + 1, y, z + 1)]
+                        + self.buf[p(x + 1, y + 1, z)]
+                        - self.buf[p(x, y, z + 1)]
+                        - self.buf[p(x, y + 1, z)]
+                        - self.buf[p(x + 1, y, z)]
+                        + self.buf[p(x, y, z)];
+                    self.buf[p(x + 1, y + 1, z + 1)] = sum;
+                }
+            }
+        }
+    }
+
+    /// Sum over the half-open box `[x0, x1) x [y0, y1) x [z0, z1)`.
+    #[inline]
+    pub(crate) fn box_sum(&self, x0: usize, y0: usize, z0: usize, x1: usize, y1: usize, z1: usize) -> u32 {
+        let p = |x: usize, y: usize, z: usize| self.buf[(z * self.sy + y) * self.sx + x];
+        p(x1, y1, z1) + p(x0, y0, z1) + p(x0, y1, z0) + p(x1, y0, z0)
+            - p(x0, y1, z1)
+            - p(x1, y0, z1)
+            - p(x1, y1, z0)
+            - p(x0, y0, z0)
+    }
+}
+
+/// Exact 13-axis SAT triangle-vs-axis-aligned-box overlap test (`center`, cubic `half_extent`).
 pub fn tri_overlaps_voxel_box(a: [f32; 3], b: [f32; 3], c: [f32; 3], center: [f32; 3], half: f32) -> bool {
+    tri_overlaps_aabb(a, b, c, center, [half; 3])
+}
+
+/// Exact 13-axis SAT triangle-vs-axis-aligned-box overlap test with per-axis half extents.
+pub fn tri_overlaps_aabb(a: [f32; 3], b: [f32; 3], c: [f32; 3], center: [f32; 3], half: [f32; 3]) -> bool {
     let v0 = [a[0] - center[0], a[1] - center[1], a[2] - center[2]];
     let v1 = [b[0] - center[0], b[1] - center[1], b[2] - center[2]];
     let v2 = [c[0] - center[0], c[1] - center[1], c[2] - center[2]];
@@ -531,7 +592,7 @@ pub fn tri_overlaps_voxel_box(a: [f32; 3], b: [f32; 3], c: [f32; 3], center: [f3
     for k in 0..3 {
         let lo = v0[k].min(v1[k]).min(v2[k]);
         let hi = v0[k].max(v1[k]).max(v2[k]);
-        if lo > half + SAT_EPS || hi < -half - SAT_EPS {
+        if lo > half[k] + SAT_EPS || hi < -half[k] - SAT_EPS {
             return false;
         }
     }
@@ -564,16 +625,16 @@ pub fn tri_overlaps_voxel_box(a: [f32; 3], b: [f32; 3], c: [f32; 3], center: [f3
         e0[0] * e1[1] - e0[1] * e1[0],
     ];
     let d = n[0] * v0[0] + n[1] * v0[1] + n[2] * v0[2];
-    let r = half * (n[0].abs() + n[1].abs() + n[2].abs());
+    let r = half[0] * n[0].abs() + half[1] * n[1].abs() + half[2] * n[2].abs();
     d.abs() <= r + 1e-6
 }
 
 #[inline]
-fn sat_axis_test(ax: f32, ay: f32, az: f32, v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], half: f32) -> bool {
+fn sat_axis_test(ax: f32, ay: f32, az: f32, v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], half: [f32; 3]) -> bool {
     let p0 = ax * v0[0] + ay * v0[1] + az * v0[2];
     let p1 = ax * v1[0] + ay * v1[1] + az * v1[2];
     let p2 = ax * v2[0] + ay * v2[1] + az * v2[2];
-    let r = half * (ax.abs() + ay.abs() + az.abs()) + 1e-6;
+    let r = half[0] * ax.abs() + half[1] * ay.abs() + half[2] * az.abs() + 1e-6;
     let lo = p0.min(p1).min(p2);
     let hi = p0.max(p1).max(p2);
     lo <= r && hi >= -r

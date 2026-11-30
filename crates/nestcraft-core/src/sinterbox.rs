@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::model::{
     Aabb, BuildJob, GroupId, IDENTITY_TRANSFORM, InstanceId, PartId, TriMesh, transform_point,
 };
+use crate::voxel::tri_overlaps_aabb;
 use crate::{NestCraftError, Result};
 
 /// Maximum coarse grid cells along any single axis to keep mesh sizes bounded.
@@ -580,7 +581,6 @@ fn compute_tight_fit_occupancy(
     clearance_mm: f32,
 ) -> Result<Vec<bool>> {
     let mut occupied = vec![false; n[0] * n[1] * n[2]];
-    let clr_sq = clearance_mm * clearance_mm;
 
     for &iid in instance_ids {
         let inst = job
@@ -643,7 +643,18 @@ fn compute_tight_fit_occupancy(
                         if occupied[idx] {
                             continue;
                         }
-                        if tri_to_aabb_dist_sq(a, b, c, [bx[0], by[0], bz[0]], [bx[1], by[1], bz[1]]) <= clr_sq {
+                        // Exact SAT against the cell box grown by the clearance (Chebyshev clearance).
+                        let center = [
+                            0.5 * (bx[0] + bx[1]),
+                            0.5 * (by[0] + by[1]),
+                            0.5 * (bz[0] + bz[1]),
+                        ];
+                        let half = [
+                            0.5 * (bx[1] - bx[0]) + clearance_mm,
+                            0.5 * (by[1] - by[0]) + clearance_mm,
+                            0.5 * (bz[1] - bz[0]) + clearance_mm,
+                        ];
+                        if tri_overlaps_aabb(a, b, c, center, half) {
                             occupied[idx] = true;
                         }
                     }
@@ -660,124 +671,14 @@ fn compute_tight_fit_occupancy(
 }
 
 fn find_axis_cell(cells: &[[f32; 2]], val: f32) -> usize {
-    for (idx, &[lo, hi]) in cells.iter().enumerate() {
-        if val <= hi || idx + 1 == cells.len() {
-            let _ = lo;
-            return idx;
-        }
-    }
-    0
+    // Cells are sorted and contiguous: first cell whose upper bound reaches `val`, else the last.
+    cells.partition_point(|c| c[1] < val).min(cells.len().saturating_sub(1))
 }
 
 fn axis_cell_range(cells: &[[f32; 2]], min_v: f32, max_v: f32) -> (usize, usize) {
-    let last = cells.len().saturating_sub(1);
-    let mut lo = last;
-    let mut hi = 0usize;
-    for (idx, &[c_lo, c_hi]) in cells.iter().enumerate() {
-        if c_hi >= min_v && c_lo <= max_v {
-            lo = lo.min(idx);
-            hi = hi.max(idx);
-        }
-    }
-    if lo > hi { (0, 0) } else { (lo, hi) }
-}
-
-/// Conservative & fast squared distance between triangle `(a, b, c)` and axis-aligned box `[bmin, bmax]`.
-fn tri_to_aabb_dist_sq(
-    a: [f32; 3],
-    b: [f32; 3],
-    c: [f32; 3],
-    bmin: [f32; 3],
-    bmax: [f32; 3],
-) -> f32 {
-    let box_center = [
-        0.5 * (bmin[0] + bmax[0]),
-        0.5 * (bmin[1] + bmax[1]),
-        0.5 * (bmin[2] + bmax[2]),
-    ];
-    let p_tri = closest_point_on_triangle(box_center, a, b, c);
-    let mut d_tri_box = 0.0_f32;
-    for k in 0..3 {
-        let clamped = p_tri[k].clamp(bmin[k], bmax[k]);
-        let diff = p_tri[k] - clamped;
-        d_tri_box += diff * diff;
-    }
-    // Also check triangle vertices + edge midpoints against the AABB so thin slivers spanning a cell corner are caught.
-    let mut best = d_tri_box;
-    let samples = [
-        a,
-        b,
-        c,
-        [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])],
-        [0.5 * (b[0] + c[0]), 0.5 * (b[1] + c[1]), 0.5 * (b[2] + c[2])],
-        [0.5 * (c[0] + a[0]), 0.5 * (c[1] + a[1]), 0.5 * (c[2] + a[2])],
-    ];
-    for s in samples {
-        let mut d2 = 0.0_f32;
-        for k in 0..3 {
-            let clamped = s[k].clamp(bmin[k], bmax[k]);
-            let diff = s[k] - clamped;
-            d2 += diff * diff;
-        }
-        best = best.min(d2);
-    }
-    best
-}
-
-fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
-    let sub = |u: [f32; 3], v: [f32; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
-    let dot = |u: [f32; 3], v: [f32; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-    let add_scaled = |u: [f32; 3], v: [f32; 3], s: f32| [u[0] + v[0] * s, u[1] + v[1] * s, u[2] + v[2] * s];
-
-    let ab = sub(b, a);
-    let ac = sub(c, a);
-    let ap = sub(p, a);
-    let d1 = dot(ab, ap);
-    let d2 = dot(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-
-    let bp = sub(p, b);
-    let d3 = dot(ab, bp);
-    let d4 = dot(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        return add_scaled(a, ab, v);
-    }
-
-    let cp = sub(p, c);
-    let d5 = dot(ab, cp);
-    let d6 = dot(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        return add_scaled(a, ac, w);
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return add_scaled(b, sub(c, b), w);
-    }
-
-    let denom = 1.0 / (va + vb + vc);
-    let v = vb * denom;
-    let w = vc * denom;
-    [
-        a[0] + ab[0] * v + ac[0] * w,
-        a[1] + ab[1] * v + ac[1] * w,
-        a[2] + ab[2] * v + ac[2] * w,
-    ]
+    let lo = cells.partition_point(|c| c[1] < min_v);
+    let hi = cells.partition_point(|c| c[0] <= max_v);
+    if hi == 0 || lo >= hi { (0, 0) } else { (lo, hi - 1) }
 }
 
 /// Fill any empty cells completely trapped inside occupied cells so the cage has no sealed internal cavities.
@@ -845,77 +746,88 @@ fn fill_enclosed_voids(n: [usize; 3], occupied: &mut [bool]) {
     }
 }
 
+/// 6-connected neighbours of flat cell index `i` inside the `n` grid.
+fn neighbors6(n: [usize; 3], i: usize) -> impl Iterator<Item = usize> {
+    let z = i % n[2];
+    let y = (i / n[2]) % n[1];
+    let x = i / (n[1] * n[2]);
+    [
+        x.checked_sub(1).map(|v| c_idx(n, v, y, z)),
+        (x + 1 < n[0]).then(|| c_idx(n, x + 1, y, z)),
+        y.checked_sub(1).map(|v| c_idx(n, x, v, z)),
+        (y + 1 < n[1]).then(|| c_idx(n, x, y + 1, z)),
+        z.checked_sub(1).map(|v| c_idx(n, x, y, v)),
+        (z + 1 < n[2]).then(|| c_idx(n, x, y, z + 1)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 /// Bridge disconnected 6-connected occupied clusters so the Tight Fit Sinterbox is always a single cage.
+///
+/// Labels components once, then repeatedly runs a multi-source BFS from component 0 until it hits any
+/// other component, carves the shortest path and merges that component into component 0.
 fn connect_occupied_components(n: [usize; 3], occupied: &mut [bool]) {
-    loop {
-        let mut visited = vec![false; occupied.len()];
-        let mut comps: Vec<Vec<[usize; 3]>> = Vec::new();
-        for ix in 0..n[0] {
-            for iy in 0..n[1] {
-                for iz in 0..n[2] {
-                    let start = c_idx(n, ix, iy, iz);
-                    if !occupied[start] || visited[start] {
-                        continue;
-                    }
-                    let mut comp = Vec::new();
-                    let mut q = VecDeque::new();
-                    visited[start] = true;
-                    q.push_back([ix, iy, iz]);
-                    while let Some([x, y, z]) = q.pop_front() {
-                        comp.push([x, y, z]);
-                        let nbrs = [
-                            (x.checked_sub(1), Some(y), Some(z)),
-                            ((x + 1 < n[0]).then_some(x + 1), Some(y), Some(z)),
-                            (Some(x), y.checked_sub(1), Some(z)),
-                            (Some(x), (y + 1 < n[1]).then_some(y + 1), Some(z)),
-                            (Some(x), Some(y), z.checked_sub(1)),
-                            (Some(x), Some(y), (z + 1 < n[2]).then_some(z + 1)),
-                        ];
-                        for (ox, oy, oz) in nbrs {
-                            if let (Some(nx), Some(ny), Some(nz)) = (ox, oy, oz) {
-                                let ni = c_idx(n, nx, ny, nz);
-                                if occupied[ni] && !visited[ni] {
-                                    visited[ni] = true;
-                                    q.push_back([nx, ny, nz]);
-                                }
-                            }
-                        }
-                    }
-                    comps.push(comp);
+    const NONE: usize = usize::MAX;
+    let total = occupied.len();
+    let mut comp = vec![NONE; total];
+    let mut count = 0usize;
+    let mut q = VecDeque::new();
+    for start in 0..total {
+        if !occupied[start] || comp[start] != NONE {
+            continue;
+        }
+        comp[start] = count;
+        q.push_back(start);
+        while let Some(i) = q.pop_front() {
+            for nb in neighbors6(n, i) {
+                if occupied[nb] && comp[nb] == NONE {
+                    comp[nb] = count;
+                    q.push_back(nb);
                 }
             }
         }
+        count += 1;
+    }
 
-        if comps.len() <= 1 {
-            break;
-        }
-
-        let mut best_dist = usize::MAX;
-        let mut best_pair = ([0usize; 3], [0usize; 3]);
-        for &a in &comps[0] {
-            for other in comps.iter().skip(1) {
-                for &b in other {
-                    let d = a[0].abs_diff(b[0]) + a[1].abs_diff(b[1]) + a[2].abs_diff(b[2]);
-                    if d < best_dist {
-                        best_dist = d;
-                        best_pair = (a, b);
-                    }
-                }
+    for _ in 1..count {
+        let mut parent = vec![NONE; total];
+        let mut seen = vec![false; total];
+        q.clear();
+        for i in 0..total {
+            if occupied[i] && comp[i] == 0 {
+                seen[i] = true;
+                q.push_back(i);
             }
         }
-
-        let (mut cur, target) = best_pair;
-        while cur[0] != target[0] {
-            if cur[0] < target[0] { cur[0] += 1; } else { cur[0] -= 1; }
-            occupied[c_idx(n, cur[0], cur[1], cur[2])] = true;
+        let mut hit = None;
+        'bfs: while let Some(i) = q.pop_front() {
+            for nb in neighbors6(n, i) {
+                if seen[nb] {
+                    continue;
+                }
+                seen[nb] = true;
+                parent[nb] = i;
+                if occupied[nb] {
+                    hit = Some(nb);
+                    break 'bfs;
+                }
+                q.push_back(nb);
+            }
         }
-        while cur[1] != target[1] {
-            if cur[1] < target[1] { cur[1] += 1; } else { cur[1] -= 1; }
-            occupied[c_idx(n, cur[0], cur[1], cur[2])] = true;
+        let Some(hit) = hit else { break };
+        let merged = comp[hit];
+        // Walk back to a source cell (sources have no parent), carving the bridge.
+        let mut cur = parent[hit];
+        while cur != NONE && parent[cur] != NONE {
+            occupied[cur] = true;
+            comp[cur] = 0;
+            cur = parent[cur];
         }
-        while cur[2] != target[2] {
-            if cur[2] < target[2] { cur[2] += 1; } else { cur[2] -= 1; }
-            occupied[c_idx(n, cur[0], cur[1], cur[2])] = true;
+        for c in &mut comp {
+            if *c == merged {
+                *c = 0;
+            }
         }
     }
 }
@@ -1350,15 +1262,18 @@ fn emit_subgrid_mesh(
     let [sx, sy, sz] = sub_dims;
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<[u32; 3]> = Vec::new();
-    let mut vert_map: HashMap<(usize, usize, usize), u32> = HashMap::new();
+    let mut vert_map: Vec<u32> = vec![u32::MAX; (sx + 1) * (sy + 1) * (sz + 1)];
+    positions.reserve(vert_map.len() / 4);
+    indices.reserve(vert_map.len() / 2);
 
     let mut intern = |ix: usize, iy: usize, iz: usize| -> u32 {
-        if let Some(&id) = vert_map.get(&(ix, iy, iz)) {
-            return id;
+        let slot = &mut vert_map[(ix * (sy + 1) + iy) * (sz + 1) + iz];
+        if *slot != u32::MAX {
+            return *slot;
         }
         let id = positions.len() as u32;
         positions.push([coords[0][ix], coords[1][iy], coords[2][iz]]);
-        vert_map.insert((ix, iy, iz), id);
+        *slot = id;
         id
     };
 
@@ -2343,6 +2258,34 @@ mod tests {
             mesh_tight.volume_mm3,
             mesh_box.volume_mm3
         );
+    }
+
+    #[test]
+    fn tight_fit_connects_many_scattered_parts_fast_and_watertight() {
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        let p = job.add_part("Cube", make_box_mesh(10.0, 10.0, 10.0));
+        let mut ids = Vec::new();
+        for &x in &[0.0_f32, 90.0] {
+            for &y in &[0.0_f32, 90.0] {
+                for &z in &[0.0_f32, 90.0] {
+                    let tr = transform_from_translation_euler_deg([x, y, z], [0.0, 0.0, 0.0]);
+                    ids.push(job.add_instance(p, tr).expect("corner cube"));
+                }
+            }
+        }
+        let cfg = SinterboxConfig {
+            shape: CageShape::TightFit,
+            inner_clearance_mm: 2.5,
+            window_size_mm: 10.0,
+            bar_thickness_mm: 1.0,
+            label_enabled: false,
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        let (mesh, _) = generate_sinterbox_mesh(&job, &ids, &cfg, None).expect("tight fit");
+        assert!(t0.elapsed().as_secs_f32() < 10.0, "tight fit too slow: {:?}", t0.elapsed());
+        let rep = analyze_mesh(&mesh);
+        assert!(rep.is_watertight_manifold(), "scattered tight fit manifold: {rep:?}");
     }
 
     #[test]

@@ -26,6 +26,7 @@ use crate::voxel::{
     generate_candidate_rotations, is_cancelled, rotation_from_transform, try_alloc_zeroed,
     voxelize_mesh_flood_fill,
 };
+use crate::voxel::PrefixSum3D;
 use crate::{NestCraftError, Result};
 
 /// Quality/speed preset for 3D auto-nesting.
@@ -607,7 +608,7 @@ struct CoarseThermalSliceGrid {
     coarse_pitch_mm: f32,
     counts: Vec<u16>,
     z_layer_counts: Vec<u32>,
-    prefix_buf: Vec<u32>,
+    prefix: PrefixSum3D,
 }
 
 impl CoarseThermalSliceGrid {
@@ -637,7 +638,7 @@ impl CoarseThermalSliceGrid {
             coarse_pitch_mm,
             counts,
             z_layer_counts,
-            prefix_buf: Vec::new(),
+            prefix: PrefixSum3D::default(),
         })
     }
 
@@ -730,33 +731,11 @@ impl CoarseThermalSliceGrid {
         bed_area_fine_vox: f64,
     ) -> (f32, [f32; 3], f32, f32) {
         let active_cnz = ((active_max_z_vox / self.scale) + 1).clamp(1, self.cnz);
-        let sx = self.cnx + 1;
-        let sy = self.cny + 1;
-        let sz = active_cnz + 1;
-        let needed = sx * sy * sz;
-        if self.prefix_buf.len() < needed {
-            self.prefix_buf.resize(needed, 0);
-        } else {
-            self.prefix_buf[..needed].fill(0);
-        }
-        let p_idx = |x: usize, y: usize, z: usize| -> usize { (z * sy + y) * sx + x };
-
-        for z in 0..active_cnz {
-            for y in 0..self.cny {
-                for x in 0..self.cnx {
-                    let val = u32::from(self.counts[(z * self.cny + y) * self.cnx + x]);
-                    let sum = val
-                        + self.prefix_buf[p_idx(x, y + 1, z + 1)]
-                        + self.prefix_buf[p_idx(x + 1, y, z + 1)]
-                        + self.prefix_buf[p_idx(x + 1, y + 1, z)]
-                        - self.prefix_buf[p_idx(x, y, z + 1)]
-                        - self.prefix_buf[p_idx(x, y + 1, z)]
-                        - self.prefix_buf[p_idx(x + 1, y, z)]
-                        + self.prefix_buf[p_idx(x, y, z)];
-                    self.prefix_buf[p_idx(x + 1, y + 1, z + 1)] = sum;
-                }
-            }
-        }
+        let (cnx, cny) = (self.cnx, self.cny);
+        let counts = &self.counts;
+        self.prefix.rebuild(cnx, cny, active_cnz, |x, y, z| {
+            u32::from(counts[(z * cny + y) * cnx + x])
+        });
 
         let r = ((20.0 * 0.5) / self.coarse_pitch_mm).round().max(1.0) as usize;
         let fine_per_coarse = (self.scale * self.scale * self.scale).max(1) as f64;
@@ -775,14 +754,7 @@ impl CoarseThermalSliceGrid {
                     }
                     let x0 = x.saturating_sub(r);
                     let x1 = (x + r + 1).min(self.cnx);
-                    let solid = self.prefix_buf[p_idx(x1, y1, z1)]
-                        + self.prefix_buf[p_idx(x0, y0, z1)]
-                        + self.prefix_buf[p_idx(x0, y1, z0)]
-                        + self.prefix_buf[p_idx(x1, y0, z0)]
-                        - self.prefix_buf[p_idx(x0, y1, z1)]
-                        - self.prefix_buf[p_idx(x1, y0, z1)]
-                        - self.prefix_buf[p_idx(x1, y1, z0)]
-                        - self.prefix_buf[p_idx(x0, y0, z0)];
+                    let solid = self.prefix.box_sum(x0, y0, z0, x1, y1, z1);
                     let box_cells = ((x1 - x0) * (y1 - y0) * (z1 - z0)).max(1) as f64;
                     let pct = ((f64::from(solid) / (box_cells * fine_per_coarse)) * 100.0)
                         .clamp(0.0, 100.0) as f32;

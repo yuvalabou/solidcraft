@@ -52,3 +52,31 @@ Fix the inverted Z-slice/triangle loop in `voxelize_part_into`, eliminate the co
 * [ ] Add regression test **`adjacent_small_parts_do_not_overwrite_each_others_thermal_stats`**: place two 4 mm cubes 1.5 mm apart (sharing the same 5 mm coarse voxel cell); verify **both** parts report `peak_density_pct > 0.0` and `mean_density_pct > 0.0` (neither is erased to 0).
 * [ ] Add regression test **`open_mesh_does_not_flood_thermal_density`**: place two parallel angled open walls 30 mm apart; verify `peak_density_pct` does not flood the empty air between them.
 * [ ] Run `cargo test` and `cargo clippy --all-targets`.
+
+
+
+## Review Amendments
+
+* \[ \] **Order**: land Phase 2 (the tag-overwrite fix) and its test first, because it changes the outputs the other phases are compared against. Then Phase 1, then Phase 3.
+* \[ \] **PR split**: keep this plan to `thermal.rs` plus the shared `PrefixSum3D`. Move the shared voxelizer for `collision.rs` into a separate PR, because it can change nesting results and goldens.
+* \[ \] **`PrefixSum3D` API**: use `PrefixSum3D::from_fn(nx, ny, nz, f) -> Self` and `box_sum(...) -> u32` instead of `build_from_counts(&mut self, ..)`.
+* \[ \] **Per-part voxels**: if a part can span most of the grid, use a per-part bounding box plus a bitset instead of `Vec<u32>` (up to 1M entries per part).
+* \[ \] **Open meshes**: winding depth only works for closed, consistently oriented meshes. Define a policy (treat as empty, or thin-shell fallback). `open_mesh_does_not_flood_thermal_density` must state the expected density both between and on the walls.
+* \[ \] **Progress**: use an `AtomicUsize` counter polled by the main thread, or batch by worker count.
+* \[ \] **Verification**: also run `cargo build -p nestcraft` and `cargo test -p nestcraft-core -p nestcraft`.
+
+
+
+## Status (2026-11-30)
+
+**Done**
+* Phase 1: `voxelize_part_into` buckets each triangle's slice segment into only the Z slices it crosses (one pass over triangles).
+* Phase 2: global occupancy is binary; each part keeps its own sorted voxel list, so nearby parts no longer overwrite each other. A part too small to hit a voxel centre gets its centre voxel stamped.
+* Phase 3: parts are voxelized in parallel with rayon, then merged. The progress callback now fires at the start and at the end of voxelization.
+* Shared `voxel::PrefixSum3D` (`from_fn`, `rebuild`, `box_sum`), used by `thermal.rs` and `nest3d::CoarseThermalSliceGrid`.
+* `transform_point` replaces the inline matrix multiply.
+* Open-mesh policy: `mesh_is_closed` checks that every edge has an even triangle count. Open meshes are voxelized as a surface only, so no fill is added between walls. Closed meshes keep the even-odd fill.
+* Tests added: `adjacent_small_parts_do_not_overwrite_each_others_thermal_stats`, `open_mesh_does_not_flood_thermal_density`.
+
+**Deferred (not done)**
+* Shared winding-depth scanline voxelizer with `collision::fill_scanline_mask` (needs its own PR; it can change collision and nesting results).

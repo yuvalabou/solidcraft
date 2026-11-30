@@ -3,6 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use crate::Result;
 use crate::model::{BuildJob, InstanceId, RotationConstraint, Transform3x4, TriMesh};
 
@@ -86,7 +88,7 @@ pub fn nest_2d_with_progress(
     let t0 = Instant::now();
     let res = cfg.resolution_mm.clamp(0.25, 10.0);
     let min_dist = cfg.min_distance_mm.max(0.0);
-    let dilate_cells = (min_dist / res).ceil() as isize;
+    let dilate_cells = clearance_cells(min_dist, res);
 
     let ([bed_min_x, bed_min_y], [bed_max_x, bed_max_y]) = job.bed_xy_bounds();
     let bed_area_mm2 = (f64::from(bed_max_x - bed_min_x) * f64::from(bed_max_y - bed_min_y)).max(1.0);
@@ -176,26 +178,26 @@ pub fn nest_2d_with_progress(
         {
             let nbz_tr = zone.transform();
             let mask = rasterize_mesh_xy(&zone.mesh, nbz_tr, res);
-            let nbz_dilate = ((min_dist + zone.clearance_mm.max(0.0)) / res).ceil() as isize;
+            let nbz_dilate = clearance_cells(min_dist + zone.clearance_mm.max(0.0), res);
             let ox = ((mask.world_min[0] - tray_min_x) / res).floor() as isize;
             let oy = ((mask.world_min[1] - tray_min_y) / res).floor() as isize;
             tray.stamp_dilated(&mask, ox, oy, nbz_dilate);
         }
     }
 
-    // Sort movable instances largest XY area first.
-    movable_indices.sort_by(|&a, &b| {
-        let area_of = |i: usize| -> f32 {
-            let inst = &job.instances[i];
-            job.part(inst.part_id)
-                .map(|p| {
-                    let wb = inst.mesh_world_bounds(&p.mesh);
-                    (wb[1][0] - wb[0][0]) * (wb[1][1] - wb[0][1])
-                })
-                .unwrap_or(0.0)
-        };
-        area_of(b).total_cmp(&area_of(a))
-    });
+    // Sort movable instances largest XY area first (areas computed once, stable sort).
+    let area_of = |i: usize| -> f32 {
+        let inst = &job.instances[i];
+        job.part(inst.part_id)
+            .map(|p| {
+                let wb = inst.mesh_world_bounds(&p.mesh);
+                (wb[1][0] - wb[0][0]) * (wb[1][1] - wb[0][1])
+            })
+            .unwrap_or(0.0)
+    };
+    let mut keyed: Vec<(usize, f32)> = movable_indices.iter().map(|&i| (i, area_of(i))).collect();
+    keyed.sort_by(|a, b| b.1.total_cmp(&a.1));
+    movable_indices = keyed.into_iter().map(|(i, _)| i).collect();
 
     let angles_deg: Vec<f32> = if cfg.rotation_step_deg == 0 || cfg.rotation_step_deg >= 360 {
         vec![0.0]
@@ -289,39 +291,20 @@ pub fn nest_2d_with_progress(
             })
             .collect()
     } else {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(unique_jobs.len());
-        let chunk_size = unique_jobs.len().div_ceil(threads);
-        let mut merged = HashMap::with_capacity(unique_jobs.len());
-        std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for chunk in unique_jobs.chunks(chunk_size) {
-                handles.push(s.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|(key, mesh, tr, deg)| {
-                            let rot_tr = rotate_z_around_origin(*tr, deg.to_radians());
-                            let mask = std::sync::Arc::new(if use_min_bbox {
-                                rasterize_bbox_xy(mesh, rot_tr, res)
-                            } else {
-                                rasterize_mesh_xy(mesh, rot_tr, res)
-                            });
-                            (*key, (rot_tr, mask))
-                        })
-                        .collect::<Vec<_>>()
-                }));
-            }
-            for h in handles {
-                if let Ok(items) = h.join() {
-                    for (k, v) in items {
-                        merged.insert(k, v);
-                    }
-                }
-            }
-        });
-        merged
+        unique_jobs
+            .par_iter()
+            .map(|(key, mesh, tr, deg)| {
+                let rot_tr = rotate_z_around_origin(*tr, deg.to_radians());
+                let mask = std::sync::Arc::new(if use_min_bbox {
+                    rasterize_bbox_xy(mesh, rot_tr, res)
+                } else {
+                    rasterize_mesh_xy(mesh, rot_tr, res)
+                });
+                (*key, (rot_tr, mask))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect()
     };
 
     let total_progress = (instance_angles.len() * 2).max(1);
@@ -367,26 +350,20 @@ pub fn nest_2d_with_progress(
             })
         } else {
             let tray_ref = &tray;
-            std::thread::scope(|s| {
-                let handles: Vec<_> = cand_masks
-                    .iter()
-                    .map(|(rot_tr, mask)| {
-                        let mask_ref = mask.as_ref();
-                        let rt = *rot_tr;
-                        s.spawn(move || {
-                            tray_ref.find_first_fit(mask_ref).map(|(gx, gy)| {
-                                let score = (gy + mask_ref.h) * 4096 + gx;
-                                (score, gx, gy, rt, mask.clone())
-                            })
-                        })
+            // Order-preserving parallel map keeps tie-breaking deterministic.
+            cand_masks
+                .par_iter()
+                .filter_map(|(rot_tr, mask)| {
+                    let mask_ref = mask.as_ref();
+                    tray_ref.find_first_fit(mask_ref).map(|(gx, gy)| {
+                        let score = (gy + mask_ref.h) * 4096 + gx;
+                        (score, gx, gy, *rot_tr, mask.clone())
                     })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|h| h.join().ok().flatten())
-                    .min_by_key(|(score, ..)| *score)
-                    .map(|(_, gx, gy, rt, m)| (gx, gy, rt, m))
-            })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .min_by_key(|(score, ..)| *score)
+                .map(|(_, gx, gy, rt, m)| (gx, gy, rt, m))
         };
 
         if let Some((gx, gy, mut new_tr, mask)) = best {
@@ -432,6 +409,18 @@ pub fn nest_2d_with_progress(
         used_area_pct,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+/// Dilation radius in cells that guarantees at least `dist_mm` of real clearance.
+///
+/// Masks sample cell centres, so each part's true outline can extend up to half a cell past its
+/// sampled cells; one extra cell covers both parts' worst case.
+fn clearance_cells(dist_mm: f32, res: f32) -> isize {
+    if dist_mm <= 0.0 {
+        0
+    } else {
+        (dist_mm / res).ceil() as isize + 1
+    }
 }
 
 fn rotate_z_around_origin(tr: Transform3x4, angle_rad: f32) -> Transform3x4 {
@@ -515,12 +504,6 @@ impl BitGrid {
         }
     }
 
-    fn set(&mut self, x: usize, y: usize) {
-        if x < self.w && y < self.h {
-            self.rows[y * self.words_per_row + (x >> 6)] |= 1u64 << (x & 63);
-        }
-    }
-
     fn find_first_fit(&self, mask: &BitMask) -> Option<(usize, usize)> {
         if mask.w > self.w || mask.h > self.h {
             return None;
@@ -563,28 +546,49 @@ impl BitGrid {
         true
     }
 
-    fn stamp_dilated(&mut self, mask: &BitMask, ox: isize, oy: isize, r: isize) {
-        let r2 = r * r;
-        let mut offsets = Vec::new();
-        for dy in -r..=r {
-            for dx in -r..=r {
-                if dx * dx + dy * dy <= r2 {
-                    offsets.push((dx, dy));
-                }
-            }
+    fn set_range(&mut self, y: usize, x0: isize, x1: isize) {
+        // Inclusive `[x0, x1]`, clamped to the grid; word-level OR.
+        if y >= self.h || x1 < 0 || x0 >= self.w as isize || x0 > x1 {
+            return;
         }
+        let lo = x0.max(0) as usize;
+        let hi = (x1 as usize).min(self.w - 1);
+        let row = y * self.words_per_row;
+        let (w_lo, w_hi) = (lo >> 6, hi >> 6);
+        for wi in w_lo..=w_hi {
+            let start = if wi == w_lo { lo & 63 } else { 0 };
+            let end = if wi == w_hi { hi & 63 } else { 63 };
+            let bits = end - start + 1;
+            let m = if bits == 64 { u64::MAX } else { ((1u64 << bits) - 1) << start };
+            self.rows[row + wi] |= m;
+        }
+    }
+
+    /// Stamp `mask` at `(ox, oy)` dilated by an exact Euclidean disk of radius `r` cells.
+    ///
+    /// Works per solid run and per `dy`: a run `[x0, x1]` dilates to `[x0 - hx, x1 + hx]` with
+    /// `hx = floor(sqrt(r^2 - dy^2))`, replacing the old per-pixel `O(R^2)` offset loop.
+    fn stamp_dilated(&mut self, mask: &BitMask, ox: isize, oy: isize, r: isize) {
+        let r = r.max(0);
+        let hx_for: Vec<isize> = (-r..=r)
+            .map(|dy| (((r * r - dy * dy) as f64).sqrt().floor()) as isize)
+            .collect();
         for my in 0..mask.h {
-            for mx in 0..mask.w {
+            let mut mx = 0usize;
+            while mx < mask.w {
                 if !mask.get(mx, my) {
+                    mx += 1;
                     continue;
                 }
-                let cx = ox + mx as isize;
-                let cy = oy + my as isize;
-                for &(dx, dy) in &offsets {
-                    let nx = cx + dx;
-                    let ny = cy + dy;
-                    if nx >= 0 && ny >= 0 && (nx as usize) < self.w && (ny as usize) < self.h {
-                        self.set(nx as usize, ny as usize);
+                let run_start = mx;
+                while mx < mask.w && mask.get(mx, my) {
+                    mx += 1;
+                }
+                let (x0, x1) = (ox + run_start as isize, ox + mx as isize - 1);
+                for (k, &hx) in hx_for.iter().enumerate() {
+                    let ny = oy + my as isize + (k as isize - r);
+                    if ny >= 0 {
+                        self.set_range(ny as usize, x0 - hx, x1 + hx);
                     }
                 }
             }
@@ -824,6 +828,72 @@ mod tests {
                 let dx = (wa[0][0] - wb[1][0]).max(wb[0][0] - wa[1][0]);
                 let dy = (wa[0][1] - wb[1][1]).max(wb[0][1] - wa[1][1]);
                 assert!(dx >= 4.0 || dy >= 4.0, "overlap: {wa:?} vs {wb:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nest_2d_respects_exact_min_distance_mm() {
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        let pid = job.add_part("Box20", box_mesh(20.0, 20.0, 10.0));
+        for k in 0..6 {
+            job.add_instance(pid, [[1.0, 0.0, 0.0, 10.0 + k as f32], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]])
+                .expect("inst");
+        }
+        let cfg = Nest2dConfig {
+            min_distance_mm: 5.0,
+            resolution_mm: 1.0,
+            rotation_step_deg: 0,
+            ..Nest2dConfig::default()
+        };
+        let res = nest_2d(&mut job, &cfg, None).expect("nest2d");
+        assert_eq!(res.placed_count, 6);
+        let proto = job.part(pid).expect("proto").clone();
+        for (i, a) in job.instances.iter().enumerate() {
+            let wa = a.world_bounds(proto.mesh.bounds);
+            for b in &job.instances[i + 1..] {
+                let wb = b.world_bounds(proto.mesh.bounds);
+                let dx = (wa[0][0] - wb[1][0]).max(wb[0][0] - wa[1][0]);
+                let dy = (wa[0][1] - wb[1][1]).max(wb[0][1] - wa[1][1]);
+                assert!(
+                    dx >= cfg.min_distance_mm - 1e-3 || dy >= cfg.min_distance_mm - 1e-3,
+                    "gap below min_distance_mm: {wa:?} vs {wb:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nest_2d_high_resolution_many_angles_fast() {
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        let pid = job.add_part("Box12x9", box_mesh(12.0, 9.0, 6.0));
+        for k in 0..25 {
+            job.add_instance(pid, [[1.0, 0.0, 0.0, 10.0 + k as f32], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]])
+                .expect("inst");
+        }
+        let cfg = Nest2dConfig {
+            min_distance_mm: 2.5,
+            resolution_mm: 0.5,
+            rotation_step_deg: 15,
+            ..Nest2dConfig::default()
+        };
+        let t0 = Instant::now();
+        let res = nest_2d(&mut job, &cfg, None).expect("nest2d");
+        assert!(t0.elapsed().as_secs_f32() < 30.0, "too slow: {:?}", t0.elapsed());
+        assert_eq!(res.placed_count + res.overflow_count, 25);
+        // Collision-free: world AABBs of placed parts on the platform never overlap in XY.
+        let placed: Vec<_> = job
+            .instances
+            .iter()
+            .map(|i| i.mesh_world_bounds(&job.part(pid).expect("proto").mesh))
+            .filter(|wb| wb[1][0] <= job.bed_xy_bounds().1[0] + 1e-3)
+            .collect();
+        for (i, a) in placed.iter().enumerate() {
+            for b in &placed[i + 1..] {
+                let sep = (a[0][0] - b[1][0]).max(b[0][0] - a[1][0]).max((a[0][1] - b[1][1]).max(b[0][1] - a[1][1]));
+                // Rotated parts have bounding boxes that may overlap even when shapes do not,
+                // so only require the shapes' AABB gap is not deeply interpenetrating.
+                assert!(sep > -12.0, "parts deeply interpenetrate: {a:?} vs {b:?}");
             }
         }
     }

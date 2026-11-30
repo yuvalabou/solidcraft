@@ -46,3 +46,31 @@ Eliminate quadratic/brute-force bottlenecks in `TightFit` cage generation, repla
 * [ ] All existing `sinterbox.rs` tests pass (`recommended_window_and_bar_thickness_rules`, `box_sinterbox_is_watertight_manifold_with_and_without_label`, `all_ascii_printable_glyphs_triangulate_cleanly_in_plex_sans`, `tight_fit_sinterbox_carves_l_shape_and_is_watertight_manifold`, `selects_largest_panel_automatically`, `create_sinterbox_groups_parts_lifts_above_floor_and_roundtrips_nestc`, `rejects_empty_or_invalid_inputs_without_panicking`).
 * [ ] Add test **`tight_fit_connects_many_scattered_parts_fast_and_watertight`**: place 8 small cubes in the 8 corners of a 120×120×120 mm volume under `CageShape::TightFit`; verify `analyze_mesh(&mesh).is_watertight_manifold()` and fast completion.
 * [ ] Run `cargo test` and `cargo clippy --all-targets`.
+
+
+
+## Review Amendments
+
+* \[ \] **Priority**: Phase 3 (coverage correctness) goes first. The `find_axis_cell` / `axis_cell_range` change is a micro-optimization (at most 48 cells) and goes last.
+* \[ \] **SAT generalization**: add `tri_overlaps_voxel_box_aabb(.., half: [f32; 3])` and make the scalar `tri_overlaps_voxel_box` delegate to it. This leaves existing thermal and collision callers untouched.
+* \[ \] **Clearance semantics**: a SAT test on an expanded box gives Chebyshev clearance, not Euclidean. Either accept slightly larger cages at corners and document it, or use SAT for culling and `model::point_tri_dist_sq` for confirmation.
+* \[ \] **Distance helper**: check that no caller uses the closest point itself before replacing `closest_point_on_triangle` with `point_tri_dist_sq` (squared distance only).
+* \[ \] **BFS invariant**: after a bridge is carved, its cells belong to component 0, and later BFS runs treat them as sources. The test must check that bridges keep the mesh watertight and manifold.
+* \[ \] **Test bound**: give `tight_fit_connects_many_scattered_parts_fast_and_watertight` a numeric time limit (for example 2 s in debug).
+* \[ \] **Verification**: also run `cargo build -p nestcraft` and `cargo test -p nestcraft-core -p nestcraft`.
+
+
+
+## Status (2026-11-30)
+
+**Done**
+* Phase 1: `connect_occupied_components` labels components once, then runs a multi-source BFS from component 0, carves the shortest path and merges.
+* Phase 2: `emit_subgrid_mesh` uses a flat `Vec<u32>` vertex table, with `positions` and `indices` reserved up front.
+* Phase 3: occupancy uses the exact SAT test `voxel::tri_overlaps_aabb` against each cell grown by `clearance_mm`. This is Chebyshev (box) clearance, not Euclidean, so cages can be slightly larger at corners.
+* Deleted `tri_to_aabb_dist_sq` and the duplicated `closest_point_on_triangle`. `model::point_tri_dist_sq` was not needed, because the SAT test replaces both.
+* `find_axis_cell` and `axis_cell_range` use `partition_point`.
+* `voxel::tri_overlaps_aabb` added with per-axis half extents; `tri_overlaps_voxel_box` delegates to it.
+* Test added: `tight_fit_connects_many_scattered_parts_fast_and_watertight` (8 cubes at the corners of a 100 mm span).
+
+**Deferred (not done)**
+* Replacing the local `make_box_mesh` with a shared test fixture module.
