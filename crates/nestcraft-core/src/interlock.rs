@@ -531,7 +531,7 @@ pub fn verify_peeling_order(
     Ok((peeling_order, trapped_ids))
 }
 
-/// Run a standalone interlocking diagnostic across all visible instances of a [`BuildJob`].
+/// Run a standalone interlocking diagnostic across all visible on-bed instances of a [`BuildJob`].
 ///
 /// Groups instances into AABB-overlapping connected components first so isolated parts
 /// pass in $O(1)$ without voxelization.
@@ -541,6 +541,19 @@ pub fn detect_interlocking(
     cfg: &InterlockConfig,
     max_bytes: Option<usize>,
     cancel: Option<&AtomicBool>,
+) -> Result<InterlockReport> {
+    detect_interlocking_with_progress(job, pitch_mm, cfg, max_bytes, cancel, None)
+}
+
+/// Progress-reporting variant of [`detect_interlocking`] calling `progress(done, total)` per
+/// multi-part AABB component.
+pub fn detect_interlocking_with_progress(
+    job: &BuildJob,
+    pitch_mm: f32,
+    cfg: &InterlockConfig,
+    max_bytes: Option<usize>,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<InterlockReport> {
     let pitch = pitch_mm.clamp(0.25, 10.0);
     struct ActiveInst<'a> {
@@ -559,12 +572,16 @@ pub fn detect_interlocking(
         let Some(proto) = job.part(inst.part_id) else {
             continue;
         };
+        let world_bounds = inst.mesh_world_bounds(&proto.mesh);
+        if !job.bounds_overlap_machine(world_bounds) {
+            continue;
+        }
         active.push(ActiveInst {
             id: inst.id,
             part_id: inst.part_id,
             mesh: &proto.mesh,
             transform: inst.transform,
-            world_bounds: inst.mesh_world_bounds(&proto.mesh),
+            world_bounds,
         });
     }
 
@@ -609,6 +626,11 @@ pub fn detect_interlocking(
             components.len() - 1
         });
         components[ci].push(i);
+    }
+
+    let total_multi = components.iter().filter(|c| c.len() > 1).count().max(1);
+    if let Some(cb) = progress {
+        cb(0, total_multi);
     }
 
     type ProtoKey = (crate::model::PartId, [i32; 9]);
@@ -685,6 +707,9 @@ pub fn detect_interlocking(
                 trapped_ids.insert(tid);
             }
             trapped_clusters.push(comp_trapped);
+        }
+        if let Some(cb) = progress {
+            cb(checked_components, total_multi);
         }
     }
 
@@ -809,10 +834,37 @@ mod tests {
         let b = linked
             .add_instance(p_ring, transform_from_translation_euler_deg([70.0, 50.0, 30.0], [90.0, 0.0, 0.0]))
             .expect("ring b");
-        let rep_linked =
-            detect_interlocking(&linked, 1.5, &InterlockConfig::default(), None, None).expect("linked");
+        let steps = std::sync::Mutex::new(Vec::new());
+        let rep_linked = detect_interlocking_with_progress(
+            &linked,
+            1.5,
+            &InterlockConfig::default(),
+            None,
+            None,
+            Some(&|done, total| {
+                if let Ok(mut guard) = steps.lock() {
+                    guard.push((done, total));
+                }
+            }),
+        )
+        .expect("linked");
         assert!(rep_linked.trapped_ids.contains(&a) && rep_linked.trapped_ids.contains(&b));
         assert_eq!(rep_linked.trapped_clusters.len(), 1);
+        let steps = steps.into_inner().expect("steps");
+        assert!(steps.first() == Some(&(0, 1)) && steps.last() == Some(&(1, 1)));
+
+        // Off-bed linked rings (e.g. in +X overflow area) are excluded from bed interlock checks.
+        let mut off_bed = BuildJob::new(MachineProfile::FormigaP110);
+        let p_off = off_bed.add_part("Ring", ring.clone());
+        let _ = off_bed
+            .add_instance(p_off, transform_from_translation_euler_deg([280.0, 50.0, 30.0], [0.0, 0.0, 0.0]))
+            .expect("off a");
+        let _ = off_bed
+            .add_instance(p_off, transform_from_translation_euler_deg([300.0, 50.0, 30.0], [90.0, 0.0, 0.0]))
+            .expect("off b");
+        let rep_off = detect_interlocking(&off_bed, 1.5, &InterlockConfig::default(), None, None).expect("off bed");
+        assert!(rep_off.trapped_ids.is_empty());
+        assert_eq!(rep_off.checked_components, 0);
 
         // Unlinked: ring B translated past A's outer radius so AABBs still overlap slightly or nearby.
         let mut unlinked = BuildJob::new(MachineProfile::FormigaP110);

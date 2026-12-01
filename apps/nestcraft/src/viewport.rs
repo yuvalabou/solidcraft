@@ -45,6 +45,7 @@ pub struct SceneCache {
     pub no_build_zone: Option<(Arc<TriMesh>, Arc<SharedTris>)>,
     pub thermal_colors: Option<HashMap<InstanceId, [u8; 4]>>,
     pub collision_ids: HashSet<InstanceId>,
+    pub interlock_ids: HashSet<InstanceId>,
     pub max_z_limit_mm: Option<f32>,
 }
 
@@ -203,7 +204,8 @@ pub fn build_gpu_scene_with_exclude(
         let above_floor = job.world_bounds_above_floor(wb);
         let in_nbz = job.instance_in_no_build_zone(inst);
         let in_collision = cache.collision_ids.contains(&inst.id);
-        let valid = above_floor && !in_nbz && !in_collision;
+        let in_interlock = cache.interlock_ids.contains(&inst.id);
+        let valid = above_floor && !in_nbz && !in_collision && !in_interlock;
         let is_selected = selected.contains(&inst.id);
         let color = if let Some(t_rgba) = cache.thermal_colors.as_ref().and_then(|m| m.get(&inst.id)) {
             let mut rgba = *t_rgba;
@@ -765,16 +767,15 @@ pub fn build_face_highlight_scene(pick: &FacePick, tokens: &Tokens) -> GpuScene 
     scene
 }
 
-/// Build a depth-tested yellow [`GpuScene`] highlight showing exact collision volumes, intersection seams, and contacts.
-pub fn build_collision_highlight_scene(rep: &nestcraft_core::collision::CollisionReport) -> GpuScene {
-    let mut scene = GpuScene::with_palette(Palette::default());
+/// Append collision volumes, intersection seams, and contacts into an existing highlight [`GpuScene`].
+pub fn append_collision_highlight(scene: &mut GpuScene, rep: &nestcraft_core::collision::CollisionReport) {
     if rep.colliding_ids.is_empty()
         && rep.overlap_voxels.is_empty()
         && rep.overlap_quads.is_empty()
         && rep.intersection_segments.is_empty()
         && rep.contacts.is_empty()
     {
-        return scene;
+        return;
     }
 
     let hard_fill = scene.color([255, 220, 0, 210]);
@@ -840,7 +841,59 @@ pub fn build_collision_highlight_scene(rep: &nestcraft_core::collision::Collisio
             }
         }
     }
+}
 
+/// Append depth-tested magenta highlights and cluster links for topologically trapped instances.
+pub fn append_interlock_highlight(
+    scene: &mut GpuScene,
+    job: &BuildJob,
+    rep: &nestcraft_core::interlock::InterlockReport,
+) {
+    if rep.trapped_ids.is_empty() {
+        return;
+    }
+    let lock_col = scene.color([255, 75, 165, 255]);
+    for cluster in &rep.trapped_clusters {
+        let mut centers = Vec::with_capacity(cluster.len());
+        for &tid in cluster {
+            let Some(inst) = job.instances.iter().find(|i| i.id == tid) else {
+                continue;
+            };
+            let Some(proto) = job.part(inst.part_id) else {
+                continue;
+            };
+            let wb = inst.mesh_world_bounds(&proto.mesh);
+            draw_box_wireframe(scene, wb[0], wb[1], lock_col, 2.2);
+            let c = [
+                (wb[0][0] + wb[1][0]) * 0.5,
+                (wb[0][1] + wb[1][1]) * 0.5,
+                (wb[0][2] + wb[1][2]) * 0.5,
+            ];
+            const ARM: f32 = 3.0;
+            scene.lifted_line([c[0] - ARM, c[1], c[2]], [c[0] + ARM, c[1], c[2]], lock_col, 2.4, [[0.0; 3]; 2]);
+            scene.lifted_line([c[0], c[1] - ARM, c[2]], [c[0], c[1] + ARM, c[2]], lock_col, 2.4, [[0.0; 3]; 2]);
+            scene.lifted_line([c[0], c[1], c[2] - ARM], [c[0], c[1], c[2] + ARM], lock_col, 2.4, [[0.0; 3]; 2]);
+            centers.push(c);
+        }
+        for pair in centers.windows(2) {
+            scene.lifted_line(pair[0], pair[1], lock_col, 2.8, [[0.0; 3]; 2]);
+        }
+    }
+}
+
+/// Build a combined depth-tested highlight [`GpuScene`] for active collision and interlock overlays.
+pub fn build_analysis_highlight_scene(
+    job: &BuildJob,
+    collision_rep: Option<&nestcraft_core::collision::CollisionReport>,
+    interlock_rep: Option<&nestcraft_core::interlock::InterlockReport>,
+) -> GpuScene {
+    let mut scene = GpuScene::with_palette(Palette::default());
+    if let Some(rep) = collision_rep {
+        append_collision_highlight(&mut scene, rep);
+    }
+    if let Some(rep) = interlock_rep {
+        append_interlock_highlight(&mut scene, job, rep);
+    }
     scene
 }
 
@@ -1484,7 +1537,7 @@ mod tests {
             .expect("b");
 
         let rep = nestcraft_core::collision::detect_collisions(&job, None, 3.0);
-        let hl = build_collision_highlight_scene(&rep);
+        let hl = build_analysis_highlight_scene(&job, Some(&rep), None);
         assert!(hl.xray.is_empty(), "collision highlight should not use xray");
         assert!(hl.overlay.is_empty(), "collision highlight should not draw un-occluded overlay lines");
         assert!(!hl.trans.is_empty(), "expected depth-tested translucent yellow overlap quads");
@@ -1499,6 +1552,16 @@ mod tests {
             scene.instanced.iter().all(|m| m.look == InstanceLook::Opaque),
             "colliding non-transparent parts should stay opaque"
         );
+
+        let irep = nestcraft_core::interlock::InterlockReport {
+            trapped_ids: rep.colliding_ids.clone(),
+            trapped_clusters: vec![job.instances.iter().map(|i| i.id).collect()],
+            peeling_order: Vec::new(),
+            checked_components: 1,
+        };
+        let combined = build_analysis_highlight_scene(&job, Some(&rep), Some(&irep));
+        assert!(combined.xray.is_empty(), "analysis highlight must stay depth-tested");
+        assert!(!combined.lines.is_empty(), "expected wireframe and cluster link lines");
     }
 
     #[test]

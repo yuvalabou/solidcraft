@@ -434,6 +434,9 @@ impl NestCraftApp {
                     } else {
                         self.clear_collision_highlight();
                     }
+                    if self.interlock_check_active && !had_moving {
+                        self.refresh_interlock_check();
+                    }
                 }
             }
 

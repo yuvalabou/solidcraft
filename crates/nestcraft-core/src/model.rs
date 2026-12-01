@@ -581,6 +581,21 @@ impl BuildJob {
         }
     }
 
+    /// Return `true` when `wb` overlaps this job's machine build envelope (parts completely
+    /// outside the bed, e.g. in the staging or `+X` overflow area, are excluded).
+    pub fn bounds_overlap_machine(&self, wb: Aabb) -> bool {
+        const EPS: f32 = 1e-3;
+        let ([min_x, min_y], [max_x, max_y]) = self.bed_xy_bounds();
+        let max_z = self.machine.size_mm()[2];
+        let min_z = self.min_z_mm.max(0.0);
+        wb[1][0] > min_x + EPS
+            && wb[0][0] < max_x - EPS
+            && wb[1][1] > min_y + EPS
+            && wb[0][1] < max_y - EPS
+            && wb[1][2] >= min_z - EPS
+            && wb[0][2] <= max_z + EPS
+    }
+
     /// World XY coordinates of the bed center.
     pub fn bed_center_xy(&self) -> [f32; 2] {
         let [w, d, _] = self.machine.size_mm();

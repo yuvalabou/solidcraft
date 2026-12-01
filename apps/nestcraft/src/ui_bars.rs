@@ -570,6 +570,21 @@ impl NestCraftApp {
                                 self.toggle_collision_check();
                             }
 
+                            if icon_label_button(
+                                ui,
+                                "Interlock Check",
+                                "sls_interlock",
+                                true,
+                                self.interlock_check_active,
+                            )
+                            .backing_on_hover_text(
+                                "Detect topologically trapped or interlocking parts that cannot separate without colliding",
+                            )
+                            .clicked()
+                            {
+                                self.toggle_interlock_check();
+                            }
+
                             const PLACEHOLDERS: [(&str, &str, &str); 5] = [
                                 (
                                     "Stair Highlight",

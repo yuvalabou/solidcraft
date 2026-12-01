@@ -22,6 +22,7 @@ use solidcraft_viewport::{Camera, StandardView};
 use solidcraft_viewport_gpu::view::{GpuScene, MovingLayer, SceneSlot, SharedTris};
 
 pub(crate) const COLLISION_VOXEL_PITCH_MM: f32 = 3.0;
+pub(crate) const INTERLOCK_VOXEL_PITCH_MM: f32 = 1.5;
 
 pub(crate) struct DragState {
     pub(crate) anchor_id: InstanceId,
@@ -104,6 +105,7 @@ pub(crate) enum CalcOutcome {
         report: nestcraft_core::collision::CollisionReport,
         cache: Box<nestcraft_core::collision::CollisionCache>,
     },
+    Interlock(std::result::Result<nestcraft_core::interlock::InterlockReport, String>),
     Nest2d {
         job: Box<BuildJob>,
         result: nestcraft_core::nest2d::Nest2dResult,
@@ -124,6 +126,7 @@ pub(crate) struct BackgroundCalcTask {
     pub(crate) show_progress: bool,
     pub(crate) completed: Arc<AtomicUsize>,
     pub(crate) total: Arc<AtomicUsize>,
+    pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) rx: Receiver<CalcOutcome>,
 }
 
@@ -365,7 +368,11 @@ pub(crate) struct NestCraftApp {
     pub(crate) thermal_report: Option<nestcraft_core::thermal::ThermalMapReport>,
     pub(crate) collision_check_active: bool,
     pub(crate) collision_cache: nestcraft_core::collision::CollisionCache,
+    pub(crate) collision_report: Option<nestcraft_core::collision::CollisionReport>,
     pub(crate) collision_overlay_nonempty: bool,
+    pub(crate) interlock_check_active: bool,
+    pub(crate) interlock_report: Option<nestcraft_core::interlock::InterlockReport>,
+    pub(crate) interlock_dirty: bool,
     pub(crate) export_stl_selected_only: bool,
     pub(crate) export_stl_prefix: String,
     pub(crate) export_stl_suffix: String,
@@ -1029,7 +1036,11 @@ impl NestCraftApp {
             thermal_report: None,
             collision_check_active: false,
             collision_cache: nestcraft_core::collision::CollisionCache::new(),
+            collision_report: None,
             collision_overlay_nonempty: false,
+            interlock_check_active: false,
+            interlock_report: None,
+            interlock_dirty: false,
             export_stl_selected_only: false,
             export_stl_prefix: String::new(),
             export_stl_suffix: String::new(),
@@ -1924,6 +1935,7 @@ impl NestCraftApp {
             *guard = Some(GpuScene::default());
         }
         self.hl_key = self.hl_key.wrapping_add(1).max(1);
+        self.rebuild_analysis_overlay();
     }
 
     pub(crate) fn purge_unused_part_caches(&mut self) {
@@ -2395,23 +2407,43 @@ impl NestCraftApp {
         if self.collision_check_active {
             self.refresh_collision_check();
         }
+        if self.interlock_check_active {
+            self.refresh_interlock_check();
+        }
     }
 
-    pub(crate) fn apply_collision_overlay(&mut self, rep: &nestcraft_core::collision::CollisionReport) {
-        let is_empty = rep.colliding_ids.is_empty()
-            && rep.overlap_voxels.is_empty()
-            && rep.overlap_quads.is_empty()
-            && rep.intersection_segments.is_empty()
-            && rep.contacts.is_empty();
+    pub(crate) fn rebuild_analysis_overlay(&mut self) {
+        let col = self
+            .collision_check_active
+            .then_some(self.collision_report.as_ref())
+            .flatten();
+        let il = self
+            .interlock_check_active
+            .then_some(self.interlock_report.as_ref())
+            .flatten();
+        let col_empty = col.is_none_or(|rep| {
+            rep.colliding_ids.is_empty()
+                && rep.overlap_voxels.is_empty()
+                && rep.overlap_quads.is_empty()
+                && rep.intersection_segments.is_empty()
+                && rep.contacts.is_empty()
+        });
+        let il_empty = il.is_none_or(|rep| rep.trapped_ids.is_empty());
+        let is_empty = col_empty && il_empty;
         if is_empty && !self.collision_overlay_nonempty {
             return;
         }
-        let hl = viewport::build_collision_highlight_scene(rep);
+        let hl = viewport::build_analysis_highlight_scene(&self.job, col, il);
         if let Ok(mut guard) = self.hl_slot.lock() {
             *guard = Some(hl);
         }
         self.hl_key = self.hl_key.wrapping_add(1).max(1);
         self.collision_overlay_nonempty = !is_empty;
+    }
+
+    pub(crate) fn apply_collision_overlay(&mut self, rep: &nestcraft_core::collision::CollisionReport) {
+        self.collision_report = Some(rep.clone());
+        self.rebuild_analysis_overlay();
     }
 
     pub(crate) fn apply_collision_report(
@@ -2437,16 +2469,40 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn apply_interlock_report(
+        &mut self,
+        rep: &nestcraft_core::interlock::InterlockReport,
+        update_status: bool,
+    ) {
+        self.interlock_report = Some(rep.clone());
+        if self.scene_cache.interlock_ids != rep.trapped_ids {
+            self.scene_cache.interlock_ids = rep.trapped_ids.clone();
+            self.scene_dirty = true;
+        }
+        self.rebuild_analysis_overlay();
+        if update_status {
+            self.status = if rep.trapped_ids.is_empty() {
+                format!(
+                    "Interlock Check: No interlocking parts ({} component(s) checked)",
+                    rep.checked_components
+                )
+            } else {
+                format!(
+                    "Interlock Check: {} trapped part(s) in {} cluster(s)",
+                    rep.trapped_ids.len(),
+                    rep.trapped_clusters.len()
+                )
+            };
+        }
+    }
+
     pub(crate) fn clear_collision_highlight(&mut self) {
+        self.collision_report = None;
         if !self.scene_cache.collision_ids.is_empty() {
             self.scene_cache.collision_ids.clear();
             self.scene_dirty = true;
         }
-        self.collision_overlay_nonempty = false;
-        if let Ok(mut guard) = self.hl_slot.lock() {
-            *guard = Some(GpuScene::default());
-        }
-        self.hl_key = self.hl_key.wrapping_add(1).max(1);
+        self.rebuild_analysis_overlay();
     }
 
     pub(crate) fn refresh_collision_check(&mut self) {
@@ -2454,12 +2510,16 @@ impl NestCraftApp {
     }
 
     pub(crate) fn toggle_collision_check(&mut self) {
-        if self.calc_task.as_ref().is_some_and(|t| t.title == "Collision Check") {
+        if let Some(task) = &self.calc_task
+            && task.title == "Collision Check"
+        {
+            task.cancel.store(true, Ordering::Relaxed);
             self.calc_task = None;
         }
         self.collision_check_active = !self.collision_check_active;
         if self.collision_check_active {
             self.collision_cache.clear();
+            self.collision_report = None;
             self.start_collision_check(true);
         } else {
             self.collision_cache.clear();
@@ -2469,19 +2529,96 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn refresh_interlock_check(&mut self) {
+        self.start_interlock_check(false);
+    }
+
+    pub(crate) fn toggle_interlock_check(&mut self) {
+        if let Some(task) = &self.calc_task
+            && task.title == "Interlock Check"
+        {
+            task.cancel.store(true, Ordering::Relaxed);
+            self.calc_task = None;
+        }
+        self.interlock_check_active = !self.interlock_check_active;
+        if self.interlock_check_active {
+            self.interlock_report = None;
+            self.interlock_dirty = false;
+            self.start_interlock_check(true);
+        } else {
+            self.interlock_dirty = false;
+            self.interlock_report = None;
+            if !self.scene_cache.interlock_ids.is_empty() {
+                self.scene_cache.interlock_ids.clear();
+                self.scene_dirty = true;
+            }
+            self.rebuild_analysis_overlay();
+            self.status = "Interlock Check disabled".to_owned();
+            self.scene_dirty = true;
+        }
+    }
+
+    pub(crate) fn start_interlock_check(&mut self, show_progress: bool) {
+        if !show_progress && self.calc_task.is_some() {
+            self.interlock_dirty = true;
+            return;
+        }
+        if self.job.instances.is_empty() {
+            let empty = nestcraft_core::interlock::InterlockReport {
+                trapped_ids: HashSet::new(),
+                trapped_clusters: Vec::new(),
+                peeling_order: Vec::new(),
+                checked_components: 0,
+            };
+            self.apply_interlock_report(&empty, true);
+            return;
+        }
+        self.interlock_dirty = false;
+        let job = self.job.clone();
+        self.spawn_calc_task_cancellable("Interlock Check", show_progress, move |c, t, cancel| {
+            let cfg = nestcraft_core::interlock::InterlockConfig::default();
+            let res = nestcraft_core::interlock::detect_interlocking_with_progress(
+                &job,
+                INTERLOCK_VOXEL_PITCH_MM,
+                &cfg,
+                None,
+                Some(&cancel),
+                Some(&|done, tot| {
+                    c.store(done, Ordering::Relaxed);
+                    t.store(tot.max(1), Ordering::Relaxed);
+                }),
+            );
+            CalcOutcome::Interlock(res.map_err(|e| e.to_string()))
+        });
+    }
+
     pub(crate) fn spawn_calc_task(
         &mut self,
         title: &str,
         show_progress: bool,
         work: impl FnOnce(Arc<AtomicUsize>, Arc<AtomicUsize>) -> CalcOutcome + Send + 'static,
     ) {
+        self.spawn_calc_task_cancellable(title, show_progress, move |c, t, _cancel| work(c, t));
+    }
+
+    pub(crate) fn spawn_calc_task_cancellable(
+        &mut self,
+        title: &str,
+        show_progress: bool,
+        work: impl FnOnce(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicBool>) -> CalcOutcome + Send + 'static,
+    ) {
+        if let Some(prev) = &self.calc_task {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
         let completed = Arc::new(AtomicUsize::new(0));
         let total = Arc::new(AtomicUsize::new(1));
+        let cancel = Arc::new(AtomicBool::new(false));
         let c = completed.clone();
         let t = total.clone();
+        let cancel_worker = cancel.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let out = work(c, t);
+            let out = work(c, t, cancel_worker);
             let _ = tx.send(out);
         });
         self.calc_task = Some(BackgroundCalcTask {
@@ -2489,6 +2626,7 @@ impl NestCraftApp {
             show_progress,
             completed,
             total,
+            cancel,
             rx,
         });
     }
@@ -2994,6 +3132,14 @@ impl NestCraftApp {
                             }
                         }
                     }
+                    CalcOutcome::Interlock(res) => {
+                        if self.interlock_check_active {
+                            match res {
+                                Ok(rep) => self.apply_interlock_report(&rep, true),
+                                Err(e) => self.status = format!("Interlock Check error: {e}"),
+                            }
+                        }
+                    }
                     CalcOutcome::Nest2d { job, result } => {
                         self.push_undo();
                         self.job = *job;
@@ -3056,10 +3202,18 @@ impl NestCraftApp {
                         }
                     }
                 }
+                if self.interlock_check_active && self.interlock_dirty && self.calc_task.is_none() {
+                    self.interlock_dirty = false;
+                    self.start_interlock_check(false);
+                }
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.calc_task = None;
+                if self.interlock_check_active && self.interlock_dirty {
+                    self.interlock_dirty = false;
+                    self.start_interlock_check(false);
+                }
             }
         }
     }
@@ -3350,6 +3504,9 @@ impl NestCraftApp {
         self.part_thumbs.clear();
         self.expanded_parts.clear();
         self.collision_cache.clear();
+        self.collision_report = None;
+        self.interlock_report = None;
+        self.interlock_dirty = false;
         self.slice_dist_cache = None;
         self.slice_dist_dirty = false;
         self.thermal_report = None;

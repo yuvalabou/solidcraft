@@ -1740,3 +1740,94 @@ use solidcraft_viewport::StandardView;
         assert!(html.contains("data:image/png;base64,"));
         assert!(html.contains("&times;2"));
     }
+
+    fn test_torus_mesh(major_r: f32, minor_r: f32, seg_u: usize, seg_v: usize) -> Arc<TriMesh> {
+        let mut pos = Vec::with_capacity(seg_u * seg_v);
+        let mut idx = Vec::with_capacity(seg_u * seg_v * 2);
+        for iu in 0..seg_u {
+            let u = (iu as f32 / seg_u as f32) * std::f32::consts::TAU;
+            let (cu, su) = (u.cos(), u.sin());
+            for iv in 0..seg_v {
+                let v = (iv as f32 / seg_v as f32) * std::f32::consts::TAU;
+                let (cv, sv) = (v.cos(), v.sin());
+                let r = major_r + minor_r * cv;
+                pos.push([r * cu, r * su, minor_r * sv]);
+            }
+        }
+        for iu in 0..seg_u {
+            let iu1 = (iu + 1) % seg_u;
+            for iv in 0..seg_v {
+                let iv1 = (iv + 1) % seg_v;
+                let a = (iu * seg_v + iv) as u32;
+                let b = (iu1 * seg_v + iv) as u32;
+                let c = (iu1 * seg_v + iv1) as u32;
+                let d = (iu * seg_v + iv1) as u32;
+                idx.push([a, b, c]);
+                idx.push([a, c, d]);
+            }
+        }
+        Arc::new(TriMesh::from_indexed(pos, idx).expect("valid torus"))
+    }
+
+    #[test]
+    fn interlock_check_detects_linked_rings_highlights_and_toggles_cleanly() {
+        use nestcraft_core::model::transform_from_translation_euler_deg;
+
+        let mut app = NestCraftApp::new();
+        let pid = app.job.add_part("Torus", test_torus_mesh(20.0, 3.0, 24, 12));
+        let a = app
+            .job
+            .add_instance(pid, transform_from_translation_euler_deg([50.0, 50.0, 30.0], [0.0, 0.0, 0.0]))
+            .expect("ring a");
+        let b = app
+            .job
+            .add_instance(pid, transform_from_translation_euler_deg([70.0, 50.0, 30.0], [90.0, 0.0, 0.0]))
+            .expect("ring b");
+
+        // Pressing Interlock Check toggles active and starts progress-tracked background check.
+        app.toggle_interlock_check();
+        assert!(app.interlock_check_active);
+        assert!(app.calc_task.as_ref().is_some_and(|t| t.title == "Interlock Check" && t.show_progress));
+
+        // Toggling off mid-flight cancels task cleanly; toggling back on restarts it.
+        app.toggle_interlock_check();
+        assert!(!app.interlock_check_active);
+        assert!(app.calc_task.is_none());
+
+        app.toggle_interlock_check();
+        assert!(app.interlock_check_active);
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.calc_task.is_some() && std::time::Instant::now() < deadline {
+            app.poll_calc_task(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.calc_task.is_none(), "interlock task should complete within timeout");
+        assert_eq!(app.scene_cache.interlock_ids, HashSet::from([a, b]));
+        assert!(app.collision_overlay_nonempty);
+        assert!(app.hl_slot.lock().is_ok_and(|g| g.as_ref().is_some_and(|s| !s.lines.is_empty())));
+        assert!(app.status.contains("2 trapped part(s) in 1 cluster(s)"), "status={}", app.status);
+
+        // If Collision Check is also enabled and marked dirty, both checks chain cleanly without dropping interlock.
+        app.collision_check_active = true;
+        app.mark_dirty();
+        while (app.calc_task.is_some() || app.interlock_dirty) && std::time::Instant::now() < deadline {
+            app.poll_calc_task(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.calc_task.is_none());
+        assert!(!app.interlock_dirty);
+        assert_eq!(app.scene_cache.interlock_ids, HashSet::from([a, b]));
+
+        // Disabling Collision Check preserves Interlock Check highlight; disabling Interlock clears it.
+        app.toggle_collision_check();
+        assert!(!app.collision_check_active);
+        assert!(app.collision_overlay_nonempty);
+        assert_eq!(app.scene_cache.interlock_ids, HashSet::from([a, b]));
+
+        app.toggle_interlock_check();
+        assert!(!app.interlock_check_active);
+        assert!(app.scene_cache.interlock_ids.is_empty());
+        assert!(!app.collision_overlay_nonempty);
+        assert_eq!(app.status, "Interlock Check disabled");
+    }
