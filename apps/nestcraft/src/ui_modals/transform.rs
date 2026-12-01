@@ -1,0 +1,494 @@
+use super::centered_modal_window;
+use crate::app::*;
+use nestcraft_core::model::InstanceId;
+use solidcraft_ui_kit::container::BackingTooltipExt as _;
+use solidcraft_ui_kit::{
+    Button, Segments, StatusTone, button, checkbox_row, row, segmented, status_line,
+};
+
+impl NestCraftApp {
+    pub(crate) fn draw_color_picker_modal(&mut self, ctx: &egui::Context) {
+        if !self.color_picker_open {
+            return;
+        }
+        let mut open = self.color_picker_open;
+        let mut close_now = false;
+        let mut reset_now = false;
+        let mut new_rgb = None;
+
+        centered_modal_window(ctx, "Part Color", &mut open).show(ctx, |ui| {
+            let mut c = egui::Color32::from_rgb(
+                self.color_picker_rgb[0],
+                self.color_picker_rgb[1],
+                self.color_picker_rgb[2],
+            );
+            if egui::color_picker::color_picker_color32(
+                ui,
+                &mut c,
+                egui::color_picker::Alpha::Opaque,
+            ) {
+                new_rgb = Some([c.r(), c.g(), c.b()]);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if button(ui, "Done", Button::Primary).clicked() {
+                    close_now = true;
+                }
+                if button(ui, "Reset Default", Button::Small).clicked() {
+                    reset_now = true;
+                }
+            });
+        });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close_now = true;
+        }
+
+        if let Some(rgb) = new_rgb {
+            self.color_picker_rgb = rgb;
+            if !self.color_picker_undo_pushed {
+                self.push_undo();
+                self.color_picker_undo_pushed = true;
+            }
+            let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
+            for id in ids {
+                self.job.set_instance_color(id, Some(rgb));
+            }
+            self.mark_dirty();
+            self.status = format!("Set color #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+        }
+
+        if reset_now {
+            self.set_selected_color(None);
+            self.color_picker_open = false;
+            self.color_picker_undo_pushed = false;
+        } else if close_now || !open {
+            self.color_picker_open = false;
+            self.color_picker_undo_pushed = false;
+        }
+    }
+
+    pub(crate) fn draw_duplicate_modal(&mut self, ctx: &egui::Context) {
+        if !self.dup_dialog_open {
+            return;
+        }
+        if self.selected_set.is_empty() && self.selected.is_none() {
+            self.dup_dialog_open = false;
+            return;
+        }
+        let mut open = self.dup_dialog_open;
+        let mut apply = false;
+        let mut cancel = false;
+
+        centered_modal_window(ctx, "Duplicate Parts", &mut open).show(ctx, |ui| {
+            let mut total = self.dup_total.max(1);
+            let total_changed = row(ui, "Total Count", |ui| {
+                ui.add(egui::DragValue::new(&mut total).range(1..=500).speed(0.2))
+                    .changed()
+            });
+            if total_changed {
+                self.dup_total = total;
+                self.dup_exact_total = true;
+                self.dup_counts = distribute_compact_grid(self.dup_total, self.dup_axes);
+            }
+
+            ui.separator();
+            let mut axis_changed = false;
+            let mut count_changed = false;
+            let labels = ["X Axis", "Y Axis", "Z Axis"];
+            for (k, label) in labels.iter().enumerate() {
+                row(ui, label, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut self.dup_axes[k], "").changed() {
+                            axis_changed = true;
+                        }
+                        ui.add_enabled_ui(self.dup_axes[k], |ui| {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.dup_counts[k])
+                                        .range(1..=100)
+                                        .prefix("×"),
+                                )
+                                .changed()
+                            {
+                                count_changed = true;
+                            }
+                            ui.add(
+                                egui::DragValue::new(&mut self.dup_gap_mm[k])
+                                    .range(0.0..=100.0)
+                                    .speed(0.25)
+                                    .prefix("gap ")
+                                    .suffix(" mm"),
+                            );
+                        });
+                    });
+                });
+            }
+
+            if axis_changed {
+                if !self.dup_axes.iter().any(|&a| a) {
+                    self.dup_axes[0] = true;
+                }
+                self.dup_counts = distribute_compact_grid(self.dup_total, self.dup_axes);
+            } else if count_changed {
+                self.dup_exact_total = false;
+                let nx = if self.dup_axes[0] { self.dup_counts[0].max(1) } else { 1 };
+                let ny = if self.dup_axes[1] { self.dup_counts[1].max(1) } else { 1 };
+                let nz = if self.dup_axes[2] { self.dup_counts[2].max(1) } else { 1 };
+                self.dup_total = nx * ny * nz;
+            }
+
+            let nx = if self.dup_axes[0] { self.dup_counts[0].max(1) } else { 1 };
+            let ny = if self.dup_axes[1] { self.dup_counts[1].max(1) } else { 1 };
+            let nz = if self.dup_axes[2] { self.dup_counts[2].max(1) } else { 1 };
+            let final_total = if self.dup_exact_total { self.dup_total } else { nx * ny * nz };
+            let new_copies = final_total.saturating_sub(1);
+            let sel_count = self.selected_set.len().max(usize::from(self.selected.is_some()));
+            let summary = if sel_count > 1 {
+                format!(
+                    "Grid: {nx} × {ny} × {nz} for {sel_count} selected parts — creates {} new instance(s)",
+                    new_copies.saturating_mul(sel_count)
+                )
+            } else {
+                format!("Grid: {nx} × {ny} × {nz} — creates {new_copies} new copy(s)")
+            };
+            status_line(ui, &summary, StatusTone::Dim);
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if button(ui, "Duplicate", Button::Primary).clicked() {
+                    apply = true;
+                }
+                if button(ui, "Cancel", Button::Small).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            apply = true;
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+
+        if apply {
+            self.duplicate_selected();
+            self.dup_dialog_open = false;
+        } else if cancel || !open {
+            self.dup_dialog_open = false;
+        }
+    }
+
+    pub(crate) fn draw_move_modal(&mut self, ctx: &egui::Context) {
+        if !self.move_dialog_open {
+            return;
+        }
+        if self.selected_set.is_empty() {
+            self.move_dialog_open = false;
+            return;
+        }
+        let mut open = self.move_dialog_open;
+        let mut apply = false;
+        let mut cancel = false;
+
+        centered_modal_window(ctx, "Move Selection", &mut open).show(ctx, |ui| {
+            let mode_changed = row(ui, "Mode", |ui| {
+                ui.push_id("move_mode_seg", |ui| {
+                    segmented(
+                        ui,
+                        &mut self.move_mode_idx,
+                        &["Relative", "Absolute"],
+                        Segments {
+                            dense: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .inner
+            });
+            if mode_changed {
+                if self.move_mode_idx == 1 {
+                    if let Some(primary) = self.selected
+                        && let Some(inst) = self.job.instances.iter().find(|i| i.id == primary)
+                    {
+                        self.move_xyz = inst.translation();
+                    }
+                } else {
+                    self.move_xyz = [0.0, 0.0, 0.0];
+                }
+            }
+
+            let is_abs = self.move_mode_idx == 1;
+            let (lx, ly, lz) = if is_abs { ("X", "Y", "Z") } else { ("ΔX", "ΔY", "ΔZ") };
+            row(ui, lx, |ui| {
+                ui.add(egui::DragValue::new(&mut self.move_xyz[0]).speed(0.5).suffix(" mm"));
+            });
+            row(ui, ly, |ui| {
+                ui.add(egui::DragValue::new(&mut self.move_xyz[1]).speed(0.5).suffix(" mm"));
+            });
+            row(ui, lz, |ui| {
+                ui.add(egui::DragValue::new(&mut self.move_xyz[2]).speed(0.5).suffix(" mm"));
+            });
+
+            let count = self.selected_set.len();
+            let note = if is_abs && count > 1 {
+                format!("Moves {count} parts together (anchor to target; Z >= Min Z)")
+            } else if is_abs {
+                "Moves selected part to target coordinates (Z >= Min Z)".to_owned()
+            } else {
+                format!("Offsets {count} selected part(s) by delta (Z >= Min Z)")
+            };
+            status_line(ui, &note, StatusTone::Dim);
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if button(ui, "Move", Button::Primary).clicked() {
+                    apply = true;
+                }
+                if button(ui, "Cancel", Button::Small).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            apply = true;
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+
+        if apply {
+            self.apply_move_selection(self.move_mode_idx == 1, self.move_xyz);
+            self.move_dialog_open = false;
+        } else if cancel || !open {
+            self.move_dialog_open = false;
+        }
+    }
+
+    pub(crate) fn draw_scale_modal(&mut self, ctx: &egui::Context) {
+        if !self.scale_dialog_open {
+            return;
+        }
+        let mut open = self.scale_dialog_open;
+        let mut apply_factors: Option<[f32; 3]> = None;
+        let mut reset_scale = false;
+        let mut undo_scale = false;
+        let mut cancel = false;
+
+        centered_modal_window(ctx, "Scale Part(s)", &mut open).show(ctx, |ui| {
+            let mut axis_mode = usize::from(!self.scale_uniform);
+            row(ui, "Axis Mode", |ui| {
+                ui.push_id("scale_axis_mode", |ui| {
+                    segmented(
+                        ui,
+                        &mut axis_mode,
+                        &["Uniform", "Per-Axis"],
+                        Segments {
+                            dense: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .inner
+            });
+            self.scale_uniform = axis_mode == 0;
+
+            row(ui, "Input Mode", |ui| {
+                ui.push_id("scale_input_mode", |ui| {
+                    segmented(
+                        ui,
+                        &mut self.scale_mode_idx,
+                        &["Percent (%)", "Absolute (mm)", "Factor (×)"],
+                        Segments {
+                            dense: true,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .inner
+            });
+
+            match self.scale_mode_idx {
+                0 => {
+                    if self.scale_uniform {
+                        row(ui, "Scale", |ui| {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.scale_pct[0])
+                                        .range(0.1..=10000.0)
+                                        .speed(1.0)
+                                        .suffix(" %"),
+                                )
+                                .changed()
+                            {
+                                self.scale_pct[1] = self.scale_pct[0];
+                                self.scale_pct[2] = self.scale_pct[0];
+                            }
+                        });
+                    } else {
+                        for (k, lbl) in [(0, "X"), (1, "Y"), (2, "Z")] {
+                            row(ui, lbl, |ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut self.scale_pct[k])
+                                        .range(0.1..=10000.0)
+                                        .speed(1.0)
+                                        .suffix(" %"),
+                                );
+                            });
+                        }
+                    }
+                }
+                1 => {
+                    for (k, lbl) in [(0, "Size X"), (1, "Size Y"), (2, "Size Z")] {
+                        row(ui, lbl, |ui| {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.scale_abs_mm[k])
+                                        .range(0.01..=5000.0)
+                                        .speed(0.5)
+                                        .suffix(" mm"),
+                                )
+                                .changed()
+                                && self.scale_uniform
+                            {
+                                let ratio = self.scale_abs_mm[k] / self.scale_base_dims[k].max(1e-4);
+                                for j in 0..3 {
+                                    if j != k {
+                                        self.scale_abs_mm[j] = (self.scale_base_dims[j] * ratio).max(0.01);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                _ => {
+                    if self.scale_uniform {
+                        row(ui, "Factor", |ui| {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.scale_factor[0])
+                                        .range(0.001..=1000.0)
+                                        .speed(0.05)
+                                        .suffix(" ×"),
+                                )
+                                .changed()
+                            {
+                                self.scale_factor[1] = self.scale_factor[0];
+                                self.scale_factor[2] = self.scale_factor[0];
+                            }
+                        });
+                    } else {
+                        for (k, lbl) in [(0, "Factor X"), (1, "Factor Y"), (2, "Factor Z")] {
+                            row(ui, lbl, |ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut self.scale_factor[k])
+                                        .range(0.001..=1000.0)
+                                        .speed(0.05)
+                                        .suffix(" ×"),
+                                );
+                            });
+                        }
+                    }
+                }
+            }
+
+            row(ui, "Units Quick", |ui| {
+                ui.horizontal(|ui| {
+                    if button(ui, "in → mm (×25.4)", Button::Small)
+                        .backing_on_hover_text("Convert imperial inches to millimetres (× 25.4)")
+                        .clicked()
+                    {
+                        apply_factors = Some([25.4, 25.4, 25.4]);
+                    }
+                    if button(ui, "mm → in (÷25.4)", Button::Small)
+                        .backing_on_hover_text("Convert millimetres to imperial inches (× 1/25.4)")
+                        .clicked()
+                    {
+                        let inv = 1.0_f32 / 25.4;
+                        apply_factors = Some([inv, inv, inv]);
+                    }
+                });
+            });
+
+            if checkbox_row(ui, "scale_keep_open", "Keep Open (Test Final Dim)", self.scale_keep_open) {
+                self.scale_keep_open = !self.scale_keep_open;
+            }
+            let cur_dims = self.selected_primary_dims();
+            status_line(
+                ui,
+                &format!("Current: {:.2} × {:.2} × {:.2} mm", cur_dims[0], cur_dims[1], cur_dims[2]),
+                StatusTone::Dim,
+            );
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if button(ui, "Apply", Button::Primary).clicked() {
+                    let f = match self.scale_mode_idx {
+                        0 => [
+                            self.scale_pct[0] / 100.0,
+                            self.scale_pct[1] / 100.0,
+                            self.scale_pct[2] / 100.0,
+                        ],
+                        1 => [
+                            self.scale_abs_mm[0] / self.scale_base_dims[0].max(1e-4),
+                            self.scale_abs_mm[1] / self.scale_base_dims[1].max(1e-4),
+                            self.scale_abs_mm[2] / self.scale_base_dims[2].max(1e-4),
+                        ],
+                        _ => self.scale_factor,
+                    };
+                    apply_factors = Some(if self.scale_uniform { [f[0]; 3] } else { f });
+                }
+                if button(ui, "Reset Scale", Button::Small)
+                    .backing_on_hover_text("Reset scale inputs and restore original dimensions")
+                    .clicked()
+                {
+                    reset_scale = true;
+                }
+                if button(ui, "Close", Button::Small).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z)) {
+            undo_scale = true;
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+
+        if undo_scale {
+            if self.scale_applied_in_session > 0 && self.undo() {
+                self.scale_applied_in_session -= 1;
+                let dims = self.selected_primary_dims();
+                self.scale_pct = [100.0, 100.0, 100.0];
+                self.scale_factor = [1.0, 1.0, 1.0];
+                self.scale_abs_mm = dims;
+                self.scale_base_dims = dims;
+            } else {
+                self.scale_dialog_open = false;
+                self.scale_initial_snapshot = None;
+                self.scale_applied_in_session = 0;
+            }
+        } else if reset_scale {
+            self.reset_scale_in_dialog();
+        } else if let Some(factors) = apply_factors {
+            self.apply_scale_selection(factors);
+            self.scale_applied_in_session += 1;
+            if self.scale_keep_open {
+                let dims = self.selected_primary_dims();
+                self.scale_pct = [100.0, 100.0, 100.0];
+                self.scale_factor = [1.0, 1.0, 1.0];
+                self.scale_abs_mm = dims;
+                self.scale_base_dims = dims;
+            } else {
+                self.scale_dialog_open = false;
+                self.scale_initial_snapshot = None;
+                self.scale_applied_in_session = 0;
+            }
+        } else if cancel || !open {
+            self.scale_dialog_open = false;
+            self.scale_initial_snapshot = None;
+            self.scale_applied_in_session = 0;
+        }
+    }
+}

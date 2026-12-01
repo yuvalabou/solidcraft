@@ -641,11 +641,11 @@ pub fn detect_interlocking(
                 *q = (rot[i / 3][i % 3] * 1000.0).round() as i32;
             }
             let key = (item.part_id, qrot);
-            if !proto_cache.contains_key(&key) {
+            if let std::collections::hash_map::Entry::Vacant(e) = proto_cache.entry(key) {
                 let (solid, grid_origin, _) =
                     voxelize_mesh_flood_fill(item.mesh, &rot, pitch, [0, 0, 0], false, max_bytes, cancel)?;
                 let tight = tight_solid_bounds(&solid);
-                proto_cache.insert(key, (solid, grid_origin, tight));
+                e.insert((solid, grid_origin, tight));
             }
             let Some((solid, grid_origin, tight)) = proto_cache.get(&key) else {
                 continue;
