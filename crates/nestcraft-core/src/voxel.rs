@@ -672,12 +672,6 @@ impl PrefixSum3D {
             - p(x1, y1, z0)
             - p(x0, y0, z0)
     }
-
-    /// Return `true` when no 3D prefix table has been built.
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
 }
 
 /// Exact 13-axis SAT triangle-vs-axis-aligned-box overlap test (`center`, cubic `half_extent`).

@@ -510,7 +510,6 @@ fn aabbs_overlap_padded(a: Aabb, pad_a: (f32, f32), b: Aabb, pad_b: (f32, f32)) 
 struct DynamicPart {
     inst_idx: usize,
     inst_id: InstanceId,
-    part_id: PartId,
     handle: RigidBodyHandle,
     initial_tf: Transform3x4,
     pre_rot: Quat,
@@ -1151,7 +1150,6 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
         dynamic_parts.push(DynamicPart {
             inst_idx: idx,
             inst_id: inst.id,
-            part_id: inst.part_id,
             handle: rb,
             initial_tf: inst.transform,
             pre_rot,

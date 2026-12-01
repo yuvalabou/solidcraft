@@ -67,9 +67,7 @@ pub(super) enum TreeRow {
         count: usize,
         hidden: bool,
     },
-    GroupEmptyHint {
-        group_id: GroupId,
-    },
+    GroupEmptyHint,
     GroupMember(CachedInstanceRow),
     Separator,
     SinglePart(CachedInstanceRow),
@@ -143,7 +141,7 @@ impl PartsPanelCache {
                     hidden: group.hidden,
                 });
                 if members.is_empty() {
-                    self.rows.push(TreeRow::GroupEmptyHint { group_id: group.id });
+                    self.rows.push(TreeRow::GroupEmptyHint);
                 } else {
                     for &inst in members {
                         self.tree_order.push(inst.id);
@@ -496,7 +494,7 @@ pub(super) fn draw_parts_tree(
                                 }
                             });
                     }
-                    TreeRow::GroupEmptyHint { group_id: _ } => {
+                    TreeRow::GroupEmptyHint => {
                         ui.horizontal(|ui| {
                             ui.add_space(ui.spacing().indent);
                             status_line(ui, "Empty group (right-click a part to assign)", StatusTone::Dim);

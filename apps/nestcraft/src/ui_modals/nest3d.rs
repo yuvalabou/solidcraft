@@ -1,6 +1,5 @@
 use super::centered_modal_window;
 use crate::app::*;
-use nestcraft_core::nest3d::MAX_BLBF_PORTFOLIOS;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::BackingTooltipExt as _;
 use solidcraft_ui_kit::{Button, Segments, button, checkbox_row, row, segmented};
@@ -11,8 +10,7 @@ impl NestCraftApp {
             return;
         }
         use nestcraft_core::nest3d::{
-            ClearanceMode, Nest3dOptimizerMode, Nest3dPreset, auto_fit_nest3d_resolution,
-            estimate_nest3d_memory,
+            ClearanceMode, Nest3dPreset, auto_fit_nest3d_resolution, estimate_nest3d_memory,
         };
         use nestcraft_core::voxel::{CpuBudget, XyRotationStep, ZRotationStep};
 
@@ -158,9 +156,9 @@ impl NestCraftApp {
                                     .add(
                                         egui::Slider::new(
                                             &mut self.nest3d_config.resolution_mm,
-                                            0.5..=2.0,
+                                            2.0..=5.0,
                                         )
-                                        .step_by(0.1)
+                                        .step_by(0.5)
                                         .suffix(" mm"),
                                     )
                                     .changed()
@@ -173,7 +171,7 @@ impl NestCraftApp {
                         row(ui, "Quick Snap", |ui| {
                             ui.horizontal(|ui| {
                                 for (lbl, val) in
-                                    [("Fine 0.5", 0.5_f32), ("Balanced 1.0", 1.0), ("Fast 2.0", 2.0)]
+                                    [("Fine 2.0", 2.0_f32), ("Balanced 2.5", 2.5), ("Fast 4.0", 4.0)]
                                 {
                                     if ui
                                         .selectable_label(
@@ -278,53 +276,6 @@ impl NestCraftApp {
                             .id_salt("nest3d_adv_hdr")
                             .default_open(self.nest3d_advanced_open)
                             .show(ui, |ui| {
-                                row(ui, "Optimizer", |ui| {
-                                    let mut opt_idx = match self.nest3d_config.optimizer_mode {
-                                        Nest3dOptimizerMode::ConstructiveOnly => 0,
-                                        Nest3dOptimizerMode::RuinAndRecreate => 1,
-                                        Nest3dOptimizerMode::Genetic => 2,
-                                        Nest3dOptimizerMode::HybridGaRuin => 3,
-                                    };
-                                    if ui
-                                        .push_id("nest3d_opt_seg", |ui| {
-                                            segmented(
-                                                ui,
-                                                &mut opt_idx,
-                                                &["BLBF Only", "Ruin", "GA", "Hybrid"],
-                                                Segments {
-                                                    dense: true,
-                                                    ..Default::default()
-                                                },
-                                            )
-                                        })
-                                        .inner
-                                    {
-                                        self.nest3d_config.optimizer_mode = match opt_idx {
-                                            0 => Nest3dOptimizerMode::ConstructiveOnly,
-                                            1 => Nest3dOptimizerMode::RuinAndRecreate,
-                                            2 => Nest3dOptimizerMode::Genetic,
-                                            _ => Nest3dOptimizerMode::HybridGaRuin,
-                                        };
-                                        self.nest3d_config.preset = Nest3dPreset::Custom;
-                                    }
-                                });
-
-                                row(ui, "BLBF Portfolios", |ui| {
-                                    let mut count = self.nest3d_config.effective_blbf_portfolios();
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut count, 1..=MAX_BLBF_PORTFOLIOS)
-                                                .show_value(true),
-                                        )
-                                        .backing_on_hover_text(
-                                            "Number of Stage 1 BLBF part-ordering portfolios to evaluate (1–6; 1 = fastest volume-first ordering)",
-                                        )
-                                        .changed()
-                                    {
-                                        self.nest3d_config.blbf_portfolios = count;
-                                    }
-                                });
-
                                 row(ui, "Clearance Mode", |ui| {
                                     let mut c_idx = match self.nest3d_config.clearance_mode {
                                         ClearanceMode::Fixed => 0,
@@ -501,74 +452,6 @@ impl NestCraftApp {
                                     self.nest3d_config.avoid_no_build_zone =
                                         !self.nest3d_config.avoid_no_build_zone;
                                 }
-
-                                row(ui, "Thermal Weight", |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut self.nest3d_config.thermal_weight,
-                                                0.0..=1.0,
-                                            )
-                                            .show_value(true),
-                                        )
-                                        .backing_on_hover_text(
-                                            "Applied in Stage 2 refined optimization",
-                                        )
-                                        .changed()
-                                    {
-                                        self.nest3d_config.preset = Nest3dPreset::Custom;
-                                    }
-                                });
-                                if self.nest3d_config.thermal_weight > 0.0 {
-                                    row(ui, "Target Density", |ui| {
-                                        if ui
-                                            .add(
-                                                egui::DragValue::new(
-                                                    &mut self.nest3d_config.target_density_pct,
-                                                )
-                                                .range(15.0..=40.0)
-                                                .speed(0.5)
-                                                .suffix("%"),
-                                            )
-                                            .changed()
-                                        {
-                                            self.nest3d_config.preset = Nest3dPreset::Custom;
-                                        }
-                                    });
-                                }
-                                row(ui, "Slice Smoothness", |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut self.nest3d_config.slice_smoothness_weight,
-                                                0.0..=1.0,
-                                            )
-                                            .show_value(true),
-                                        )
-                                        .backing_on_hover_text(
-                                            "Applied in Stage 2 refined optimization",
-                                        )
-                                        .changed()
-                                    {
-                                        self.nest3d_config.preset = Nest3dPreset::Custom;
-                                    }
-                                });
-
-                                row(ui, "Time Limit", |ui| {
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(
-                                                &mut self.nest3d_config.time_limit_secs,
-                                            )
-                                            .range(5.0..=300.0)
-                                            .speed(1.0)
-                                            .suffix(" s"),
-                                        )
-                                        .changed()
-                                    {
-                                        self.nest3d_config.preset = Nest3dPreset::Custom;
-                                    }
-                                });
 
                                 if checkbox_row(
                                     ui,
