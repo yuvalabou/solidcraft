@@ -18,6 +18,7 @@ pub mod manifold;
 pub mod model;
 pub mod nest2d;
 pub mod nest3d;
+pub mod primitives;
 pub mod recovery;
 pub mod report;
 pub mod sinterbox;

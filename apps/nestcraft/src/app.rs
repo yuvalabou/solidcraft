@@ -397,7 +397,9 @@ pub(crate) struct NestCraftApp {
     pub(crate) redo_stack: Vec<UndoSnapshot>,
     pub(crate) viewport_ctx_menu: Option<InstanceId>,
     pub(crate) compass_drag: CompassDrag,
+    #[cfg(test)]
     pub(crate) sample_counter: u32,
+    pub(crate) library: crate::library::LibraryState,
     pub(crate) manifold_cache: HashMap<PartId, ManifoldReport>,
     pub(crate) part_thumbs: HashMap<PartId, egui::TextureHandle>,
     pub(crate) expanded_parts: HashSet<PartId>,
@@ -962,7 +964,7 @@ impl NestCraftApp {
             align_face_target: None,
             hovered_face: None,
             scene_dirty: true,
-            status: "Ready — import an STL/3MF or add a sample part.".to_owned(),
+            status: "Ready — import an STL/3MF or add a part from the Library.".to_owned(),
             euler_edit: HashMap::new(),
             dup_dialog_open: false,
             dup_axes: [true, true, false],
@@ -1065,7 +1067,9 @@ impl NestCraftApp {
             redo_stack: Vec::new(),
             viewport_ctx_menu: None,
             compass_drag: CompassDrag::default(),
+            #[cfg(test)]
             sample_counter: 0,
+            library: crate::library::LibraryState::default(),
             manifold_cache: HashMap::new(),
             part_thumbs: HashMap::new(),
             expanded_parts: HashSet::new(),
@@ -1493,6 +1497,7 @@ impl NestCraftApp {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn add_sample_part(&mut self) {
         self.sample_counter += 1;
         let idx = self.sample_counter;
@@ -4144,6 +4149,7 @@ pub(crate) fn rotate_transform_around_pivot(
     out
 }
 
+#[cfg(test)]
 pub(crate) fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     let scale = 1.0 + 0.15 * f32::from((variant % 3) as u8);
     let (w, d, h) = (30.0 * scale, 20.0 * scale, 25.0 * scale);

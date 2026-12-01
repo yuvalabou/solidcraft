@@ -410,7 +410,7 @@ pub(super) fn draw_parts_tree(
             .show(ui, |ui| {
                 status_line(
                     ui,
-                    "No parts loaded yet. Import an STL/3MF or add a Sample Part.",
+                    "No parts loaded yet. Import an STL/3MF or add from the Library.",
                     StatusTone::Dim,
                 );
             });

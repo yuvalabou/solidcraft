@@ -127,11 +127,19 @@ impl NestCraftApp {
                             {
                                 self.open_failed_print_dialog();
                             }
-                            if icon_label_button(ui, "Sample Part", "mesh_body", !running_3d, false)
-                                .backing_on_hover_text("Insert a sample 30x20x25 mm bracket into the chamber")
-                                .clicked()
+                            if icon_label_button(
+                                ui,
+                                "Library",
+                                "mesh_body",
+                                !running_3d,
+                                self.library.open,
+                            )
+                            .backing_on_hover_text(
+                                "Open the Parts Library to build parametric shapes or insert saved STLs",
+                            )
+                            .clicked()
                             {
-                                self.add_sample_part();
+                                self.open_library_dialog();
                             }
                             if icon_label_button(ui, "Export 3MF", "export", !self.job.instances.is_empty(), false)
                                 .backing_on_hover_text("Export build job to Production 3MF")

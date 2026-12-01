@@ -1831,3 +1831,58 @@ use solidcraft_viewport::StandardView;
         assert!(!app.collision_overlay_nonempty);
         assert_eq!(app.status, "Interlock Check disabled");
     }
+
+    #[test]
+    fn library_parametric_shapes_add_to_chamber_with_undo() {
+        let mut app = NestCraftApp::new();
+        assert!(app.job.instances.is_empty());
+
+        for shape_idx in 0..5 {
+            app.library.shape_idx = shape_idx;
+            app.add_current_parametric_part();
+            assert!(app.library.last_error.is_none());
+        }
+        assert_eq!(app.job.instances.len(), 5);
+        assert_eq!(app.job.parts.len(), 5);
+
+        // Undo removes the last added parametric part cleanly.
+        app.undo();
+        assert_eq!(app.job.instances.len(), 4);
+    }
+
+    #[test]
+    fn library_permanent_stl_storage_roundtrips_import_save_load_and_delete() {
+        let dir = std::env::temp_dir().join("nestcraft_test_library_roundtrip");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let box_mesh =
+            nestcraft_core::primitives::box_mesh(20.0, 20.0, 20.0).expect("calibration box");
+        let saved = crate::library::save_mesh_to_library_dir(&dir, "Calibration Cube", &box_mesh)
+            .expect("save mesh");
+        assert_eq!(saved.name, "Calibration Cube");
+        assert_eq!(saved.triangle_count, 12);
+
+        // Saving with the same name creates a unique file instead of overwriting.
+        let saved2 = crate::library::save_mesh_to_library_dir(&dir, "Calibration Cube", &box_mesh)
+            .expect("save duplicate name");
+        assert_ne!(saved.path, saved2.path);
+
+        // Import an external STL into the library directory.
+        let ext_stl_path = dir.join("external_src.bin");
+        let stl_bytes =
+            nestcraft_core::io::stl::write_binary_stl(&box_mesh, None).expect("encode stl");
+        std::fs::write(&ext_stl_path, stl_bytes).expect("write external stl");
+        let imported = crate::library::import_stl_to_library_dir(&dir, &ext_stl_path)
+            .expect("import stl to library");
+        assert_eq!(imported.name, "external_src");
+
+        let entries = crate::library::load_library_entries_from_dir(&dir);
+        assert_eq!(entries.len(), 3);
+
+        crate::library::delete_library_entry(&saved2).expect("delete library entry");
+        let after_delete = crate::library::load_library_entries_from_dir(&dir);
+        assert_eq!(after_delete.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
