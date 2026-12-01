@@ -2757,6 +2757,36 @@ impl NestCraftApp {
         self.status = "Gravity Settle running (camera orbit/zoom active; Esc to cancel)...".to_owned();
     }
 
+    /// Deselect selected instances that have been nested (placed inside the build envelope,
+    /// or all specified instances when `require_in_bounds` is `false` for in-place 2D nesting).
+    /// Unplaced or overflowed instances stay selected so they remain visually distinct.
+    pub(crate) fn deselect_nested_instances(
+        &mut self,
+        ids: impl IntoIterator<Item = InstanceId>,
+        require_in_bounds: bool,
+    ) {
+        if self.selected_set.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for id in ids {
+            if self.selected_set.contains(&id)
+                && (!require_in_bounds || self.job.is_instance_in_bounds(id))
+                && self.selected_set.remove(&id)
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            if self.selected.is_some_and(|s| !self.selected_set.contains(&s)) {
+                self.selected = self.selected_set.iter().copied().next();
+            }
+            if self.selection_anchor.is_some_and(|a| !self.selected_set.contains(&a)) {
+                self.selection_anchor = self.selected;
+            }
+        }
+    }
+
     pub(crate) fn poll_nest3d_task(&mut self, ctx: &egui::Context) {
         let Some(mut task) = self.nest3d_task.take() else {
             return;
@@ -2785,21 +2815,25 @@ impl NestCraftApp {
         if finished.is_none()
             && let Some(live) = latest_live
         {
+            let mut updated_ids: Vec<InstanceId> = Vec::with_capacity(live.len());
             if live.len() > 8 {
                 let by_id: HashMap<InstanceId, nestcraft_core::model::Transform3x4> =
                     live.into_iter().collect();
                 for inst in &mut self.job.instances {
                     if let Some(&tf) = by_id.get(&inst.id) {
                         inst.transform = tf;
+                        updated_ids.push(inst.id);
                     }
                 }
             } else {
                 for (iid, tf) in live {
                     if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == iid) {
                         inst.transform = tf;
+                        updated_ids.push(iid);
                     }
                 }
             }
+            self.deselect_nested_instances(updated_ids, true);
             self.scene_dirty = true;
         }
 
@@ -2809,6 +2843,14 @@ impl NestCraftApp {
                     self.undo_stack.push(task.pre_nest_snapshot);
                     self.redo_stack.clear();
                     self.job = *job;
+                    let nested_candidates: Vec<InstanceId> = self
+                        .job
+                        .instances
+                        .iter()
+                        .filter(|i| !i.locked && self.job.is_instance_visible(i))
+                        .map(|i| i.id)
+                        .collect();
+                    self.deselect_nested_instances(nested_candidates, true);
                     self.euler_edit.clear();
                     self.mark_dirty();
                     let stopped_note = if result.stopped_early { " (stopped early)" } else { "" };
@@ -2949,6 +2991,16 @@ impl NestCraftApp {
                     CalcOutcome::Nest2d { job, result } => {
                         self.push_undo();
                         self.job = *job;
+                        let nested_candidates: Vec<InstanceId> = self
+                            .job
+                            .instances
+                            .iter()
+                            .filter(|i| !i.locked && self.job.is_instance_visible(i))
+                            .map(|i| i.id)
+                            .collect();
+                        let require_in_bounds =
+                            self.nest2d_config.target == nestcraft_core::nest2d::Nest2dTarget::ToPlatform;
+                        self.deselect_nested_instances(nested_candidates, require_in_bounds);
                         self.euler_edit.clear();
                         self.mark_dirty();
                         self.status = format!(

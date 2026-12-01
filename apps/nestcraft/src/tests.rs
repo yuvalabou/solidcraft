@@ -1534,6 +1534,75 @@ use solidcraft_viewport::StandardView;
     }
 
     #[test]
+    fn nested_parts_are_deselected_while_overflow_stays_selected() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        app.add_sample_part();
+        let id0 = app.job.instances[0].id;
+        let id1 = app.job.instances[1].id;
+        app.selected_set.insert(id0);
+        app.selected_set.insert(id1);
+        app.selected = Some(id0);
+        app.selection_anchor = Some(id0);
+
+        // Place id0 inside the bed and id1 outside (+X overflow strip).
+        let ([bx0, by0], [bx1, _]) = app.job.bed_xy_bounds();
+        let in_bed_tf = [
+            [1.0, 0.0, 0.0, bx0 + 30.0],
+            [0.0, 1.0, 0.0, by0 + 30.0],
+            [0.0, 0.0, 1.0, 10.0],
+        ];
+        let overflow_tf = [
+            [1.0, 0.0, 0.0, bx1 + 80.0],
+            [0.0, 1.0, 0.0, by0 + 30.0],
+            [0.0, 0.0, 1.0, 10.0],
+        ];
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prog = nestcraft_core::nest3d::Nest3dProgress {
+            phase: nestcraft_core::nest3d::Nest3dPhase::Constructive,
+            label: "Constructive".to_owned(),
+            done: 1,
+            total: 2,
+            best_max_z_mm: 20.0,
+            best_density_pct: 5.0,
+            best_placed: 1,
+            best_overflow: 1,
+            best_thermal_peak_pct: None,
+            generation: 0,
+            elapsed_ms: 5,
+            live_transforms: Some(vec![(id0, in_bed_tf), (id1, overflow_tf)]),
+        };
+        tx.send(Nest3dMsg::Progress(prog.clone())).expect("send");
+        app.nest3d_task = Some(ActiveNest3dTask {
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop_and_apply: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pre_nest_snapshot: app.snapshot(),
+            started_at: std::time::Instant::now(),
+            latest: prog,
+            rx,
+        });
+
+        let ctx = egui::Context::default();
+        app.poll_nest3d_task(&ctx);
+        assert!(
+            !app.selected_set.contains(&id0),
+            "in-bounds nested part should be deselected"
+        );
+        assert!(
+            app.selected_set.contains(&id1),
+            "overflow part outside bed should remain selected"
+        );
+        assert_eq!(app.selected, Some(id1));
+
+        // In-place 2D deselects even when outside the platform.
+        app.deselect_nested_instances([id1], false);
+        assert!(app.selected_set.is_empty());
+        assert_eq!(app.selected, None);
+        drop(tx);
+    }
+
+    #[test]
     fn undo_clears_transient_interaction_and_modal_flags() {
         let mut app = NestCraftApp::new();
         app.add_sample_part();
