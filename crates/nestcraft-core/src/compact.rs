@@ -3,9 +3,11 @@
 //! Used both as `Stage 3` after constructive 3D auto-nesting (`nest3d.rs`) and as a
 //! standalone **Gravity Settle** tool in NestCraft.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
+
+use rayon::prelude::*;
 
 use rapier3d::glamx::{Mat3, Quat};
 use rapier3d::parry::transformation::vhacd::{VHACD, VHACDParameters};
@@ -201,7 +203,7 @@ pub struct GravitySettleResult {
     pub elapsed_ms: u64,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Hash, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 struct ShapeCacheKey {
     part_id: u64,
     pre_rot_bits: [u32; 4],
@@ -294,12 +296,12 @@ fn build_static_shape(
     if verts.len() >= 3 && !valid_indices.is_empty() && lo[0].is_finite() && hi[0].is_finite() {
         let min_span = (hi[0] - lo[0]).min(hi[1] - lo[1]).min(hi[2] - lo[2]);
         if min_span > 1e-4
-            && let Ok(trimesh) = SharedShape::trimesh(verts, valid_indices)
+            && let Ok(trimesh) = SharedShape::trimesh(verts.clone(), valid_indices.clone())
         {
             return trimesh;
         }
     }
-    build_vhacd_shape(mesh, pre_rot, scale_xyz, resolution, max_convex_hulls)
+    build_vhacd_from_data(&verts, &valid_indices, mesh.indices.len(), lo, hi, resolution, max_convex_hulls)
 }
 
 fn build_vhacd_shape(
@@ -310,8 +312,19 @@ fn build_vhacd_shape(
     max_convex_hulls: u32,
 ) -> SharedShape {
     let (verts, valid_indices, lo, hi) = collect_scaled_mesh_data(mesh, pre_rot, scale_xyz);
+    build_vhacd_from_data(&verts, &valid_indices, mesh.indices.len(), lo, hi, resolution, max_convex_hulls)
+}
 
-    if verts.len() < 4 || mesh.indices.is_empty() || !lo[0].is_finite() {
+fn build_vhacd_from_data(
+    verts: &[Vector],
+    valid_indices: &[[u32; 3]],
+    raw_index_count: usize,
+    lo: [f32; 3],
+    hi: [f32; 3],
+    resolution: u32,
+    max_convex_hulls: u32,
+) -> SharedShape {
+    if verts.len() < 4 || raw_index_count == 0 || !lo[0].is_finite() {
         return SharedShape::cuboid(0.01, 0.01, 0.01);
     }
 
@@ -323,18 +336,18 @@ fn build_vhacd_shape(
 
     let min_span = (hi[0] - lo[0]).min(hi[1] - lo[1]).min(hi[2] - lo[2]);
     if min_span <= 1e-4 {
-        return SharedShape::convex_hull(&verts).unwrap_or_else(fallback_box);
+        return SharedShape::convex_hull(verts).unwrap_or_else(fallback_box);
     }
 
     // Simple 12-triangle boxes/tetrahedra are already convex; skip voxel V-HACD overhead.
-    if mesh.indices.len() <= 12
-        && let Some(hull) = SharedShape::convex_hull(&verts)
+    if raw_index_count <= 12
+        && let Some(hull) = SharedShape::convex_hull(verts)
     {
         return hull;
     }
 
     if valid_indices.is_empty() {
-        return SharedShape::convex_hull(&verts).unwrap_or_else(fallback_box);
+        return SharedShape::convex_hull(verts).unwrap_or_else(fallback_box);
     }
 
     let params = VHACDParameters {
@@ -350,9 +363,9 @@ fn build_vhacd_shape(
         ..VHACDParameters::default()
     };
 
-    let decomp = VHACD::decompose(&params, &verts, &valid_indices, true);
+    let decomp = VHACD::decompose(&params, verts, valid_indices, true);
     let mut parts: Vec<(Pose, SharedShape)> = Vec::new();
-    for (hull_verts, hull_indices) in decomp.compute_exact_convex_hulls(&verts, &valid_indices) {
+    for (hull_verts, hull_indices) in decomp.compute_exact_convex_hulls(verts, valid_indices) {
         if hull_verts.len() >= 4
             && let Some(convex) = (!hull_indices.is_empty())
                 .then(|| SharedShape::convex_mesh(hull_verts.clone(), &hull_indices))
@@ -371,7 +384,7 @@ fn build_vhacd_shape(
         return SharedShape::compound(parts);
     }
 
-    SharedShape::convex_hull(&verts).unwrap_or_else(fallback_box)
+    SharedShape::convex_hull(verts).unwrap_or_else(fallback_box)
 }
 
 fn effective_constraint_for_orientation_freedom(
@@ -448,6 +461,52 @@ pub fn gravity_settle_with_callbacks(
     )
 }
 
+fn mesh_local_bounds(mesh: &TriMesh) -> Aabb {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for &p in &mesh.positions {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            continue;
+        }
+        lo[0] = lo[0].min(p[0]);
+        lo[1] = lo[1].min(p[1]);
+        lo[2] = lo[2].min(p[2]);
+        hi[0] = hi[0].max(p[0]);
+        hi[1] = hi[1].max(p[1]);
+        hi[2] = hi[2].max(p[2]);
+    }
+    if lo[0].is_finite() {
+        [lo, hi]
+    } else {
+        [[0.0; 3], [0.0; 3]]
+    }
+}
+
+#[inline]
+fn transform_aabb_z_range(local: Aabb, tf: &Transform3x4) -> (f32, f32) {
+    let mut z_min = tf[2][3];
+    let mut z_max = tf[2][3];
+    for c in 0..3 {
+        let a = tf[2][c] * local[0][c];
+        let b = tf[2][c] * local[1][c];
+        z_min += a.min(b);
+        z_max += a.max(b);
+    }
+    (z_min, z_max)
+}
+
+#[inline]
+fn aabbs_overlap_padded(a: Aabb, pad_a: (f32, f32), b: Aabb, pad_b: (f32, f32)) -> bool {
+    let p_xy = pad_a.0 + pad_b.0;
+    let p_z = pad_a.1 + pad_b.1;
+    a[0][0] <= b[1][0] + p_xy
+        && a[1][0] + p_xy >= b[0][0]
+        && a[0][1] <= b[1][1] + p_xy
+        && a[1][1] + p_xy >= b[0][1]
+        && a[0][2] <= b[1][2] + p_z
+        && a[1][2] + p_z >= b[0][2]
+}
+
 struct DynamicPart {
     inst_idx: usize,
     inst_id: InstanceId,
@@ -458,6 +517,7 @@ struct DynamicPart {
     initial_rot_for_clamp: Quat,
     clamp_tilt: bool,
     half_xy_z: (f32, f32),
+    local_bounds: Aabb,
     current_tf: Transform3x4,
 }
 
@@ -476,8 +536,39 @@ fn run_exact_clearance_rollback_pass(
     const BOUND_TOL: f32 = 0.05;
     let [bx0, bx1, by0, by1, min_z, ceiling_z] = chamber_bounds;
 
+    // Precompute fixed world AABBs once and sort by X-min for sweep-and-prune.
+    let mut fixed_info: Vec<(usize, Aabb, (f32, f32))> = Vec::with_capacity(fixed_indices.len());
+    let mut max_fixed_pad_xy = 0.0_f32;
+    for &fidx in fixed_indices {
+        if let Some(fx) = job.instances.get(fidx)
+            && let Some(proto_f) = job.part(fx.part_id)
+        {
+            let half_f = cfg.part_half_clearance_xy_z(proto_f.mesh.volume_mm3);
+            let pad_f = (half_f.0 + 1e-3, half_f.1 + 1e-3);
+            max_fixed_pad_xy = max_fixed_pad_xy.max(pad_f.0);
+            fixed_info.push((fidx, fx.mesh_world_bounds(&proto_f.mesh), pad_f));
+        }
+    }
+    fixed_info.sort_unstable_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+
+    // Precompute dynamic world AABBs once; only recomputed on rollback.
+    let mut dyn_wbs: Vec<Aabb> = dynamic_parts
+        .iter()
+        .map(|d| {
+            let inst = &job.instances[d.inst_idx];
+            job.part(inst.part_id)
+                .map_or([[0.0; 3], [0.0; 3]], |proto| inst.mesh_world_bounds(&proto.mesh))
+        })
+        .collect();
+    let max_dyn_pad_xy = dynamic_parts
+        .iter()
+        .map(|d| d.half_xy_z.0 + 1e-3)
+        .fold(0.0_f32, f32::max);
+    let mut dyn_order: Vec<usize> = (0..dynamic_parts.len()).collect();
+
     for _pass in 0..=dynamic_parts.len() {
         let mut changed = false;
+        dyn_order.sort_unstable_by(|&a, &b| dyn_wbs[a][0][0].total_cmp(&dyn_wbs[b][0][0]));
 
         for pos in 0..dynamic_parts.len() {
             if !accepted[pos] {
@@ -491,12 +582,14 @@ fn run_exact_clearance_rollback_pass(
             let Some(bvh_a) = bvh_map.get(&proto_a.id) else {
                 continue;
             };
-            let wb_a = inst.mesh_world_bounds(&proto_a.mesh);
+            let wb_a = dyn_wbs[pos];
+            let pad_a = (d.half_xy_z.0 + 1e-3, d.half_xy_z.1 + 1e-3);
 
             let mut bad = !aabb_within_chamber(wb_a, bx0, bx1, by0, by1, min_z, ceiling_z, BOUND_TOL);
 
             if !bad
                 && let Some((nbz_mesh, nbz_bvh, nbz_tf, nbz_wb, nbz_cl)) = nbz_exact
+                && aabbs_overlap_padded(wb_a, (*nbz_cl, *nbz_cl), *nbz_wb, (0.0, 0.0))
                 && nbz_violated(
                     &proto_a.mesh,
                     bvh_a,
@@ -513,7 +606,14 @@ fn run_exact_clearance_rollback_pass(
             }
 
             if !bad {
-                for &fidx in fixed_indices {
+                let x_limit = wb_a[1][0] + pad_a.0 + max_fixed_pad_xy;
+                for &(fidx, wb_f, pad_f) in &fixed_info {
+                    if wb_f[0][0] > x_limit {
+                        break;
+                    }
+                    if !aabbs_overlap_padded(wb_a, pad_a, wb_f, pad_f) {
+                        continue;
+                    }
                     let fx = &job.instances[fidx];
                     let Some(proto_f) = job.part(fx.part_id) else {
                         continue;
@@ -521,18 +621,17 @@ fn run_exact_clearance_rollback_pass(
                     let Some(bvh_f) = bvh_map.get(&proto_f.id) else {
                         continue;
                     };
-                    let half_f = cfg.part_half_clearance_xy_z(proto_f.mesh.volume_mm3);
                     if pair_violates_clearance(
                         &proto_a.mesh,
                         bvh_a,
                         &inst.transform,
                         wb_a,
-                        (d.half_xy_z.0 + 1e-3, d.half_xy_z.1 + 1e-3),
+                        pad_a,
                         &proto_f.mesh,
                         bvh_f,
                         &fx.transform,
-                        fx.mesh_world_bounds(&proto_f.mesh),
-                        (half_f.0 + 1e-3, half_f.1 + 1e-3),
+                        wb_f,
+                        pad_f,
                     ) {
                         bad = true;
                         break;
@@ -541,8 +640,18 @@ fn run_exact_clearance_rollback_pass(
             }
 
             if !bad {
-                for (other_pos, d_other) in dynamic_parts.iter().enumerate() {
+                let x_limit = wb_a[1][0] + pad_a.0 + max_dyn_pad_xy;
+                for &other_pos in &dyn_order {
                     if other_pos == pos {
+                        continue;
+                    }
+                    let wb_b = dyn_wbs[other_pos];
+                    if wb_b[0][0] > x_limit {
+                        break;
+                    }
+                    let d_other = &dynamic_parts[other_pos];
+                    let pad_b = (d_other.half_xy_z.0 + 1e-3, d_other.half_xy_z.1 + 1e-3);
+                    if !aabbs_overlap_padded(wb_a, pad_a, wb_b, pad_b) {
                         continue;
                     }
                     let inst_b = &job.instances[d_other.inst_idx];
@@ -557,12 +666,12 @@ fn run_exact_clearance_rollback_pass(
                         bvh_a,
                         &inst.transform,
                         wb_a,
-                        (d.half_xy_z.0 + 1e-3, d.half_xy_z.1 + 1e-3),
+                        pad_a,
                         &proto_b.mesh,
                         bvh_b,
                         &inst_b.transform,
-                        inst_b.mesh_world_bounds(&proto_b.mesh),
-                        (d_other.half_xy_z.0 + 1e-3, d_other.half_xy_z.1 + 1e-3),
+                        wb_b,
+                        pad_b,
                     ) {
                         bad = true;
                         break;
@@ -571,10 +680,12 @@ fn run_exact_clearance_rollback_pass(
             }
 
             if bad {
+                let mesh_a = std::sync::Arc::clone(&proto_a.mesh);
                 accepted[pos] = false;
                 rolled_back[pos] = true;
                 if let Some(inst_mut) = job.instances.get_mut(d.inst_idx) {
                     inst_mut.transform = d.initial_tf;
+                    dyn_wbs[pos] = inst_mut.mesh_world_bounds(&mesh_a);
                 }
                 changed = true;
             }
@@ -658,6 +769,23 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
         });
     }
 
+    if is_cancelled(cancel) {
+        return Err(NestCraftError::InvalidInput("gravity settle cancelled".to_owned()));
+    }
+    if is_cancelled(stop_and_apply) {
+        return Ok(GravitySettleResult {
+            settled_count: movable_indices.len(),
+            moved_count: 0,
+            rolled_back_count: 0,
+            max_z_before_mm,
+            max_z_after_mm: max_z_before_mm,
+            z_reduction_mm: 0.0,
+            steps_run: 0,
+            stopped_early: true,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        });
+    }
+
     let anisotropic_z =
         cfg.separate_z_distance && !cfg.allow_micro_rotations && cfg.min_distance_mm > 1e-3 && cfg.min_z_distance_mm > 1e-3;
     let z_scale: f32 = if anisotropic_z {
@@ -668,16 +796,121 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
     let use_pre_rot = (z_scale - 1.0).abs() > 1e-4;
     let scale_xyz = [PHYS_SCALE, PHYS_SCALE, PHYS_SCALE * z_scale];
 
-    // Precompute BVHs & shapes per prototype.
-    let mut bvh_map: HashMap<PartId, MeshBvh> = HashMap::new();
-    let mut shape_cache: HashMap<ShapeCacheKey, SharedShape> = HashMap::new();
+    // Precompute BVHs & local bounds deterministically once per unique PartId.
+    let mut unique_part_ids: Vec<PartId> = movable_indices
+        .iter()
+        .chain(fixed_indices.iter())
+        .filter_map(|&idx| job.instances.get(idx).map(|inst| inst.part_id))
+        .filter(|pid| job.part(*pid).is_some())
+        .collect();
+    unique_part_ids.sort_unstable_by_key(|pid| pid.0);
+    unique_part_ids.dedup();
 
-    for &idx in movable_indices.iter().chain(fixed_indices.iter()) {
-        let inst = &job.instances[idx];
-        let Some(proto) = job.part(inst.part_id) else {
-            continue;
+    let mut bvh_map: HashMap<PartId, MeshBvh> = HashMap::with_capacity(unique_part_ids.len());
+    let mut local_bounds_map: HashMap<PartId, Aabb> = HashMap::with_capacity(unique_part_ids.len());
+    if unique_part_ids.len() > 1 {
+        let built: Result<Vec<(PartId, MeshBvh, Aabb)>> = unique_part_ids
+            .par_iter()
+            .map(|&pid| {
+                if is_cancelled(cancel) {
+                    return Err(NestCraftError::InvalidInput("gravity settle cancelled".to_owned()));
+                }
+                let proto = job
+                    .part(pid)
+                    .ok_or_else(|| NestCraftError::InvalidInput("missing part prototype".to_owned()))?;
+                Ok((pid, MeshBvh::build(&proto.mesh), mesh_local_bounds(&proto.mesh)))
+            })
+            .collect();
+        for (pid, bvh, lb) in built? {
+            bvh_map.insert(pid, bvh);
+            local_bounds_map.insert(pid, lb);
+        }
+    } else if let Some(&pid) = unique_part_ids.first() {
+        if is_cancelled(cancel) {
+            return Err(NestCraftError::InvalidInput("gravity settle cancelled".to_owned()));
+        }
+        if let Some(proto) = job.part(pid) {
+            bvh_map.insert(pid, MeshBvh::build(&proto.mesh));
+            local_bounds_map.insert(pid, mesh_local_bounds(&proto.mesh));
+        }
+    }
+
+    // Collect unique collider shape jobs deterministically and build V-HACD / static shapes in parallel.
+    let mut shape_jobs: BTreeMap<ShapeCacheKey, (&TriMesh, Quat)> = BTreeMap::new();
+    if cfg.avoid_no_build_zone
+        && let Some(ref nbz) = job.no_build_zone
+        && nbz.enabled
+    {
+        let tf = nbz.transform();
+        let rot = mat3_to_quat(rotation_from_transform(&tf));
+        let pre = if use_pre_rot { rot } else { Quat::IDENTITY };
+        let key = ShapeCacheKey {
+            part_id: u64::MAX,
+            pre_rot_bits: quantize_quat_bits(pre),
+            is_static: true,
         };
-        bvh_map.entry(proto.id).or_insert_with(|| MeshBvh::build(&proto.mesh));
+        shape_jobs.entry(key).or_insert((&nbz.mesh, pre));
+    }
+    for &idx in &fixed_indices {
+        if let Some(inst) = job.instances.get(idx)
+            && let Some(proto) = job.part(inst.part_id)
+        {
+            let rot = mat3_to_quat(rotation_from_transform(&inst.transform));
+            let pre = if use_pre_rot { rot } else { Quat::IDENTITY };
+            let key = ShapeCacheKey {
+                part_id: u64::from(proto.id.0),
+                pre_rot_bits: quantize_quat_bits(pre),
+                is_static: true,
+            };
+            shape_jobs.entry(key).or_insert((&proto.mesh, pre));
+        }
+    }
+    for &idx in &movable_indices {
+        if let Some(inst) = job.instances.get(idx)
+            && let Some(proto) = job.part(inst.part_id)
+        {
+            let init_rot = mat3_to_quat(rotation_from_transform(&inst.transform));
+            let pre_rot = if use_pre_rot { init_rot } else { Quat::IDENTITY };
+            let key = ShapeCacheKey {
+                part_id: u64::from(proto.id.0),
+                pre_rot_bits: quantize_quat_bits(pre_rot),
+                is_static: false,
+            };
+            shape_jobs.entry(key).or_insert((&proto.mesh, pre_rot));
+        }
+    }
+
+    let shape_job_list: Vec<(ShapeCacheKey, &TriMesh, Quat)> =
+        shape_jobs.into_iter().map(|(k, (m, r))| (k, m, r)).collect();
+    let mut shape_cache: HashMap<ShapeCacheKey, SharedShape> = HashMap::with_capacity(shape_job_list.len());
+    if shape_job_list.len() > 1 {
+        let built: Result<Vec<(ShapeCacheKey, SharedShape)>> = shape_job_list
+            .par_iter()
+            .map(|&(key, mesh, pre_rot)| {
+                if is_cancelled(cancel) {
+                    return Err(NestCraftError::InvalidInput("gravity settle cancelled".to_owned()));
+                }
+                let shape = if key.is_static {
+                    build_static_shape(mesh, pre_rot, scale_xyz, cfg.vhacd_resolution, cfg.max_convex_hulls)
+                } else {
+                    build_vhacd_shape(mesh, pre_rot, scale_xyz, cfg.vhacd_resolution, cfg.max_convex_hulls)
+                };
+                Ok((key, shape))
+            })
+            .collect();
+        for (key, shape) in built? {
+            shape_cache.insert(key, shape);
+        }
+    } else if let Some(&(key, mesh, pre_rot)) = shape_job_list.first() {
+        if is_cancelled(cancel) {
+            return Err(NestCraftError::InvalidInput("gravity settle cancelled".to_owned()));
+        }
+        let shape = if key.is_static {
+            build_static_shape(mesh, pre_rot, scale_xyz, cfg.vhacd_resolution, cfg.max_convex_hulls)
+        } else {
+            build_vhacd_shape(mesh, pre_rot, scale_xyz, cfg.vhacd_resolution, cfg.max_convex_hulls)
+        };
+        shape_cache.insert(key, shape);
     }
 
     let mut bodies = RigidBodySet::new();
@@ -768,11 +1001,11 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
             is_static: true,
         };
         let shape = shape_cache
-            .entry(key)
-            .or_insert_with(|| {
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| {
                 build_static_shape(&nbz.mesh, pre, scale_xyz, cfg.vhacd_resolution, cfg.max_convex_hulls)
-            })
-            .clone();
+            });
         let t_phys = Vector::new(
             tf[0][3] * scale_xyz[0],
             tf[1][3] * scale_xyz[1],
@@ -812,8 +1045,9 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
             is_static: true,
         };
         let shape = shape_cache
-            .entry(key)
-            .or_insert_with(|| {
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| {
                 build_static_shape(
                     &proto.mesh,
                     pre,
@@ -821,8 +1055,7 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
                     cfg.vhacd_resolution,
                     cfg.max_convex_hulls,
                 )
-            })
-            .clone();
+            });
         let t_phys = Vector::new(
             inst.transform[0][3] * scale_xyz[0],
             inst.transform[1][3] * scale_xyz[1],
@@ -865,8 +1098,9 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
             is_static: false,
         };
         let shape = shape_cache
-            .entry(key)
-            .or_insert_with(|| {
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| {
                 build_vhacd_shape(
                     &proto.mesh,
                     pre_rot,
@@ -874,8 +1108,7 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
                     cfg.vhacd_resolution,
                     cfg.max_convex_hulls,
                 )
-            })
-            .clone();
+            });
 
         let eff_constraint = effective_constraint_for_orientation_freedom(inst.constraint, freedom);
         let (locked_axes, clamp_tilt) = match eff_constraint {
@@ -911,6 +1144,10 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
             .build();
         colliders.insert_with_parent(col, rb, &mut bodies);
 
+        let local_bounds = local_bounds_map
+            .get(&inst.part_id)
+            .copied()
+            .unwrap_or_else(|| mesh_local_bounds(&proto.mesh));
         dynamic_parts.push(DynamicPart {
             inst_idx: idx,
             inst_id: inst.id,
@@ -921,6 +1158,7 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
             initial_rot_for_clamp: body_init_rot,
             clamp_tilt,
             half_xy_z,
+            local_bounds,
             current_tf: inst.transform,
         });
     }
@@ -938,14 +1176,21 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
     let max_tilt_rad = clamp_finite(cfg.max_tilt_deg, 10.0, 0.5, 45.0).to_radians();
     let time_limit_secs = clamp_finite(cfg.time_limit_secs, 10.0, 0.25, 120.0);
 
+    // Fixed parts do not move during the simulation; compute their max Z once.
+    let mut fixed_max_z = 0.0_f32;
+    for &idx in &fixed_indices {
+        if let Some(inst) = job.instances.get(idx)
+            && let Some(proto) = job.part(inst.part_id)
+        {
+            fixed_max_z = fixed_max_z.max(inst.mesh_world_bounds(&proto.mesh)[1][2]);
+        }
+    }
+
     let mut best_snapshot: Vec<Transform3x4> = dynamic_parts.iter().map(|d| d.initial_tf).collect();
     let mut best_max_z = max_z_before_mm;
     let mut best_sum_min_z: f64 = dynamic_parts
         .iter()
-        .filter_map(|d| {
-            job.part(d.part_id)
-                .map(|proto| f64::from(job.instances[d.inst_idx].mesh_world_bounds(&proto.mesh)[0][2]))
-        })
+        .map(|d| f64::from(transform_aabb_z_range(d.local_bounds, &d.initial_tf).0))
         .sum();
     let mut steps_run = 0_u32;
     let mut stopped_early = false;
@@ -991,7 +1236,7 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
         steps_run = step;
 
         let mut sleeping_count = 0_usize;
-        let mut step_max_z = 0.0_f32;
+        let mut step_max_z = fixed_max_z;
         let mut sum_min_z = 0.0_f64;
 
         // Read back poses + clamp micro-rotations when unlocked.
@@ -1015,24 +1260,9 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
                 let final_rot = (rot * d.pre_rot).normalize();
                 d.current_tf = quat_to_transform(final_rot, t_mm);
             }
-        }
-
-        // Compute current chamber max Z and total base elevation across dynamic parts.
-        for &idx in &fixed_indices {
-            if let Some(inst) = job.instances.get(idx)
-                && let Some(proto) = job.part(inst.part_id)
-            {
-                step_max_z = step_max_z.max(inst.mesh_world_bounds(&proto.mesh)[1][2]);
-            }
-        }
-        for d in &dynamic_parts {
-            if let Some(proto) = job.part(d.part_id) {
-                let mut probe = job.instances[d.inst_idx].clone();
-                probe.transform = d.current_tf;
-                let wb = probe.mesh_world_bounds(&proto.mesh);
-                step_max_z = step_max_z.max(wb[1][2]);
-                sum_min_z += f64::from(wb[0][2]);
-            }
+            let (z_min, z_max) = transform_aabb_z_range(d.local_bounds, &d.current_tf);
+            step_max_z = step_max_z.max(z_max);
+            sum_min_z += f64::from(z_min);
         }
 
         let max_z_improved = step_max_z + 1e-3 < best_max_z;
@@ -1075,21 +1305,10 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
     }
 
     // Apply latest (or best if current regressed in max_z) physics poses.
-    let mut cur_max_z = 0.0_f32;
-    for &idx in &fixed_indices {
-        if let Some(inst) = job.instances.get(idx)
-            && let Some(proto) = job.part(inst.part_id)
-        {
-            cur_max_z = cur_max_z.max(inst.mesh_world_bounds(&proto.mesh)[1][2]);
-        }
-    }
+    let mut cur_max_z = fixed_max_z;
     for d in &dynamic_parts {
-        if let Some(proto) = job.part(d.part_id) {
-            let mut probe = job.instances[d.inst_idx].clone();
-            probe.transform = d.current_tf;
-            let wb = probe.mesh_world_bounds(&proto.mesh);
-            cur_max_z = cur_max_z.max(wb[1][2]);
-        }
+        let (_, z_max) = transform_aabb_z_range(d.local_bounds, &d.current_tf);
+        cur_max_z = cur_max_z.max(z_max);
     }
     let use_best_snap = cur_max_z > best_max_z + 0.5;
 
@@ -1147,9 +1366,8 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
     // then re-run the bounds/clearance fixed-point pass so reverts cannot overlap active movers.
     if cfg.prevent_interlocking && accepted.iter().any(|&a| a) {
         let il_cfg = InterlockConfig::default();
-        if let Ok(il_rep) = detect_interlocking(job, 1.5, &il_cfg, None, cancel)
-            && !il_rep.trapped_ids.is_empty()
-        {
+        let il_rep = detect_interlocking(job, 1.5, &il_cfg, None, cancel)?;
+        if !il_rep.trapped_ids.is_empty() {
             let mut any_reverted = false;
             for (pos, d) in dynamic_parts.iter().enumerate() {
                 if accepted[pos] && il_rep.trapped_ids.contains(&d.inst_id) {
@@ -1476,5 +1694,65 @@ mod tests {
             None,
         );
         assert!(res_cancel.is_err());
+    }
+
+    #[test]
+    fn multi_instance_stack_is_deterministic_and_clearance_safe() {
+        let make_job = || {
+            let mut job = BuildJob::new(MachineProfile::FormigaP110);
+            job.clearance_mm = 2.5;
+            let cup_pid = job.add_part("Cup", open_cup_mesh([45.0, 45.0, 22.0], 5.0));
+            let box_pid = job.add_part("Box", box_mesh([0.0, 0.0, 0.0], [18.0, 18.0, 12.0]));
+
+            let _ = job
+                .add_instance(cup_pid, transform_from_translation_euler_deg([30.0, 30.0, 10.0], [0.0, 0.0, 0.0]))
+                .expect("cup");
+            for z in [40.0, 62.0, 84.0, 106.0] {
+                let _ = job
+                    .add_instance(box_pid, transform_from_translation_euler_deg([43.0, 43.0, z], [0.0, 0.0, 0.0]))
+                    .expect("box");
+            }
+            job
+        };
+
+        let cfg = GravitySettleConfig {
+            min_distance_mm: 2.5,
+            wall_margin_mm: 2.0,
+            min_z_mm: 1.0,
+            max_steps: 240,
+            ..GravitySettleConfig::default()
+        };
+
+        let mut job_a = make_job();
+        let mut job_b = make_job();
+        let res_a = gravity_settle(&mut job_a, &cfg, None, None).expect("settle a");
+        let res_b = gravity_settle(&mut job_b, &cfg, None, None).expect("settle b");
+
+        assert_eq!(res_a.settled_count, res_b.settled_count);
+        assert_eq!(res_a.moved_count, res_b.moved_count);
+        assert_eq!(res_a.rolled_back_count, res_b.rolled_back_count);
+        assert_eq!(res_a.steps_run, res_b.steps_run);
+        assert!((res_a.max_z_after_mm - res_b.max_z_after_mm).abs() <= 1e-5);
+        assert!(res_a.z_reduction_mm > 15.0, "expected Z compaction: {res_a:?}");
+
+        for (ia, ib) in job_a.instances.iter().zip(job_b.instances.iter()) {
+            for r in 0..3 {
+                for c in 0..4 {
+                    assert!(
+                        (ia.transform[r][c] - ib.transform[r][c]).abs() <= 1e-5,
+                        "non-deterministic transform at ({r},{c}): {} vs {}",
+                        ia.transform[r][c],
+                        ib.transform[r][c]
+                    );
+                }
+            }
+        }
+
+        let col = collision::detect_collisions(&job_a, None, 2.5);
+        assert!(
+            col.pairs.is_empty(),
+            "multi-instance stack violated 2.5mm clearance: {:?}",
+            col.pairs
+        );
     }
 }
