@@ -69,28 +69,57 @@ impl NestCraftApp {
     }
 
     pub(crate) fn draw_duplicate_modal(&mut self, ctx: &egui::Context) {
+        let dup_open_id = egui::Id::unique("sls_dup_modal_was_open");
+        let dup_buf_id = egui::Id::unique("sls_dup_total_buf");
         if !self.dup_dialog_open {
+            ctx.data_mut(|d| d.insert_temp(dup_open_id, false));
             return;
         }
         if self.selected_set.is_empty() && self.selected.is_none() {
             self.dup_dialog_open = false;
+            ctx.data_mut(|d| d.insert_temp(dup_open_id, false));
             return;
         }
         let mut open = self.dup_dialog_open;
         let mut apply = false;
         let mut cancel = false;
 
+        let just_opened = ctx.data_mut(|d| {
+            let was = d.get_temp::<bool>(dup_open_id).unwrap_or(false);
+            d.insert_temp(dup_open_id, true);
+            !was
+        });
+
         centered_modal_window(ctx, "Duplicate Parts", &mut open).show(ctx, |ui| {
-            let mut total = self.dup_total.max(1);
-            let total_changed = row(ui, "Total Count", |ui| {
-                ui.add(egui::DragValue::new(&mut total).range(1..=500).speed(0.2))
-                    .changed()
+            let mut buf = if just_opened {
+                self.dup_total.max(1).to_string()
+            } else {
+                ctx.data_mut(|d| d.get_temp::<String>(dup_buf_id).unwrap_or_default())
+            };
+            let resp = row(ui, "Total Count", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut buf).desired_width(64.0))
             });
-            if total_changed {
-                self.dup_total = total;
-                self.dup_exact_total = true;
-                self.dup_counts = distribute_compact_grid(self.dup_total, self.dup_axes);
+            if just_opened {
+                resp.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ctx, resp.id) {
+                    let len = buf.chars().count();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(len),
+                    )));
+                    state.store(ctx, resp.id);
+                }
             }
+            if resp.changed() {
+                if let Ok(parsed) = buf.trim().parse::<usize>() {
+                    self.dup_total = parsed.clamp(1, 500);
+                    self.dup_exact_total = true;
+                    self.dup_counts = distribute_compact_grid(self.dup_total, self.dup_axes);
+                }
+            } else if !resp.has_focus() {
+                buf = self.dup_total.max(1).to_string();
+            }
+            ctx.data_mut(|d| d.insert_temp(dup_buf_id, buf));
 
             ui.separator();
             let mut axis_changed = false;
