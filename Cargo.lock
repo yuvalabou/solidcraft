@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "nestcraft"
-version = "0.51.2"
+version = "0.53.0"
 dependencies = [
  "eframe",
  "egui",
@@ -4042,7 +4042,7 @@ dependencies = [
 
 [[package]]
 name = "nestcraft-core"
-version = "0.51.2"
+version = "0.53.0"
 dependencies = [
  "quick-xml",
  "rapier3d",

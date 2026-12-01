@@ -212,6 +212,7 @@ pub(crate) fn trimesh_to_scene(mesh: &TriMesh, transform: &Transform3x4, color: 
                     alpha: 0.55,
                     width: 1.1,
                     on_top: false,
+                    motion_slot: 0,
                 });
             }
         }
