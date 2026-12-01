@@ -2,7 +2,7 @@
 //! `u64` bitpacked clearance masks, coarse-first rotation symmetry pruning, local-space `MeshBvh`,
 //! and RAM/CPU resource guardrails for 3D nesting.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::model::{
@@ -791,28 +791,44 @@ pub fn voxelize_mesh_flood_fill(
     let (wnx, wny, wnz) = (surface.nx, surface.ny, surface.nz);
     let (inner_nx, inner_ny, inner_nz) = (wnx - 2, wny - 2, wnz - 2);
 
-    // 6-connected exterior BFS flood-fill starting from (0, 0, 0).
+    // 6-connected exterior scanline flood-fill starting from (0, 0, 0).
     let mut visited = BitGrid3D::new(wnx, wny, wnz, max_bytes)?;
-    let fits_u32 = wnx
-        .checked_mul(wny)
-        .and_then(|v| v.checked_mul(wnz))
-        .is_some_and(|v| u32::try_from(v).is_ok());
-    if fits_u32 {
-        flood_exterior::<u32>(&surface, &mut visited, cancel)?;
-    } else {
-        flood_exterior::<u64>(&surface, &mut visited, cancel)?;
-    }
+    flood_exterior_scanline(&surface, &mut visited, cancel)?;
 
     let solid_nx = inner_nx + 2 * pad_voxels[0];
     let solid_ny = inner_ny + 2 * pad_voxels[1];
     let solid_nz = inner_nz + 2 * pad_voxels[2];
     let mut solid = BitGrid3D::new(solid_nx, solid_ny, solid_nz, max_bytes)?;
 
+    // Word-level copy of `(surface | !visited)` from inner `[1..=inner]` into `solid` at `pad_voxels`.
+    let px = pad_voxels[0];
     for iz in 0..inner_nz {
+        let src_z = (iz + 1) * surface.ny;
+        let dst_z = (pad_voxels[2] + iz) * solid.ny;
         for iy in 0..inner_ny {
-            for ix in 0..inner_nx {
-                if surface.get(ix + 1, iy + 1, iz + 1) || !visited.get(ix + 1, iy + 1, iz + 1) {
-                    solid.set(pad_voxels[0] + ix, pad_voxels[1] + iy, pad_voxels[2] + iz);
+            let src_row = (src_z + iy + 1) * surface.words_x;
+            let dst_row = (dst_z + pad_voxels[1] + iy) * solid.words_x;
+            let x_lo = 1_usize;
+            let x_hi = 1 + inner_nx;
+            for wx in (x_lo >> 6)..=((x_hi - 1) >> 6) {
+                let base = wx * 64;
+                let valid = bit_range_mask(
+                    x_lo.saturating_sub(base).min(64),
+                    x_hi.saturating_sub(base).min(64),
+                );
+                let bits = (surface.words[src_row + wx] | !visited.words[src_row + wx]) & valid;
+                if bits == 0 {
+                    continue;
+                }
+                let dst_pos = px as isize + (base as isize - 1);
+                let dst_word = dst_pos.div_euclid(64);
+                let shift = dst_pos.rem_euclid(64) as u32;
+                let (lo, hi) = split_shift(bits, shift);
+                if lo != 0 && dst_word >= 0 && (dst_word as usize) < solid.words_x {
+                    solid.words[dst_row + dst_word as usize] |= lo;
+                }
+                if hi != 0 && dst_word + 1 >= 0 && ((dst_word + 1) as usize) < solid.words_x {
+                    solid.words[dst_row + (dst_word + 1) as usize] |= hi;
                 }
             }
         }
@@ -898,9 +914,15 @@ fn rasterize_mesh_surface(
             for iy in lo[1]..=hi[1] {
                 let cy = rmin[1] + (iy as f32 + 0.5) * pitch;
                 for ix in lo[0]..=hi[0] {
+                    let gx = ix + pad;
+                    let gy = iy + pad;
+                    let gz = iz + pad;
+                    if grid.get(gx, gy, gz) {
+                        continue;
+                    }
                     let cx = rmin[0] + (ix as f32 + 0.5) * pitch;
                     if tri.overlaps([cx, cy, cz], [half; 3]) {
-                        grid.set(ix + pad, iy + pad, iz + pad);
+                        grid.set(gx, gy, gz);
                     }
                 }
             }
@@ -909,40 +931,98 @@ fn rasterize_mesh_surface(
     Ok((grid, rmin, dims_mm))
 }
 
-/// Mark every air voxel reachable from `(0, 0, 0)` through 6-connected non-surface voxels.
-/// The queue stores flat voxel indices in `I` (`u32` when the grid fits, else `u64`).
-fn flood_exterior<I>(surface: &BitGrid3D, visited: &mut BitGrid3D, cancel: Option<&AtomicBool>) -> Result<()>
-where
-    I: Copy + TryFrom<usize>,
-    usize: TryFrom<I>,
-{
+/// Mark every air voxel reachable from `(0, 0, 0)` through 6-connected non-surface voxels
+/// using an X-scanline flood fill (dramatically fewer queue ops than per-voxel BFS).
+fn flood_exterior_scanline(
+    surface: &BitGrid3D,
+    visited: &mut BitGrid3D,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     let (wnx, wny, wnz) = (surface.nx, surface.ny, surface.nz);
-    let overflow = || NestCraftError::InvalidInput("flood-fill index overflow".to_owned());
-    let enc = |x: usize, y: usize, z: usize| I::try_from((z * wny + y) * wnx + x).map_err(|_| overflow());
-    let mut queue: VecDeque<I> = VecDeque::new();
-    visited.set(0, 0, 0);
-    queue.push_back(enc(0, 0, 0)?);
+    let words_x = surface.words_x;
+    let mut stack: Vec<(usize, usize, usize)> = Vec::with_capacity(1024);
+    if !surface.get(0, 0, 0) {
+        stack.push((0, 0, 0));
+    }
     let mut pops = 0_usize;
-    while let Some(code) = queue.pop_front() {
+
+    while let Some((sx, y, z)) = stack.pop() {
         pops += 1;
-        if (pops & 4095) == 0 {
+        if (pops & 1023) == 0 {
             check_cancel(cancel)?;
         }
-        let flat = usize::try_from(code).map_err(|_| overflow())?;
-        let (x, y, z) = (flat % wnx, (flat / wnx) % wny, flat / (wnx * wny));
-        let neighbors = [
-            x.checked_sub(1).map(|v| (v, y, z)),
-            (x + 1 < wnx).then_some((x + 1, y, z)),
-            y.checked_sub(1).map(|v| (x, v, z)),
-            (y + 1 < wny).then_some((x, y + 1, z)),
-            z.checked_sub(1).map(|v| (x, y, v)),
-            (z + 1 < wnz).then_some((x, y, z + 1)),
-        ];
-        for (nx, ny, nz) in neighbors.into_iter().flatten() {
-            if !surface.get(nx, ny, nz) && !visited.get(nx, ny, nz) {
-                visited.set(nx, ny, nz);
-                queue.push_back(enc(nx, ny, nz)?);
+        let row = (z * wny + y) * words_x;
+        let is_open = |x: usize, vis: &BitGrid3D| -> bool {
+            let idx = row + (x >> 6);
+            ((surface.words[idx] | vis.words[idx]) >> (x & 63)) & 1 == 0
+        };
+        if !is_open(sx, visited) {
+            continue;
+        }
+        // Expand contiguous open X-span [x_lo..=x_hi].
+        let mut x_lo = sx;
+        while x_lo > 0 && is_open(x_lo - 1, visited) {
+            x_lo -= 1;
+        }
+        let mut x_hi = sx;
+        while x_hi + 1 < wnx && is_open(x_hi + 1, visited) {
+            x_hi += 1;
+        }
+        // Mark [x_lo..=x_hi] visited at word level.
+        let (w_lo, w_hi) = (x_lo >> 6, x_hi >> 6);
+        for wi in w_lo..=w_hi {
+            let b0 = if wi == w_lo { x_lo & 63 } else { 0 };
+            let b1 = if wi == w_hi { (x_hi & 63) + 1 } else { 64 };
+            visited.words[row + wi] |= bit_range_mask(b0, b1);
+        }
+
+        // Seed adjacent Y and Z rows for each open sub-run in [x_lo..=x_hi].
+        let mut seed_row = |ny: usize, nz: usize| {
+            let nrow = (nz * wny + ny) * words_x;
+            let mut in_run = false;
+            for wi in w_lo..=w_hi {
+                let base = wi * 64;
+                let b0 = if wi == w_lo { x_lo & 63 } else { 0 };
+                let b1 = if wi == w_hi { (x_hi & 63) + 1 } else { 64 };
+                let mask = bit_range_mask(b0, b1);
+                let open = !(surface.words[nrow + wi] | visited.words[nrow + wi]) & mask;
+                if open == 0 {
+                    in_run = false;
+                    continue;
+                }
+                if open == mask {
+                    if !in_run {
+                        stack.push((base + b0, ny, nz));
+                        in_run = true;
+                    }
+                    continue;
+                }
+                let mut bx = b0;
+                while bx < b1 {
+                    if (open >> bx) & 1 != 0 {
+                        if !in_run {
+                            stack.push((base + bx, ny, nz));
+                            in_run = true;
+                        }
+                    } else {
+                        in_run = false;
+                    }
+                    bx += 1;
+                }
             }
+        };
+
+        if y > 0 {
+            seed_row(y - 1, z);
+        }
+        if y + 1 < wny {
+            seed_row(y + 1, z);
+        }
+        if z > 0 {
+            seed_row(y, z - 1);
+        }
+        if z + 1 < wnz {
+            seed_row(y, z + 1);
         }
     }
     Ok(())
@@ -1158,15 +1238,36 @@ pub fn edt_3d_squared(
     let max_axis = nx.max(ny).max(nz);
     scratch.prepare(total, max_axis, max_bytes)?;
 
-    // Initialize binary grid & run X pass
+    // Initialize binary grid & run X pass (word-level, skipping completely empty rows).
     for z in 0..nz {
         if (z & 15) == 0 {
             check_cancel(cancel)?;
         }
         for y in 0..ny {
             let row = (z * ny + y) * nx;
-            for x in 0..nx {
-                scratch.f[x] = if solid.get(x, y, z) { 0.0 } else { EDT_INF };
+            let s_row = (z * ny + y) * solid.words_x;
+            let mut any_solid = false;
+            for wx in 0..solid.words_x {
+                if solid.words[s_row + wx] != 0 {
+                    any_solid = true;
+                    break;
+                }
+            }
+            if !any_solid {
+                scratch.dist[row..row + nx].fill(EDT_INF);
+                continue;
+            }
+            for wx in 0..solid.words_x {
+                let w = solid.words[s_row + wx];
+                let base = wx * 64;
+                let end = (base + 64).min(nx);
+                if w == 0 {
+                    scratch.f[base..end].fill(EDT_INF);
+                } else {
+                    for x in base..end {
+                        scratch.f[x] = if (w >> (x - base)) & 1 != 0 { 0.0 } else { EDT_INF };
+                    }
+                }
             }
             edt_1d_into(&scratch.f, nx, scale_sq[0], &mut scratch.v, &mut scratch.z, |x, val| {
                 scratch.dist[row + x] = val;
@@ -1219,7 +1320,7 @@ pub fn dilate_clearance_mask(
     max_bytes: Option<usize>,
     cancel: Option<&AtomicBool>,
 ) -> Result<BitGrid3D> {
-    if radius_xy_voxels <= 0.0 || radius_z_voxels <= 0.0 {
+    if radius_xy_voxels <= 0.0 || radius_z_voxels <= 0.0 || (radius_xy_voxels < 0.9999 && radius_z_voxels < 0.9999) {
         return Ok(solid.clone());
     }
     let z_ratio = radius_xy_voxels / radius_z_voxels;
@@ -2165,25 +2266,27 @@ fn bvh_pair_query(
         let a_end = a_start + na.count_or_right as usize;
         let b_start = nb.left_or_first as usize;
         let b_end = b_start + nb.count_or_right as usize;
-        // Transform b's leaf triangles once instead of once per a-triangle.
-        let mut tb_cache = [[[0.0_f32; 3]; 3]; BVH_LEAF_MAX_TRIS];
+        // Transform b's leaf triangles & AABBs once instead of once per a-triangle.
+        let mut tb_cache = [([[0.0_f32; 3]; 3], [[0.0_f32; 3]; 2]); BVH_LEAF_MAX_TRIS];
         let nb_tris = (b_end - b_start).min(BVH_LEAF_MAX_TRIS);
         for (slot, &tb_idx) in tb_cache.iter_mut().zip(&bvh_b.tri_order[b_start..b_start + nb_tris]) {
             let ib = mesh_b.indices[tb_idx as usize];
-            *slot = [
-                transform_point(tf_b, mesh_b.positions[ib[0] as usize]),
-                transform_point(tf_b, mesh_b.positions[ib[1] as usize]),
-                transform_point(tf_b, mesh_b.positions[ib[2] as usize]),
-            ];
+            let p0 = transform_point(tf_b, mesh_b.positions[ib[0] as usize]);
+            let p1 = transform_point(tf_b, mesh_b.positions[ib[1] as usize]);
+            let p2 = transform_point(tf_b, mesh_b.positions[ib[2] as usize]);
+            *slot = ([p0, p1, p2], tri_aabb(p0, p1, p2));
         }
         for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
             let ia = mesh_a.indices[ta_idx as usize];
-            let ta = [
-                transform_point(tf_a, mesh_a.positions[ia[0] as usize]),
-                transform_point(tf_a, mesh_a.positions[ia[1] as usize]),
-                transform_point(tf_a, mesh_a.positions[ia[2] as usize]),
-            ];
-            for &tb in &tb_cache[..nb_tris] {
+            let p0 = transform_point(tf_a, mesh_a.positions[ia[0] as usize]);
+            let p1 = transform_point(tf_a, mesh_a.positions[ia[1] as usize]);
+            let p2 = transform_point(tf_a, mesh_a.positions[ia[2] as usize]);
+            let ta = [p0, p1, p2];
+            let ba = tri_aabb(p0, p1, p2);
+            for &(tb, bb) in &tb_cache[..nb_tris] {
+                if aabb_min_dist_sq(ba, bb) >= *best_d2 {
+                    continue;
+                }
                 let (pa, pb, d2) = tri_tri_closest_points(ta, tb);
                 if d2 < *best_d2 {
                     *best_d2 = d2;

@@ -657,13 +657,19 @@ struct CachedMaskEntry {
     contact_surface: ContactSurfaceMask,
     bottom_z: Vec<u16>,
     bottom_z_probes: Vec<(usize, usize, u16)>,
+    bottom_z_row_spans: Vec<(usize, usize, usize)>,
     has_cavity: bool,
 }
 
-fn compute_bottom_z_profile(mask: &BitGrid3D) -> (Vec<u16>, Vec<(usize, usize, u16)>) {
+fn compute_bottom_z_profile(
+    mask: &BitGrid3D,
+) -> (Vec<u16>, Vec<(usize, usize, u16)>, Vec<(usize, usize, usize)>) {
     let mut bottom_z = vec![u16::MAX; mask.nx * mask.ny];
+    let mut row_spans = Vec::with_capacity(mask.ny);
     for iy in 0..mask.ny {
         let row_out = iy * mask.nx;
+        let mut x_lo = usize::MAX;
+        let mut x_hi = 0_usize;
         for wx in 0..mask.words_x {
             let base = wx * 64;
             let valid_bits = (mask.nx.saturating_sub(base)).min(64);
@@ -682,10 +688,16 @@ fn compute_bottom_z_profile(mask: &BitGrid3D) -> (Vec<u16>, Vec<(usize, usize, u
                 while bits != 0 {
                     let b = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    bottom_z[row_out + base + b] = z_u16;
+                    let ix = base + b;
+                    bottom_z[row_out + ix] = z_u16;
+                    x_lo = x_lo.min(ix);
+                    x_hi = x_hi.max(ix + 1);
                 }
                 remaining &= !hit;
             }
+        }
+        if x_lo < x_hi {
+            row_spans.push((iy, x_lo, x_hi));
         }
     }
     // Precompute up to 5 well-spaced occupied probe points (center + 4 quadrants) for O(1) quick-reject.
@@ -705,7 +717,7 @@ fn compute_bottom_z_profile(mask: &BitGrid3D) -> (Vec<u16>, Vec<(usize, usize, u
             }
         }
     }
-    (bottom_z, probes)
+    (bottom_z, probes, row_spans)
 }
 
 fn mask_has_cavity(solid_mask: &BitGrid3D, tight_solid: VoxelAabb) -> bool {
@@ -1793,9 +1805,9 @@ fn place_single_item(
 
         // 1. Fast 2D HeightMap Drop (always runs first — exact for all non-cavity placements).
         let cm_nx = orient.clearance_mask.nx;
-        let cm_ny = orient.clearance_mask.ny;
         let bz_prof = &entry.bottom_z;
         let bz_probes = &entry.bottom_z_probes;
+        let bz_row_spans = &entry.bottom_z_row_spans;
         let h_nx = hmap_ref.nx;
         let h_slice = &hmap_ref.heights;
         let max_lift_vox =
@@ -1818,7 +1830,7 @@ fn place_single_item(
         };
 
         let drop_oz_at = |ox: usize, oy: usize, oz_cap: usize| -> Option<(usize, bool)> {
-            // O(1) 5-point quick-reject before scanning full footprint.
+            // O(1) 5-point quick-reject before scanning active footprint spans.
             let mut drop_oz = oz_min;
             for &(px, py, bz) in bz_probes {
                 let h = h_slice[(oy + py) * h_nx + (ox + px)];
@@ -1831,10 +1843,10 @@ fn place_single_item(
                 }
             }
             let mut hit_saturated = false;
-            for iy in 0..cm_ny {
+            for &(iy, x_lo, x_hi) in bz_row_spans {
                 let h_row = (oy + iy) * h_nx + ox;
                 let b_row = iy * cm_nx;
-                for ix in 0..cm_nx {
+                for ix in x_lo..x_hi {
                     let bz = bz_prof[b_row + ix];
                     if bz == u16::MAX {
                         continue;
@@ -1864,6 +1876,8 @@ fn place_single_item(
                 local_stopped = true;
                 break;
             }
+            cur_score_limit = cur_score_limit
+                .min(f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32));
             let mut ox = ox_min;
             while ox <= ox_max {
                 let cutoff = if top_k.len() == LAYER_TOP_K {
@@ -3145,7 +3159,7 @@ pub fn nest_3d_with_callbacks(
                 let local_rot_wb = aabb_of_rotated_mesh(mesh, &zero_tf);
                 let cm = &orient.clearance_mask;
                 let contact_surface = ContactSurfaceMask::from_grid(cm);
-                let (bottom_z, bottom_z_probes) = compute_bottom_z_profile(cm);
+                let (bottom_z, bottom_z_probes, bottom_z_row_spans) = compute_bottom_z_profile(cm);
                 let has_cavity = mask_has_cavity(&orient.solid_mask, tight_solid);
                 Some(CachedMaskEntry {
                     orient,
@@ -3154,6 +3168,7 @@ pub fn nest_3d_with_callbacks(
                     contact_surface,
                     bottom_z,
                     bottom_z_probes,
+                    bottom_z_row_spans,
                     has_cavity,
                 })
             })

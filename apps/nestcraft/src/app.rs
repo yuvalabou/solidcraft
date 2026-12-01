@@ -2833,7 +2833,13 @@ impl NestCraftApp {
                     }
                 }
             }
-            self.deselect_nested_instances(updated_ids, true);
+            if matches!(
+                task.latest.phase,
+                nestcraft_core::nest3d::Nest3dPhase::Constructive
+                    | nestcraft_core::nest3d::Nest3dPhase::Refining
+            ) {
+                self.deselect_nested_instances(updated_ids, true);
+            }
             self.scene_dirty = true;
         }
 

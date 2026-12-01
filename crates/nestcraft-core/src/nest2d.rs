@@ -1,6 +1,7 @@
 //! Fast 2D bitmap + Euclidean-dilation Bottom-Left-Fill auto-nester.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -334,31 +335,48 @@ pub fn nest_2d_with_progress(
         ];
 
         let mut cand_masks: Vec<(Transform3x4, std::sync::Arc<BitMask>)> = Vec::with_capacity(cands.len());
+        let mut seen_hashes: HashMap<u64, Vec<usize>> = HashMap::with_capacity(cands.len());
         for &deg in &cands {
             let key = (proto.id.0, rot_key, (deg * 100.0).round() as i32);
             if let Some((rot_tr, mask)) = mask_cache.get(&key)
                 && mask.w <= grid_w
                 && mask.h <= grid_h
             {
-                cand_masks.push((*rot_tr, mask.clone()));
+                let h = mask.hash64;
+                let bucket = seen_hashes.entry(h).or_default();
+                let is_dup = bucket.iter().any(|&prev_i| {
+                    let prev = cand_masks[prev_i].1.as_ref();
+                    prev.w == mask.w && prev.h == mask.h && prev.rows == mask.rows
+                });
+                if !is_dup {
+                    bucket.push(cand_masks.len());
+                    cand_masks.push((*rot_tr, mask.clone()));
+                }
             }
         }
+        // Sort shortest-height orientations first so shared `best_top_y` tightens immediately.
+        cand_masks.sort_by_key(|(_, m)| m.h);
 
         let best: Option<(usize, usize, Transform3x4, std::sync::Arc<BitMask>)> = if cand_masks.len() <= 1 {
+            let bound = AtomicUsize::new(usize::MAX);
             cand_masks.into_iter().next().and_then(|(rot_tr, mask)| {
-                tray.find_first_fit(&mask).map(|(gx, gy)| (gx, gy, rot_tr, mask))
+                tray.find_first_fit_bounded(&mask, &bound)
+                    .map(|(gx, gy)| (gx, gy, rot_tr, mask))
             })
         } else {
             let tray_ref = &tray;
+            let best_top_y = AtomicUsize::new(usize::MAX);
             // Order-preserving parallel map keeps tie-breaking deterministic.
             cand_masks
                 .par_iter()
                 .filter_map(|(rot_tr, mask)| {
                     let mask_ref = mask.as_ref();
-                    tray_ref.find_first_fit(mask_ref).map(|(gx, gy)| {
-                        let score = (gy + mask_ref.h) * 4096 + gx;
-                        (score, gx, gy, *rot_tr, mask.clone())
-                    })
+                    tray_ref
+                        .find_first_fit_bounded(mask_ref, &best_top_y)
+                        .map(|(gx, gy)| {
+                            let score = (gy + mask_ref.h) * 4096 + gx;
+                            (score, gx, gy, *rot_tr, mask.clone())
+                        })
                 })
                 .collect::<Vec<_>>()
                 .into_iter()
@@ -452,6 +470,10 @@ struct BitMask {
     rows: Vec<u64>,
     solid_count: usize,
     world_min: [f32; 2],
+    densest_row: usize,
+    densest_row_solid: u16,
+    densest_first_x: usize,
+    hash64: u64,
 }
 
 impl BitMask {
@@ -464,9 +486,14 @@ impl BitMask {
             rows: vec![0u64; h * words_per_row],
             solid_count: 0,
             world_min,
+            densest_row: 0,
+            densest_row_solid: 0,
+            densest_first_x: 0,
+            hash64: 0,
         }
     }
 
+    #[inline]
     fn set(&mut self, x: usize, y: usize) {
         if x < self.w && y < self.h {
             let idx = y * self.words_per_row + (x >> 6);
@@ -478,11 +505,48 @@ impl BitMask {
         }
     }
 
+    #[inline]
     fn get(&self, x: usize, y: usize) -> bool {
         if x >= self.w || y >= self.h {
             return false;
         }
         (self.rows[y * self.words_per_row + (x >> 6)] & (1u64 << (x & 63))) != 0
+    }
+
+    fn finalize(&mut self) {
+        let mut best_row = 0usize;
+        let mut best_cnt = 0usize;
+        let mut best_first_x = 0usize;
+        let mut h = 0xcbf29ce484222325_u64;
+        for v in [self.w as u64, self.h as u64] {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        for my in 0..self.h {
+            let base = my * self.words_per_row;
+            let mut row_cnt = 0usize;
+            let mut first_x = None;
+            for mw in 0..self.words_per_row {
+                let word = self.rows[base + mw];
+                h ^= word;
+                h = h.wrapping_mul(0x100000001b3);
+                if word != 0 {
+                    row_cnt += word.count_ones() as usize;
+                    if first_x.is_none() {
+                        first_x = Some((mw << 6) + word.trailing_zeros() as usize);
+                    }
+                }
+            }
+            if row_cnt > best_cnt {
+                best_cnt = row_cnt;
+                best_row = my;
+                best_first_x = first_x.unwrap_or(0);
+            }
+        }
+        self.densest_row = best_row;
+        self.densest_row_solid = u16::try_from(best_cnt).unwrap_or(u16::MAX);
+        self.densest_first_x = best_first_x;
+        self.hash64 = h;
     }
 }
 
@@ -491,6 +555,7 @@ struct BitGrid {
     h: usize,
     words_per_row: usize,
     rows: Vec<u64>,
+    row_free: Vec<u16>,
 }
 
 impl BitGrid {
@@ -501,53 +566,100 @@ impl BitGrid {
             h,
             words_per_row,
             rows: vec![0u64; h * words_per_row],
+            row_free: vec![u16::try_from(w).unwrap_or(u16::MAX); h],
         }
     }
 
-    fn find_first_fit(&self, mask: &BitMask) -> Option<(usize, usize)> {
+    fn find_first_fit_bounded(&self, mask: &BitMask, best_top_y: &AtomicUsize) -> Option<(usize, usize)> {
         if mask.w > self.w || mask.h > self.h {
             return None;
         }
         let max_x = self.w - mask.w;
         let max_y = self.h - mask.h;
+        let dr = mask.densest_row;
+        let dr_need = mask.densest_row_solid;
+        let dr_fx = mask.densest_first_x;
+
         for gy in 0..=max_y {
-            for gx in 0..=max_x {
+            let cur_top = best_top_y.load(Ordering::Relaxed);
+            if gy + mask.h > cur_top {
+                break;
+            }
+            if dr_need > 0 && self.row_free[gy + dr] < dr_need {
+                continue;
+            }
+            let dr_tray_row = (gy + dr) * self.words_per_row;
+            let mut gx = 0usize;
+            while gx <= max_x {
+                // Fast bit-skip on the mask's densest row's first solid pixel.
+                if dr_need > 0 {
+                    let tx = gx + dr_fx;
+                    let tw = self.rows[dr_tray_row + (tx >> 6)];
+                    let bit = (tx & 63) as u32;
+                    if (tw >> bit) & 1 != 0 {
+                        let free_after = (!tw >> bit).trailing_zeros() as usize;
+                        if free_after >= (64 - bit as usize) {
+                            // Rest of this u64 word is completely occupied; jump to next word.
+                            gx += 64 - bit as usize;
+                        } else {
+                            gx += free_after;
+                        }
+                        continue;
+                    }
+                }
                 if self.fits_at(mask, gx, gy) {
+                    best_top_y.fetch_min(gy + mask.h, Ordering::Relaxed);
                     return Some((gx, gy));
                 }
+                gx += 1;
             }
         }
         None
     }
 
-    fn fits_at(&self, mask: &BitMask, gx: usize, gy: usize) -> bool {
-        let word_off = gx >> 6;
-        let bit_shift = (gx & 63) as u32;
-        for my in 0..mask.h {
-            let tray_row = (gy + my) * self.words_per_row;
-            let mask_row = my * mask.words_per_row;
-            for mw in 0..mask.words_per_row {
-                let m = mask.rows[mask_row + mw];
-                if m == 0 {
-                    continue;
-                }
-                let tw = self.rows[tray_row + word_off + mw];
-                if (tw & (m << bit_shift)) != 0 {
+    #[inline]
+    fn row_fits(&self, mask: &BitMask, my: usize, gy: usize, word_off: usize, bit_shift: u32) -> bool {
+        let tray_row = (gy + my) * self.words_per_row;
+        let mask_row = my * mask.words_per_row;
+        for mw in 0..mask.words_per_row {
+            let m = mask.rows[mask_row + mw];
+            if m == 0 {
+                continue;
+            }
+            let tw = self.rows[tray_row + word_off + mw];
+            if (tw & (m << bit_shift)) != 0 {
+                return false;
+            }
+            if bit_shift > 0 && word_off + mw + 1 < self.words_per_row {
+                let tw_next = self.rows[tray_row + word_off + mw + 1];
+                if (tw_next & (m >> (64 - bit_shift))) != 0 {
                     return false;
-                }
-                if bit_shift > 0 && word_off + mw + 1 < self.words_per_row {
-                    let tw_next = self.rows[tray_row + word_off + mw + 1];
-                    if (tw_next & (m >> (64 - bit_shift))) != 0 {
-                        return false;
-                    }
                 }
             }
         }
         true
     }
 
+    fn fits_at(&self, mask: &BitMask, gx: usize, gy: usize) -> bool {
+        let word_off = gx >> 6;
+        let bit_shift = (gx & 63) as u32;
+        let dr = mask.densest_row;
+        if !self.row_fits(mask, dr, gy, word_off, bit_shift) {
+            return false;
+        }
+        for my in 0..mask.h {
+            if my == dr {
+                continue;
+            }
+            if !self.row_fits(mask, my, gy, word_off, bit_shift) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn set_range(&mut self, y: usize, x0: isize, x1: isize) {
-        // Inclusive `[x0, x1]`, clamped to the grid; word-level OR.
+        // Inclusive `[x0, x1]`, clamped to the grid; word-level OR with free-count update.
         if y >= self.h || x1 < 0 || x0 >= self.w as isize || x0 > x1 {
             return;
         }
@@ -555,42 +667,70 @@ impl BitGrid {
         let hi = (x1 as usize).min(self.w - 1);
         let row = y * self.words_per_row;
         let (w_lo, w_hi) = (lo >> 6, hi >> 6);
+        let mut newly_set = 0u32;
         for wi in w_lo..=w_hi {
             let start = if wi == w_lo { lo & 63 } else { 0 };
             let end = if wi == w_hi { hi & 63 } else { 63 };
             let bits = end - start + 1;
             let m = if bits == 64 { u64::MAX } else { ((1u64 << bits) - 1) << start };
-            self.rows[row + wi] |= m;
+            let old = self.rows[row + wi];
+            let added = m & !old;
+            if added != 0 {
+                self.rows[row + wi] = old | added;
+                newly_set += added.count_ones();
+            }
+        }
+        if newly_set > 0 {
+            self.row_free[y] = self.row_free[y].saturating_sub(newly_set as u16);
         }
     }
 
     /// Stamp `mask` at `(ox, oy)` dilated by an exact Euclidean disk of radius `r` cells.
     ///
-    /// Works per solid run and per `dy`: a run `[x0, x1]` dilates to `[x0 - hx, x1 + hx]` with
-    /// `hx = floor(sqrt(r^2 - dy^2))`, replacing the old per-pixel `O(R^2)` offset loop.
+    /// Extracts solid X-runs via word-level bit scans and stamps each run `[x0 - hx, x1 + hx]`
+    /// with `hx = floor(sqrt(r^2 - dy^2))`.
     fn stamp_dilated(&mut self, mask: &BitMask, ox: isize, oy: isize, r: isize) {
         let r = r.max(0);
         let hx_for: Vec<isize> = (-r..=r)
             .map(|dy| (((r * r - dy * dy) as f64).sqrt().floor()) as isize)
             .collect();
         for my in 0..mask.h {
+            let m_row = my * mask.words_per_row;
             let mut mx = 0usize;
             while mx < mask.w {
-                if !mask.get(mx, my) {
-                    mx += 1;
+                let wi = mx >> 6;
+                let bit = (mx & 63) as u32;
+                let w = mask.rows[m_row + wi] >> bit;
+                if w == 0 {
+                    mx = (wi + 1) << 6;
                     continue;
                 }
-                let run_start = mx;
-                while mx < mask.w && mask.get(mx, my) {
-                    mx += 1;
+                let tz = w.trailing_zeros() as usize;
+                let run_start = mx + tz;
+                if run_start >= mask.w {
+                    break;
                 }
-                let (x0, x1) = (ox + run_start as isize, ox + mx as isize - 1);
+                let mut cur = run_start;
+                while cur < mask.w {
+                    let cwi = cur >> 6;
+                    let cbit = (cur & 63) as u32;
+                    let cw = mask.rows[m_row + cwi] >> cbit;
+                    let ones = (!cw).trailing_zeros() as usize;
+                    let avail = (64 - cbit as usize).min(mask.w - cur);
+                    if ones < avail {
+                        cur += ones;
+                        break;
+                    }
+                    cur += avail;
+                }
+                let (x0, x1) = (ox + run_start as isize, ox + cur as isize - 1);
                 for (k, &hx) in hx_for.iter().enumerate() {
                     let ny = oy + my as isize + (k as isize - r);
                     if ny >= 0 {
                         self.set_range(ny as usize, x0 - hx, x1 + hx);
                     }
                 }
+                mx = cur;
             }
         }
     }
@@ -610,16 +750,28 @@ fn rasterize_bbox_xy(mesh: &TriMesh, tr: Transform3x4, res: f32) -> BitMask {
         max_y = max_y.max(y);
     }
     if !min_x.is_finite() || !min_y.is_finite() {
-        return BitMask::new(1, 1, [0.0, 0.0]);
+        let mut m = BitMask::new(1, 1, [0.0, 0.0]);
+        m.set(0, 0);
+        m.finalize();
+        return m;
     }
     let w = (((max_x - min_x) / res).ceil() as usize).clamp(1, 2000);
     let h = (((max_y - min_y) / res).ceil() as usize).clamp(1, 2000);
     let mut mask = BitMask::new(w, h, [min_x, min_y]);
+    let full_words = w >> 6;
+    let rem_bits = w & 63;
+    let tail_mask = if rem_bits == 0 { 0 } else { (1u64 << rem_bits) - 1 };
     for iy in 0..h {
-        for ix in 0..w {
-            mask.set(ix, iy);
+        let base = iy * mask.words_per_row;
+        for wi in 0..full_words {
+            mask.rows[base + wi] = u64::MAX;
+        }
+        if rem_bits > 0 {
+            mask.rows[base + full_words] = tail_mask;
         }
     }
+    mask.solid_count = w * h;
+    mask.finalize();
     mask
 }
 
@@ -644,7 +796,10 @@ fn rasterize_mesh_xy(mesh: &TriMesh, tr: Transform3x4, res: f32) -> BitMask {
         .collect();
 
     if !min_x.is_finite() || !min_y.is_finite() {
-        return BitMask::new(1, 1, [0.0, 0.0]);
+        let mut m = BitMask::new(1, 1, [0.0, 0.0]);
+        m.set(0, 0);
+        m.finalize();
+        return m;
     }
 
     let w = (((max_x - min_x) / res).ceil() as usize).clamp(1, 2000);
@@ -666,13 +821,43 @@ fn rasterize_mesh_xy(mesh: &TriMesh, tr: Transform3x4, res: f32) -> BitMask {
         let iy0 = (((t_min_y - min_y) / res).floor().max(0.0) as usize).min(h - 1);
         let iy1 = (((t_max_y - min_y) / res).ceil().max(0.0) as usize).min(h - 1);
 
-        for iy in iy0..=iy1 {
-            let py = min_y + (iy as f32 + 0.5) * res;
-            for ix in ix0..=ix1 {
-                let px = min_x + (ix as f32 + 0.5) * res;
-                if point_in_tri_xy([px, py], a, b, c) || ix0 == ix1 || iy0 == iy1 {
+        // Fast path: thin or single-cell triangles skip edge equations completely.
+        if ix0 == ix1 || iy0 == iy1 {
+            for iy in iy0..=iy1 {
+                for ix in ix0..=ix1 {
                     mask.set(ix, iy);
                 }
+            }
+            continue;
+        }
+
+        // Precompute incremental 2D edge functions across X.
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let bcx = c[0] - b[0];
+        let bcy = c[1] - b[1];
+        let cax = a[0] - c[0];
+        let cay = a[1] - c[1];
+        let de0_x = -aby * res;
+        let de1_x = -bcy * res;
+        let de2_x = -cay * res;
+        let px0 = min_x + (ix0 as f32 + 0.5) * res;
+
+        for iy in iy0..=iy1 {
+            let py = min_y + (iy as f32 + 0.5) * res;
+            let mut e0 = abx * (py - a[1]) - aby * (px0 - a[0]);
+            let mut e1 = bcx * (py - b[1]) - bcy * (px0 - b[0]);
+            let mut e2 = cax * (py - c[1]) - cay * (px0 - c[0]);
+            for ix in ix0..=ix1 {
+                if !mask.get(ix, iy)
+                    && ((e0 >= -1e-4 && e1 >= -1e-4 && e2 >= -1e-4)
+                        || (e0 <= 1e-4 && e1 <= 1e-4 && e2 <= 1e-4))
+                {
+                    mask.set(ix, iy);
+                }
+                e0 += de0_x;
+                e1 += de1_x;
+                e2 += de2_x;
             }
         }
     }
@@ -680,14 +865,8 @@ fn rasterize_mesh_xy(mesh: &TriMesh, tr: Transform3x4, res: f32) -> BitMask {
     if mask.solid_count == 0 {
         mask.set(0, 0);
     }
+    mask.finalize();
     mask
-}
-
-fn point_in_tri_xy(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
-    let e0 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
-    let e1 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
-    let e2 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
-    (e0 >= -1e-4 && e1 >= -1e-4 && e2 >= -1e-4) || (e0 <= 1e-4 && e1 <= 1e-4 && e2 <= 1e-4)
 }
 
 /// Compute the Z-rotation angle (radians) that aligns `mesh`'s XY projection to its minimum-area OBB.
