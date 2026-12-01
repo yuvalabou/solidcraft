@@ -720,13 +720,45 @@ fn compute_bottom_z_profile(
     (bottom_z, probes, row_spans)
 }
 
-fn mask_has_cavity(solid_mask: &BitGrid3D, tight_solid: VoxelAabb) -> bool {
-    let dx = tight_solid[1][0].saturating_sub(tight_solid[0][0]);
-    let dy = tight_solid[1][1].saturating_sub(tight_solid[0][1]);
-    let dz = tight_solid[1][2].saturating_sub(tight_solid[0][2]);
-    let bbox_vox = dx.saturating_mul(dy).saturating_mul(dz).max(1);
-    let solid_vox = solid_mask.count_ones();
-    (solid_vox as f64) / (bbox_vox as f64) <= 0.85
+/// Return `true` only when `solid_mask` has a genuine concave interior pocket/hole
+/// (empty voxels enclosed between solid walls along X rows), avoiding wasted 3D cavity
+/// probes on solid convex or tilted parts.
+fn mask_has_cavity(solid_mask: &BitGrid3D, _tight_solid: VoxelAabb) -> bool {
+    let mut solid_vox = 0_usize;
+    let mut x_pocket_gaps = 0_usize;
+    for iz in 0..solid_mask.nz {
+        let z_off = iz * solid_mask.ny;
+        for iy in 0..solid_mask.ny {
+            let row = (z_off + iy) * solid_mask.words_x;
+            let mut first_wx = None;
+            let mut last_wx = 0_usize;
+            for wx in 0..solid_mask.words_x {
+                let w = solid_mask.words[row + wx];
+                if w != 0 {
+                    solid_vox += w.count_ones() as usize;
+                    if first_wx.is_none() {
+                        first_wx = Some(wx);
+                    }
+                    last_wx = wx;
+                }
+            }
+            let Some(fw) = first_wx else {
+                continue;
+            };
+            let first_bit = solid_mask.words[row + fw].trailing_zeros() as usize;
+            let last_bit = 63 - (solid_mask.words[row + last_wx].leading_zeros() as usize);
+            for wx in fw..=last_wx {
+                let b0 = if wx == fw { first_bit } else { 0 };
+                let b1 = if wx == last_wx { last_bit + 1 } else { 64 };
+                let upper = if b1 >= 64 { !0_u64 } else { (1_u64 << b1) - 1 };
+                let lower = if b0 == 0 { 0 } else { (1_u64 << b0) - 1 };
+                let span_mask = upper & !lower;
+                let gap = span_mask & !solid_mask.words[row + wx];
+                x_pocket_gaps += gap.count_ones() as usize;
+            }
+        }
+    }
+    x_pocket_gaps >= 16 && x_pocket_gaps * 25 >= solid_vox
 }
 
 #[derive(Clone)]
@@ -3950,7 +3982,7 @@ pub fn nest_3d_with_callbacks(
             let stage2_start = Instant::now();
             let stage2_deadline = stage2_start + Duration::from_secs_f32(stage2_budget_secs);
             let total_ms_budget = (stage2_budget_secs * 1000.0).round().max(1.0) as usize;
-            let stagnation_limit = base_items.len().clamp(2, 36);
+            let stagnation_limit = (base_items.len() / 3).clamp(3, 8);
 
             let island_noun = if island_count == 1 { "island" } else { "islands" };
             emit(
@@ -4111,11 +4143,10 @@ pub fn nest_3d_with_callbacks(
                     break;
                 }
 
-                // 2. GA Order-Crossover & Island Migration (when Genetic or HybridGaRuin).
-                if matches!(
-                    cfg.optimizer_mode,
-                    Nest3dOptimizerMode::Genetic | Nest3dOptimizerMode::HybridGaRuin
-                ) {
+                // 2. GA Order-Crossover & Island Migration (when Genetic, or HybridGaRuin with >1 island).
+                if cfg.optimizer_mode == Nest3dOptimizerMode::Genetic
+                    || (cfg.optimizer_mode == Nest3dOptimizerMode::HybridGaRuin && island_count > 1)
+                {
                     islands.sort_by(|a, b| a.state.metrics.fitness.total_cmp(&b.state.metrics.fitness));
                     let parent_genomes: Vec<NestGenome> =
                         islands.iter().map(|s| s.state.genome.clone()).collect();
@@ -5412,6 +5443,59 @@ mod tests {
                 res.max_z_mm,
                 res.stage2_iterations,
                 res.exact_gate_repairs,
+            );
+        }
+
+        // Realistic asymmetric / high-tri bed with default Balanced settings (2.0 mm + 1.0 mm, gravity settle ON).
+        for res_mm in [2.0_f32, 1.0_f32] {
+            let mut job = BuildJob::new(MachineProfile::FormigaP110);
+            let p_cup = job.add_part("Cup", open_cup_mesh([34.0, 30.0, 24.0], 5.0));
+            let p_ring = job.add_part("Ring", torus_mesh(15.0, 4.5, 36, 16));
+            let p_l1 = job.add_part("Tilted1", box_mesh([0.0, 0.0, 0.0], [38.0, 22.0, 14.0]));
+            let p_l2 = job.add_part("Tilted2", box_mesh([0.0, 0.0, 0.0], [26.0, 18.0, 12.0]));
+            let tilt_tf = transform_from_translation_euler_deg([0.0, 0.0, 0.0], [17.0, 23.0, 31.0]);
+            for _ in 0..5 {
+                let _ = job.add_instance(p_cup, tilt_tf).expect("cup");
+                let _ = job.add_instance(p_ring, tilt_tf).expect("ring");
+                let _ = job.add_instance(p_l1, tilt_tf).expect("l1");
+                let _ = job.add_instance(p_l2, tilt_tf).expect("l2");
+            }
+            let mut cfg = Nest3dConfig::from_job(&job);
+            cfg.apply_preset(Nest3dPreset::Balanced);
+            cfg.resolution_mm = res_mm;
+            let phase_starts: Mutex<Vec<(Nest3dPhase, u64)>> = Mutex::new(Vec::new());
+            let cb = |prog: Nest3dProgress| {
+                if let Ok(mut g) = phase_starts.lock()
+                    && g.last().is_none_or(|(p, _)| *p != prog.phase)
+                {
+                    g.push((prog.phase, prog.elapsed_ms));
+                }
+            };
+            let res = nest_3d_with_callbacks(&mut job, &cfg, None, None, None, Some(&cb)).expect("real");
+            let events = phase_starts.lock().expect("lock").clone();
+            let mut durations: HashMap<&'static str, u64> = HashMap::new();
+            for w in events.windows(2) {
+                let name = match w[0].0 {
+                    Nest3dPhase::Preprocessing => "Pre",
+                    Nest3dPhase::Constructive => "Cons",
+                    Nest3dPhase::Refining => "Ref",
+                    Nest3dPhase::Compacting => "Compact",
+                    Nest3dPhase::Verifying => "Ver",
+                    Nest3dPhase::Done => "Done",
+                };
+                *durations.entry(name).or_insert(0) += w[1].1.saturating_sub(w[0].1);
+            }
+            println!(
+                "REALISTIC res={res_mm}mm: total={}ms | Pre={}ms Cons={}ms Ref={}ms Compact={}ms Ver={}ms | placed={}/20 max_z={:.1}mm s2_iters={}",
+                res.elapsed_ms,
+                durations.get("Pre").copied().unwrap_or(0),
+                durations.get("Cons").copied().unwrap_or(0),
+                durations.get("Ref").copied().unwrap_or(0),
+                durations.get("Compact").copied().unwrap_or(0),
+                durations.get("Ver").copied().unwrap_or(0),
+                res.placed_count,
+                res.max_z_mm,
+                res.stage2_iterations,
             );
         }
     }

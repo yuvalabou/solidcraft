@@ -905,10 +905,10 @@ use solidcraft_viewport::StandardView;
         app.add_sample_part();
         let i3 = app.selected.expect("i3");
 
-        // Place i1 and i2 overlapping, and i3 far away in free space.
+        // Place i1 and i2 overlapping, and i3 far away in free space inside the bed.
         app.job.instances[0].set_translation([0.0, 0.0, 0.0]);
         app.job.instances[1].set_translation([10.0, 0.0, 0.0]);
-        app.job.instances[2].set_translation([200.0, 0.0, 0.0]);
+        app.job.instances[2].set_translation([150.0, 150.0, 0.0]);
 
         app.collision_check_active = true;
         let initial_rep = app.collision_cache.sync(&app.job, COLLISION_VOXEL_PITCH_MM);
@@ -942,7 +942,7 @@ use solidcraft_viewport::StandardView;
         assert_eq!(app.scene_cache.collision_ids, HashSet::from([i1, i2, i3]));
 
         // Moving i3 back to free space resolves i3's collision while preserving static pair (i1, i2).
-        app.job.instances[2].set_translation([200.0, 0.0, 0.0]);
+        app.job.instances[2].set_translation([150.0, 150.0, 0.0]);
         app.update_live_drag_collision();
         assert_eq!(app.collision_cache.last_tested_pairs(), 2);
         assert_eq!(app.scene_cache.collision_ids, HashSet::from([i1, i2]));
@@ -956,7 +956,7 @@ use solidcraft_viewport::StandardView;
         app.add_sample_part();
         app.job.instances[0].set_translation([0.0, 0.0, 0.0]);
         app.job.instances[1].set_translation([10.0, 0.0, 0.0]);
-        app.job.instances[2].set_translation([200.0, 0.0, 0.0]);
+        app.job.instances[2].set_translation([150.0, 150.0, 0.0]);
 
         // Pressing Collision Check button shows progress modal; toggling off cancels task; toggling on again shows it.
         app.toggle_collision_check();
