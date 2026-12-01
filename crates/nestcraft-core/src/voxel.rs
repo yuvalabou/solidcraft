@@ -5,7 +5,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::model::{Aabb, RotationConstraint, Transform3x4, TriMesh, transform_point, tri_tri_closest_points};
+use crate::model::{
+    Aabb, RotationConstraint, Transform3x4, TriMesh, aabbs_overlap, transform_point,
+    tri_aabb, tri_tri_closest_points, tri_tri_intersect_segment,
+};
 use crate::{NestCraftError, Result};
 
 const EDT_INF: f32 = 1e15;
@@ -1994,6 +1997,40 @@ impl MeshBvh {
 
         best_pts.map(|(pa, pb)| (pa, pb, best_d2.max(0.0).sqrt()))
     }
+
+    /// Collect up to `max_segments` triangle-triangle intersection segments between `mesh_a`
+    /// and `mesh_b` under world transforms `tf_a` and `tf_b`.
+    pub fn intersect_segments_between(
+        bvh_a: &Self,
+        mesh_a: &TriMesh,
+        tf_a: &Transform3x4,
+        bvh_b: &Self,
+        mesh_b: &TriMesh,
+        tf_b: &Transform3x4,
+        max_segments: usize,
+    ) -> Vec<([f32; 3], [f32; 3])> {
+        if bvh_a.nodes.is_empty() || bvh_b.nodes.is_empty() || max_segments == 0 {
+            return Vec::new();
+        }
+        let wb_a = world_aabb_of_box(bvh_a.nodes[0].bounds, tf_a);
+        let wb_b = world_aabb_of_box(bvh_b.nodes[0].bounds, tf_b);
+        let mut out = Vec::new();
+        bvh_intersect_rec(
+            bvh_a,
+            mesh_a,
+            tf_a,
+            0,
+            wb_a,
+            bvh_b,
+            mesh_b,
+            tf_b,
+            0,
+            wb_b,
+            max_segments,
+            &mut out,
+        );
+        out
+    }
 }
 
 fn merge_aabb(a: Aabb, b: Aabb) -> Aabb {
@@ -2190,6 +2227,88 @@ fn bvh_pair_query(
 #[inline]
 fn aabb_volume(b: Aabb) -> f32 {
     (b[1][0] - b[0][0]).max(0.0) * (b[1][1] - b[0][1]).max(0.0) * (b[1][2] - b[0][2]).max(0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bvh_intersect_rec(
+    bvh_a: &MeshBvh,
+    mesh_a: &TriMesh,
+    tf_a: &Transform3x4,
+    idx_a: u32,
+    wb_a: Aabb,
+    bvh_b: &MeshBvh,
+    mesh_b: &TriMesh,
+    tf_b: &Transform3x4,
+    idx_b: u32,
+    wb_b: Aabb,
+    max_segments: usize,
+    out: &mut Vec<([f32; 3], [f32; 3])>,
+) {
+    if out.len() >= max_segments || !aabbs_overlap(wb_a, wb_b) {
+        return;
+    }
+    let na = &bvh_a.nodes[idx_a as usize];
+    let nb = &bvh_b.nodes[idx_b as usize];
+
+    if na.is_leaf && nb.is_leaf {
+        let a_start = na.left_or_first as usize;
+        let a_end = a_start + na.count_or_right as usize;
+        let b_start = nb.left_or_first as usize;
+        let b_end = b_start + nb.count_or_right as usize;
+        let mut tb_cache = [([[0.0_f32; 3]; 3], [[0.0_f32; 3]; 2]); BVH_LEAF_MAX_TRIS];
+        let nb_tris = (b_end - b_start).min(BVH_LEAF_MAX_TRIS);
+        for (slot, &tb_idx) in tb_cache.iter_mut().zip(&bvh_b.tri_order[b_start..b_start + nb_tris]) {
+            let ib = mesh_b.indices[tb_idx as usize];
+            let p0 = transform_point(tf_b, mesh_b.positions[ib[0] as usize]);
+            let p1 = transform_point(tf_b, mesh_b.positions[ib[1] as usize]);
+            let p2 = transform_point(tf_b, mesh_b.positions[ib[2] as usize]);
+            *slot = ([p0, p1, p2], tri_aabb(p0, p1, p2));
+        }
+        for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
+            let ia = mesh_a.indices[ta_idx as usize];
+            let p0 = transform_point(tf_a, mesh_a.positions[ia[0] as usize]);
+            let p1 = transform_point(tf_a, mesh_a.positions[ia[1] as usize]);
+            let p2 = transform_point(tf_a, mesh_a.positions[ia[2] as usize]);
+            let ta = [p0, p1, p2];
+            let ba = tri_aabb(p0, p1, p2);
+            for &(tb, bb) in &tb_cache[..nb_tris] {
+                if !aabbs_overlap(ba, bb) {
+                    continue;
+                }
+                if let Some(seg) = tri_tri_intersect_segment(ta, tb) {
+                    out.push(seg);
+                    if out.len() >= max_segments {
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if na.is_leaf || (!nb.is_leaf && aabb_volume(nb.bounds) >= aabb_volume(na.bounds)) {
+        let bl = nb.left_or_first;
+        let br = nb.count_or_right;
+        let wl = world_aabb_of_box(bvh_b.nodes[bl as usize].bounds, tf_b);
+        let wr = world_aabb_of_box(bvh_b.nodes[br as usize].bounds, tf_b);
+        bvh_intersect_rec(
+            bvh_a, mesh_a, tf_a, idx_a, wb_a, bvh_b, mesh_b, tf_b, bl, wl, max_segments, out,
+        );
+        bvh_intersect_rec(
+            bvh_a, mesh_a, tf_a, idx_a, wb_a, bvh_b, mesh_b, tf_b, br, wr, max_segments, out,
+        );
+    } else {
+        let al = na.left_or_first;
+        let ar = na.count_or_right;
+        let wl = world_aabb_of_box(bvh_a.nodes[al as usize].bounds, tf_a);
+        let wr = world_aabb_of_box(bvh_a.nodes[ar as usize].bounds, tf_a);
+        bvh_intersect_rec(
+            bvh_a, mesh_a, tf_a, al, wl, bvh_b, mesh_b, tf_b, idx_b, wb_b, max_segments, out,
+        );
+        bvh_intersect_rec(
+            bvh_a, mesh_a, tf_a, ar, wr, bvh_b, mesh_b, tf_b, idx_b, wb_b, max_segments, out,
+        );
+    }
 }
 
 #[cfg(test)]
