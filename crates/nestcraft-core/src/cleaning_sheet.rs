@@ -108,6 +108,10 @@ pub struct CleaningSheetItem {
     pub qty: usize,
     pub size_mm: [f32; 3],
     pub volume_cm3: f64,
+    /// Post-processing & threaded insert badges (e.g. `"AMT BLAST"`, `"Dye: Black"`, `"4x M3"`).
+    pub finishing_badges: Vec<String>,
+    /// Optional shop-floor instructions for cleaning/finishing operators.
+    pub shop_notes: String,
     pub thumb_primary_png: Vec<u8>,
     pub thumb_secondary_png: Option<Vec<u8>>,
 }
@@ -197,6 +201,8 @@ impl CleaningSheet {
                 qty: 1,
                 size_mm,
                 volume_cm3: proto.mesh.volume_mm3 / 1_000.0,
+                finishing_badges: proto.quoting.badges(),
+                shop_notes: proto.quoting.shop_notes.trim().to_owned(),
                 thumb_primary_png: Vec::new(),
                 thumb_secondary_png: None,
             });
@@ -262,6 +268,16 @@ impl CleaningSheet {
                 .filter(|g| !g.trim().is_empty())
                 .map(|g| format!("<span class=\"pill group-pill\">{}</span>", escape_html(g)))
                 .unwrap_or_default();
+            let finish_pills_html: String = item
+                .finishing_badges
+                .iter()
+                .map(|b| format!("<span class=\"pill finish-pill\">{}</span>", escape_html(b)))
+                .collect();
+            let notes_html = if item.shop_notes.is_empty() {
+                String::new()
+            } else {
+                format!("<div class=\"shop-note\">{}</div>", escape_html(&item.shop_notes))
+            };
             let color_dot = item
                 .color_rgb
                 .map(|[r, g, b]| {
@@ -307,7 +323,8 @@ impl CleaningSheet {
                  <td class=\"thumb-cell{}\">{thumb_html}</td>\
                  <td class=\"name-cell\">\
                    <div class=\"part-title\">{color_dot}{name_esc} {id_hint}</div>\
-                   <div class=\"meta-row\">{group_html}{vol_html}</div>\
+                   <div class=\"meta-row\">{group_html}{finish_pills_html}{vol_html}</div>\
+                   {notes_html}\
                  </td>\
                  {dims_td}\
                  <td class=\"qty-cell\"><span class=\"qty-badge\">&times;{}</span></td>\
@@ -343,9 +360,10 @@ impl CleaningSheet {
                    <div class=\"card-thumb{}\">{thumb_html}</div>\
                    <div class=\"card-body\">\
                      <div class=\"card-name\">{color_dot}{name_esc} {id_hint}</div>\
-                     {group_html}\
+                     <div class=\"meta-row\">{group_html}{finish_pills_html}</div>\
                      {card_dims}\
                      {card_vol}\
+                     {notes_html}\
                    </div>\
                    <div class=\"card-footer\">{card_check}</div>\
                  </article>",
@@ -555,6 +573,17 @@ impl CleaningSheet {
     border: 1px solid #cbd5e1;\n\
     background: #f8fafc;\n\
     color: #334155;\n\
+  }}\n\
+  .finish-pill {{\n\
+    border-color: #111827;\n\
+    background: #f1f5f9;\n\
+    color: #0f172a;\n\
+  }}\n\
+  .shop-note {{\n\
+    margin-top: 3px;\n\
+    font-size: 8pt;\n\
+    font-style: italic;\n\
+    color: #374151;\n\
   }}\n\
   .swatch {{\n\
     display: inline-block;\n\

@@ -6,13 +6,14 @@
 //! XY footprint-scaled print time) breakdown, power-law handling curve, separate build/part
 //! commercial margins, and per-part minimum price floor.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
 use crate::cleaning_sheet::encode_base64;
 use crate::manifold;
-use crate::model::{Aabb, BuildJob, MachineProfile};
+use crate::model::{Aabb, BuildJob, MachineProfile, PartQuotingParams};
 
 /// SLS powder material properties (sourced from `quoting_editor/data/materials.js`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -186,6 +187,18 @@ pub struct QuotingConfig {
     pub handling_min_per_part: f64,
     /// Quantity cap for the handling discount curve (`500`).
     pub handling_cap_qty: usize,
+    /// AMT BLAST vapor smoothing base fee per part (default `20.0`).
+    pub amt_base_fee: f64,
+    /// AMT BLAST surface area rate per cm² (default `0.12`).
+    pub amt_area_rate: f64,
+    /// Dye dipping base fee per part (default `10.0`).
+    pub dye_base_fee: f64,
+    /// Dye dipping surface area rate per cm² (default `0.08`).
+    pub dye_area_rate: f64,
+    /// Spray paint / UV coating base fee per part (default `35.0`).
+    pub paint_base_fee: f64,
+    /// Spray paint / UV coating surface area rate per cm² (default `0.25`).
+    pub paint_area_rate: f64,
 }
 
 impl Default for QuotingConfig {
@@ -206,6 +219,12 @@ impl Default for QuotingConfig {
             handling_exp: -0.482,
             handling_min_per_part: 10.0,
             handling_cap_qty: 500,
+            amt_base_fee: 20.0,
+            amt_area_rate: 0.12,
+            dye_base_fee: 10.0,
+            dye_area_rate: 0.08,
+            paint_base_fee: 35.0,
+            paint_area_rate: 0.25,
         }
     }
 }
@@ -261,6 +280,12 @@ impl QuotingConfig {
             handling_exp: clamp(self.handling_exp, -0.482, -5.0, 5.0),
             handling_min_per_part: clamp(self.handling_min_per_part, 10.0, 0.0, 100_000.0),
             handling_cap_qty: self.handling_cap_qty.clamp(1, 100_000),
+            amt_base_fee: clamp(self.amt_base_fee, 20.0, 0.0, 10_000.0),
+            amt_area_rate: clamp(self.amt_area_rate, 0.12, 0.0, 1_000.0),
+            dye_base_fee: clamp(self.dye_base_fee, 10.0, 0.0, 10_000.0),
+            dye_area_rate: clamp(self.dye_area_rate, 0.08, 0.0, 1_000.0),
+            paint_base_fee: clamp(self.paint_base_fee, 35.0, 0.0, 10_000.0),
+            paint_area_rate: clamp(self.paint_area_rate, 0.25, 0.0, 1_000.0),
         }
     }
 }
@@ -312,6 +337,12 @@ pub struct ReportPartRow {
     pub min_z_mm: f32,
     pub max_z_mm: f32,
     pub is_manifold: bool,
+    /// Human-readable finishing & insert badges (e.g. `"AMT BLAST"`, `"4x M3"`).
+    pub finishing_badges: Vec<String>,
+    /// Pre-margin finishing + threaded insert cost for this part instance.
+    pub addons_cost: f64,
+    /// Estimated per-unit quoted price (including part share of print + own add-ons × part margin).
+    pub unit_price: f64,
 }
 
 /// Complete SLS build report and Pentaho-compatible quotation generated from a `BuildJob`.
@@ -356,7 +387,15 @@ pub struct BuildReport {
     pub material_build_cost: f64,
     /// Parts-basis material cost (`parts_bbox_weight_kg × recovery × powder_price`).
     pub material_parts_cost: f64,
-    /// Subtotal before margin (`Handling + Printing + Material`) for full build.
+    /// Total surface finishing surcharge across all included parts (AMT BLAST + Dye + Paint).
+    pub finishing_total_cost: f64,
+    /// Total threaded insert hardware + labor surcharge across all included parts.
+    pub inserts_total_cost: f64,
+    /// Combined per-part add-ons (`finishing_total_cost + inserts_total_cost`).
+    pub addons_total_cost: f64,
+    /// Aggregated batch hardware procurement counts (`(thread_label, total_qty)`).
+    pub insert_procurement: Vec<(String, u32)>,
+    /// Subtotal before margin (`Handling + Printing + Material + Add-ons`) for full build.
     pub total_build_cost: f64,
     /// Subtotal before margin (`Handling + Printing + Material`) for parts basis.
     pub total_parts_cost: f64,
@@ -394,6 +433,9 @@ impl BuildReport {
 
         let mut union_min = [f64::INFINITY; 3];
         let mut union_max = [f64::NEG_INFINITY; 3];
+        let mut finishing_total_cost = 0.0_f64;
+        let mut inserts_total_cost = 0.0_f64;
+        let mut insert_totals: BTreeMap<String, u32> = BTreeMap::new();
 
         for inst in &job.instances {
             if !job.is_instance_visible(inst) {
@@ -411,6 +453,20 @@ impl BuildReport {
             let vol_cm3 = proto.mesh.volume_mm3 / 1_000.0;
             let area_cm2 = proto.mesh.surface_area_mm2 / 100.0;
             let is_manifold = manifold::analyze_mesh(&proto.mesh).is_watertight_manifold();
+            let (fin_cost, ins_cost) = compute_part_addons_cost(area_cm2, &proto.quoting, &config);
+            finishing_total_cost += fin_cost;
+            inserts_total_cost += ins_cost;
+            for ins in &proto.quoting.inserts {
+                if ins.qty_per_part > 0 {
+                    let key = if ins.thread.trim().is_empty() {
+                        "Custom".to_owned()
+                    } else {
+                        ins.thread.trim().to_owned()
+                    };
+                    *insert_totals.entry(key).or_insert(0) += ins.qty_per_part;
+                }
+            }
+
             total_part_volume_cm3 += vol_cm3;
             total_surface_area_cm2 += area_cm2;
             build_max_z_mm = build_max_z_mm.max(f64::from(wb[1][2]));
@@ -431,6 +487,9 @@ impl BuildReport {
                 min_z_mm: wb[0][2],
                 max_z_mm: wb[1][2],
                 is_manifold,
+                finishing_badges: proto.quoting.badges(),
+                addons_cost: fin_cost + ins_cost,
+                unit_price: 0.0,
             });
         }
 
@@ -453,6 +512,30 @@ impl BuildReport {
             material,
             &config,
         );
+
+        let addons_total_cost = finishing_total_cost + inserts_total_cost;
+        let total_build_cost = pricing.total_build_cost + addons_total_cost;
+        let total_parts_cost = pricing.total_parts_cost + addons_total_cost;
+        let margin_build_price = total_build_cost * config.build_margin;
+        let margin_parts_price = total_parts_cost * config.part_margin;
+        let per_part_price = if n == 0 {
+            0.0
+        } else {
+            (margin_parts_price / (n as f64)).max(config.part_min_price)
+        };
+
+        // Assign each part its share of base print margin + its own marked-up add-ons.
+        let base_unit_share = if n == 0 {
+            0.0
+        } else {
+            pricing.margin_parts_price / (n as f64)
+        };
+        for row in &mut included_parts {
+            row.unit_price = (base_unit_share + row.addons_cost * config.part_margin)
+                .max(config.part_min_price);
+        }
+
+        let insert_procurement: Vec<(String, u32)> = insert_totals.into_iter().collect();
 
         let total_build_height_mm = if n == 0 {
             0.0
@@ -487,11 +570,15 @@ impl BuildReport {
             printing_parts_cost: pricing.printing_parts_cost,
             material_build_cost: pricing.material_build_cost,
             material_parts_cost: pricing.material_parts_cost,
-            total_build_cost: pricing.total_build_cost,
-            total_parts_cost: pricing.total_parts_cost,
-            margin_build_price: pricing.margin_build_price,
-            margin_parts_price: pricing.margin_parts_price,
-            per_part_price: pricing.per_part_price,
+            finishing_total_cost,
+            inserts_total_cost,
+            addons_total_cost,
+            insert_procurement,
+            total_build_cost,
+            total_parts_cost,
+            margin_build_price,
+            margin_parts_price,
+            per_part_price,
             views: ReportViews::default(),
             logo_png: None,
         }
@@ -532,19 +619,46 @@ impl BuildReport {
         let mut parts_rows = String::new();
         for p in &self.included_parts {
             let status = if p.is_manifold { "OK" } else { "Mesh Error" };
+            let badges = if p.finishing_badges.is_empty() {
+                "-".to_owned()
+            } else {
+                escape_html(&p.finishing_badges.join(", "))
+            };
             let _ = writeln!(
                 parts_rows,
-                "<tr><td>#{}</td><td>{}</td><td class=\"num\">{:.1} &times; {:.1} &times; {:.1}</td><td class=\"num\">{:.2}</td><td class=\"num\">{:.2}</td><td>{}</td></tr>",
+                "<tr><td>#{}</td><td>{}</td><td class=\"num\">{:.1} &times; {:.1} &times; {:.1}</td><td class=\"num\">{:.2}</td><td>{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
                 p.instance_id,
                 escape_html(&p.name),
                 p.size_mm[0],
                 p.size_mm[1],
                 p.size_mm[2],
                 p.volume_cm3,
-                p.area_cm2,
+                badges,
+                format_money_1dp(p.unit_price),
                 status,
             );
         }
+        let addons_row_html = if self.addons_total_cost > 0.005 {
+            format!(
+                "<tr><td class=\"lbl\">Add-ons:</td><td class=\"handling-val\" colspan=\"2\">{}</td><td class=\"cur\">{cur}</td></tr>",
+                format_money_1dp(self.addons_total_cost)
+            )
+        } else {
+            String::new()
+        };
+        let procurement_html = if self.insert_procurement.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = self
+                .insert_procurement
+                .iter()
+                .map(|(thread, qty)| format!("<strong>{qty}&times; {}</strong>", escape_html(thread)))
+                .collect();
+            format!(
+                "<p style=\"font-size:9pt;margin:8px 0;\">Hardware Procurement: {}</p>",
+                items.join(" &nbsp;|&nbsp; ")
+            )
+        };
 
         format!(
             "<!DOCTYPE html>\n\
@@ -663,6 +777,7 @@ impl BuildReport {
             <tr><td class=\"lbl\">Handling:</td><td class=\"handling-val\" colspan=\"2\">{handling}</td><td class=\"cur\">{cur}</td></tr>\n\
             <tr><td class=\"lbl\">Printing:</td><td class=\"num build-col\">{print_b}</td><td class=\"num\">{print_p}</td><td class=\"cur\">{cur}</td></tr>\n\
             <tr><td class=\"lbl\">Material:</td><td class=\"num build-col\">{mat_b}</td><td class=\"num\">{mat_p}</td><td class=\"cur\">{cur}</td></tr>\n\
+            {addons_row_html}\n\
             <tr><td class=\"lbl\">Total:</td><td class=\"num build-col\">{tot_b}</td><td class=\"num\">{tot_p}</td><td class=\"cur\">{cur}</td></tr>\n\
             <tr><td class=\"lbl\">Margin:</td><td class=\"num build-col\">{mar_b}</td><td class=\"num\">{mar_p}</td><td class=\"cur\">{cur}</td></tr>\n\
             <tr><td class=\"lbl\">Part:</td><td></td><td class=\"num\">{per_part}</td><td class=\"cur\">{cur}</td></tr>\n\
@@ -673,8 +788,9 @@ impl BuildReport {
     {views_html}\n\
     <section class=\"parts-appendix no-print\">\n\
       <h2>Included Parts ({n} inside machine, {oob} excluded out-of-bounds)</h2>\n\
+      {procurement_html}\n\
       <table class=\"parts-tbl\">\n\
-        <thead><tr><th>ID</th><th>Part</th><th>Dimensions (mm)</th><th>Volume (cm&sup3;)</th><th>Area (cm&sup2;)</th><th>Mesh</th></tr></thead>\n\
+        <thead><tr><th>ID</th><th>Part</th><th>Dimensions (mm)</th><th>Volume (cm&sup3;)</th><th>Finishing / Inserts</th><th>Unit ({cur})</th><th>Mesh</th></tr></thead>\n\
         <tbody>{parts_rows}</tbody>\n\
       </table>\n\
     </section>\n\
@@ -696,6 +812,7 @@ impl BuildReport {
             print_p = format_money_1dp(self.printing_parts_cost),
             mat_b = format_money_1dp(self.material_build_cost),
             mat_p = format_money_1dp(self.material_parts_cost),
+            addons_row_html = addons_row_html,
             tot_b = format_money_1dp(self.total_build_cost),
             tot_p = format_money_1dp(self.total_parts_cost),
             mar_b = format_money_1dp(self.margin_build_price),
@@ -704,6 +821,7 @@ impl BuildReport {
             cur = cur,
             views_html = views_html,
             oob = self.excluded_oob_count,
+            procurement_html = procurement_html,
             parts_rows = parts_rows,
         )
     }
@@ -711,7 +829,7 @@ impl BuildReport {
     /// Render a CSV build summary and part table.
     pub fn to_csv(&self) -> String {
         let mut out = format!(
-            "Created At,{}\nMachine,{}\nMaterial,{}\nCurrency,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Price,{:.2}\n\nInstance ID,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Manifold\n",
+            "Created At,{}\nMachine,{}\nMaterial,{}\nCurrency,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Price,{:.2}\n\nInstance ID,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Manifold\n",
             csv_cell(&self.created_at),
             csv_cell(&self.machine_name),
             csv_cell(self.material.name),
@@ -730,6 +848,8 @@ impl BuildReport {
             self.printing_parts_cost,
             self.material_build_cost,
             self.material_parts_cost,
+            self.finishing_total_cost,
+            self.inserts_total_cost,
             self.total_build_cost,
             self.total_parts_cost,
             self.margin_build_price,
@@ -737,9 +857,10 @@ impl BuildReport {
             self.per_part_price,
         );
         for p in &self.included_parts {
+            let badges = p.finishing_badges.join("; ");
             let _ = writeln!(
                 out,
-                "{},{},{:.2},{:.2},{:.2},{:.3},{:.3},{}",
+                "{},{},{:.2},{:.2},{:.2},{:.3},{:.3},{},{:.2},{:.2},{}",
                 p.instance_id,
                 csv_cell(&p.name),
                 p.size_mm[0],
@@ -747,11 +868,35 @@ impl BuildReport {
                 p.size_mm[2],
                 p.volume_cm3,
                 p.area_cm2,
+                csv_cell(&badges),
+                p.addons_cost,
+                p.unit_price,
                 if p.is_manifold { "OK" } else { "Error" },
             );
         }
         out
     }
+}
+
+/// Compute `(finishing_cost, inserts_cost)` for one part instance with surface area `area_cm2`.
+pub fn compute_part_addons_cost(
+    area_cm2: f64,
+    quoting: &PartQuotingParams,
+    cfg: &QuotingConfig,
+) -> (f64, f64) {
+    let area = if area_cm2.is_finite() { area_cm2.max(0.0) } else { 0.0 };
+    let mut finishing = 0.0;
+    if quoting.amt_blast {
+        finishing += cfg.amt_base_fee + area * cfg.amt_area_rate;
+    }
+    if quoting.dye_dipping {
+        finishing += cfg.dye_base_fee + area * cfg.dye_area_rate;
+    }
+    if quoting.paint_coating {
+        finishing += cfg.paint_base_fee + area * cfg.paint_area_rate;
+    }
+    let inserts = quoting.inserts_cost_per_part();
+    (finishing, inserts)
 }
 
 /// Pure pricing calculation outputs (separated so formulas can be unit-tested directly).
@@ -1070,5 +1215,73 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize");
         let parsed: QuotingConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(cfg, parsed);
+    }
+
+    #[test]
+    fn part_finishing_and_inserts_flow_to_quote_nestc_and_cleaning_sheet() {
+        use crate::cleaning_sheet::{CleaningSheet, CleaningSheetConfig, CleaningSheetScope};
+        use crate::io::nestc::{read_nestc, write_nestc};
+        use crate::model::{PartQuotingParams, ThreadedInsertSpec};
+        use std::collections::HashSet;
+
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        let pid = job.add_part("Enclosure", unit_cube_mesh());
+        if let Some(proto) = job.part_mut(pid) {
+            proto.quoting = PartQuotingParams {
+                amt_blast: true,
+                dye_dipping: true,
+                dye_color: "Black".to_owned(),
+                paint_coating: false,
+                paint_spec: String::new(),
+                inserts: vec![ThreadedInsertSpec::from_catalog("m3", 4)],
+                shop_notes: "Mask boss faces before dye".to_owned(),
+            };
+        }
+        job.add_instance(
+            pid,
+            [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]],
+        )
+        .expect("inst1");
+        job.add_instance(
+            pid,
+            [[1.0, 0.0, 0.0, 40.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]],
+        )
+        .expect("inst2");
+
+        // Round-trip through .nestc archive.
+        let buf = write_nestc(&job).expect("write nestc");
+        let reloaded = read_nestc(&buf).expect("read nestc");
+        let reloaded_proto = reloaded.part(pid).expect("proto");
+        assert!(reloaded_proto.quoting.amt_blast);
+        assert_eq!(reloaded_proto.quoting.dye_color, "Black");
+        assert_eq!(reloaded_proto.quoting.total_inserts_per_part(), 4);
+
+        // Quote report includes finishing + inserts and aggregates procurement across 2 instances.
+        let rep = BuildReport::generate(&reloaded);
+        assert!(rep.finishing_total_cost > 0.0);
+        // 2 instances * 4 M3 inserts * (0.90 + 1.80) = 21.60 ILS
+        assert!((rep.inserts_total_cost - 21.60).abs() < 1e-6);
+        assert_eq!(rep.insert_procurement, vec![("M3".to_owned(), 8)]);
+        assert!(rep.to_html().contains("Add-ons:"));
+        assert!(rep.to_html().contains("8&times; M3"));
+        assert!(rep.to_csv().contains("AMT BLAST"));
+        let pdf = rep.to_pdf().expect("pdf with addons");
+        assert!(pdf.starts_with(b"%PDF-"));
+
+        // Cleaning sheet prints finishing badges & shop notes.
+        let sheet = CleaningSheet::collect(
+            &reloaded,
+            &HashSet::new(),
+            "Enclosure Batch".to_owned(),
+            CleaningSheetConfig {
+                scope: CleaningSheetScope::AllVisible,
+                ..Default::default()
+            },
+        );
+        let cs_html = sheet.to_html();
+        assert!(cs_html.contains("AMT BLAST"));
+        assert!(cs_html.contains("Dye: Black"));
+        assert!(cs_html.contains("4x M3"));
+        assert!(cs_html.contains("Mask boss faces before dye"));
     }
 }

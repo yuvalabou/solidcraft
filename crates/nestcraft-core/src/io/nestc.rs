@@ -17,7 +17,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::model::{
     BedOrigin, BuildJob, GroupId, InstanceId, MachineProfile, NoBuildZone, PartGroup, PartId,
-    PartInstance, PartPrototype, RotationConstraint, Transform3x4, TriMesh,
+    PartInstance, PartPrototype, PartQuotingParams, RotationConstraint, Transform3x4, TriMesh,
 };
 use crate::{NestCraftError, Result};
 
@@ -114,6 +114,8 @@ struct NestcPart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mesh_meta: Option<NestcMeshMeta>,
     default_constraint: NestcRotationConstraint,
+    #[serde(default, skip_serializing_if = "PartQuotingParams::is_empty")]
+    quoting: PartQuotingParams,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -539,6 +541,7 @@ pub fn write_nestc_with_progress(
             mesh_ref: Some(mesh_ref),
             mesh_meta: Some(NestcMeshMeta::from_mesh(&p.mesh)?),
             default_constraint: to_nestc_constraint(p.default_constraint),
+            quoting: p.quoting.clone(),
         });
     }
     let groups = job
@@ -786,6 +789,7 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
             name: p.name,
             mesh,
             default_constraint: from_nestc_constraint(p.default_constraint),
+            quoting: p.quoting,
         });
     }
 
@@ -941,6 +945,7 @@ mod tests {
                 mesh_ref: None,
                 mesh_meta: None,
                 default_constraint: to_nestc_constraint(p.default_constraint),
+                quoting: p.quoting.clone(),
             })
             .collect();
         let groups = job
@@ -1023,6 +1028,7 @@ mod tests {
                 mesh_ref: Some(mesh_ref),
                 mesh_meta: Some(NestcMeshMeta::from_mesh(&p.mesh).expect("meta")),
                 default_constraint: to_nestc_constraint(p.default_constraint),
+                quoting: p.quoting.clone(),
             });
         }
         let project = NestcProject {

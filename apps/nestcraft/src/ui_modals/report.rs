@@ -137,6 +137,14 @@ impl NestCraftApp {
                                 ui.label(&cur);
                                 ui.end_row();
 
+                                if rep.addons_total_cost > 0.005 {
+                                    ui.label("Add-ons:");
+                                    ui.label(format_money_1dp(rep.addons_total_cost));
+                                    ui.label(format_money_1dp(rep.addons_total_cost));
+                                    ui.label(&cur);
+                                    ui.end_row();
+                                }
+
                                 ui.label(egui::RichText::new("Total:").strong());
                                 ui.label(egui::RichText::new(format_money_1dp(rep.total_build_cost)).strong());
                                 ui.label(egui::RichText::new(format_money_1dp(rep.total_parts_cost)).strong());
@@ -322,6 +330,20 @@ impl NestCraftApp {
                             }
                         });
 
+                    if !rep.insert_procurement.is_empty() {
+                        let summary: Vec<String> = rep
+                            .insert_procurement
+                            .iter()
+                            .map(|(thread, qty)| format!("{qty}× {thread}"))
+                            .collect();
+                        ui.add_space(4.0);
+                        status_line(
+                            ui,
+                            &format!("Hardware Procurement: {}", summary.join("  |  ")),
+                            StatusTone::Dim,
+                        );
+                    }
+
                     ui.add_space(6.0);
                     ui.separator();
                     egui::ScrollArea::vertical()
@@ -330,14 +352,15 @@ impl NestCraftApp {
                         .show(ui, |ui| {
                             egui::Grid::new("report_parts_table")
                                 .striped(true)
-                                .num_columns(6)
-                                .spacing([12.0, 4.0])
+                                .num_columns(7)
+                                .spacing([10.0, 4.0])
                                 .show(ui, |ui| {
                                     ui.label(egui::RichText::new("ID").strong());
                                     ui.label(egui::RichText::new("Part").strong());
                                     ui.label(egui::RichText::new("Size (mm)").strong());
                                     ui.label(egui::RichText::new("Vol (cm³)").strong());
-                                    ui.label(egui::RichText::new("Area (cm²)").strong());
+                                    ui.label(egui::RichText::new("Finishing / Inserts").strong());
+                                    ui.label(egui::RichText::new(format!("Unit ({cur})")).strong());
                                     ui.label(egui::RichText::new("Mesh").strong());
                                     ui.end_row();
 
@@ -349,7 +372,12 @@ impl NestCraftApp {
                                             p.size_mm[0], p.size_mm[1], p.size_mm[2]
                                         ));
                                         ui.label(format!("{:.2}", p.volume_cm3));
-                                        ui.label(format!("{:.2}", p.area_cm2));
+                                        if p.finishing_badges.is_empty() {
+                                            ui.label(egui::RichText::new("-").color(t.text_dim));
+                                        } else {
+                                            ui.label(p.finishing_badges.join(", "));
+                                        }
+                                        ui.label(format_money_1dp(p.unit_price));
                                         if p.is_manifold {
                                             ui.label("OK");
                                         } else {

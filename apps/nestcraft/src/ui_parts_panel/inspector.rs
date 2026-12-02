@@ -4,7 +4,10 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 use crate::app::NestCraftApp;
-use nestcraft_core::model::{BuildJob, InstanceId, RotationConstraint};
+use nestcraft_core::model::{
+    BuildJob, InstanceId, RotationConstraint, THREADED_INSERT_CATALOG, ThreadedInsertSpec,
+};
+use nestcraft_core::report::{compute_part_addons_cost, format_money_1dp};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::BackingTooltipExt as _;
 use solidcraft_ui_kit::{Button, Segments, StatusTone, button, checkbox_row, row, section, segmented, status_line, value_row};
@@ -337,6 +340,153 @@ impl NestCraftApp {
             }
             if let Some(axis) = rot_step {
                 self.rotate_selected_90(axis);
+            }
+
+            // Per-part post-processing, threaded inserts, and shop notes (shared by prototype).
+            let selected_part_id = self
+                .job
+                .instances
+                .iter()
+                .find(|i| i.id == sel_id)
+                .map(|i| i.part_id);
+            if let Some(part_id) = selected_part_id {
+                let mut quoting_changed = false;
+                let cur = self.quoting_config.currency_code.clone();
+                let cfg_snapshot = self.quoting_config.clone();
+
+                ui.add_space(t.space_6);
+                ui.separator();
+                egui::CollapsingHeader::new("Finishing & Hardware")
+                    .id_salt("part_finishing_hardware_sec")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if let Some(proto) = self.job.part_mut(part_id) {
+                            let area_cm2 = proto.mesh.surface_area_mm2 / 100.0;
+                            let q = &mut proto.quoting;
+
+                            if checkbox_row(ui, "part_amt_blast", "AMT BLAST Vapor Smooth", q.amt_blast) {
+                                q.amt_blast = !q.amt_blast;
+                                quoting_changed = true;
+                            }
+                            if checkbox_row(ui, "part_dye_dip", "Dye Dipping", q.dye_dipping) {
+                                q.dye_dipping = !q.dye_dipping;
+                                if q.dye_dipping && q.dye_color.trim().is_empty() {
+                                    q.dye_color = "Black".to_owned();
+                                }
+                                quoting_changed = true;
+                            }
+                            if q.dye_dipping {
+                                row(ui, "Dye Color", |ui| {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut q.dye_color)
+                                                .hint_text("e.g. Black")
+                                                .desired_width(130.0),
+                                        )
+                                        .changed()
+                                    {
+                                        quoting_changed = true;
+                                    }
+                                });
+                            }
+
+                            if checkbox_row(ui, "part_paint_uv", "Spray Paint / UV Coat", q.paint_coating) {
+                                q.paint_coating = !q.paint_coating;
+                                quoting_changed = true;
+                            }
+                            if q.paint_coating {
+                                row(ui, "Paint Spec", |ui| {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut q.paint_spec)
+                                                .hint_text("e.g. Matte Black UV")
+                                                .desired_width(130.0),
+                                        )
+                                        .changed()
+                                    {
+                                        quoting_changed = true;
+                                    }
+                                });
+                            }
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Threaded Inserts").strong());
+                                if button(ui, "+ Add", Button::Small).clicked() {
+                                    q.inserts.push(ThreadedInsertSpec::from_catalog("m3", 2));
+                                    quoting_changed = true;
+                                }
+                            });
+
+                            let mut remove_idx: Option<usize> = None;
+                            for (idx, ins) in q.inserts.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    egui::ComboBox::from_id_salt(("part_ins_thread", part_id.0, idx))
+                                        .selected_text(&ins.thread)
+                                        .width(96.0)
+                                        .show_ui(ui, |ui| {
+                                            for entry in THREADED_INSERT_CATALOG {
+                                                if ui
+                                                    .selectable_label(ins.thread == entry.thread, entry.name)
+                                                    .clicked()
+                                                {
+                                                    ins.thread = entry.thread.to_owned();
+                                                    ins.unit_hw_cost = entry.unit_hw_cost;
+                                                    ins.unit_labor_cost = entry.unit_labor_cost;
+                                                    quoting_changed = true;
+                                                }
+                                            }
+                                        });
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut ins.qty_per_part)
+                                                .speed(0.2)
+                                                .range(0..=500)
+                                                .prefix("×"),
+                                        )
+                                        .changed()
+                                    {
+                                        quoting_changed = true;
+                                    }
+                                    if button(ui, "✕", Button::Small).clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            }
+                            if let Some(idx) = remove_idx {
+                                q.inserts.remove(idx);
+                                quoting_changed = true;
+                            }
+
+                            ui.add_space(4.0);
+                            row(ui, "Shop Notes", |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut q.shop_notes)
+                                            .hint_text("Printed on Cleaning Sheet")
+                                            .desired_width(130.0),
+                                    )
+                                    .changed()
+                                {
+                                    quoting_changed = true;
+                                }
+                            });
+
+                            let (fin_cost, ins_cost) = compute_part_addons_cost(area_cm2, q, &cfg_snapshot);
+                            let total_addon = fin_cost + ins_cost;
+                            if total_addon > 0.005 {
+                                value_row(
+                                    ui,
+                                    "Add-on / Part",
+                                    &format!("+{} {cur}", format_money_1dp(total_addon)),
+                                );
+                            }
+                        }
+                    });
+
+                if quoting_changed && self.report_dialog_open {
+                    self.regenerate_report_preview();
+                }
             }
         });
     }

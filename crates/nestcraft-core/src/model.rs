@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{NestCraftError, Result};
 
 /// Clamp `v` into `[lo, hi]`, returning `default` if `v` is non-finite (`NaN` or `±inf`).
@@ -334,6 +336,162 @@ fn triangle_area(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f64 {
     0.5 * (cx * cx + cy * cy + cz * cz).sqrt()
 }
 
+/// Built-in heat-set threaded insert catalog entry (from `quoting_editor/data/inserts_catalog.js`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThreadedInsertCatalogEntry {
+    /// Stable catalog identifier (e.g. `"m3"`, `"unc_1_4_20"`).
+    pub id: &'static str,
+    /// Short thread label (e.g. `"M3"`, `"1/4\"-20 UNC"`).
+    pub thread: &'static str,
+    /// Human-readable display name.
+    pub name: &'static str,
+    /// Hardware unit cost in default currency (ILS).
+    pub unit_hw_cost: f64,
+    /// Heat-staking labor cost per insert in default currency (ILS).
+    pub unit_labor_cost: f64,
+}
+
+/// Built-in Metric ISO, Imperial UNC/UNF, and Custom heat-set insert catalog.
+pub const THREADED_INSERT_CATALOG: &[ThreadedInsertCatalogEntry] = &[
+    ThreadedInsertCatalogEntry { id: "m1.6", thread: "M1.6", name: "M1.6 (Micro)", unit_hw_cost: 2.20, unit_labor_cost: 4.50 },
+    ThreadedInsertCatalogEntry { id: "m2", thread: "M2", name: "M2 (Fine Precision)", unit_hw_cost: 1.60, unit_labor_cost: 3.20 },
+    ThreadedInsertCatalogEntry { id: "m2.5", thread: "M2.5", name: "M2.5 (Compact)", unit_hw_cost: 1.30, unit_labor_cost: 2.60 },
+    ThreadedInsertCatalogEntry { id: "m3", thread: "M3", name: "M3 (Standard SLS)", unit_hw_cost: 0.90, unit_labor_cost: 1.80 },
+    ThreadedInsertCatalogEntry { id: "m4", thread: "M4", name: "M4 (Medium Structural)", unit_hw_cost: 1.10, unit_labor_cost: 2.00 },
+    ThreadedInsertCatalogEntry { id: "m5", thread: "M5", name: "M5 (Heavy Duty)", unit_hw_cost: 1.40, unit_labor_cost: 2.40 },
+    ThreadedInsertCatalogEntry { id: "m6", thread: "M6", name: "M6 (Large Thread)", unit_hw_cost: 1.90, unit_labor_cost: 2.90 },
+    ThreadedInsertCatalogEntry { id: "m8", thread: "M8", name: "M8 (High Load)", unit_hw_cost: 2.80, unit_labor_cost: 3.80 },
+    ThreadedInsertCatalogEntry { id: "unc_2_56", thread: "#2-56 UNC", name: "#2-56 UNC (Micro)", unit_hw_cost: 2.10, unit_labor_cost: 3.60 },
+    ThreadedInsertCatalogEntry { id: "unc_4_40", thread: "#4-40 UNC", name: "#4-40 UNC (Electronics)", unit_hw_cost: 1.20, unit_labor_cost: 2.20 },
+    ThreadedInsertCatalogEntry { id: "unc_6_32", thread: "#6-32 UNC", name: "#6-32 UNC (Chassis)", unit_hw_cost: 1.30, unit_labor_cost: 2.00 },
+    ThreadedInsertCatalogEntry { id: "unc_8_32", thread: "#8-32 UNC", name: "#8-32 UNC (Structural)", unit_hw_cost: 1.50, unit_labor_cost: 2.20 },
+    ThreadedInsertCatalogEntry { id: "unc_10_24", thread: "#10-24 UNC", name: "#10-24 UNC (Coarse)", unit_hw_cost: 1.70, unit_labor_cost: 2.40 },
+    ThreadedInsertCatalogEntry { id: "unf_10_32", thread: "#10-32 UNF", name: "#10-32 UNF (Fine)", unit_hw_cost: 1.75, unit_labor_cost: 2.50 },
+    ThreadedInsertCatalogEntry { id: "unc_1_4_20", thread: "1/4\"-20 UNC", name: "1/4\"-20 UNC (Tripod)", unit_hw_cost: 2.20, unit_labor_cost: 2.80 },
+    ThreadedInsertCatalogEntry { id: "unc_5_16_18", thread: "5/16\"-18 UNC", name: "5/16\"-18 UNC (Heavy)", unit_hw_cost: 2.90, unit_labor_cost: 3.50 },
+    ThreadedInsertCatalogEntry { id: "unc_3_8_16", thread: "3/8\"-16 UNC", name: "3/8\"-16 UNC (Heavy Mount)", unit_hw_cost: 3.60, unit_labor_cost: 4.20 },
+    ThreadedInsertCatalogEntry { id: "custom", thread: "Custom", name: "Custom / Special Insert", unit_hw_cost: 3.50, unit_labor_cost: 5.50 },
+];
+
+/// Look up a threaded insert catalog entry by `id` or `thread` label, falling back to `M3`.
+pub fn insert_catalog_entry(key: &str) -> &'static ThreadedInsertCatalogEntry {
+    THREADED_INSERT_CATALOG
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case(key) || e.thread.eq_ignore_ascii_case(key))
+        .unwrap_or(&THREADED_INSERT_CATALOG[3])
+}
+
+/// Threaded heat-set insert specification attached to a [`PartPrototype`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadedInsertSpec {
+    /// Thread size label (e.g. `"M3"`, `"1/4\"-20 UNC"`, `"Custom"`).
+    pub thread: String,
+    /// Number of inserts of this size installed per part.
+    pub qty_per_part: u32,
+    /// Hardware unit cost per insert (in configured currency, default ILS).
+    pub unit_hw_cost: f64,
+    /// Installation labor cost per insert (in configured currency, default ILS).
+    pub unit_labor_cost: f64,
+}
+
+impl ThreadedInsertSpec {
+    /// Construct a new spec pre-filled from [`THREADED_INSERT_CATALOG`].
+    pub fn from_catalog(key: &str, qty_per_part: u32) -> Self {
+        let entry = insert_catalog_entry(key);
+        Self {
+            thread: entry.thread.to_owned(),
+            qty_per_part,
+            unit_hw_cost: entry.unit_hw_cost,
+            unit_labor_cost: entry.unit_labor_cost,
+        }
+    }
+
+    /// Total cost per part for this insert row (`qty × (hw + labor)`).
+    pub fn cost_per_part(&self) -> f64 {
+        let hw = if self.unit_hw_cost.is_finite() { self.unit_hw_cost.max(0.0) } else { 0.0 };
+        let labor = if self.unit_labor_cost.is_finite() { self.unit_labor_cost.max(0.0) } else { 0.0 };
+        f64::from(self.qty_per_part) * (hw + labor)
+    }
+}
+
+/// Per-part post-processing, hardware assembly, and shop-floor instructions.
+///
+/// Flows into per-part & batch quote pricing (`report.rs`) as well as printable
+/// A4 cleaning sheets (`cleaning_sheet.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartQuotingParams {
+    /// Enable AMT BLAST chemical vapor smoothing.
+    pub amt_blast: bool,
+    /// Enable TCN / GTD liquid dye dipping.
+    pub dye_dipping: bool,
+    /// Optional dye color label (e.g. `"Black"`, `"Grey"`).
+    pub dye_color: String,
+    /// Enable industrial spray paint / UV barrier coating.
+    pub paint_coating: bool,
+    /// Optional paint / coating specification (e.g. `"Matte Black UV"`).
+    pub paint_spec: String,
+    /// Heat-set threaded inserts installed on each part.
+    pub inserts: Vec<ThreadedInsertSpec>,
+    /// Optional shop-floor / finishing notes printed on the cleaning sheet.
+    pub shop_notes: String,
+}
+
+impl PartQuotingParams {
+    /// Return `true` when no finishing, hardware, or shop notes are configured.
+    pub fn is_empty(&self) -> bool {
+        !self.amt_blast
+            && !self.dye_dipping
+            && !self.paint_coating
+            && self.inserts.iter().all(|ins| ins.qty_per_part == 0)
+            && self.shop_notes.trim().is_empty()
+    }
+
+    /// Total number of threaded inserts per part across all thread sizes.
+    pub fn total_inserts_per_part(&self) -> u32 {
+        self.inserts
+            .iter()
+            .fold(0u32, |acc, ins| acc.saturating_add(ins.qty_per_part))
+    }
+
+    /// Total threaded insert hardware + labor cost per single part.
+    pub fn inserts_cost_per_part(&self) -> f64 {
+        self.inserts.iter().map(ThreadedInsertSpec::cost_per_part).sum()
+    }
+
+    /// Human-readable summary badges for quote tables and A4 cleaning sheets.
+    pub fn badges(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.amt_blast {
+            out.push("AMT BLAST".to_owned());
+        }
+        if self.dye_dipping {
+            let color = self.dye_color.trim();
+            if color.is_empty() {
+                out.push("Dye Dip".to_owned());
+            } else {
+                out.push(format!("Dye: {color}"));
+            }
+        }
+        if self.paint_coating {
+            let spec = self.paint_spec.trim();
+            if spec.is_empty() {
+                out.push("Paint/UV".to_owned());
+            } else {
+                out.push(format!("Paint: {spec}"));
+            }
+        }
+        for ins in &self.inserts {
+            if ins.qty_per_part > 0 {
+                let thread = ins.thread.trim();
+                let label = if thread.is_empty() { "Insert" } else { thread };
+                out.push(format!("{}x {label}", ins.qty_per_part));
+            }
+        }
+        out
+    }
+}
+
 /// A unique imported part mesh shared across one or more placed instances.
 #[derive(Debug, Clone)]
 pub struct PartPrototype {
@@ -345,6 +503,8 @@ pub struct PartPrototype {
     pub mesh: Arc<TriMesh>,
     /// Default orientation constraint for new instances.
     pub default_constraint: RotationConstraint,
+    /// Per-part post-processing, threaded inserts, and shop-floor instructions.
+    pub quoting: PartQuotingParams,
 }
 
 /// One placed instance of a [`PartPrototype`] in the build chamber.
@@ -614,8 +774,14 @@ impl BuildJob {
             name: name.into(),
             mesh,
             default_constraint: RotationConstraint::Free,
+            quoting: PartQuotingParams::default(),
         });
         id
+    }
+
+    /// Look up a mutable [`PartPrototype`] by [`PartId`].
+    pub fn part_mut(&mut self, id: PartId) -> Option<&mut PartPrototype> {
+        self.parts.iter_mut().find(|p| p.id == id)
     }
 
     /// Reuse an existing prototype with matching `name` and bit-identical geometry, or
