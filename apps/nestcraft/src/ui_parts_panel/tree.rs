@@ -539,7 +539,8 @@ pub(super) fn draw_parts_tree(
                         } else if !inst.visible {
                             rc.t.form_dim
                         } else {
-                            rc.t.form_ink
+                            let [r, g, b] = crate::viewport::DEFAULT_PART_RGB;
+                            egui::Color32::from_rgb(r, g, b)
                         };
                         let mut resp = ui
                             .horizontal(|ui| {

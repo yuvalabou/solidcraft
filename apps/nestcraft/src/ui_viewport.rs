@@ -171,6 +171,7 @@ impl NestCraftApp {
                 && resp.drag_started_by(egui::PointerButton::Primary)
                 && let Some(pos) = resp.interact_pointer_pos()
             {
+                let start_pos = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
                 if let (Some(axis), Some(g)) = (hovered_ring_axis, &gizmo) {
                     let rot_instances: Vec<(InstanceId, [[f32; 4]; 3])> = self
                         .job
@@ -196,7 +197,7 @@ impl NestCraftApp {
                                 let mut best_d = f32::INFINITY;
                                 for w in r.screen_points.windows(2) {
                                     let mid = egui::pos2((w[0].x + w[1].x) * 0.5, (w[0].y + w[1].y) * 0.5);
-                                    let d = pos.distance(mid);
+                                    let d = start_pos.distance(mid);
                                     if d < best_d {
                                         best_d = d;
                                         let v = w[1] - w[0];
@@ -214,7 +215,7 @@ impl NestCraftApp {
                             pivot_screen: g.pivot_screen,
                             axis,
                             angle_rad: 0.0,
-                            prev_pos: pos,
+                            prev_pos: start_pos,
                             edge_tangent,
                             instances: rot_instances,
                         });
@@ -223,9 +224,13 @@ impl NestCraftApp {
                 } else if hovered_rot.is_some() {
                     // Clicking the rotation toggle handle is handled on click, not drag.
                 } else if let Some(ch) = hovered_center {
-                    self.start_instance_drag(ch.id, rect, pos, ch.world_pos);
+                    self.start_instance_drag(ch.id, rect, start_pos, ch.world_pos);
                 } else {
-                    let hit = viewport::pick_instance(&self.job, &self.camera, rect, pos);
+                    let hit = viewport::pick_instance(&self.job, &self.camera, rect, start_pos).or_else(|| {
+                        (start_pos != pos)
+                            .then(|| viewport::pick_instance(&self.job, &self.camera, rect, pos))
+                            .flatten()
+                    });
                     if let Some(iid) = hit {
                         if !self.selected_set.contains(&iid) {
                             self.select_instance(Some(iid));
@@ -233,16 +238,27 @@ impl NestCraftApp {
                         if let Some(inst) = self.job.instances.iter().find(|i| i.id == iid)
                             && !inst.locked
                         {
-                            let tr = inst.translation();
-                            self.start_instance_drag(iid, rect, pos, tr);
+                            let anchor = self
+                                .job
+                                .part(inst.part_id)
+                                .map(|proto| {
+                                    let wb = inst.mesh_world_bounds(&proto.mesh);
+                                    [
+                                        (wb[0][0] + wb[1][0]) * 0.5,
+                                        (wb[0][1] + wb[1][1]) * 0.5,
+                                        (wb[0][2] + wb[1][2]) * 0.5,
+                                    ]
+                                })
+                                .unwrap_or_else(|| inst.translation());
+                            self.start_instance_drag(iid, rect, start_pos, anchor);
                         }
-                    } else if viewport::pick_no_build_zone(&self.job, &self.camera, rect, pos) {
+                    } else if viewport::pick_no_build_zone(&self.job, &self.camera, rect, start_pos) {
                         if let Some(zone) = &self.job.no_build_zone
                             && !zone.locked
                         {
                             let zone_pos = zone.position;
                             let plane_z = zone_pos[2];
-                            if let Some(hit_pt) = viewport::intersect_camera_plane(&self.camera, rect, pos, zone_pos) {
+                            if let Some(hit_pt) = viewport::intersect_camera_plane(&self.camera, rect, start_pos, zone_pos) {
                                 self.push_undo();
                                 self.drag_zone = Some(DragZoneState {
                                     start_position: zone_pos,
@@ -254,7 +270,7 @@ impl NestCraftApp {
                         }
                     } else {
                         self.box_select = Some(BoxSelectState {
-                            start: pos,
+                            start: start_pos,
                             current: pos,
                             additive: ui.input(|i| i.modifiers.command),
                         });

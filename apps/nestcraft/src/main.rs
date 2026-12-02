@@ -49,6 +49,7 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(|cc| {
             icons::install_look_and_icons(&cc.egui_ctx);
+            solidcraft_theme::set_dark(false);
             solidcraft_theme::apply(&cc.egui_ctx);
             let capturer = if let Some(rs) = &cc.wgpu_render_state {
                 let window = GpuTarget {

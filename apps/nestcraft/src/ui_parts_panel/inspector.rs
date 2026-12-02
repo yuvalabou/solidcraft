@@ -179,13 +179,13 @@ impl NestCraftApp {
             let mut color_action: Option<Option<[u8; 3]>> = None;
             row(ui, "Color", |ui| {
                 ui.horizontal(|ui| {
-                    let mut rgb = part_color_opt.unwrap_or([t.text.r(), t.text.g(), t.text.b()]);
+                    let mut rgb = part_color_opt.unwrap_or(crate::viewport::DEFAULT_PART_RGB);
                     if ui.color_edit_button_srgb(&mut rgb).changed() {
                         color_action = Some(Some(rgb));
                     }
                     if part_color_opt.is_some()
                         && button(ui, "Reset", Button::Small)
-                            .backing_on_hover_text("Reset part color to theme default")
+                            .backing_on_hover_text("Reset part color to default")
                             .clicked()
                     {
                         color_action = Some(None);

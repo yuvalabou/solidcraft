@@ -161,18 +161,6 @@ impl NestCraftApp {
                             }
 
                             StageBar::separator(ui);
-                            if icon_label_button(
-                                ui,
-                                "Auto-Nest",
-                                "sls_auto_nest",
-                                !self.job.instances.is_empty() && !running_3d && self.calc_task.is_none(),
-                                self.nest3d_dialog_open || running_3d,
-                            )
-                            .backing_on_hover_text("Configure and run 3D true-shape volumetric auto-nesting")
-                            .clicked()
-                            {
-                                self.open_nest3d_dialog();
-                            }
                             if icon_label_button(ui, "Fit View", "fit", true, false)
                                 .backing_on_hover_text("Reset camera to default isometric build view")
                                 .clicked()
@@ -196,7 +184,7 @@ impl NestCraftApp {
                             }
                             let _ = button(ui, "?", Button::Small).backing_on_hover_text(
                                 "Shortcuts:\n\
-                                 Ctrl+D: Duplicate   |   Ctrl+Z / Ctrl+Y: Undo / Redo   |   Del: Delete\n\
+                                 Ctrl+A: Select All   |   Ctrl+D: Duplicate   |   Ctrl+Z / Ctrl+Y: Undo / Redo   |   Del: Delete\n\
                                  X / Y / Z: Rotate +45° X / Y / Z (Shift: -45°)   |   R: +90° Z\n\
                                  Ctrl+Down: Drop Z=0   |   C: Center XY   |   H: Hide   |   L: Lock\n\
                                  Arrows / PgUp/PgDn: Nudge 1 mm (Shift: 10 mm, Ctrl: 0.1 mm)\n\

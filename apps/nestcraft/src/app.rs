@@ -1525,6 +1525,31 @@ impl NestCraftApp {
         self.mark_dirty();
     }
 
+    pub(crate) fn select_all_visible(&mut self) {
+        self.selected_set.clear();
+        let mut last: Option<InstanceId> = None;
+        for inst in &self.job.instances {
+            if self.job.is_instance_visible(inst) {
+                self.selected_set.insert(inst.id);
+                last = Some(inst.id);
+            }
+        }
+        self.selected = last;
+        self.selection_anchor = last;
+        if let Some(iid) = last
+            && let Some(inst) = self.job.instances.iter().find(|i| i.id == iid)
+        {
+            self.euler_edit.insert(iid, inst.euler_deg());
+        }
+        self.mark_dirty();
+        let count = self.selected_set.len();
+        self.status = if count == 0 {
+            "No visible parts to select".to_owned()
+        } else {
+            format!("Selected all {count} visible part(s)")
+        };
+    }
+
     pub(crate) fn toggle_select_instance(&mut self, id: InstanceId) {
         if self.selected_set.contains(&id) {
             self.selected_set.remove(&id);
@@ -2144,10 +2169,7 @@ impl NestCraftApp {
     }
 
     pub(crate) fn open_color_picker(&mut self) {
-        let fallback = {
-            let t = Tokens::get();
-            [t.text.r(), t.text.g(), t.text.b()]
-        };
+        let fallback = crate::viewport::DEFAULT_PART_RGB;
         let current = self
             .selected
             .and_then(|id| self.job.instances.iter().find(|i| i.id == id))
@@ -2322,6 +2344,10 @@ impl NestCraftApp {
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
 
+            if cmd && !shift && !alt && i.key_pressed(egui::Key::A) {
+                self.select_all_visible();
+                return;
+            }
             if cmd && !shift && i.key_pressed(egui::Key::Z) {
                 self.undo();
                 return;

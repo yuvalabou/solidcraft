@@ -91,6 +91,9 @@ impl<'a> IdLookup<'a> {
     }
 }
 
+/// Default RGB color for parts that do not have a custom per-instance color.
+pub const DEFAULT_PART_RGB: [u8; 3] = [170, 200, 255];
+
 /// Item(s) currently being dragged in a separate [`solidcraft_viewport_gpu::view::MovingLayer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DragExclude {
@@ -148,10 +151,20 @@ pub fn build_gpu_scene_with_exclude(
 ) -> GpuScene {
     let mut scene = GpuScene::with_palette(Palette::default());
 
-    let part_color = scene.color(tokens.text.to_array());
+    let part_color = scene.color([
+        DEFAULT_PART_RGB[0],
+        DEFAULT_PART_RGB[1],
+        DEFAULT_PART_RGB[2],
+        255,
+    ]);
     let selected_color = scene.color(tokens.accent.to_array());
     let oob_color = scene.color(tokens.form_error.to_array());
-    let part_faded = scene.color([tokens.text.r(), tokens.text.g(), tokens.text.b(), 128]);
+    let part_faded = scene.color([
+        DEFAULT_PART_RGB[0],
+        DEFAULT_PART_RGB[1],
+        DEFAULT_PART_RGB[2],
+        128,
+    ]);
     let selected_faded = scene.color([tokens.accent.r(), tokens.accent.g(), tokens.accent.b(), 128]);
     let oob_faded = scene.color([tokens.form_error.r(), tokens.form_error.g(), tokens.form_error.b(), 128]);
     let box_color = scene.color(tokens.grid_major.to_array());
@@ -271,10 +284,20 @@ pub fn build_moving_scene(
 ) -> GpuScene {
     let mut scene = GpuScene::with_palette(Palette::default());
 
-    let part_color = scene.color(tokens.text.to_array());
+    let part_color = scene.color([
+        DEFAULT_PART_RGB[0],
+        DEFAULT_PART_RGB[1],
+        DEFAULT_PART_RGB[2],
+        255,
+    ]);
     let selected_color = scene.color(tokens.accent.to_array());
     let oob_color = scene.color(tokens.form_error.to_array());
-    let part_faded = scene.color([tokens.text.r(), tokens.text.g(), tokens.text.b(), 128]);
+    let part_faded = scene.color([
+        DEFAULT_PART_RGB[0],
+        DEFAULT_PART_RGB[1],
+        DEFAULT_PART_RGB[2],
+        128,
+    ]);
     let selected_faded = scene.color([tokens.accent.r(), tokens.accent.g(), tokens.accent.b(), 128]);
     let oob_faded = scene.color([tokens.form_error.r(), tokens.form_error.g(), tokens.form_error.b(), 128]);
 

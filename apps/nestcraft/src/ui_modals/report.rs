@@ -1,6 +1,6 @@
 use super::{centered_modal_window, open_file_in_default_app};
 use crate::app::*;
-use nestcraft_core::report::format_money_1dp;
+use nestcraft_core::report::{QuoteLineKind, format_money_1dp};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::{Button, StatusTone, button, status_line};
 
@@ -30,7 +30,7 @@ impl NestCraftApp {
             let cur = rep.config.currency_code.clone();
             centered_modal_window(ctx, "SLS Quote & Build Report", &mut open)
                 .resizable(true)
-                .default_width(700.0)
+                .default_width(760.0)
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("Machine:").strong());
@@ -352,36 +352,58 @@ impl NestCraftApp {
                         .show(ui, |ui| {
                             egui::Grid::new("report_parts_table")
                                 .striped(true)
-                                .num_columns(7)
+                                .num_columns(8)
                                 .spacing([10.0, 4.0])
                                 .show(ui, |ui| {
-                                    ui.label(egui::RichText::new("ID").strong());
+                                    ui.label(egui::RichText::new("Qty").strong());
                                     ui.label(egui::RichText::new("Part").strong());
                                     ui.label(egui::RichText::new("Size (mm)").strong());
                                     ui.label(egui::RichText::new("Vol (cm³)").strong());
                                     ui.label(egui::RichText::new("Finishing / Inserts").strong());
                                     ui.label(egui::RichText::new(format!("Unit ({cur})")).strong());
+                                    ui.label(egui::RichText::new(format!("Total ({cur})")).strong());
                                     ui.label(egui::RichText::new("Mesh").strong());
                                     ui.end_row();
 
-                                    for p in &rep.included_parts {
-                                        ui.label(format!("#{}", p.instance_id));
-                                        ui.label(&p.name);
-                                        ui.label(format!(
-                                            "{:.1}×{:.1}×{:.1}",
-                                            p.size_mm[0], p.size_mm[1], p.size_mm[2]
-                                        ));
-                                        ui.label(format!("{:.2}", p.volume_cm3));
-                                        if p.finishing_badges.is_empty() {
-                                            ui.label(egui::RichText::new("-").color(t.text_dim));
-                                        } else {
-                                            ui.label(p.finishing_badges.join(", "));
-                                        }
-                                        ui.label(format_money_1dp(p.unit_price));
-                                        if p.is_manifold {
-                                            ui.label("OK");
-                                        } else {
-                                            ui.label(egui::RichText::new("Error").color(t.error));
+                                    for line in &rep.quote_lines {
+                                        match line.kind {
+                                            QuoteLineKind::Part => {
+                                                ui.label(format!("{}", line.qty));
+                                                ui.label(&line.name);
+                                                ui.label(format!(
+                                                    "{:.1}×{:.1}×{:.1}",
+                                                    line.size_mm[0], line.size_mm[1], line.size_mm[2]
+                                                ));
+                                                ui.label(format!("{:.2}", line.volume_cm3));
+                                                if line.finishing_label.is_empty() {
+                                                    ui.label(egui::RichText::new("-").color(t.text_dim));
+                                                } else {
+                                                    ui.label(&line.finishing_label);
+                                                }
+                                                ui.label(format_money_1dp(line.unit_price));
+                                                ui.label(format_money_1dp(line.line_total));
+                                                if line.is_manifold {
+                                                    ui.label("OK");
+                                                } else {
+                                                    ui.label(egui::RichText::new("Error").color(t.error));
+                                                }
+                                            }
+                                            QuoteLineKind::Addon => {
+                                                ui.label(
+                                                    egui::RichText::new(format!("{}", line.qty))
+                                                        .color(t.text_dim),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!("  ↳ {}", line.name))
+                                                        .color(t.text_dim),
+                                                );
+                                                ui.label("");
+                                                ui.label("");
+                                                ui.label(&line.finishing_label);
+                                                ui.label(format_money_1dp(line.unit_price));
+                                                ui.label(format_money_1dp(line.line_total));
+                                                ui.label("");
+                                            }
                                         }
                                         ui.end_row();
                                     }
