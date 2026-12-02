@@ -6,6 +6,7 @@ mod gravity_settle;
 mod library;
 mod nest2d;
 mod nest3d;
+pub(crate) mod nest3d_profiler;
 mod overlays;
 mod report;
 mod sinterbox;

@@ -354,6 +354,9 @@ pub(crate) struct NestCraftApp {
     pub(crate) nest3d_advanced_open: bool,
     pub(crate) nest3d_config: nestcraft_core::nest3d::Nest3dConfig,
     pub(crate) nest3d_last_result: Option<nestcraft_core::nest3d::Nest3dResult>,
+    pub(crate) nest3d_profile: Option<nestcraft_core::nest3d::Nest3dProfile>,
+    pub(crate) nest3d_profiler_open: bool,
+    pub(crate) nest3d_profiler_ui: crate::ui_modals::nest3d_profiler::Nest3dProfilerUiState,
     pub(crate) nest3d_task: Option<ActiveNest3dTask>,
     pub(crate) nest3d_sys_avail_ram_bytes: u64,
     pub(crate) gravity_settle_dialog_open: bool,
@@ -1024,6 +1027,9 @@ impl NestCraftApp {
             nest3d_advanced_open: false,
             nest3d_config,
             nest3d_last_result: None,
+            nest3d_profile: None,
+            nest3d_profiler_open: false,
+            nest3d_profiler_ui: crate::ui_modals::nest3d_profiler::Nest3dProfilerUiState::default(),
             nest3d_task: None,
             nest3d_sys_avail_ram_bytes: 4 * 1024 * 1024 * 1024,
             gravity_settle_dialog_open: false,
@@ -2729,7 +2735,11 @@ impl NestCraftApp {
             generation: 0,
             elapsed_ms: 0,
             live_transforms: None,
+            catalog_snapshot: None,
+            latest_instance_profile: None,
         };
+        self.nest3d_profile = Some(nestcraft_core::nest3d::Nest3dProfile::default());
+        self.nest3d_profiler_open = true;
 
         let cancel_bg = Arc::clone(&cancel);
         let stop_bg = Arc::clone(&stop_and_apply);
@@ -2824,6 +2834,8 @@ impl NestCraftApp {
             generation: 0,
             elapsed_ms: 0,
             live_transforms: None,
+            catalog_snapshot: None,
+            latest_instance_profile: None,
         };
 
         let cancel_bg = Arc::clone(&cancel);
@@ -2853,6 +2865,8 @@ impl NestCraftApp {
                     generation: 0,
                     elapsed_ms: started_bg.elapsed().as_millis() as u64,
                     live_transforms: sp.preview_transforms,
+                    catalog_snapshot: None,
+                    latest_instance_profile: None,
                 };
                 let _ = tx.send(Nest3dMsg::Progress(prog));
                 ctx_bg.request_repaint();
@@ -2942,6 +2956,24 @@ impl NestCraftApp {
                     if let Some(live) = prog.live_transforms.take() {
                         latest_live = Some(live);
                     }
+                    if let Some(cat) = prog.catalog_snapshot.take() {
+                        let buf = self
+                            .nest3d_profile
+                            .get_or_insert_with(nestcraft_core::nest3d::Nest3dProfile::default);
+                        buf.catalog_parts = cat;
+                        buf.phases.catalog_wall_ms = prog.elapsed_ms as f64;
+                    }
+                    if let Some(inst_prof) = prog.latest_instance_profile.take() {
+                        let buf = self
+                            .nest3d_profile
+                            .get_or_insert_with(nestcraft_core::nest3d::Nest3dProfile::default);
+                        buf.instances.push(inst_prof);
+                        buf.phases.placement_wall_ms =
+                            (prog.elapsed_ms as f64 - buf.phases.catalog_wall_ms).max(0.0);
+                    }
+                    if let Some(buf) = self.nest3d_profile.as_mut() {
+                        buf.phases.total_wall_ms = prog.elapsed_ms as f64;
+                    }
                     task.latest = prog;
                 }
                 Ok(msg) => {
@@ -3019,6 +3051,9 @@ impl NestCraftApp {
                         result.packing_density_pct,
                         result.elapsed_ms,
                     );
+                    if let Some(ref prof) = result.profile {
+                        self.nest3d_profile = Some(prof.clone());
+                    }
                     self.nest3d_last_result = Some(result);
                 }
                 Nest3dMsg::SettleFinished { job, result } => {

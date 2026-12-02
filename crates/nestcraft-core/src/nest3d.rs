@@ -276,6 +276,47 @@ impl Nest3dConfig {
     }
 }
 
+/// Wall-clock phase timings for a 3D auto-nesting run.
+///
+/// Phase durations are measured sequentially so their sum is always `<= total_wall_ms`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Nest3dPhaseTimings {
+    pub catalog_wall_ms: f64,
+    pub placement_wall_ms: f64,
+    pub compaction_wall_ms: f64,
+    pub exact_repair_wall_ms: f64,
+    pub total_wall_ms: f64,
+}
+
+/// Per-prototype catalog voxelization profile (worker/CPU time).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Nest3dCatalogProfile {
+    pub part_id: PartId,
+    pub orientation_count: usize,
+    pub voxel_count: usize,
+    pub catalog_work_ms: f64,
+}
+
+/// Per-instance placement profile (worker/CPU time and search counters).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Nest3dInstanceProfile {
+    pub part_id: PartId,
+    pub instance_id: InstanceId,
+    pub orientation_count: usize,
+    pub candidates_tested: u64,
+    pub collision_checks: u64,
+    pub placement_ms: f64,
+    pub placed: bool,
+}
+
+/// Complete profiling snapshot for a 3D auto-nesting run.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Nest3dProfile {
+    pub phases: Nest3dPhaseTimings,
+    pub catalog_parts: Vec<Nest3dCatalogProfile>,
+    pub instances: Vec<Nest3dInstanceProfile>,
+}
+
 /// Progress update emitted during 3D auto-nesting.
 #[derive(Debug, Clone)]
 pub struct Nest3dProgress {
@@ -291,6 +332,8 @@ pub struct Nest3dProgress {
     pub generation: usize,
     pub elapsed_ms: u64,
     pub live_transforms: Option<Vec<(InstanceId, Transform3x4)>>,
+    pub catalog_snapshot: Option<Vec<Nest3dCatalogProfile>>,
+    pub latest_instance_profile: Option<Nest3dInstanceProfile>,
 }
 
 /// Summary returned by [`nest_3d`] and [`nest_3d_with_callbacks`].
@@ -309,6 +352,7 @@ pub struct Nest3dResult {
     pub stopped_early: bool,
     pub elapsed_ms: u64,
     pub estimated_peak_bytes: usize,
+    pub profile: Option<Nest3dProfile>,
 }
 
 /// Return `true` when `inst` lies wholly inside the raw machine envelope
@@ -805,6 +849,7 @@ struct PortfolioOutcome {
     total_placed_vol_mm3: f64,
     interlock_rejections: usize,
     stopped_early: bool,
+    instance_profiles: Vec<Nest3dInstanceProfile>,
 }
 
 fn constraint_tag(c: RotationConstraint) -> u8 {
@@ -1140,6 +1185,16 @@ struct PlacementEnv<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
+struct PlaceItemOutcome {
+    placed: Option<(Transform3x4, Aabb, usize)>,
+    interlock_rejections: usize,
+    stopped: bool,
+    orientation_count: usize,
+    candidates_tested: u64,
+    collision_checks: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn place_single_item(
     env: &PlacementEnv<'_>,
     item_pos: usize,
@@ -1154,11 +1209,19 @@ fn place_single_item(
     parallel_pool: Option<&rayon::ThreadPool>,
     cancel: Option<&AtomicBool>,
     stop_and_apply: Option<&AtomicBool>,
-) -> (Option<(Transform3x4, Aabb, usize)>, usize, bool) {
+) -> PlaceItemOutcome {
+    let empty_outcome = PlaceItemOutcome {
+        placed: None,
+        interlock_rejections: 0,
+        stopped: false,
+        orientation_count: 0,
+        candidates_tested: 0,
+        collision_checks: 0,
+    };
     let item = &env.base_items[item_pos];
     let inst = &env.job.instances[item.idx];
     let Some(proto) = env.job.part(inst.part_id) else {
-        return (None, 0, false);
+        return empty_outcome;
     };
     let bvh = env
         .bvh_map
@@ -1166,11 +1229,12 @@ fn place_single_item(
         .cloned()
         .unwrap_or_else(|| Arc::new(MeshBvh::build(&proto.mesh)));
     let Some(catalog) = env.catalogs.get(&item.catalog_key) else {
-        return (None, 0, false);
+        return empty_outcome;
     };
     if catalog.is_empty() {
-        return (None, 0, false);
+        return empty_outcome;
     }
+    let orientation_count = catalog.len();
 
     struct BestCand {
         score: f32,
@@ -1212,12 +1276,35 @@ fn place_single_item(
         }
     };
 
-    let eval_orientation = |orient_idx: usize| -> (Option<BestCand>, usize, bool) {
+    struct EvalCounters {
+        candidates_tested: u64,
+        collision_checks: u64,
+    }
+
+    struct OrientEvalOutcome {
+        best: Option<BestCand>,
+        interlock_rej: usize,
+        stopped: bool,
+        candidates_tested: u64,
+        collision_checks: u64,
+    }
+
+    let eval_orientation = |orient_idx: usize| -> OrientEvalOutcome {
+        let empty_orient = OrientEvalOutcome {
+            best: None,
+            interlock_rej: 0,
+            stopped: false,
+            candidates_tested: 0,
+            collision_checks: 0,
+        };
         let Some(entry) = catalog.get(orient_idx) else {
-            return (None, 0, false);
+            return empty_orient;
         };
         if should_stop(cancel, stop_and_apply) {
-            return (None, 0, true);
+            return OrientEvalOutcome {
+                stopped: true,
+                ..empty_orient
+            };
         }
         let orient = &entry.orient;
         let s_lo = entry.tight_solid[0];
@@ -1226,7 +1313,7 @@ fn place_single_item(
         let solid_dy = s_hi[1].saturating_sub(s_lo[1]);
         let solid_dz = s_hi[2].saturating_sub(s_lo[2]);
         if solid_dx > env.usable_nx || solid_dy > env.usable_ny || solid_dz > env.usable_nz {
-            return (None, 0, false);
+            return empty_orient;
         }
 
         let ox_min = (env.tray_pad[0] as isize - s_lo[0] as isize).max(0) as usize;
@@ -1242,7 +1329,7 @@ fn place_single_item(
             .saturating_sub(s_hi[2])
             .min(env.tray_nz.saturating_sub(orient.clearance_mask.nz));
         if ox_min > ox_max || oy_min > oy_max || oz_min > oz_max {
-            return (None, 0, false);
+            return empty_orient;
         }
 
         let cur_shared_z = shared_best_z_top.load(Ordering::Relaxed);
@@ -1252,7 +1339,7 @@ fn place_single_item(
             oz_max
         };
         if oz_min > max_allowed_z_vox {
-            return (None, 0, false);
+            return empty_orient;
         }
 
         let rot = if eff_fixed_rot {
@@ -1273,7 +1360,7 @@ fn place_single_item(
         let min_possible_orient_score =
             100.0 * ((oz_min + s_hi[2]) as f32) + 15.0 * (oz_min as f32) - max_contact_bonus;
         if min_possible_orient_score >= shared_score {
-            return (None, 0, false);
+            return empty_orient;
         }
 
         let area = (ox_max - ox_min + 1).saturating_mul(oy_max - oy_min + 1);
@@ -1305,8 +1392,19 @@ fn place_single_item(
         let mut local_best: Option<BestCand> = None;
         let mut local_interlock_rej = 0_usize;
         let mut local_stopped = false;
+        let mut counters = EvalCounters {
+            candidates_tested: 0,
+            collision_checks: 0,
+        };
 
-        let eval_voxel_cand = |ox: usize, oy: usize, oz: usize, cutoff: f32, skip_overlap_check: bool| -> Option<LayerCand> {
+        let eval_voxel_cand = |ox: usize,
+                               oy: usize,
+                               oz: usize,
+                               cutoff: f32,
+                               skip_overlap_check: bool,
+                               counters: &mut EvalCounters|
+         -> Option<LayerCand> {
+            counters.candidates_tested += 1;
             let z_top = oz + s_hi[2];
             let base_z_score = 100.0 * (z_top as f32) + 15.0 * (oz as f32);
             if base_z_score - max_contact_bonus >= cutoff {
@@ -1335,6 +1433,7 @@ fn place_single_item(
 
             // Voxel overlap check FIRST (before contact & thermal/slice scoring).
             if !skip_overlap_check {
+                counters.collision_checks += 1;
                 let above_hmap = oz >= hmap_ref.max_height_in_rect(
                     ox,
                     oy,
@@ -1403,11 +1502,12 @@ fn place_single_item(
         let item_max_half = item.halves.0.max(item.halves.1);
         let max_pair_pad = item_max_half + env.max_half_overall + 1e-2;
 
-        let mut validate_exact = |cand: &LayerCand| -> bool {
-            if let Some((nbz_mesh, nbz_bvh, nbz_tf, nbz_wb, nbz_cl)) = env.nbz_exact
-                && nbz_violated(&proto.mesh, &bvh, &cand.tf, cand.wb, nbz_mesh, nbz_bvh, nbz_tf, *nbz_wb, *nbz_cl)
-            {
-                return false;
+        let mut validate_exact = |cand: &LayerCand, counters: &mut EvalCounters| -> bool {
+            if let Some((nbz_mesh, nbz_bvh, nbz_tf, nbz_wb, nbz_cl)) = env.nbz_exact {
+                counters.collision_checks += 1;
+                if nbz_violated(&proto.mesh, &bvh, &cand.tf, cand.wb, nbz_mesh, nbz_bvh, nbz_tf, *nbz_wb, *nbz_cl) {
+                    return false;
+                }
             }
             let x_lo = cand.wb[0][0] - max_pair_pad;
             let x_hi = cand.wb[1][0] + max_pair_pad;
@@ -1428,6 +1528,7 @@ fn place_single_item(
                 {
                     continue;
                 }
+                counters.collision_checks += 1;
                 if pair_violates_clearance(
                     &proto.mesh,
                     &bvh,
@@ -1458,6 +1559,7 @@ fn place_single_item(
                 {
                     continue;
                 }
+                counters.collision_checks += 1;
                 if pair_violates_clearance(
                     &proto.mesh,
                     &bvh,
@@ -1473,8 +1575,9 @@ fn place_single_item(
                     return false;
                 }
             }
-            if env.cfg.prevent_interlocking
-                && !can_part_escape_tray_with_bounds(
+            if env.cfg.prevent_interlocking {
+                counters.collision_checks += 1;
+                if !can_part_escape_tray_with_bounds(
                     tray_solid_ref,
                     &orient.solid_mask,
                     [s_lo, s_hi],
@@ -1484,9 +1587,10 @@ fn place_single_item(
                     cancel,
                 )
                 .unwrap_or(false)
-            {
-                local_interlock_rej += 1;
-                return false;
+                {
+                    local_interlock_rej += 1;
+                    return false;
+                }
             }
             true
         };
@@ -1517,7 +1621,8 @@ fn place_single_item(
             }
         };
 
-        let drop_oz_at = |ox: usize, oy: usize, oz_cap: usize| -> Option<(usize, bool)> {
+        let drop_oz_at = |ox: usize, oy: usize, oz_cap: usize, counters: &mut EvalCounters| -> Option<(usize, bool)> {
+            counters.collision_checks += 1;
             // O(1) 5-point quick-reject before scanning active footprint spans.
             let mut drop_oz = oz_min;
             for &(px, py, bz) in bz_probes {
@@ -1560,12 +1665,13 @@ fn place_single_item(
 
         let mut flush_top_k = |top_k: &mut Vec<LayerCand>,
                                local_best: &mut Option<BestCand>,
-                               cur_score_limit: &mut f32| {
+                               cur_score_limit: &mut f32,
+                               counters: &mut EvalCounters| {
             for cand in top_k.iter() {
                 if local_best.as_ref().is_some_and(|b| cand.score >= b.score) {
                     break;
                 }
-                if validate_exact(cand) {
+                if validate_exact(cand, counters) {
                     let solid_aabb = [
                         [cand.ox + s_lo[0], cand.oy + s_lo[1], cand.oz + s_lo[2]],
                         [cand.ox + s_hi[0], cand.oy + s_hi[1], cand.oz + s_hi[2]],
@@ -1591,8 +1697,9 @@ fn place_single_item(
                     let cutoff = local_best
                         .as_ref()
                         .map_or(*cur_score_limit, |b| cur_score_limit.min(b.score));
-                    if let Some(lifted) = eval_voxel_cand(cand.ox, cand.oy, lifted_oz, cutoff, true)
-                        && validate_exact(&lifted)
+                    if let Some(lifted) =
+                        eval_voxel_cand(cand.ox, cand.oy, lifted_oz, cutoff, true, counters)
+                        && validate_exact(&lifted, counters)
                     {
                         let solid_aabb = [
                             [lifted.ox + s_lo[0], lifted.oy + s_lo[1], lifted.oz + s_lo[2]],
@@ -1632,12 +1739,14 @@ fn place_single_item(
                     cur_score_limit
                 };
                 if let Some(oz_cap) = tight_oz_cap(cutoff, max_allowed_z_vox)
-                    && let Some((drop_oz, skip_overlap)) = drop_oz_at(ox, oy, oz_cap)
-                    && let Some(cand) = eval_voxel_cand(ox, oy, drop_oz, cutoff, skip_overlap)
+                    && let Some((drop_oz, skip_overlap)) =
+                        drop_oz_at(ox, oy, oz_cap, &mut counters)
+                    && let Some(cand) =
+                        eval_voxel_cand(ox, oy, drop_oz, cutoff, skip_overlap, &mut counters)
                 {
                     insert_top_k(&mut top_k, cand);
                     if top_k.len() == LAYER_TOP_K {
-                        flush_top_k(&mut top_k, &mut local_best, &mut cur_score_limit);
+                        flush_top_k(&mut top_k, &mut local_best, &mut cur_score_limit, &mut counters);
                     }
                 }
                 ox += stride;
@@ -1669,12 +1778,25 @@ fn place_single_item(
                             cur_score_limit
                         };
                         if let Some(oz_cap) = tight_oz_cap(cutoff, max_allowed_z_vox)
-                            && let Some((drop_oz, skip_overlap)) = drop_oz_at(rx, ry, oz_cap)
-                            && let Some(cand) = eval_voxel_cand(rx, ry, drop_oz, cutoff, skip_overlap)
+                            && let Some((drop_oz, skip_overlap)) =
+                                drop_oz_at(rx, ry, oz_cap, &mut counters)
+                            && let Some(cand) = eval_voxel_cand(
+                                rx,
+                                ry,
+                                drop_oz,
+                                cutoff,
+                                skip_overlap,
+                                &mut counters,
+                            )
                         {
                             insert_top_k(&mut top_k, cand);
                             if top_k.len() == LAYER_TOP_K {
-                                flush_top_k(&mut top_k, &mut local_best, &mut cur_score_limit);
+                                flush_top_k(
+                                    &mut top_k,
+                                    &mut local_best,
+                                    &mut cur_score_limit,
+                                    &mut counters,
+                                );
                             }
                         }
                     }
@@ -1683,7 +1805,7 @@ fn place_single_item(
         }
 
         if !local_stopped && !top_k.is_empty() {
-            flush_top_k(&mut top_k, &mut local_best, &mut cur_score_limit);
+            flush_top_k(&mut top_k, &mut local_best, &mut cur_score_limit, &mut counters);
         }
 
         // 2. Targeted local 3D cavity probes ONLY inside hollow parts large enough to contain
@@ -1743,13 +1865,16 @@ fn place_single_item(
                     while oy <= py_hi {
                         let mut ox = px_lo;
                         while ox <= px_hi {
+                            counters.collision_checks += 1;
                             if !tray_clearance_ref.overlaps_at(&orient.clearance_mask, ox, oy, oz) {
                                 let cutoff = if top_k.len() == LAYER_TOP_K {
                                     best_sc.min(top_k[LAYER_TOP_K - 1].score)
                                 } else {
                                     best_sc
                                 };
-                                if let Some(cand) = eval_voxel_cand(ox, oy, oz, cutoff, true) {
+                                if let Some(cand) =
+                                    eval_voxel_cand(ox, oy, oz, cutoff, true, &mut counters)
+                                {
                                     insert_top_k(&mut top_k, cand);
                                 }
                             }
@@ -1762,7 +1887,7 @@ fn place_single_item(
                         if local_best.as_ref().is_some_and(|b| cand.score >= b.score) {
                             break;
                         }
-                        if validate_exact(cand) {
+                        if validate_exact(cand, &mut counters) {
                             let solid_aabb = [
                                 [cand.ox + s_lo[0], cand.oy + s_lo[1], cand.oz + s_lo[2]],
                                 [cand.ox + s_hi[0], cand.oy + s_hi[1], cand.oz + s_hi[2]],
@@ -1790,10 +1915,16 @@ fn place_single_item(
             }
         }
 
-        (local_best, local_interlock_rej, local_stopped)
+        OrientEvalOutcome {
+            best: local_best,
+            interlock_rej: local_interlock_rej,
+            stopped: local_stopped,
+            candidates_tested: counters.candidates_tested,
+            collision_checks: counters.collision_checks,
+        }
     };
 
-    let orient_results: Vec<(Option<BestCand>, usize, bool)> = if probe_indices.len() > 1
+    let orient_results: Vec<OrientEvalOutcome> = if probe_indices.len() > 1
         && let Some(pool) = parallel_pool
     {
         pool.install(|| probe_indices.par_iter().map(|&idx| eval_orientation(idx)).collect())
@@ -1804,10 +1935,14 @@ fn place_single_item(
     let mut best: Option<BestCand> = None;
     let mut interlock_rejections = 0_usize;
     let mut stopped = false;
-    for (cand_opt, rej, st) in orient_results {
-        interlock_rejections += rej;
-        stopped |= st;
-        if let Some(cand) = cand_opt {
+    let mut candidates_tested = 0_u64;
+    let mut collision_checks = 0_u64;
+    for res in orient_results {
+        interlock_rejections += res.interlock_rej;
+        stopped |= res.stopped;
+        candidates_tested += res.candidates_tested;
+        collision_checks += res.collision_checks;
+        if let Some(cand) = res.best {
             let replaces = match &best {
                 None => true,
                 Some(cur) => {
@@ -1846,13 +1981,23 @@ fn place_single_item(
             world_bounds: winner.wb,
             half_xy_z: item.halves,
         });
-        (
-            Some((winner.tf, winner.wb, winner.orient_idx)),
+        PlaceItemOutcome {
+            placed: Some((winner.tf, winner.wb, winner.orient_idx)),
             interlock_rejections,
             stopped,
-        )
+            orientation_count,
+            candidates_tested,
+            collision_checks,
+        }
     } else {
-        (None, interlock_rejections, stopped)
+        PlaceItemOutcome {
+            placed: None,
+            interlock_rejections,
+            stopped,
+            orientation_count,
+            candidates_tested,
+            collision_checks,
+        }
     }
 }
 
@@ -1892,17 +2037,19 @@ pub fn nest_3d_with_callbacks(
     let fixed_count = scope.fixed_indices.len();
 
     #[allow(clippy::too_many_arguments)]
-    let emit = |phase: Nest3dPhase,
-                label: String,
-                done: usize,
-                total: usize,
-                best_max_z_mm: f32,
-                best_density_pct: f64,
-                best_placed: usize,
-                best_overflow: usize,
-                best_thermal_peak_pct: Option<f32>,
-                generation: usize,
-                live_transforms: Option<Vec<(InstanceId, Transform3x4)>>| {
+    let emit_full = |phase: Nest3dPhase,
+                     label: String,
+                     done: usize,
+                     total: usize,
+                     best_max_z_mm: f32,
+                     best_density_pct: f64,
+                     best_placed: usize,
+                     best_overflow: usize,
+                     best_thermal_peak_pct: Option<f32>,
+                     generation: usize,
+                     live_transforms: Option<Vec<(InstanceId, Transform3x4)>>,
+                     catalog_snapshot: Option<Vec<Nest3dCatalogProfile>>,
+                     latest_instance_profile: Option<Nest3dInstanceProfile>| {
         if let Some(cb) = progress {
             cb(Nest3dProgress {
                 phase,
@@ -1917,8 +2064,39 @@ pub fn nest_3d_with_callbacks(
                 generation,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 live_transforms,
+                catalog_snapshot,
+                latest_instance_profile,
             });
         }
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    let emit = |phase: Nest3dPhase,
+                label: String,
+                done: usize,
+                total: usize,
+                best_max_z_mm: f32,
+                best_density_pct: f64,
+                best_placed: usize,
+                best_overflow: usize,
+                best_thermal_peak_pct: Option<f32>,
+                generation: usize,
+                live_transforms: Option<Vec<(InstanceId, Transform3x4)>>| {
+        emit_full(
+            phase,
+            label,
+            done,
+            total,
+            best_max_z_mm,
+            best_density_pct,
+            best_placed,
+            best_overflow,
+            best_thermal_peak_pct,
+            generation,
+            live_transforms,
+            None,
+            None,
+        );
     };
 
     if scope.movable_indices.is_empty() {
@@ -1937,6 +2115,7 @@ pub fn nest_3d_with_callbacks(
             0,
             None,
         );
+        let total_wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         return Ok(Nest3dResult {
             placed_count: 0,
             overflow_count: 0,
@@ -1951,6 +2130,14 @@ pub fn nest_3d_with_callbacks(
             stopped_early: false,
             elapsed_ms: t0.elapsed().as_millis() as u64,
             estimated_peak_bytes: 0,
+            profile: Some(Nest3dProfile {
+                phases: Nest3dPhaseTimings {
+                    total_wall_ms,
+                    ..Nest3dPhaseTimings::default()
+                },
+                catalog_parts: Vec::new(),
+                instances: Vec::new(),
+            }),
         });
     }
 
@@ -2038,6 +2225,7 @@ pub fn nest_3d_with_callbacks(
         None,
     );
 
+    let catalog_t0 = Instant::now();
     let done_pre = AtomicUsize::new(0);
     let build_one_catalog = |(ckey, mesh, rot, eff_c, halves): &(
         CatalogKey,
@@ -2045,10 +2233,11 @@ pub fn nest_3d_with_callbacks(
         [[f32; 3]; 3],
         RotationConstraint,
         (f32, f32),
-    )| -> Result<(CatalogKey, Vec<CachedMaskEntry>)> {
+    )| -> Result<(CatalogKey, Vec<CachedMaskEntry>, Nest3dCatalogProfile)> {
         if is_cancelled(cancel) {
             return Err(NestCraftError::InvalidInput("3D nesting cancelled".to_owned()));
         }
+        let cat_item_t0 = Instant::now();
         let candidates = generate_candidate_rotations(
             mesh,
             *rot,
@@ -2093,6 +2282,16 @@ pub fn nest_3d_with_callbacks(
                 })
             })
             .collect::<Vec<_>>();
+        let catalog_work_ms = cat_item_t0.elapsed().as_secs_f64() * 1000.0;
+        let voxel_count = entries
+            .first()
+            .map_or(0, |e| e.orient.solid_mask.count_ones());
+        let cat_prof = Nest3dCatalogProfile {
+            part_id: ckey.0,
+            orientation_count: entries.len(),
+            voxel_count,
+            catalog_work_ms,
+        };
         let d = done_pre.fetch_add(1, Ordering::Relaxed) + 1;
         emit(
             Nest3dPhase::Preprocessing,
@@ -2107,23 +2306,56 @@ pub fn nest_3d_with_callbacks(
             0,
             None,
         );
-        Ok((*ckey, entries))
+        Ok((*ckey, entries, cat_prof))
     };
 
-    let catalog_vec: Vec<(CatalogKey, Vec<CachedMaskEntry>)> = if let Some(ref p) = pool {
-        p.install(|| catalog_specs.par_iter().map(build_one_catalog).collect::<Result<Vec<_>>>())?
-    } else {
-        catalog_specs
-            .iter()
-            .map(build_one_catalog)
-            .collect::<Result<Vec<_>>>()?
-    };
+    let catalog_vec: Vec<(CatalogKey, Vec<CachedMaskEntry>, Nest3dCatalogProfile)> =
+        if let Some(ref p) = pool {
+            p.install(|| catalog_specs.par_iter().map(build_one_catalog).collect::<Result<Vec<_>>>())?
+        } else {
+            catalog_specs
+                .iter()
+                .map(build_one_catalog)
+                .collect::<Result<Vec<_>>>()?
+        };
+    let catalog_wall_ms = catalog_t0.elapsed().as_secs_f64() * 1000.0;
 
     if is_cancelled(cancel) {
         return Err(NestCraftError::InvalidInput("3D nesting cancelled".to_owned()));
     }
 
-    let catalogs: HashMap<CatalogKey, Vec<CachedMaskEntry>> = catalog_vec.into_iter().collect();
+    let mut catalogs: HashMap<CatalogKey, Vec<CachedMaskEntry>> =
+        HashMap::with_capacity(catalog_vec.len());
+    let mut catalog_by_part: HashMap<PartId, Nest3dCatalogProfile> = HashMap::new();
+    for (ckey, entries, prof) in catalog_vec {
+        catalogs.insert(ckey, entries);
+        catalog_by_part
+            .entry(prof.part_id)
+            .and_modify(|existing| {
+                existing.orientation_count += prof.orientation_count;
+                existing.voxel_count = existing.voxel_count.max(prof.voxel_count);
+                existing.catalog_work_ms += prof.catalog_work_ms;
+            })
+            .or_insert(prof);
+    }
+    let mut catalog_parts: Vec<Nest3dCatalogProfile> = catalog_by_part.into_values().collect();
+    catalog_parts.sort_by_key(|p| p.part_id.0);
+
+    emit_full(
+        Nest3dPhase::Preprocessing,
+        format!("Catalog complete ({} unique parts)", catalog_parts.len()),
+        total_pre,
+        total_pre,
+        job.max_z_mm(),
+        job.packing_density_pct(),
+        0,
+        0,
+        None,
+        0,
+        None,
+        Some(catalog_parts.clone()),
+        None,
+    );
 
     // Build reusable base tray stamped with all static obstacles (fixed instances + NoBuildZone).
     let mut base_tray_clearance = BitGrid3D::new(tray_nx, tray_ny, tray_nz, cfg.max_memory_bytes)?;
@@ -2504,6 +2736,7 @@ pub fn nest_3d_with_callbacks(
 
         let mut transforms_out: Vec<(usize, Transform3x4)> = Vec::with_capacity(perm.len());
         let mut overflow_items: Vec<usize> = Vec::new();
+        let mut instance_profiles: Vec<Nest3dInstanceProfile> = Vec::with_capacity(perm.len());
         let mut max_z_mm = fixed_max_z;
         let mut total_placed_vol_mm3 = fixed_vol_mm3;
         let mut interlock_rejections = 0_usize;
@@ -2521,7 +2754,8 @@ pub fn nest_3d_with_callbacks(
             } else {
                 None
             };
-            let (placed_res, rej, item_stopped) = place_single_item(
+            let inst_t0 = Instant::now();
+            let outcome = place_single_item(
                 &env,
                 item_pos,
                 0,
@@ -2536,58 +2770,78 @@ pub fn nest_3d_with_callbacks(
                 cancel,
                 stop_and_apply,
             );
-            interlock_rejections += rej;
-            if let Some((tf, wb, _chosen_orient)) = placed_res {
+            let placement_ms = inst_t0.elapsed().as_secs_f64() * 1000.0;
+            interlock_rejections += outcome.interlock_rejections;
+            let is_placed = outcome.placed.is_some();
+            let inst_profile = Nest3dInstanceProfile {
+                part_id: base_items[item_pos].catalog_key.0,
+                instance_id: base_items[item_pos].id,
+                orientation_count: outcome.orientation_count,
+                candidates_tested: outcome.candidates_tested,
+                collision_checks: outcome.collision_checks,
+                placement_ms,
+                placed: is_placed,
+            };
+            instance_profiles.push(inst_profile.clone());
+
+            if let Some((tf, wb, _chosen_orient)) = outcome.placed {
                 max_z_mm = max_z_mm.max(wb[1][2]);
                 total_placed_vol_mm3 += base_items[item_pos].vol;
                 transforms_out.push((base_items[item_pos].idx, tf));
-
-                if portfolio_idx == 0 {
-                    let now_ms = t0.elapsed().as_millis() as u64;
-                    let mut should_stream = false;
-                    if let Ok(mut guard) = stage1_incumbent.lock()
-                        && !guard.has_complete
-                        && (step_idx == 0
-                            || step_idx + 1 == perm.len()
-                            || now_ms.saturating_sub(guard.last_preview_ms) >= 120)
-                    {
-                        guard.last_preview_ms = now_ms;
-                        should_stream = true;
-                    }
-                    if should_stream {
-                        let live: Vec<(InstanceId, Transform3x4)> = placed
-                            .iter()
-                            .map(|pl| (pl.inst_id, pl.transform))
-                            .collect();
-                        let density_so_far = if max_z_mm > 1e-4 {
-                            (total_placed_vol_mm3 / (bed_vol_xy * f64::from(max_z_mm))) * 100.0
-                        } else {
-                            0.0
-                        };
-                        emit(
-                            Nest3dPhase::Constructive,
-                            format!(
-                                "Constructive BLBF ({}/{})...",
-                                step_idx + 1,
-                                perm.len()
-                            ),
-                            done_now.min(total_stage1_steps),
-                            total_stage1_steps,
-                            max_z_mm,
-                            density_so_far,
-                            placed.len(),
-                            base_items.len().saturating_sub(placed.len()),
-                            None,
-                            0,
-                            Some(live),
-                        );
-                    }
-                }
             } else {
                 overflow_items.push(item_pos);
             }
 
-            if item_stopped {
+            if portfolio_idx == 0 {
+                let now_ms = t0.elapsed().as_millis() as u64;
+                let mut should_stream = false;
+                if is_placed
+                    && let Ok(mut guard) = stage1_incumbent.lock()
+                    && !guard.has_complete
+                    && (step_idx == 0
+                        || step_idx + 1 == perm.len()
+                        || now_ms.saturating_sub(guard.last_preview_ms) >= 120)
+                {
+                    guard.last_preview_ms = now_ms;
+                    should_stream = true;
+                }
+                let live = if should_stream {
+                    Some(
+                        placed
+                            .iter()
+                            .map(|pl| (pl.inst_id, pl.transform))
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
+                };
+                let density_so_far = if max_z_mm > 1e-4 {
+                    (total_placed_vol_mm3 / (bed_vol_xy * f64::from(max_z_mm))) * 100.0
+                } else {
+                    0.0
+                };
+                emit_full(
+                    Nest3dPhase::Constructive,
+                    format!(
+                        "Constructive BLBF ({}/{})...",
+                        step_idx + 1,
+                        perm.len()
+                    ),
+                    done_now.min(total_stage1_steps),
+                    total_stage1_steps,
+                    max_z_mm,
+                    density_so_far,
+                    placed.len(),
+                    base_items.len().saturating_sub(placed.len()),
+                    None,
+                    0,
+                    live,
+                    None,
+                    Some(inst_profile),
+                );
+            }
+
+            if outcome.stopped {
                 stopped = true;
                 overflow_items.extend_from_slice(&perm[(step_idx + 1)..]);
                 break;
@@ -2674,9 +2928,11 @@ pub fn nest_3d_with_callbacks(
             total_placed_vol_mm3,
             interlock_rejections,
             stopped_early: stopped,
+            instance_profiles,
         })
     };
 
+    let placement_t0 = Instant::now();
     let indexed_orderings: Vec<(usize, &Vec<usize>)> = orderings.iter().enumerate().collect();
     let outcomes: Vec<PortfolioOutcome> = if portfolio_count > 1
         && let Some(ref p) = pool
@@ -2688,6 +2944,7 @@ pub fn nest_3d_with_callbacks(
             .map(run_portfolio)
             .collect::<Result<Vec<_>>>()?
     };
+    let placement_wall_ms = placement_t0.elapsed().as_secs_f64() * 1000.0;
 
     if is_cancelled(cancel) {
         return Err(NestCraftError::InvalidInput("3D nesting cancelled".to_owned()));
@@ -2708,6 +2965,7 @@ pub fn nest_3d_with_callbacks(
     let best_placed_count = best.placed_count;
     let best_overflow_count = best.overflow_count;
     let best_placed_vol_mm3 = best.total_placed_vol_mm3;
+    let best_instance_profiles = best.instance_profiles;
     let mut applied_tf: HashMap<usize, Transform3x4> = best.transforms.into_iter().collect();
 
     // Release voxel structures immediately (staged memory release before Stage 3 / exact gate).
@@ -2741,7 +2999,9 @@ pub fn nest_3d_with_callbacks(
 
     // Stage 3: Physics Gravity Compaction (Rapier3D + V-HACD), excluding overflow strip instances.
     let mut stage3_stopped_early = false;
+    let mut compaction_wall_ms = 0.0_f64;
     if cfg.gravity_settle_after && !is_cancelled(cancel) && !is_cancelled(stop_and_apply) {
+        let compaction_t0 = Instant::now();
         let placed_before = scope.movable_indices.len().saturating_sub(overflow_id_set.len());
         let overflow_before = overflow_id_set.len();
         emit(
@@ -2795,10 +3055,12 @@ pub fn nest_3d_with_callbacks(
                 applied_tf.insert(idx, inst.transform);
             }
         }
+        compaction_wall_ms = compaction_t0.elapsed().as_secs_f64() * 1000.0;
     }
 
     // Exact Final Gate: single X-axis Sweep-and-Prune exact BVH + NBZ verification pass
     // covering isotropic, anisotropic, and adaptive clearances uniformly.
+    let exact_repair_t0 = Instant::now();
     emit(
         Nest3dPhase::Verifying,
         "Running exact final clearance gate...".to_owned(),
@@ -2943,6 +3205,7 @@ pub fn nest_3d_with_callbacks(
             }
         }
     }
+    let exact_repair_wall_ms = exact_repair_t0.elapsed().as_secs_f64() * 1000.0;
 
     let final_overflow = overflow_id_set.len();
     let final_placed = scope.movable_indices.len().saturating_sub(final_overflow);
@@ -2964,6 +3227,19 @@ pub fn nest_3d_with_callbacks(
         None,
     );
 
+    let total_wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let profile = Nest3dProfile {
+        phases: Nest3dPhaseTimings {
+            catalog_wall_ms,
+            placement_wall_ms,
+            compaction_wall_ms,
+            exact_repair_wall_ms,
+            total_wall_ms,
+        },
+        catalog_parts,
+        instances: best_instance_profiles,
+    };
+
     Ok(Nest3dResult {
         placed_count: final_placed,
         overflow_count: final_overflow,
@@ -2978,6 +3254,7 @@ pub fn nest_3d_with_callbacks(
         stopped_early,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         estimated_peak_bytes: est.total_bytes,
+        profile: Some(profile),
     })
 }
 
@@ -3697,5 +3974,86 @@ mod tests {
                 res.stage2_iterations,
             );
         }
+    }
+
+    #[test]
+    fn profiler_records_unique_catalog_parts_and_all_instances() {
+        let mut job = BuildJob::new(MachineProfile::custom("ProfileChamber", [120.0, 120.0, 120.0]));
+        let p_a = job.add_part("BlockA", box_mesh([0.0, 0.0, 0.0], [20.0, 16.0, 14.0]));
+        let p_b = job.add_part("BlockB", box_mesh([0.0, 0.0, 0.0], [14.0, 14.0, 26.0]));
+        for _ in 0..3 {
+            let _ = job.add_instance(p_a, IDENTITY_TRANSFORM).expect("add a");
+            let _ = job.add_instance(p_b, IDENTITY_TRANSFORM).expect("add b");
+        }
+
+        let mut cfg = Nest3dConfig::from_job(&job);
+        cfg.resolution_mm = 2.5;
+        cfg.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
+        cfg.gravity_settle_after = false;
+
+        let streamed_catalogs = AtomicUsize::new(0);
+        let streamed_instances = AtomicUsize::new(0);
+        let cb = |prog: Nest3dProgress| {
+            if prog.catalog_snapshot.is_some() {
+                streamed_catalogs.fetch_add(1, Ordering::Relaxed);
+            }
+            if prog.latest_instance_profile.is_some() {
+                streamed_instances.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+
+        let result = nest_3d_with_callbacks(&mut job, &cfg, None, None, None, Some(&cb))
+            .expect("nest3d ok");
+
+        assert!(result.profile.is_some(), "expected profile to be populated");
+        let profile = result.profile.expect("profile present");
+
+        assert_eq!(
+            profile.catalog_parts.len(),
+            2,
+            "catalog_parts.len() must equal unique PartId count, not instance count"
+        );
+        assert_eq!(
+            profile.instances.len(),
+            6,
+            "instances.len() must equal total nested/attempted instances"
+        );
+        assert_eq!(
+            streamed_catalogs.load(Ordering::Relaxed),
+            1,
+            "catalog_snapshot should be streamed once when catalog finishes"
+        );
+        assert_eq!(
+            streamed_instances.load(Ordering::Relaxed),
+            6,
+            "latest_instance_profile should stream once per attempted instance"
+        );
+
+        for cat in &profile.catalog_parts {
+            assert!(cat.voxel_count > 0, "expected voxel_count > 0 for part {:?}", cat.part_id);
+            assert!(cat.orientation_count > 0, "expected orientation_count > 0");
+        }
+        for inst in &profile.instances {
+            assert!(
+                inst.collision_checks > 0,
+                "expected collision_checks > 0 for instance {:?}",
+                inst.instance_id
+            );
+            assert!(
+                inst.candidates_tested > 0,
+                "expected candidates_tested > 0 for instance {:?}",
+                inst.instance_id
+            );
+        }
+
+        let phase_sum = profile.phases.catalog_wall_ms
+            + profile.phases.placement_wall_ms
+            + profile.phases.compaction_wall_ms
+            + profile.phases.exact_repair_wall_ms;
+        assert!(
+            phase_sum <= profile.phases.total_wall_ms + 1e-3,
+            "phase sum ({phase_sum}) should not exceed total_wall_ms ({})",
+            profile.phases.total_wall_ms
+        );
     }
 }

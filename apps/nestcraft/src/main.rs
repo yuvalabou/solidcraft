@@ -109,6 +109,7 @@ impl eframe::App for NestCraftApp {
         self.draw_inspector(ui, &ctx, &t);
         self.draw_thermal_map_panel(ui, &ctx, &t);
         self.draw_slice_distribution_panel(ui, &ctx, &t);
+        self.draw_nest3d_profiler_panel(ui, &ctx, &t);
         self.draw_viewport(ui, &ctx, &t);
         self.draw_custom_platform_modal(&ctx);
         self.draw_library_modal(&ctx);

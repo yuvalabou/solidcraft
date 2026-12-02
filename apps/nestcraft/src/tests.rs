@@ -1503,6 +1503,8 @@ use solidcraft_viewport::StandardView;
                 generation: 1,
                 elapsed_ms: 15,
                 live_transforms: live,
+                catalog_snapshot: None,
+                latest_instance_profile: None,
             }
         };
 
@@ -1572,6 +1574,8 @@ use solidcraft_viewport::StandardView;
             generation: 0,
             elapsed_ms: 5,
             live_transforms: Some(vec![(id0, in_bed_tf), (id1, overflow_tf)]),
+            catalog_snapshot: None,
+            latest_instance_profile: None,
         };
         tx.send(Nest3dMsg::Progress(prog.clone())).expect("send");
         app.nest3d_task = Some(ActiveNest3dTask {

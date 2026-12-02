@@ -715,6 +715,8 @@ impl NestCraftApp {
 
         let mut stop_apply_clicked = false;
         let mut cancel_clicked = false;
+        let mut toggle_profiler_clicked = false;
+        let profiler_open = self.nest3d_profiler_open;
         let chrome = Container::new(ctx, Surface::Chrome);
         let bar_panel = chrome.edge("sls_nest3d_progress", Edge::Bottom).exact_size(36.0).resizable(false);
         chrome.show_edge(ui, bar_panel, chrome.edge_frame(t.toolbar), |ui| {
@@ -749,11 +751,25 @@ impl NestCraftApp {
                                 stop_apply_clicked = true;
                             }
                         });
+                        let prof_label = if profiler_open {
+                            "Hide Profiler"
+                        } else {
+                            "Show Profiler"
+                        };
+                        if button(ui, prof_label, Button::Small)
+                            .backing_on_hover_text("Toggle live 3D nesting profiler sidebar")
+                            .clicked()
+                        {
+                            toggle_profiler_clicked = true;
+                        }
                     });
                 });
             });
         });
 
+        if toggle_profiler_clicked {
+            self.nest3d_profiler_open = !self.nest3d_profiler_open;
+        }
         if cancel_clicked {
             self.request_nest3d_cancel();
         } else if stop_apply_clicked {

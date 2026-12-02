@@ -535,6 +535,27 @@ impl NestCraftApp {
                     );
                 }
 
+                if let Some(profile) = &self.nest3d_profile {
+                    ui.add_space(4.0);
+                    let part_names: std::collections::HashMap<nestcraft_core::model::PartId, String> = self
+                        .job
+                        .parts
+                        .iter()
+                        .map(|p| (p.id, p.name.clone()))
+                        .collect();
+                    egui::CollapsingHeader::new("Profiler & Timing Graph")
+                        .id_salt("nest3d_profiler_hdr")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            super::nest3d_profiler::draw_nest3d_profiler(
+                                ui,
+                                profile,
+                                &part_names,
+                                &mut self.nest3d_profiler_ui,
+                            );
+                        });
+                }
+
                 ui.separator();
                 ui.horizontal(|ui| {
                     if !self.is_nest3d_running()
