@@ -2099,6 +2099,69 @@ impl MeshBvh {
         best_pts.map(|(pa, pb)| (pa, pb, best_d2.max(0.0).sqrt()))
     }
 
+    /// Return `true` as soon as ANY triangle pair between `mesh_a` (under `tf_a`) and `mesh_b`
+    /// (under `tf_b`) violates the required clearance `(req_xy_mm, req_z_mm)`.
+    ///
+    /// Unlike [`Self::min_distance_between`], this early-exits the entire BVH traversal on the
+    /// first violating triangle pair instead of searching for the global minimum distance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn violates_clearance(
+        bvh_a: &Self,
+        mesh_a: &TriMesh,
+        tf_a: &Transform3x4,
+        bvh_b: &Self,
+        mesh_b: &TriMesh,
+        tf_b: &Transform3x4,
+        req_xy_mm: f32,
+        req_z_mm: f32,
+    ) -> bool {
+        if bvh_a.nodes.is_empty() || bvh_b.nodes.is_empty() {
+            return false;
+        }
+        let req_xy = req_xy_mm.max(0.0);
+        let req_z = req_z_mm.max(0.0);
+        let max_req = req_xy.max(req_z) + 1e-2;
+        let prune_d2 = max_req * max_req + 1e-6;
+        let isotropic = (req_xy - req_z).abs() <= 1e-4;
+        let iso_thresh_d2 = (req_xy + 1e-3) * (req_xy + 1e-3);
+
+        let wb_a = world_aabb_of_box(bvh_a.nodes[0].bounds, tf_a);
+        let wb_b = world_aabb_of_box(bvh_b.nodes[0].bounds, tf_b);
+        bvh_clearance_violation_rec(
+            bvh_a,
+            mesh_a,
+            tf_a,
+            0,
+            wb_a,
+            bvh_b,
+            mesh_b,
+            tf_b,
+            0,
+            wb_b,
+            prune_d2,
+            isotropic,
+            iso_thresh_d2,
+            req_xy,
+            req_z,
+        )
+    }
+
+    /// BVH-accelerated +X ray parity containment test (equivalent to `point_inside_mesh_x_ray`
+    /// in `O(log T)` instead of scanning all triangles linearly).
+    pub fn point_inside_x_ray(
+        &self,
+        mesh: &TriMesh,
+        tf: &Transform3x4,
+        world_p: [f32; 3],
+    ) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let mut hits = 0_usize;
+        bvh_point_inside_x_ray_rec(self, mesh, tf, 0, world_p, &mut hits);
+        hits % 2 == 1
+    }
+
     /// Collect up to `max_segments` triangle-triangle intersection segments between `mesh_a`
     /// and `mesh_b` under world transforms `tf_a` and `tf_b`.
     pub fn intersect_segments_between(
@@ -2330,6 +2393,176 @@ fn bvh_pair_query(
 #[inline]
 fn aabb_volume(b: Aabb) -> f32 {
     (b[1][0] - b[0][0]).max(0.0) * (b[1][1] - b[0][1]).max(0.0) * (b[1][2] - b[0][2]).max(0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bvh_clearance_violation_rec(
+    bvh_a: &MeshBvh,
+    mesh_a: &TriMesh,
+    tf_a: &Transform3x4,
+    idx_a: u32,
+    wb_a: Aabb,
+    bvh_b: &MeshBvh,
+    mesh_b: &TriMesh,
+    tf_b: &Transform3x4,
+    idx_b: u32,
+    wb_b: Aabb,
+    prune_d2: f32,
+    isotropic: bool,
+    iso_thresh_d2: f32,
+    req_xy: f32,
+    req_z: f32,
+) -> bool {
+    if aabb_min_dist_sq(wb_a, wb_b) > prune_d2 {
+        return false;
+    }
+    let na = &bvh_a.nodes[idx_a as usize];
+    let nb = &bvh_b.nodes[idx_b as usize];
+
+    if na.is_leaf && nb.is_leaf {
+        let a_start = na.left_or_first as usize;
+        let a_end = a_start + na.count_or_right as usize;
+        let b_start = nb.left_or_first as usize;
+        let b_end = b_start + nb.count_or_right as usize;
+        let mut tb_cache = [([[0.0_f32; 3]; 3], [[0.0_f32; 3]; 2]); BVH_LEAF_MAX_TRIS];
+        let nb_tris = (b_end - b_start).min(BVH_LEAF_MAX_TRIS);
+        for (slot, &tb_idx) in tb_cache.iter_mut().zip(&bvh_b.tri_order[b_start..b_start + nb_tris]) {
+            let ib = mesh_b.indices[tb_idx as usize];
+            let p0 = transform_point(tf_b, mesh_b.positions[ib[0] as usize]);
+            let p1 = transform_point(tf_b, mesh_b.positions[ib[1] as usize]);
+            let p2 = transform_point(tf_b, mesh_b.positions[ib[2] as usize]);
+            *slot = ([p0, p1, p2], tri_aabb(p0, p1, p2));
+        }
+        for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
+            let ia = mesh_a.indices[ta_idx as usize];
+            let p0 = transform_point(tf_a, mesh_a.positions[ia[0] as usize]);
+            let p1 = transform_point(tf_a, mesh_a.positions[ia[1] as usize]);
+            let p2 = transform_point(tf_a, mesh_a.positions[ia[2] as usize]);
+            let ta = [p0, p1, p2];
+            let ba = tri_aabb(p0, p1, p2);
+            for &(tb, bb) in &tb_cache[..nb_tris] {
+                if aabb_min_dist_sq(ba, bb) > prune_d2 {
+                    continue;
+                }
+                let (pa, pb, d2) = tri_tri_closest_points(ta, tb);
+                if d2 <= 1e-8 {
+                    return true;
+                }
+                if isotropic {
+                    if d2 <= iso_thresh_d2 {
+                        return true;
+                    }
+                } else {
+                    let dx = if req_xy > 1e-4 { (pa[0] - pb[0]) / req_xy } else { 0.0 };
+                    let dy = if req_xy > 1e-4 { (pa[1] - pb[1]) / req_xy } else { 0.0 };
+                    let dz = if req_z > 1e-4 { (pa[2] - pb[2]) / req_z } else { 0.0 };
+                    if (dx * dx + dy * dy + dz * dz) <= 1.0 + 1e-3 {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    if na.is_leaf || (!nb.is_leaf && aabb_volume(nb.bounds) >= aabb_volume(na.bounds)) {
+        let bl = nb.left_or_first;
+        let br = nb.count_or_right;
+        let wl = world_aabb_of_box(bvh_b.nodes[bl as usize].bounds, tf_b);
+        let wr = world_aabb_of_box(bvh_b.nodes[br as usize].bounds, tf_b);
+        let order = if aabb_min_dist_sq(wb_a, wl) <= aabb_min_dist_sq(wb_a, wr) {
+            [(bl, wl), (br, wr)]
+        } else {
+            [(br, wr), (bl, wl)]
+        };
+        for (child, wb) in order {
+            if bvh_clearance_violation_rec(
+                bvh_a, mesh_a, tf_a, idx_a, wb_a, bvh_b, mesh_b, tf_b, child, wb,
+                prune_d2, isotropic, iso_thresh_d2, req_xy, req_z,
+            ) {
+                return true;
+            }
+        }
+    } else {
+        let al = na.left_or_first;
+        let ar = na.count_or_right;
+        let wl = world_aabb_of_box(bvh_a.nodes[al as usize].bounds, tf_a);
+        let wr = world_aabb_of_box(bvh_a.nodes[ar as usize].bounds, tf_a);
+        let order = if aabb_min_dist_sq(wl, wb_b) <= aabb_min_dist_sq(wr, wb_b) {
+            [(al, wl), (ar, wr)]
+        } else {
+            [(ar, wr), (al, wl)]
+        };
+        for (child, wb) in order {
+            if bvh_clearance_violation_rec(
+                bvh_a, mesh_a, tf_a, child, wb, bvh_b, mesh_b, tf_b, idx_b, wb_b,
+                prune_d2, isotropic, iso_thresh_d2, req_xy, req_z,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn bvh_point_inside_x_ray_rec(
+    bvh: &MeshBvh,
+    mesh: &TriMesh,
+    tf: &Transform3x4,
+    idx: u32,
+    p: [f32; 3],
+    hits: &mut usize,
+) {
+    let node = &bvh.nodes[idx as usize];
+    let wb = world_aabb_of_box(node.bounds, tf);
+    const EPS: f32 = 1e-5;
+    if wb[1][0] < p[0] - EPS
+        || wb[0][1] > p[1] + EPS
+        || wb[1][1] < p[1] - EPS
+        || wb[0][2] > p[2] + EPS
+        || wb[1][2] < p[2] - EPS
+    {
+        return;
+    }
+    if node.is_leaf {
+        let start = node.left_or_first as usize;
+        let end = start + node.count_or_right as usize;
+        for &tri_idx in &bvh.tri_order[start..end] {
+            let tri = mesh.indices[tri_idx as usize];
+            let a = transform_point(tf, mesh.positions[tri[0] as usize]);
+            let b = transform_point(tf, mesh.positions[tri[1] as usize]);
+            let c = transform_point(tf, mesh.positions[tri[2] as usize]);
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let h = [0.0, e2[2], -e2[1]];
+            let det = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+            if det.abs() < 1e-8 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let s = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+            let u = inv * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]);
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let q = [
+                s[1] * e1[2] - s[2] * e1[1],
+                s[2] * e1[0] - s[0] * e1[2],
+                s[0] * e1[1] - s[1] * e1[0],
+            ];
+            let v = inv * q[0];
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = inv * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
+            if t > 1e-6 {
+                *hits += 1;
+            }
+        }
+        return;
+    }
+    bvh_point_inside_x_ray_rec(bvh, mesh, tf, node.left_or_first, p, hits);
+    bvh_point_inside_x_ray_rec(bvh, mesh, tf, node.count_or_right, p, hits);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2812,5 +3045,39 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         assert!(voxelize_mesh_flood_fill(&cube, &id, 1.0, [0, 0, 0], false, None, Some(&cancel)).is_err());
+    }
+
+    #[test]
+    fn bvh_violates_clearance_and_point_inside_match_reference() {
+        let mesh_a = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let mesh_b = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let bvh_a = MeshBvh::build(&mesh_a);
+        let bvh_b = MeshBvh::build(&mesh_b);
+        let tf_a = transform_from_translation_euler_deg([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+
+        // 2.0 mm XY gap: violates 2.5 mm, passes 1.5 mm.
+        let tf_b_xy = transform_from_translation_euler_deg([12.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        assert!(MeshBvh::violates_clearance(&bvh_a, &mesh_a, &tf_a, &bvh_b, &mesh_b, &tf_b_xy, 2.5, 2.5));
+        assert!(!MeshBvh::violates_clearance(&bvh_a, &mesh_a, &tf_a, &bvh_b, &mesh_b, &tf_b_xy, 1.5, 1.5));
+
+        // 3.0 mm Z gap: passes 2.5 mm XY / 2.5 mm Z, violates anisotropic 2.5 mm XY / 3.5 mm Z.
+        let tf_b_z = transform_from_translation_euler_deg([0.0, 0.0, 13.0], [0.0, 0.0, 0.0]);
+        assert!(!MeshBvh::violates_clearance(&bvh_a, &mesh_a, &tf_a, &bvh_b, &mesh_b, &tf_b_z, 2.5, 2.5));
+        assert!(MeshBvh::violates_clearance(&bvh_a, &mesh_a, &tf_a, &bvh_b, &mesh_b, &tf_b_z, 2.5, 3.5));
+
+        // BVH point-inside matches linear point_inside_mesh_x_ray for interior & exterior points.
+        let tf_rot = transform_from_translation_euler_deg([15.0, -5.0, 3.0], [17.0, 29.0, 41.0]);
+        let inside_pt = transform_point(&tf_rot, [5.0, 5.0, 5.0]);
+        let outside_pt = transform_point(&tf_rot, [50.0, 50.0, 50.0]);
+        assert_eq!(
+            bvh_a.point_inside_x_ray(&mesh_a, &tf_rot, inside_pt),
+            crate::model::point_inside_mesh_x_ray(inside_pt, &mesh_a, &tf_rot)
+        );
+        assert!(bvh_a.point_inside_x_ray(&mesh_a, &tf_rot, inside_pt));
+        assert_eq!(
+            bvh_a.point_inside_x_ray(&mesh_a, &tf_rot, outside_pt),
+            crate::model::point_inside_mesh_x_ray(outside_pt, &mesh_a, &tf_rot)
+        );
+        assert!(!bvh_a.point_inside_x_ray(&mesh_a, &tf_rot, outside_pt));
     }
 }
