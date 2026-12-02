@@ -339,6 +339,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) export_stl_dialog_open: bool,
     pub(crate) report_dialog_open: bool,
     pub(crate) report_preview: Option<nestcraft_core::report::BuildReport>,
+    pub(crate) quoting_config: nestcraft_core::report::QuotingConfig,
     pub(crate) cleaning_sheet_dialog_open: bool,
     pub(crate) cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig,
     pub(crate) capturer: Option<Arc<solidcraft_viewport_gpu::capture::Capturer>>,
@@ -579,6 +580,25 @@ pub(crate) fn save_machine_presets_to_dir(
     let json = serde_json::to_string_pretty(presets).map_err(|e| format!("Serialize error: {e}"))?;
     std::fs::write(dir.join("machines.json"), json)
         .map_err(|e| format!("Failed to write machines.json: {e}"))
+}
+
+pub(crate) fn save_quoting_config_to_dir(
+    dir: &Path,
+    cfg: &nestcraft_core::report::QuotingConfig,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("Serialize error: {e}"))?;
+    std::fs::write(dir.join("quoting.json"), json)
+        .map_err(|e| format!("Failed to write quoting.json: {e}"))
+}
+
+pub(crate) fn load_quoting_config_from_dir(
+    dir: &Path,
+) -> Option<nestcraft_core::report::QuotingConfig> {
+    let bytes = std::fs::read(dir.join("quoting.json")).ok()?;
+    serde_json::from_slice::<nestcraft_core::report::QuotingConfig>(&bytes)
+        .ok()
+        .map(|c| c.sanitized())
 }
 
 pub(crate) fn load_machine_presets_from_dir(
@@ -949,6 +969,9 @@ impl NestCraftApp {
         let custom_bed_origin = job.bed_origin;
         let custom_material_id = job.material_id.clone();
         let gravity_settle_config = nestcraft_core::compact::GravitySettleConfig::from_job(&job);
+        let quoting_config = nestcraft_data_dir()
+            .and_then(|d| load_quoting_config_from_dir(&d))
+            .unwrap_or_else(|| nestcraft_core::report::QuotingConfig::for_job(&job));
         Self {
             job,
             selected: None,
@@ -1012,6 +1035,7 @@ impl NestCraftApp {
             export_stl_dialog_open: false,
             report_dialog_open: false,
             report_preview: None,
+            quoting_config,
             cleaning_sheet_dialog_open: false,
             cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig::default(),
             capturer,
@@ -1128,14 +1152,51 @@ impl NestCraftApp {
         self.job.clearance_mm = p.clearance_mm;
         self.job.bed_origin = p.bed_origin.into();
         self.job.material_id = p.material_id.clone();
+        self.quoting_config.apply_machine_defaults(&self.job.machine);
         self.job.no_build_zone = load_no_build_zone_for_slot(idx);
         self.camera = self.default_camera_for_job();
         self.mark_dirty();
+        if self.report_dialog_open {
+            self.regenerate_report_preview();
+        }
         self.status = format!("Active machine: {}", self.job.machine.name());
     }
 
+    pub(crate) fn regenerate_report_preview(&mut self) {
+        let mut rep = nestcraft_core::report::BuildReport::generate_with_config(
+            &self.job,
+            &self.quoting_config,
+        );
+        rep.logo_png = self
+            .quoting_config
+            .logo_png_path
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok());
+        self.report_preview = Some(rep);
+    }
+
+    pub(crate) fn build_export_report(&self) -> nestcraft_core::report::BuildReport {
+        let mut rep = nestcraft_core::report::BuildReport::generate_with_config(
+            &self.job,
+            &self.quoting_config,
+        );
+        rep.logo_png = self
+            .quoting_config
+            .logo_png_path
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok());
+        rep.views = crate::report_views::render_platform_views(&self.job, self.capturer.as_deref());
+        rep
+    }
+
+    pub(crate) fn persist_quoting_config(&self) {
+        if let Some(dir) = nestcraft_data_dir() {
+            let _ = save_quoting_config_to_dir(&dir, &self.quoting_config);
+        }
+    }
+
     pub(crate) fn open_report_dialog(&mut self) {
-        self.report_preview = Some(nestcraft_core::report::BuildReport::generate(&self.job));
+        self.regenerate_report_preview();
         self.report_dialog_open = true;
     }
 

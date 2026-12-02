@@ -1,5 +1,6 @@
 use super::{centered_modal_window, open_file_in_default_app};
 use crate::app::*;
+use nestcraft_core::report::format_money_1dp;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::{Button, StatusTone, button, status_line};
 
@@ -9,20 +10,27 @@ impl NestCraftApp {
             return;
         }
         if self.report_preview.is_none() {
-            self.report_preview = Some(nestcraft_core::report::BuildReport::generate(&self.job));
+            self.regenerate_report_preview();
         }
+
         let mut open = self.report_dialog_open;
+        let mut config_changed = false;
+        let mut reset_preset = false;
+        let mut choose_logo = false;
+        let mut clear_logo = false;
         let mut refresh = false;
+        let mut export_pdf = false;
         let mut open_html_now = false;
         let mut export_html = false;
         let mut export_csv = false;
         let mut close_now = false;
         let t = Tokens::get();
 
-        if let Some(rep) = &self.report_preview {
-            centered_modal_window(ctx, "Build Report Generator (Mockup)", &mut open)
+        if let Some(rep) = self.report_preview.clone() {
+            let cur = rep.config.currency_code.clone();
+            centered_modal_window(ctx, "SLS Quote & Build Report", &mut open)
                 .resizable(true)
-                .default_width(640.0)
+                .default_width(700.0)
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("Machine:").strong());
@@ -36,6 +44,8 @@ impl NestCraftApp {
                         ui.separator();
                         ui.label(egui::RichText::new("Material:").strong());
                         ui.label(rep.material.name);
+                        ui.separator();
+                        ui.label(egui::RichText::new(&rep.created_at).small().color(t.text_dim));
                     });
 
                     if rep.excluded_oob_count > 0 || rep.hidden_excluded_count > 0 {
@@ -50,57 +60,273 @@ impl NestCraftApp {
                     }
 
                     ui.add_space(6.0);
-                    egui::Grid::new("report_kpi_grid")
-                        .num_columns(4)
-                        .spacing([14.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new("Parts Inside Machine").small().color(t.text_dim));
-                            ui.label(egui::RichText::new("Total Part Volume").small().color(t.text_dim));
-                            ui.label(egui::RichText::new("Build Height (+Pillow)").small().color(t.text_dim));
-                            ui.label(egui::RichText::new("Packing Density").small().color(t.text_dim));
-                            ui.end_row();
+                    ui.separator();
 
-                            ui.label(egui::RichText::new(format!("{}", rep.included_parts.len())).strong());
-                            ui.label(egui::RichText::new(format!("{:.2} cm³", rep.total_part_volume_cm3)).strong());
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{:.1} mm (+{:.0} mm)",
-                                    rep.total_build_height_mm, rep.spec.pillow_z_mm
-                                ))
-                                .strong(),
-                            );
-                            ui.label(egui::RichText::new(format!("{:.2}%", rep.packing_density_pct)).strong());
-                            ui.end_row();
+                    // Dual-column Pentaho-style quote summary (Metadata | Build vs. Parts).
+                    ui.columns(2, |cols| {
+                        cols[0].label(egui::RichText::new("Platform Summary").strong());
+                        cols[0].add_space(4.0);
+                        egui::Grid::new("quote_left_meta_grid")
+                            .num_columns(4)
+                            .spacing([10.0, 5.0])
+                            .show(&mut cols[0], |ui| {
+                                ui.label("");
+                                ui.label(egui::RichText::new("X").small().color(t.text_dim));
+                                ui.label(egui::RichText::new("Y").small().color(t.text_dim));
+                                ui.label(egui::RichText::new("Z").small().color(t.text_dim));
+                                ui.end_row();
 
-                            ui.label(egui::RichText::new("Fresh Powder").small().color(t.text_dim));
-                            ui.label(egui::RichText::new("Est. Build Time").small().color(t.text_dim));
-                            ui.label(egui::RichText::new("Material + Machine").small().color(t.text_dim));
-                            ui.label(
-                                egui::RichText::new(format!("Quoted ({:.2}×)", rep.spec.margin))
-                                    .small()
-                                    .color(t.text_dim),
-                            );
-                            ui.end_row();
+                                ui.label("Outbox Size:");
+                                ui.label(format!("{:.1}", rep.outbox_mm[0]));
+                                ui.label(format!("{:.1}", rep.outbox_mm[1]));
+                                ui.label(format!("{:.3}", rep.outbox_mm[2]));
+                                ui.end_row();
 
-                            ui.label(egui::RichText::new(format!("{:.2} kg", rep.fresh_powder_kg)).strong());
-                            ui.label(egui::RichText::new(format!("{:.1} h", rep.est_build_hours)).strong());
-                            ui.label(
-                                egui::RichText::new(format!("${:.2} + ${:.2}", rep.material_cost, rep.machine_cost))
+                                ui.label("Parts on Platform:");
+                                ui.label("");
+                                ui.label("");
+                                ui.label(egui::RichText::new(format!("{}", rep.included_parts.len())).strong());
+                                ui.end_row();
+
+                                ui.label("Platform Density:");
+                                ui.label("");
+                                ui.label("");
+                                ui.label(format!("{:.2}%", rep.platform_density_pct));
+                                ui.end_row();
+
+                                ui.label("Platform Weight:");
+                                ui.label(rep.material.short_code);
+                                ui.label(format!("{:.2}", rep.platform_weight_kg));
+                                ui.label("Kg");
+                                ui.end_row();
+
+                                ui.label("Est. Build Time:");
+                                ui.label("");
+                                ui.label("");
+                                ui.label(format!("{:.1} h", rep.est_build_hours));
+                                ui.end_row();
+                            });
+
+                        cols[1].label(egui::RichText::new("Quote Breakdown").strong());
+                        cols[1].add_space(4.0);
+                        egui::Grid::new("quote_right_cost_grid")
+                            .num_columns(4)
+                            .spacing([12.0, 5.0])
+                            .show(&mut cols[1], |ui| {
+                                ui.label("");
+                                ui.label(egui::RichText::new("Build:").small().color(t.text_dim));
+                                ui.label(egui::RichText::new("Parts:").small().color(t.text_dim));
+                                ui.label("");
+                                ui.end_row();
+
+                                ui.label("Handling:");
+                                ui.label(format_money_1dp(rep.handling_cost));
+                                ui.label(format_money_1dp(rep.handling_cost));
+                                ui.label(&cur);
+                                ui.end_row();
+
+                                ui.label("Printing:");
+                                ui.label(format_money_1dp(rep.printing_build_cost));
+                                ui.label(format_money_1dp(rep.printing_parts_cost));
+                                ui.label(&cur);
+                                ui.end_row();
+
+                                ui.label("Material:");
+                                ui.label(format_money_1dp(rep.material_build_cost));
+                                ui.label(format_money_1dp(rep.material_parts_cost));
+                                ui.label(&cur);
+                                ui.end_row();
+
+                                ui.label(egui::RichText::new("Total:").strong());
+                                ui.label(egui::RichText::new(format_money_1dp(rep.total_build_cost)).strong());
+                                ui.label(egui::RichText::new(format_money_1dp(rep.total_parts_cost)).strong());
+                                ui.label(&cur);
+                                ui.end_row();
+
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Margin ({:.2}× / {:.2}×):",
+                                        rep.config.build_margin, rep.config.part_margin
+                                    ))
                                     .strong(),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!("${:.2}", rep.quoted_price))
-                                    .strong()
-                                    .color(t.accent),
-                            );
-                            ui.end_row();
+                                );
+                                ui.label(
+                                    egui::RichText::new(format_money_1dp(rep.margin_build_price))
+                                        .strong()
+                                        .color(t.accent),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format_money_1dp(rep.margin_parts_price))
+                                        .strong()
+                                        .color(t.accent),
+                                );
+                                ui.label(&cur);
+                                ui.end_row();
+
+                                ui.label(egui::RichText::new("Part:").strong());
+                                ui.label("");
+                                ui.label(
+                                    egui::RichText::new(format_money_1dp(rep.per_part_price))
+                                        .strong()
+                                        .color(t.accent),
+                                );
+                                ui.label(&cur);
+                                ui.end_row();
+                            });
+                    });
+
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new("Quoting Parameters & Branding")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::Grid::new("quote_params_edit_grid")
+                                .num_columns(4)
+                                .spacing([10.0, 5.0])
+                                .show(ui, |ui| {
+                                    ui.label("Machine Rate:");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.quoting_config.machine_cost_per_hr)
+                                                .speed(1.0)
+                                                .range(0.0..=10_000.0)
+                                                .suffix(format!(" {cur}/h")),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    ui.label("Build Rate:");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.quoting_config.build_rate_mm_per_hr)
+                                                .speed(0.5)
+                                                .range(1.0..=200.0)
+                                                .suffix(" mm/h"),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Setup Hours:");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.quoting_config.setup_hrs)
+                                                .speed(0.1)
+                                                .range(0.0..=24.0)
+                                                .suffix(" h"),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    ui.label("Pillow Z:");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.quoting_config.pillow_z_mm)
+                                                .speed(0.5)
+                                                .range(0.0..=100.0)
+                                                .suffix(" mm"),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Build Margin:");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.quoting_config.build_margin)
+                                                .speed(0.05)
+                                                .range(1.0..=10.0)
+                                                .suffix("×"),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    ui.label("Parts Margin:");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.quoting_config.part_margin)
+                                                .speed(0.05)
+                                                .range(1.0..=10.0)
+                                                .suffix("×"),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Min Part Price:");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.quoting_config.part_min_price)
+                                                .speed(1.0)
+                                                .range(0.0..=5_000.0)
+                                                .suffix(format!(" {cur}")),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    ui.label("Currency:");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.quoting_config.currency_code)
+                                                .desired_width(64.0),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Header Title:");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.quoting_config.company_name)
+                                                .desired_width(140.0),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    ui.label("Logo PNG:");
+                                    ui.horizontal(|ui| {
+                                        if button(ui, "Choose...", Button::Small).clicked() {
+                                            choose_logo = true;
+                                        }
+                                        if self.quoting_config.logo_png_path.is_some()
+                                            && button(ui, "Clear", Button::Small).clicked()
+                                        {
+                                            clear_logo = true;
+                                        }
+                                    });
+                                    ui.end_row();
+                                });
+
+                            if let Some(p) = &self.quoting_config.logo_png_path {
+                                ui.label(
+                                    egui::RichText::new(format!("Logo: {p}"))
+                                        .small()
+                                        .color(t.text_dim),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            if button(ui, "Reset Rates to Machine Preset", Button::Small).clicked() {
+                                reset_preset = true;
+                            }
                         });
 
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .id_salt("report_parts_table_scroll")
-                        .max_height(220.0)
+                        .max_height(180.0)
                         .show(ui, |ui| {
                             egui::Grid::new("report_parts_table")
                                 .striped(true)
@@ -136,7 +362,10 @@ impl NestCraftApp {
 
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if button(ui, "Open HTML Report", Button::Primary).clicked() {
+                        if button(ui, "Export PDF...", Button::Primary).clicked() {
+                            export_pdf = true;
+                        }
+                        if button(ui, "Open A4 HTML", Button::Small).clicked() {
                             open_html_now = true;
                         }
                         if button(ui, "Export HTML...", Button::Small).clicked() {
@@ -155,32 +384,69 @@ impl NestCraftApp {
                 });
         }
 
-        if refresh {
-            self.report_preview = Some(nestcraft_core::report::BuildReport::generate(&self.job));
-        } else if open_html_now
-            && let Some(rep) = &self.report_preview
-        {
-            let path = std::env::temp_dir().join("nestcraft_build_report.html");
-            match std::fs::write(&path, rep.to_html()).and_then(|()| open_file_in_default_app(&path)) {
-                Ok(()) => self.status = format!("Opened HTML report {}", path.display()),
-                Err(e) => self.status = format!("Failed to open HTML report: {e}"),
+        if reset_preset {
+            self.quoting_config.apply_machine_defaults(&self.job.machine);
+            self.persist_quoting_config();
+            self.regenerate_report_preview();
+        } else if choose_logo {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("PNG Logo", &["png"])
+                .pick_file()
+            {
+                self.quoting_config.logo_png_path = Some(path.display().to_string());
+                self.persist_quoting_config();
+                self.regenerate_report_preview();
             }
-        } else if export_html
-            && let Some(rep) = &self.report_preview
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("HTML Report", &["html"])
-                .set_file_name("build_report.html")
+        } else if clear_logo {
+            self.quoting_config.logo_png_path = None;
+            self.persist_quoting_config();
+            self.regenerate_report_preview();
+        } else if config_changed {
+            self.persist_quoting_config();
+            self.regenerate_report_preview();
+        } else if refresh {
+            self.regenerate_report_preview();
+        } else if export_pdf {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("PDF Quote Sheet", &["pdf"])
+                .set_file_name("sls_quote.pdf")
                 .save_file()
-        {
+            {
+                let rep = self.build_export_report();
+                match rep
+                    .to_pdf()
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+                    .and_then(|bytes| std::fs::write(&path, bytes))
+                    .and_then(|()| open_file_in_default_app(&path))
+                {
+                    Ok(()) => self.status = format!("Exported and opened PDF quote {}", path.display()),
+                    Err(e) => self.status = format!("PDF quote export failed: {e}"),
+                }
+            }
+        } else if open_html_now {
+            let rep = self.build_export_report();
+            let path = std::env::temp_dir().join("nestcraft_quote_report.html");
             match std::fs::write(&path, rep.to_html()).and_then(|()| open_file_in_default_app(&path)) {
-                Ok(()) => self.status = format!("Exported and opened HTML report {}", path.display()),
-                Err(e) => self.status = format!("HTML report export failed: {e}"),
+                Ok(()) => self.status = format!("Opened A4 HTML quote {}", path.display()),
+                Err(e) => self.status = format!("Failed to open HTML quote: {e}"),
+            }
+        } else if export_html {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("HTML Quote Sheet", &["html"])
+                .set_file_name("sls_quote.html")
+                .save_file()
+            {
+                let rep = self.build_export_report();
+                match std::fs::write(&path, rep.to_html()).and_then(|()| open_file_in_default_app(&path)) {
+                    Ok(()) => self.status = format!("Exported and opened HTML quote {}", path.display()),
+                    Err(e) => self.status = format!("HTML quote export failed: {e}"),
+                }
             }
         } else if export_csv
             && let Some(rep) = &self.report_preview
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("CSV Report", &["csv"])
-                .set_file_name("build_report.csv")
+                .set_file_name("sls_quote.csv")
                 .save_file()
         {
             match std::fs::write(&path, rep.to_csv()).and_then(|()| open_file_in_default_app(&path)) {
@@ -188,6 +454,7 @@ impl NestCraftApp {
                 Err(e) => self.status = format!("CSV report export failed: {e}"),
             }
         }
+
         if close_now || !open {
             self.report_dialog_open = false;
         }

@@ -1890,3 +1890,39 @@ use solidcraft_viewport::StandardView;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn quote_report_renders_four_views_and_exports_pdf_and_html() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let rep = app.build_export_report();
+        assert_eq!(rep.included_parts.len(), 1);
+        assert!(rep.views.iso_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(rep.views.front_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(rep.views.top_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(rep.views.side_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let pdf = rep.to_pdf().expect("export quote pdf");
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(pdf.windows(5).any(|w| w == b"%%EOF"));
+        assert!(pdf.windows(5).any(|w| w == b"ImIso"));
+        assert!(pdf.windows(7).any(|w| w == b"ImFront"));
+        assert!(pdf.windows(5).any(|w| w == b"ImTop"));
+        assert!(pdf.windows(6).any(|w| w == b"ImSide"));
+
+        let html = rep.to_html();
+        assert!(html.contains("Outbox Size:"));
+        assert!(html.contains("Handling:"));
+        assert!(html.contains("data:image/png;base64,"));
+
+        // Verify quoting.json round-trip persistence.
+        let dir = std::env::temp_dir().join("nestcraft_quoting_cfg_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        app.quoting_config.company_name = "Hirsh Prototypes".to_owned();
+        app.quoting_config.part_margin = 1.35;
+        save_quoting_config_to_dir(&dir, &app.quoting_config).expect("save quoting config");
+        let loaded = load_quoting_config_from_dir(&dir).expect("load quoting config");
+        assert_eq!(loaded.company_name, "Hirsh Prototypes");
+        assert!((loaded.part_margin - 1.35).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

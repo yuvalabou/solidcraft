@@ -15,6 +15,7 @@ mod app;
 mod cleaning_sheet;
 mod icons;
 mod library;
+mod report_views;
 #[cfg(test)]
 mod tests;
 mod ui_bars;

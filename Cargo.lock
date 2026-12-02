@@ -4044,6 +4044,9 @@ dependencies = [
 name = "nestcraft-core"
 version = "0.53.0"
 dependencies = [
+ "flate2",
+ "pdf-writer",
+ "png",
  "quick-xml",
  "rapier3d",
  "rayon",

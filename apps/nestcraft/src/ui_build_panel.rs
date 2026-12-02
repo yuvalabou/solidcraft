@@ -184,8 +184,7 @@ impl NestCraftApp {
                                                 let _ = save_machine_presets_to_dir(&dir, &self.machine_presets);
                                             }
                                             if self.report_dialog_open {
-                                                self.report_preview =
-                                                    Some(nestcraft_core::report::BuildReport::generate(&self.job));
+                                                self.regenerate_report_preview();
                                             }
                                             self.status = format!("Material: {}", mat.name);
                                         }

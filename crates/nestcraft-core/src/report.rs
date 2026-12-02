@@ -1,5 +1,16 @@
-//! Build report mockup & SLS material/machine pricing estimation.
+//! SLS quoting engine & printable A4 build report generation.
+//!
+//! Pricing formulas match the Pentaho `.prpt` quoting model in `tools/quoting_editor/`
+//! (`data/machines.js`, `data/materials.js`, `data/prpt_presets.js`, `sample.pdf`):
+//! dual **Build** (full platform cake & build time) vs. **Parts** (parts bounding box &
+//! XY footprint-scaled print time) breakdown, power-law handling curve, separate build/part
+//! commercial margins, and per-part minimum price floor.
 
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+use crate::cleaning_sheet::encode_base64;
 use crate::manifold;
 use crate::model::{Aabb, BuildJob, MachineProfile};
 
@@ -8,15 +19,17 @@ use crate::model::{Aabb, BuildJob, MachineProfile};
 pub struct SlsMaterial {
     /// Stable identifier (e.g. `"pa2200"`).
     pub id: &'static str,
+    /// Short material code displayed on quote sheets (e.g. `"PA2200"`).
+    pub short_code: &'static str,
     /// Human-readable material name.
     pub name: &'static str,
     /// Un-sintered cake bulk density in g/cm³.
     pub bulk_density_g_cm3: f64,
     /// Sintered part density in g/cm³.
     pub sintered_density_g_cm3: f64,
-    /// Virgin powder price in USD/kg (or configured currency).
+    /// Virgin powder price per kg (in configured currency, default ILS).
     pub powder_price_per_kg: f64,
-    /// Powder refresh/recovery fraction (`0.0..=1.0`).
+    /// Powder refresh/virgin fraction (`0.0..=1.0`, e.g. `0.50` = 50% virgin refresh).
     pub recovery_rate: f64,
 }
 
@@ -24,6 +37,7 @@ pub struct SlsMaterial {
 pub const SLS_MATERIALS: &[SlsMaterial] = &[
     SlsMaterial {
         id: "pa2200",
+        short_code: "PA2200",
         name: "PA 2200 (Nylon 12)",
         bulk_density_g_cm3: 0.45,
         sintered_density_g_cm3: 0.93,
@@ -32,6 +46,7 @@ pub const SLS_MATERIALS: &[SlsMaterial] = &[
     },
     SlsMaterial {
         id: "fs3300",
+        short_code: "FS3300PA",
         name: "FS3300PA",
         bulk_density_g_cm3: 0.48,
         sintered_density_g_cm3: 0.95,
@@ -40,6 +55,7 @@ pub const SLS_MATERIALS: &[SlsMaterial] = &[
     },
     SlsMaterial {
         id: "pa2210fr",
+        short_code: "PA2210FR",
         name: "PA2210FR (Flame Retardant)",
         bulk_density_g_cm3: 0.45,
         sintered_density_g_cm3: 1.06,
@@ -48,6 +64,7 @@ pub const SLS_MATERIALS: &[SlsMaterial] = &[
     },
     SlsMaterial {
         id: "fs3401gb",
+        short_code: "FS3401GB",
         name: "FS3401GB (Glass Bead PA12)",
         bulk_density_g_cm3: 0.75,
         sintered_density_g_cm3: 1.25,
@@ -56,6 +73,7 @@ pub const SLS_MATERIALS: &[SlsMaterial] = &[
     },
     SlsMaterial {
         id: "pbt01",
+        short_code: "PBT-01",
         name: "PBT-01",
         bulk_density_g_cm3: 0.68,
         sintered_density_g_cm3: 1.20,
@@ -64,6 +82,7 @@ pub const SLS_MATERIALS: &[SlsMaterial] = &[
     },
     SlsMaterial {
         id: "pa3200gb",
+        short_code: "PA3200GB",
         name: "PA3200GB (Glass Bead)",
         bulk_density_g_cm3: 0.75,
         sintered_density_g_cm3: 1.25,
@@ -80,19 +99,23 @@ pub fn material_by_id(id: &str) -> &'static SlsMaterial {
         .unwrap_or(&SLS_MATERIALS[0])
 }
 
-/// Machine-specific build & pricing defaults (from `quoting_editor/data/machines.js`).
+/// Machine-specific build & pricing defaults (from `quoting_editor/data/machines.js` & `prpt_presets.js`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MachinePricingSpec {
     /// Bottom powder pillow / warm-up height in mm.
     pub pillow_z_mm: f64,
-    /// Fixed machine/operator cost per build.
-    pub machine_cost_per_build: f64,
+    /// Hourly machine operating rate (`MACHINE_COST`, ILS/hr).
+    pub machine_cost_per_hr: f64,
     /// Average vertical build speed in mm/hour.
     pub build_rate_mm_per_hr: f64,
-    /// Setup + cool-down + breakout hours.
+    /// Setup + warm-up + turn-around hours added to `T_BUILD`.
     pub setup_hrs: f64,
-    /// Commercial markup multiplier.
-    pub margin: f64,
+    /// Full-build commercial markup multiplier (`M_MARGIN`, default `1.20`).
+    pub build_margin: f64,
+    /// Parts-basis commercial markup multiplier (`MARGIN`, default `1.30`).
+    pub part_margin: f64,
+    /// Minimum price per individual part (`PART_MIN`, default `30.0`).
+    pub part_min_price: f64,
 }
 
 /// Return pricing defaults matched to the selected `MachineProfile`.
@@ -101,27 +124,167 @@ pub fn machine_pricing_spec(machine: &MachineProfile) -> MachinePricingSpec {
     if name.contains("403") || name.contains("farsoon") {
         MachinePricingSpec {
             pillow_z_mm: 13.0,
-            machine_cost_per_build: 250.0,
+            machine_cost_per_hr: 250.0,
             build_rate_mm_per_hr: 15.0,
             setup_hrs: 2.0,
-            margin: 1.30,
+            build_margin: 1.20,
+            part_margin: 1.30,
+            part_min_price: 30.0,
         }
     } else if name.contains("p100") {
         MachinePricingSpec {
             pillow_z_mm: 2.0,
-            machine_cost_per_build: 200.0,
+            machine_cost_per_hr: 200.0,
             build_rate_mm_per_hr: 14.0,
-            setup_hrs: 0.5,
-            margin: 1.30,
+            setup_hrs: 2.0,
+            build_margin: 1.20,
+            part_margin: 1.40,
+            part_min_price: 30.0,
         }
     } else {
         MachinePricingSpec {
-            pillow_z_mm: 10.0,
-            machine_cost_per_build: 200.0,
+            pillow_z_mm: 2.0,
+            machine_cost_per_hr: 200.0,
             build_rate_mm_per_hr: 16.0,
-            setup_hrs: 0.5,
-            margin: 1.30,
+            setup_hrs: 2.0,
+            build_margin: 1.20,
+            part_margin: 1.30,
+            part_min_price: 30.0,
         }
+    }
+}
+
+/// Editable quoting configuration & persisted branding settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuotingConfig {
+    /// Currency label shown on the quote sheet (default `"ILS"`).
+    pub currency_code: String,
+    /// Company / header title used when no logo PNG is configured.
+    pub company_name: String,
+    /// Optional path to a user-selected PNG logo embedded in the top-left of the quote sheet.
+    pub logo_png_path: Option<String>,
+    /// Hourly machine rate (`MACHINE_COST`).
+    pub machine_cost_per_hr: f64,
+    /// Linear vertical build speed (mm/hr).
+    pub build_rate_mm_per_hr: f64,
+    /// Setup & turnaround hours added to `T_BUILD`.
+    pub setup_hrs: f64,
+    /// Bottom powder pillow thickness (mm).
+    pub pillow_z_mm: f64,
+    /// Full-build commercial markup multiplier (`M_MARGIN`, e.g. `1.20`).
+    pub build_margin: f64,
+    /// Parts-basis commercial markup multiplier (`MARGIN`, e.g. `1.30`).
+    pub part_margin: f64,
+    /// Minimum price per part (`PART_MIN`, e.g. `30.0`).
+    pub part_min_price: f64,
+    /// Power-law handling coefficient (`200.0` in `200 * min(500, N)^-0.482`).
+    pub handling_coeff: f64,
+    /// Power-law handling exponent (`-0.482`).
+    pub handling_exp: f64,
+    /// Minimum handling charge per part (`10.0`).
+    pub handling_min_per_part: f64,
+    /// Quantity cap for the handling discount curve (`500`).
+    pub handling_cap_qty: usize,
+}
+
+impl Default for QuotingConfig {
+    fn default() -> Self {
+        let spec = machine_pricing_spec(&MachineProfile::FormigaP110);
+        Self {
+            currency_code: "ILS".to_owned(),
+            company_name: "NestCraft SLS".to_owned(),
+            logo_png_path: None,
+            machine_cost_per_hr: spec.machine_cost_per_hr,
+            build_rate_mm_per_hr: spec.build_rate_mm_per_hr,
+            setup_hrs: spec.setup_hrs,
+            pillow_z_mm: spec.pillow_z_mm,
+            build_margin: spec.build_margin,
+            part_margin: spec.part_margin,
+            part_min_price: spec.part_min_price,
+            handling_coeff: 200.0,
+            handling_exp: -0.482,
+            handling_min_per_part: 10.0,
+            handling_cap_qty: 500,
+        }
+    }
+}
+
+impl QuotingConfig {
+    /// Construct a config initialized from `job`'s active machine preset.
+    pub fn for_job(job: &BuildJob) -> Self {
+        let mut cfg = Self::default();
+        cfg.apply_machine_defaults(&job.machine);
+        cfg
+    }
+
+    /// Overwrite machine-dependent rate/margin fields with defaults for `machine`,
+    /// preserving branding (`company_name`, `logo_png_path`, `currency_code`).
+    pub fn apply_machine_defaults(&mut self, machine: &MachineProfile) {
+        let spec = machine_pricing_spec(machine);
+        self.machine_cost_per_hr = spec.machine_cost_per_hr;
+        self.build_rate_mm_per_hr = spec.build_rate_mm_per_hr;
+        self.setup_hrs = spec.setup_hrs;
+        self.pillow_z_mm = spec.pillow_z_mm;
+        self.build_margin = spec.build_margin;
+        self.part_margin = spec.part_margin;
+        self.part_min_price = spec.part_min_price;
+    }
+
+    /// Clamp all numeric parameters into safe, finite ranges.
+    pub fn sanitized(&self) -> Self {
+        let clamp = |v: f64, def: f64, lo: f64, hi: f64| {
+            if v.is_finite() { v.clamp(lo, hi) } else { def }
+        };
+        let currency = self.currency_code.trim();
+        let company = self.company_name.trim();
+        Self {
+            currency_code: if currency.is_empty() {
+                "ILS".to_owned()
+            } else {
+                currency.to_owned()
+            },
+            company_name: if company.is_empty() {
+                "NestCraft SLS".to_owned()
+            } else {
+                company.to_owned()
+            },
+            logo_png_path: self.logo_png_path.clone().filter(|p| !p.trim().is_empty()),
+            machine_cost_per_hr: clamp(self.machine_cost_per_hr, 200.0, 0.0, 100_000.0),
+            build_rate_mm_per_hr: clamp(self.build_rate_mm_per_hr, 16.0, 0.5, 500.0),
+            setup_hrs: clamp(self.setup_hrs, 2.0, 0.0, 100.0),
+            pillow_z_mm: clamp(self.pillow_z_mm, 2.0, 0.0, 200.0),
+            build_margin: clamp(self.build_margin, 1.2, 1.0, 20.0),
+            part_margin: clamp(self.part_margin, 1.3, 1.0, 20.0),
+            part_min_price: clamp(self.part_min_price, 30.0, 0.0, 100_000.0),
+            handling_coeff: clamp(self.handling_coeff, 200.0, 0.0, 100_000.0),
+            handling_exp: clamp(self.handling_exp, -0.482, -5.0, 5.0),
+            handling_min_per_part: clamp(self.handling_min_per_part, 10.0, 0.0, 100_000.0),
+            handling_cap_qty: self.handling_cap_qty.clamp(1, 100_000),
+        }
+    }
+}
+
+/// Offscreen-rendered 4-view platform images embedded in the exported quote sheet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReportViews {
+    /// Large 3/4 isometric platform view (PNG bytes).
+    pub iso_png: Vec<u8>,
+    /// Front orthographic elevation (XZ plane, PNG bytes).
+    pub front_png: Vec<u8>,
+    /// Top orthographic plan view (XY plane with bed grid, PNG bytes).
+    pub top_png: Vec<u8>,
+    /// Side orthographic elevation (YZ plane, PNG bytes).
+    pub side_png: Vec<u8>,
+}
+
+impl ReportViews {
+    /// Return `true` when at least one view PNG is populated.
+    pub fn has_any(&self) -> bool {
+        !self.iso_png.is_empty()
+            || !self.front_png.is_empty()
+            || !self.top_png.is_empty()
+            || !self.side_png.is_empty()
     }
 }
 
@@ -151,36 +314,75 @@ pub struct ReportPartRow {
     pub is_manifold: bool,
 }
 
-/// Mockup build report generated from a `BuildJob` for the selected machine & material.
+/// Complete SLS build report and Pentaho-compatible quotation generated from a `BuildJob`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildReport {
+    pub created_at: String,
     pub machine_name: String,
     pub machine_size_mm: [f32; 3],
     pub material: SlsMaterial,
-    pub spec: MachinePricingSpec,
+    pub config: QuotingConfig,
     pub included_parts: Vec<ReportPartRow>,
     pub excluded_oob_count: usize,
     pub hidden_excluded_count: usize,
+    /// Tight union bounding box `[dx, dy, dz]` (mm) of all included parts on the platform.
+    pub outbox_mm: [f64; 3],
     pub total_part_volume_cm3: f64,
     pub total_surface_area_cm2: f64,
     pub build_max_z_mm: f64,
     pub total_build_height_mm: f64,
+    /// Full machine cake volume (`M_BB`) in cm³.
     pub cake_volume_cm3: f64,
+    /// Parts union bounding-box volume (`P_BB`) in cm³.
+    pub parts_bbox_volume_cm3: f64,
     pub sintered_mass_g: f64,
-    pub fresh_powder_kg: f64,
-    pub packing_density_pct: f64,
+    /// Total powder weight on the platform (`PLATFORM_WEIGHT`, kg) including pillow & cake.
+    pub platform_weight_kg: f64,
+    /// Platform packing density (`V_PARTS / M_BB × 100`, %).
+    pub platform_density_pct: f64,
+    /// Parts bounding-box density (`V_PARTS / P_BB × 100`, %).
+    pub part_bbox_density_pct: f64,
+    /// XY footprint utilization `(outbox_x × outbox_y) / (bed_x × bed_y)` clamped to `[0, 1]`.
+    pub footprint_ratio: f64,
+    /// Estimated build time (`T_BUILD + setup_hrs`) in hours.
     pub est_build_hours: f64,
-    pub material_cost: f64,
-    pub machine_cost: f64,
-    pub total_cost: f64,
-    pub quoted_price: f64,
+    /// Power-law handling cost (`FIXED_PRICE_FOR_PARTS`), shared across Build & Parts.
+    pub handling_cost: f64,
+    /// Full-build printing cost `(T_BUILD + setup_hrs) × machine_cost_per_hr`.
+    pub printing_build_cost: f64,
+    /// Parts-basis printing cost (`printing_build_cost × footprint_ratio`).
+    pub printing_parts_cost: f64,
+    /// Full-build material cost (`platform_weight_kg × recovery × powder_price`).
+    pub material_build_cost: f64,
+    /// Parts-basis material cost (`parts_bbox_weight_kg × recovery × powder_price`).
+    pub material_parts_cost: f64,
+    /// Subtotal before margin (`Handling + Printing + Material`) for full build.
+    pub total_build_cost: f64,
+    /// Subtotal before margin (`Handling + Printing + Material`) for parts basis.
+    pub total_parts_cost: f64,
+    /// Quoted full-build price (`total_build_cost × build_margin`).
+    pub margin_build_price: f64,
+    /// Quoted parts-basis price (`total_parts_cost × part_margin`).
+    pub margin_parts_price: f64,
+    /// Final per-part unit price (`max(part_min_price, margin_parts_price / N)`).
+    pub per_part_price: f64,
+    /// Optional 4-view offscreen platform PNG renders.
+    pub views: ReportViews,
+    /// Optional raw PNG bytes for the top-left header logo.
+    pub logo_png: Option<Vec<u8>>,
 }
 
 impl BuildReport {
-    /// Build a report accounting only for visible placed parts inside the selected machine.
+    /// Generate a report using default machine/material quoting parameters for `job`.
     pub fn generate(job: &BuildJob) -> Self {
+        let cfg = QuotingConfig::for_job(job);
+        Self::generate_with_config(job, &cfg)
+    }
+
+    /// Generate a report for all visible parts inside `job`'s machine using `config`.
+    pub fn generate_with_config(job: &BuildJob, raw_config: &QuotingConfig) -> Self {
+        let config = raw_config.sanitized();
         let material = *material_by_id(&job.material_id);
-        let spec = machine_pricing_spec(&job.machine);
         let machine_size_mm = job.machine.size_mm();
 
         let mut included_parts = Vec::new();
@@ -189,6 +391,9 @@ impl BuildReport {
         let mut total_part_volume_cm3 = 0.0_f64;
         let mut total_surface_area_cm2 = 0.0_f64;
         let mut build_max_z_mm = 0.0_f64;
+
+        let mut union_min = [f64::INFINITY; 3];
+        let mut union_max = [f64::NEG_INFINITY; 3];
 
         for inst in &job.instances {
             if !job.is_instance_visible(inst) {
@@ -209,10 +414,18 @@ impl BuildReport {
             total_part_volume_cm3 += vol_cm3;
             total_surface_area_cm2 += area_cm2;
             build_max_z_mm = build_max_z_mm.max(f64::from(wb[1][2]));
+            for k in 0..3 {
+                union_min[k] = union_min[k].min(f64::from(wb[0][k]));
+                union_max[k] = union_max[k].max(f64::from(wb[1][k]));
+            }
             included_parts.push(ReportPartRow {
                 instance_id: inst.id.0,
                 name: proto.name.clone(),
-                size_mm: [wb[1][0] - wb[0][0], wb[1][1] - wb[0][1], wb[1][2] - wb[0][2]],
+                size_mm: [
+                    wb[1][0] - wb[0][0],
+                    wb[1][1] - wb[0][1],
+                    wb[1][2] - wb[0][2],
+                ],
                 volume_cm3: vol_cm3,
                 area_cm2,
                 min_z_mm: wb[0][2],
@@ -221,70 +434,107 @@ impl BuildReport {
             });
         }
 
-        let total_build_height_mm = if included_parts.is_empty() {
-            0.0
+        let n = included_parts.len();
+        let outbox_mm = if n == 0 {
+            [0.0, 0.0, 0.0]
         } else {
-            build_max_z_mm + spec.pillow_z_mm
-        };
-        let bed_area_cm2 = f64::from(machine_size_mm[0]) * f64::from(machine_size_mm[1]) / 100.0;
-        let cake_volume_cm3 = bed_area_cm2 * (total_build_height_mm / 10.0);
-        let packing_density_pct = if cake_volume_cm3 > 1e-6 {
-            (total_part_volume_cm3 / cake_volume_cm3) * 100.0
-        } else {
-            0.0
+            [
+                (union_max[0] - union_min[0]).max(0.0),
+                (union_max[1] - union_min[1]).max(0.0),
+                (union_max[2] - union_min[2]).max(0.0),
+            ]
         };
 
-        let sintered_mass_g = total_part_volume_cm3 * material.sintered_density_g_cm3;
-        let unsintered_cake_cm3 = (cake_volume_cm3 - total_part_volume_cm3).max(0.0);
-        let unrecovered_powder_g =
-            unsintered_cake_cm3 * material.bulk_density_g_cm3 * (1.0 - material.recovery_rate);
-        let fresh_powder_kg = (sintered_mass_g + unrecovered_powder_g) / 1_000.0;
+        let pricing = compute_pentaho_pricing(
+            n,
+            outbox_mm,
+            total_part_volume_cm3,
+            [f64::from(machine_size_mm[0]), f64::from(machine_size_mm[1])],
+            material,
+            &config,
+        );
 
-        let est_build_hours = if included_parts.is_empty() {
+        let total_build_height_mm = if n == 0 {
             0.0
         } else {
-            total_build_height_mm / spec.build_rate_mm_per_hr.max(1.0) + spec.setup_hrs
+            outbox_mm[2] + config.pillow_z_mm
         };
-        let material_cost = fresh_powder_kg * material.powder_price_per_kg;
-        let machine_cost = if included_parts.is_empty() {
-            0.0
-        } else {
-            spec.machine_cost_per_build
-        };
-        let total_cost = material_cost + machine_cost;
-        let quoted_price = total_cost * spec.margin;
 
         Self {
+            created_at: current_timestamp_string(),
             machine_name: job.machine.name().to_owned(),
             machine_size_mm,
             material,
-            spec,
+            config,
             included_parts,
             excluded_oob_count,
             hidden_excluded_count,
+            outbox_mm,
             total_part_volume_cm3,
             total_surface_area_cm2,
             build_max_z_mm,
             total_build_height_mm,
-            cake_volume_cm3,
-            sintered_mass_g,
-            fresh_powder_kg,
-            packing_density_pct,
-            est_build_hours,
-            material_cost,
-            machine_cost,
-            total_cost,
-            quoted_price,
+            cake_volume_cm3: pricing.cake_volume_cm3,
+            parts_bbox_volume_cm3: pricing.parts_bbox_volume_cm3,
+            sintered_mass_g: total_part_volume_cm3 * material.sintered_density_g_cm3,
+            platform_weight_kg: pricing.platform_weight_kg,
+            platform_density_pct: pricing.platform_density_pct,
+            part_bbox_density_pct: pricing.part_bbox_density_pct,
+            footprint_ratio: pricing.footprint_ratio,
+            est_build_hours: pricing.est_build_hours,
+            handling_cost: pricing.handling_cost,
+            printing_build_cost: pricing.printing_build_cost,
+            printing_parts_cost: pricing.printing_parts_cost,
+            material_build_cost: pricing.material_build_cost,
+            material_parts_cost: pricing.material_parts_cost,
+            total_build_cost: pricing.total_build_cost,
+            total_parts_cost: pricing.total_parts_cost,
+            margin_build_price: pricing.margin_build_price,
+            margin_parts_price: pricing.margin_parts_price,
+            per_part_price: pricing.per_part_price,
+            views: ReportViews::default(),
+            logo_png: None,
         }
     }
 
-    /// Render a printable HTML build report sheet.
+    /// Render a single-page A4 print-optimized HTML quote sheet modeled after `sample.pdf`.
     pub fn to_html(&self) -> String {
-        let mut rows = String::new();
+        let cur = escape_html(&self.config.currency_code);
+        let header_brand = match &self.logo_png {
+            Some(bytes) if !bytes.is_empty() => {
+                let b64 = encode_base64(bytes);
+                format!(
+                    "<img class=\"brand-logo\" src=\"data:image/png;base64,{b64}\" alt=\"{}\">",
+                    escape_html(&self.config.company_name)
+                )
+            }
+            _ => format!(
+                "<div class=\"brand-text\">{}</div>",
+                escape_html(&self.config.company_name)
+            ),
+        };
+
+        let views_html = if self.views.has_any() {
+            let iso_tag = img_or_placeholder(&self.views.iso_png, "Isometric View", "view-iso");
+            let front_tag = img_or_placeholder(&self.views.front_png, "Front View", "view-ortho");
+            let top_tag = img_or_placeholder(&self.views.top_png, "Top View", "view-ortho");
+            let side_tag = img_or_placeholder(&self.views.side_png, "Side View", "view-ortho");
+            format!(
+                "<section class=\"views-grid\">\
+                   <div class=\"views-left\">{iso_tag}</div>\
+                   <div class=\"views-right\">{front_tag}{top_tag}{side_tag}</div>\
+                 </section>"
+            )
+        } else {
+            String::new()
+        };
+
+        let mut parts_rows = String::new();
         for p in &self.included_parts {
             let status = if p.is_manifold { "OK" } else { "Mesh Error" };
-            rows.push_str(&format!(
-                "<tr><td>#{}</td><td>{}</td><td>{:.1} × {:.1} × {:.1}</td><td>{:.2}</td><td>{:.2}</td><td>{}</td></tr>\n",
+            let _ = writeln!(
+                parts_rows,
+                "<tr><td>#{}</td><td>{}</td><td class=\"num\">{:.1} &times; {:.1} &times; {:.1}</td><td class=\"num\">{:.2}</td><td class=\"num\">{:.2}</td><td>{}</td></tr>",
                 p.instance_id,
                 escape_html(&p.name),
                 p.size_mm[0],
@@ -292,72 +542,204 @@ impl BuildReport {
                 p.size_mm[2],
                 p.volume_cm3,
                 p.area_cm2,
-                status
-            ));
+                status,
+            );
         }
+
         format!(
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>NestCraft Build Report</title>\
-            <style>body{{font-family:sans-serif;margin:32px;color:#1b1f23}}h1{{margin-bottom:4px}}\
-            .meta{{color:#555;margin-bottom:20px}}table{{border-collapse:collapse;width:100%;margin-top:16px}}\
-            th,td{{border:1px solid #d0d7de;padding:6px 10px;text-align:left;font-size:13px}}th{{background:#f6f8fa}}\
-            .grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}}\
-            .card{{border:1px solid #d0d7de;border-radius:6px;padding:10px}}.lbl{{font-size:11px;color:#57606a}}\
-            .val{{font-size:18px;font-weight:600}}</style></head><body>\
-            <h1>NestCraft SLS Build Report (Mockup)</h1>\
-            <div class=\"meta\">Machine: <b>{}</b> ({:.0}×{:.0}×{:.0} mm) &nbsp;|&nbsp; Material: <b>{}</b> &nbsp;|&nbsp; Excluded out-of-bounds: {}</div>\
-            <div class=\"grid\">\
-              <div class=\"card\"><div class=\"lbl\">Parts Inside Machine</div><div class=\"val\">{}</div></div>\
-              <div class=\"card\"><div class=\"lbl\">Total Part Volume</div><div class=\"val\">{:.2} cm³</div></div>\
-              <div class=\"card\"><div class=\"lbl\">Build Height (+{:.0}mm pillow)</div><div class=\"val\">{:.1} mm</div></div>\
-              <div class=\"card\"><div class=\"lbl\">Packing Density</div><div class=\"val\">{:.2}%</div></div>\
-              <div class=\"card\"><div class=\"lbl\">Fresh Powder</div><div class=\"val\">{:.2} kg</div></div>\
-              <div class=\"card\"><div class=\"lbl\">Est. Build Time</div><div class=\"val\">{:.1} h</div></div>\
-              <div class=\"card\"><div class=\"lbl\">Material + Machine</div><div class=\"val\">${:.2} + ${:.2}</div></div>\
-              <div class=\"card\"><div class=\"lbl\">Quoted Price ({:.2}×)</div><div class=\"val\">${:.2}</div></div>\
-            </div>\
-            <table><thead><tr><th>ID</th><th>Part</th><th>Dimensions (mm)</th><th>Volume (cm³)</th><th>Area (cm²)</th><th>Mesh</th></tr></thead>\
-            <tbody>{}</tbody></table></body></html>",
-            escape_html(&self.machine_name),
-            self.machine_size_mm[0],
-            self.machine_size_mm[1],
-            self.machine_size_mm[2],
-            escape_html(self.material.name),
-            self.excluded_oob_count,
-            self.included_parts.len(),
-            self.total_part_volume_cm3,
-            self.spec.pillow_z_mm,
-            self.total_build_height_mm,
-            self.packing_density_pct,
-            self.fresh_powder_kg,
-            self.est_build_hours,
-            self.material_cost,
-            self.machine_cost,
-            self.spec.margin,
-            self.quoted_price,
-            rows
+            "<!DOCTYPE html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<title>SLS Quote &mdash; {machine}</title>\n\
+<style>\n\
+  @page {{ size: A4 portrait; margin: 12mm; }}\n\
+  * {{ box-sizing: border-box; }}\n\
+  html, body {{\n\
+    margin: 0; padding: 0; background: #ffffff; color: #111827;\n\
+    font-family: Arial, \"Segoe UI\", -apple-system, sans-serif;\n\
+    font-size: 10.5pt; line-height: 1.35;\n\
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;\n\
+  }}\n\
+  .toolbar {{\n\
+    position: sticky; top: 0; z-index: 10;\n\
+    display: flex; align-items: center; gap: 10px;\n\
+    padding: 8px 16px; background: #f8fafc; border-bottom: 1px solid #cbd5e1;\n\
+    font-size: 13px;\n\
+  }}\n\
+  .tb-btn {{\n\
+    appearance: none; border: 1px solid #2563eb; background: #2563eb; color: #fff;\n\
+    border-radius: 5px; padding: 6px 14px; font-weight: 600; cursor: pointer;\n\
+  }}\n\
+  .tb-btn:hover {{ background: #1d4ed8; }}\n\
+  .page {{\n\
+    max-width: 190mm; margin: 0 auto; padding: 8mm 4mm;\n\
+  }}\n\
+  .brand-row {{ margin-bottom: 10px; }}\n\
+  .brand-logo {{ max-height: 46px; max-width: 180px; object-fit: contain; display: block; }}\n\
+  .brand-text {{ font-size: 18pt; font-weight: 800; letter-spacing: 0.02em; color: #374151; }}\n\
+  .date-row {{\n\
+    display: flex; justify-content: space-between; align-items: baseline;\n\
+    font-size: 9pt; color: #111827; margin-bottom: 10px;\n\
+  }}\n\
+  .summary-wrap {{\n\
+    display: grid; grid-template-columns: 1fr 1fr;\n\
+    border-collapse: collapse; margin-bottom: 18px;\n\
+  }}\n\
+  .summary-left {{\n\
+    border-right: 1px solid #111827; padding-right: 8px;\n\
+  }}\n\
+  .summary-right {{ padding-left: 10px; }}\n\
+  table.meta-tbl, table.cost-tbl {{\n\
+    width: 100%; border-collapse: collapse; font-size: 10.5pt;\n\
+  }}\n\
+  table.meta-tbl th, table.cost-tbl th {{\n\
+    font-weight: 400; text-align: center; padding: 3px 4px;\n\
+    border-bottom: 1px solid #111827;\n\
+  }}\n\
+  table.meta-tbl td {{\n\
+    padding: 5px 4px; border-bottom: 0.8px solid #111827;\n\
+    font-variant-numeric: tabular-nums;\n\
+  }}\n\
+  table.meta-tbl td.num {{ text-align: right; }}\n\
+  table.meta-tbl td.lbl {{ text-align: left; white-space: nowrap; }}\n\
+  table.cost-tbl td {{\n\
+    padding: 4px 5px; font-variant-numeric: tabular-nums;\n\
+  }}\n\
+  table.cost-tbl td.lbl {{ text-align: left; white-space: nowrap; }}\n\
+  table.cost-tbl td.num {{ text-align: right; }}\n\
+  table.cost-tbl td.cur {{ text-align: right; width: 32px; padding-left: 8px; }}\n\
+  table.cost-tbl td.build-col {{ border-right: 0.8px solid #111827; padding-right: 8px; }}\n\
+  table.cost-tbl th.build-col {{ border-right: 0.8px solid #111827; }}\n\
+  table.cost-tbl td.handling-val {{ text-align: center; }}\n\
+  .views-grid {{\n\
+    display: grid; grid-template-columns: 1.85fr 1fr; gap: 10px;\n\
+    align-items: center; margin-top: 10px;\n\
+  }}\n\
+  .views-left {{ display: flex; justify-content: center; align-items: center; }}\n\
+  .views-right {{ display: flex; flex-direction: column; gap: 8px; align-items: center; }}\n\
+  .view-iso {{ width: 100%; max-height: 120mm; object-fit: contain; display: block; }}\n\
+  .view-ortho {{ width: 100%; max-height: 38mm; object-fit: contain; display: block; }}\n\
+  .parts-appendix {{ margin-top: 18px; page-break-before: always; }}\n\
+  .parts-appendix h2 {{ font-size: 11pt; margin: 0 0 8px 0; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; }}\n\
+  table.parts-tbl {{ width: 100%; border-collapse: collapse; font-size: 9pt; }}\n\
+  table.parts-tbl th, table.parts-tbl td {{ border: 1px solid #d1d5db; padding: 4px 7px; text-align: left; }}\n\
+  table.parts-tbl th {{ background: #f8fafc; }}\n\
+  table.parts-tbl td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}\n\
+  @media print {{\n\
+    .no-print {{ display: none !important; }}\n\
+    .page {{ max-width: none; padding: 0; }}\n\
+  }}\n\
+</style>\n\
+</head>\n\
+<body>\n\
+  <div class=\"toolbar no-print\">\n\
+    <span><strong>SLS Quote Sheet</strong> &mdash; {machine} ({mat_code})</span>\n\
+    <button type=\"button\" class=\"tb-btn\" style=\"margin-left:auto\" onclick=\"window.print()\">Print / Save PDF</button>\n\
+  </div>\n\
+  <main class=\"page\">\n\
+    <div class=\"brand-row\">{header_brand}</div>\n\
+    <div class=\"date-row\">\n\
+      <span>Report creation date:</span>\n\
+      <span>{created_at}</span>\n\
+    </div>\n\
+    <section class=\"summary-wrap\">\n\
+      <div class=\"summary-left\">\n\
+        <table class=\"meta-tbl\">\n\
+          <thead><tr><th></th><th>X</th><th>Y</th><th>Z</th></tr></thead>\n\
+          <tbody>\n\
+            <tr><td class=\"lbl\">Outbox Size:</td><td class=\"num\">{ox:.1}</td><td class=\"num\">{oy:.1}</td><td class=\"num\">{oz:.3}</td></tr>\n\
+            <tr><td class=\"lbl\" colspan=\"3\">Parts on Platform:</td><td class=\"num\">{n}</td></tr>\n\
+            <tr><td class=\"lbl\" colspan=\"2\">Platform Density:</td><td class=\"num\" colspan=\"2\">{dens:.2}</td></tr>\n\
+            <tr><td class=\"lbl\">Machine:</td><td class=\"num\" colspan=\"3\">{machine}</td></tr>\n\
+            <tr><td class=\"lbl\">Material:</td><td>{mat_code}</td><td class=\"num\">{weight:.2}</td><td class=\"num\">Kg</td></tr>\n\
+          </tbody>\n\
+        </table>\n\
+      </div>\n\
+      <div class=\"summary-right\">\n\
+        <table class=\"cost-tbl\">\n\
+          <thead><tr><th></th><th class=\"build-col\">Build:</th><th>Parts:</th><th></th></tr></thead>\n\
+          <tbody>\n\
+            <tr><td class=\"lbl\">Handling:</td><td class=\"handling-val\" colspan=\"2\">{handling}</td><td class=\"cur\">{cur}</td></tr>\n\
+            <tr><td class=\"lbl\">Printing:</td><td class=\"num build-col\">{print_b}</td><td class=\"num\">{print_p}</td><td class=\"cur\">{cur}</td></tr>\n\
+            <tr><td class=\"lbl\">Material:</td><td class=\"num build-col\">{mat_b}</td><td class=\"num\">{mat_p}</td><td class=\"cur\">{cur}</td></tr>\n\
+            <tr><td class=\"lbl\">Total:</td><td class=\"num build-col\">{tot_b}</td><td class=\"num\">{tot_p}</td><td class=\"cur\">{cur}</td></tr>\n\
+            <tr><td class=\"lbl\">Margin:</td><td class=\"num build-col\">{mar_b}</td><td class=\"num\">{mar_p}</td><td class=\"cur\">{cur}</td></tr>\n\
+            <tr><td class=\"lbl\">Part:</td><td></td><td class=\"num\">{per_part}</td><td class=\"cur\">{cur}</td></tr>\n\
+          </tbody>\n\
+        </table>\n\
+      </div>\n\
+    </section>\n\
+    {views_html}\n\
+    <section class=\"parts-appendix no-print\">\n\
+      <h2>Included Parts ({n} inside machine, {oob} excluded out-of-bounds)</h2>\n\
+      <table class=\"parts-tbl\">\n\
+        <thead><tr><th>ID</th><th>Part</th><th>Dimensions (mm)</th><th>Volume (cm&sup3;)</th><th>Area (cm&sup2;)</th><th>Mesh</th></tr></thead>\n\
+        <tbody>{parts_rows}</tbody>\n\
+      </table>\n\
+    </section>\n\
+  </main>\n\
+</body>\n\
+</html>\n",
+            machine = escape_html(&self.machine_name),
+            mat_code = escape_html(self.material.short_code),
+            header_brand = header_brand,
+            created_at = escape_html(&self.created_at),
+            ox = self.outbox_mm[0],
+            oy = self.outbox_mm[1],
+            oz = self.outbox_mm[2],
+            n = self.included_parts.len(),
+            dens = self.platform_density_pct,
+            weight = self.platform_weight_kg,
+            handling = format_money_1dp(self.handling_cost),
+            print_b = format_money_1dp(self.printing_build_cost),
+            print_p = format_money_1dp(self.printing_parts_cost),
+            mat_b = format_money_1dp(self.material_build_cost),
+            mat_p = format_money_1dp(self.material_parts_cost),
+            tot_b = format_money_1dp(self.total_build_cost),
+            tot_p = format_money_1dp(self.total_parts_cost),
+            mar_b = format_money_1dp(self.margin_build_price),
+            mar_p = format_money_1dp(self.margin_parts_price),
+            per_part = format_money_1dp(self.per_part_price),
+            cur = cur,
+            views_html = views_html,
+            oob = self.excluded_oob_count,
+            parts_rows = parts_rows,
         )
     }
 
     /// Render a CSV build summary and part table.
     pub fn to_csv(&self) -> String {
         let mut out = format!(
-            "Machine,{}\nMaterial,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nTotal Volume (cm3),{:.3}\nBuild Height (mm),{:.2}\nPacking Density (%),{:.2}\nFresh Powder (kg),{:.3}\nEst Build Time (h),{:.2}\nMaterial Cost,{:.2}\nMachine Cost,{:.2}\nQuoted Price,{:.2}\n\nInstance ID,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Manifold\n",
+            "Created At,{}\nMachine,{}\nMaterial,{}\nCurrency,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Price,{:.2}\n\nInstance ID,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Manifold\n",
+            csv_cell(&self.created_at),
             csv_cell(&self.machine_name),
             csv_cell(self.material.name),
+            csv_cell(&self.config.currency_code),
             self.included_parts.len(),
             self.excluded_oob_count,
+            self.outbox_mm[0],
+            self.outbox_mm[1],
+            self.outbox_mm[2],
             self.total_part_volume_cm3,
-            self.total_build_height_mm,
-            self.packing_density_pct,
-            self.fresh_powder_kg,
+            self.platform_density_pct,
+            self.platform_weight_kg,
             self.est_build_hours,
-            self.material_cost,
-            self.machine_cost,
-            self.quoted_price,
+            self.handling_cost,
+            self.printing_build_cost,
+            self.printing_parts_cost,
+            self.material_build_cost,
+            self.material_parts_cost,
+            self.total_build_cost,
+            self.total_parts_cost,
+            self.margin_build_price,
+            self.margin_parts_price,
+            self.per_part_price,
         );
         for p in &self.included_parts {
-            out.push_str(&format!(
-                "{},{},{:.2},{:.2},{:.2},{:.3},{:.3},{}\n",
+            let _ = writeln!(
+                out,
+                "{},{},{:.2},{:.2},{:.2},{:.3},{:.3},{}",
                 p.instance_id,
                 csv_cell(&p.name),
                 p.size_mm[0],
@@ -366,9 +748,200 @@ impl BuildReport {
                 p.volume_cm3,
                 p.area_cm2,
                 if p.is_manifold { "OK" } else { "Error" },
-            ));
+            );
         }
         out
+    }
+}
+
+/// Pure pricing calculation outputs (separated so formulas can be unit-tested directly).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PentahoPricing {
+    pub cake_volume_cm3: f64,
+    pub parts_bbox_volume_cm3: f64,
+    pub platform_weight_kg: f64,
+    pub platform_density_pct: f64,
+    pub part_bbox_density_pct: f64,
+    pub footprint_ratio: f64,
+    pub est_build_hours: f64,
+    pub handling_cost: f64,
+    pub printing_build_cost: f64,
+    pub printing_parts_cost: f64,
+    pub material_build_cost: f64,
+    pub material_parts_cost: f64,
+    pub total_build_cost: f64,
+    pub total_parts_cost: f64,
+    pub margin_build_price: f64,
+    pub margin_parts_price: f64,
+    pub per_part_price: f64,
+}
+
+/// Evaluate the Pentaho `.prpt` dual-column (`Build` vs. `Parts`) pricing model.
+pub fn compute_pentaho_pricing(
+    part_count: usize,
+    outbox_mm: [f64; 3],
+    total_part_volume_cm3: f64,
+    bed_xy_mm: [f64; 2],
+    material: SlsMaterial,
+    cfg: &QuotingConfig,
+) -> PentahoPricing {
+    if part_count == 0 {
+        return PentahoPricing {
+            cake_volume_cm3: 0.0,
+            parts_bbox_volume_cm3: 0.0,
+            platform_weight_kg: 0.0,
+            platform_density_pct: 0.0,
+            part_bbox_density_pct: 0.0,
+            footprint_ratio: 0.0,
+            est_build_hours: 0.0,
+            handling_cost: 0.0,
+            printing_build_cost: 0.0,
+            printing_parts_cost: 0.0,
+            material_build_cost: 0.0,
+            material_parts_cost: 0.0,
+            total_build_cost: 0.0,
+            total_parts_cost: 0.0,
+            margin_build_price: 0.0,
+            margin_parts_price: 0.0,
+            per_part_price: 0.0,
+        };
+    }
+
+    let bed_area_mm2 = (bed_xy_mm[0] * bed_xy_mm[1]).max(1.0);
+    let outbox_z = outbox_mm[2].max(0.0);
+    let m_bb_liters = (bed_area_mm2 * outbox_z) / 1_000_000.0;
+    let p_bb_liters = (outbox_mm[0].max(0.0) * outbox_mm[1].max(0.0) * outbox_z) / 1_000_000.0;
+    let v_parts_liters = total_part_volume_cm3.max(0.0) / 1_000.0;
+
+    let platform_density_pct = if m_bb_liters > 1e-9 {
+        (v_parts_liters / m_bb_liters) * 100.0
+    } else {
+        0.0
+    };
+    let part_bbox_density_pct = if p_bb_liters > 1e-9 {
+        (v_parts_liters / p_bb_liters) * 100.0
+    } else {
+        0.0
+    };
+
+    // Pillow volume in liters (full bed XY * pillow Z).
+    let pillow_liters = (bed_area_mm2 * cfg.pillow_z_mm.max(0.0)) / 1_000_000.0;
+    let unsintered_bed_liters = (m_bb_liters - v_parts_liters).max(0.0);
+    let platform_weight_kg = (pillow_liters + unsintered_bed_liters) * material.bulk_density_g_cm3
+        + v_parts_liters * material.sintered_density_g_cm3;
+
+    let unsintered_pbb_liters = (p_bb_liters - v_parts_liters).max(0.0);
+    let parts_weight_kg = unsintered_pbb_liters * material.bulk_density_g_cm3
+        + v_parts_liters * material.sintered_density_g_cm3;
+
+    // Handling: MAX(min_per_part, FIXED(coeff * MIN(cap, N)^exp, 1)) * N
+    let capped_n = part_count.min(cfg.handling_cap_qty.max(1)) as f64;
+    let raw_per_part = cfg.handling_coeff * capped_n.powf(cfg.handling_exp);
+    let rounded_per_part = (raw_per_part * 10.0).round() / 10.0;
+    let handling_cost = rounded_per_part.max(cfg.handling_min_per_part) * (part_count as f64);
+
+    // Build time: FIXED((Z / 10) / (rate / 10), 1) + setup_hrs
+    let t_build_raw = outbox_z / cfg.build_rate_mm_per_hr.max(0.5);
+    let t_build_rounded = (t_build_raw * 10.0).round() / 10.0;
+    let est_build_hours = t_build_rounded + cfg.setup_hrs.max(0.0);
+
+    let printing_build_cost = est_build_hours * cfg.machine_cost_per_hr;
+    let footprint_ratio = ((outbox_mm[0].max(0.0) * outbox_mm[1].max(0.0)) / bed_area_mm2).clamp(0.0, 1.0);
+    let printing_parts_cost = printing_build_cost * footprint_ratio;
+
+    let material_build_cost = platform_weight_kg * material.recovery_rate * material.powder_price_per_kg;
+    let material_parts_cost = parts_weight_kg * material.recovery_rate * material.powder_price_per_kg;
+
+    let total_build_cost = handling_cost + printing_build_cost + material_build_cost;
+    let total_parts_cost = handling_cost + printing_parts_cost + material_parts_cost;
+
+    let margin_build_price = total_build_cost * cfg.build_margin;
+    let margin_parts_price = total_parts_cost * cfg.part_margin;
+    let per_part_price = (margin_parts_price / (part_count as f64)).max(cfg.part_min_price);
+
+    PentahoPricing {
+        cake_volume_cm3: m_bb_liters * 1_000.0,
+        parts_bbox_volume_cm3: p_bb_liters * 1_000.0,
+        platform_weight_kg,
+        platform_density_pct,
+        part_bbox_density_pct,
+        footprint_ratio,
+        est_build_hours,
+        handling_cost,
+        printing_build_cost,
+        printing_parts_cost,
+        material_build_cost,
+        material_parts_cost,
+        total_build_cost,
+        total_parts_cost,
+        margin_build_price,
+        margin_parts_price,
+        per_part_price,
+    }
+}
+
+/// Format a number to 1 decimal place with comma thousands separators (e.g. `1,581.4`).
+pub fn format_money_1dp(val: f64) -> String {
+    let v = if val.is_finite() { val } else { 0.0 };
+    let neg = v < 0.0;
+    let abs = v.abs();
+    let s = format!("{abs:.1}");
+    let Some((int_part, frac_part)) = s.split_once('.') else {
+        return s;
+    };
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3 + 4);
+    if neg {
+        grouped.push('-');
+    }
+    for (i, ch) in int_part.chars().enumerate() {
+        let rem = int_part.len() - i;
+        if i > 0 && rem.is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    grouped.push('.');
+    grouped.push_str(frac_part);
+    grouped
+}
+
+/// Return current UTC wall-clock timestamp formatted as `YYYY-MM-DD HH:MM`.
+pub fn current_timestamp_string() -> String {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => format_utc_timestamp(d.as_secs()),
+        Err(_) => "2026-01-01 00:00".to_owned(),
+    }
+}
+
+/// Convert Unix epoch seconds to UTC `YYYY-MM-DD HH:MM` (Howard Hinnant civil-from-days).
+pub fn format_utc_timestamp(epoch_secs: u64) -> String {
+    let days = (epoch_secs / 86_400) as i64;
+    let secs_of_day = epoch_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+}
+
+fn img_or_placeholder(png: &[u8], alt: &str, class: &str) -> String {
+    if png.is_empty() {
+        String::new()
+    } else {
+        let b64 = encode_base64(png);
+        format!(
+            "<img class=\"{class}\" src=\"data:image/png;base64,{b64}\" alt=\"{}\">",
+            escape_html(alt)
+        )
     }
 }
 
@@ -422,6 +995,34 @@ mod tests {
     }
 
     #[test]
+    fn pentaho_sample_pdf_math_matches_reference() {
+        // Reproduces tools/quoting_editor/sample.pdf:
+        // Formiga P110 (250x200), PA2200, 10 parts, Outbox 118.7 x 194.5 x 34.0 mm, Density 12.73%
+        let cfg = QuotingConfig::default();
+        let mat = *material_by_id("pa2200");
+        let v_parts_cm3 = 0.1273 * (250.0 * 200.0 * 34.0 / 1000.0); // 216.41 cm³
+        let p = compute_pentaho_pricing(
+            10,
+            [118.7, 194.5, 34.0],
+            v_parts_cm3,
+            [250.0, 200.0],
+            mat,
+            &cfg,
+        );
+
+        assert!((p.platform_density_pct - 12.73).abs() < 0.02);
+        assert!((p.handling_cost - 659.0).abs() < 0.1);
+        assert!((p.printing_build_cost - 820.0).abs() < 0.1);
+        assert!((p.printing_parts_cost - 378.7).abs() < 0.5);
+        assert!((p.platform_weight_kg - 0.91).abs() < 0.05);
+        assert!((p.material_build_cost - 103.9).abs() < 3.0);
+        assert!((p.total_build_cost - (p.handling_cost + p.printing_build_cost + p.material_build_cost)).abs() < 1e-6);
+        assert!((p.margin_build_price - p.total_build_cost * 1.2).abs() < 1e-6);
+        assert!((p.margin_parts_price - p.total_parts_cost * 1.3).abs() < 1e-6);
+        assert!((p.per_part_price - (p.margin_parts_price / 10.0)).abs() < 1e-6);
+    }
+
+    #[test]
     fn report_excludes_out_of_bounds_parts_and_uses_material() {
         let mut job = BuildJob::new(MachineProfile::FormigaP110);
         job.material_id = "fs3300".to_owned();
@@ -435,8 +1036,39 @@ mod tests {
         assert_eq!(rep.included_parts.len(), 1);
         assert_eq!(rep.excluded_oob_count, 1);
         assert_eq!(rep.material.id, "fs3300");
-        assert!(rep.quoted_price > rep.machine_cost);
+        assert!(rep.margin_build_price > rep.total_build_cost);
+        assert!(rep.per_part_price >= rep.config.part_min_price);
         assert!(rep.to_html().contains("FS3300PA"));
         assert!(rep.to_csv().contains("Excluded Out-of-Bounds,1"));
+    }
+
+    #[test]
+    fn handling_respects_cap_and_min_floor() {
+        let cfg = QuotingConfig::default();
+        let mat = *material_by_id("pa2200");
+        let p_600 = compute_pentaho_pricing(600, [100.0, 100.0, 50.0], 100.0, [250.0, 200.0], mat, &cfg);
+        // At cap=500: 200 * 500^-0.482 = 10.01 -> rounded 10.0 -> 600 * 10.0 = 6000.0
+        assert!((p_600.handling_cost - 6000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn format_money_and_timestamp_work() {
+        assert_eq!(format_money_1dp(1581.4), "1,581.4");
+        assert_eq!(format_money_1dp(659.0), "659.0");
+        assert_eq!(format_money_1dp(140.86), "140.9");
+        assert_eq!(format_utc_timestamp(0), "1970-01-01 00:00");
+    }
+
+    #[test]
+    fn quoting_config_round_trip_serde() {
+        let cfg = QuotingConfig {
+            company_name: "Hirsh Prototypes".to_owned(),
+            logo_png_path: Some("C:/logos/hirsh.png".to_owned()),
+            part_margin: 1.35,
+            ..QuotingConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: QuotingConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(cfg, parsed);
     }
 }

@@ -21,6 +21,7 @@ pub mod nest3d;
 pub mod primitives;
 pub mod recovery;
 pub mod report;
+pub mod report_pdf;
 pub mod sinterbox;
 pub mod slice;
 pub mod thermal;
