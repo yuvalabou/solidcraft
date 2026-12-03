@@ -114,7 +114,7 @@ impl Default for Nest3dConfig {
     fn default() -> Self {
         Self {
             preset: Nest3dPreset::Balanced,
-            selected_only: false,
+            selected_only: true,
             keep_in_bounds_fixed: false,
             min_distance_mm: 2.5,
             clearance_mode: ClearanceMode::Fixed,

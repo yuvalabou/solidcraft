@@ -49,7 +49,7 @@ impl Default for Nest2dConfig {
             wall_margin_mm: 5.0,
             rotation_step_deg: 90,
             target: Nest2dTarget::ToPlatform,
-            selected_only: false,
+            selected_only: true,
             drop_to_min_z: true,
             avoid_no_build_zone: true,
             use_min_bbox: false,

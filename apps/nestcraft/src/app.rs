@@ -1300,9 +1300,7 @@ impl NestCraftApp {
         self.nest3d_config.min_distance_mm = self.job.clearance_mm.max(0.0);
         self.nest3d_config.wall_margin_mm = self.job.wall_margin_mm.max(0.0);
         self.nest3d_config.min_z_mm = self.job.min_z_mm.max(0.0);
-        if self.selected_set.is_empty() {
-            self.nest3d_config.selected_only = false;
-        }
+        self.nest3d_config.selected_only = !self.selected_set.is_empty();
         self.nest3d_dialog_open = true;
         self.sync_nest3d_ceiling_overlay();
     }
@@ -1323,6 +1321,7 @@ impl NestCraftApp {
     pub(crate) fn open_nest2d_dialog(&mut self) {
         self.nest2d_config.min_distance_mm = self.job.clearance_mm;
         self.nest2d_config.wall_margin_mm = self.job.wall_margin_mm;
+        self.nest2d_config.selected_only = !self.selected_set.is_empty();
         self.nest2d_dialog_open = true;
     }
 
