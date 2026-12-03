@@ -212,6 +212,63 @@ pub fn can_part_escape_tray(
     can_part_escape_tray_with_bounds(tray_solid, part_solid, tight, origin, existing_aabbs, cfg, cancel)
 }
 
+/// Compact sparse list of non-zero `(iz, iy, wx, word)` entries extracted from a part's `BitGrid3D`
+/// for fast repeated signed overlap queries during ray sweeps and BFS.
+struct SparsePartWords {
+    entries: Vec<(isize, isize, isize, u64)>, // (iz, iy, wx_bit_offset, non_zero_word)
+}
+
+impl SparsePartWords {
+    fn from_grid(mask: &BitGrid3D) -> Self {
+        let mut entries = Vec::new();
+        for iz in 0..mask.nz {
+            let z_off = iz * mask.ny;
+            for iy in 0..mask.ny {
+                let row = (z_off + iy) * mask.words_x;
+                for wx in 0..mask.words_x {
+                    let mw = mask.words[row + wx];
+                    if mw != 0 {
+                        entries.push((iz as isize, iy as isize, (wx * 64) as isize, mw));
+                    }
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    #[inline]
+    fn overlaps_at_signed(&self, tray: &BitGrid3D, ox: isize, oy: isize, oz: isize) -> bool {
+        let tnz = tray.nz as isize;
+        let tny = tray.ny as isize;
+        let twx = tray.words_x as isize;
+        for &(iz, iy, wx_bits, mw) in &self.entries {
+            let tz = oz + iz;
+            if tz < 0 || tz >= tnz {
+                continue;
+            }
+            let ty = oy + iy;
+            if ty < 0 || ty >= tny {
+                continue;
+            }
+            let bit_x = ox + wx_bits;
+            let word_idx = bit_x.div_euclid(64);
+            let bit_shift = bit_x.rem_euclid(64) as u32;
+            let s_row = (tz as usize * tray.ny + ty as usize) * tray.words_x;
+            if word_idx >= 0 && word_idx < twx && (tray.words[s_row + word_idx as usize] & (mw << bit_shift)) != 0 {
+                return true;
+            }
+            if bit_shift != 0 {
+                let hi_idx = word_idx + 1;
+                let hi = mw >> (64 - bit_shift);
+                if hi != 0 && hi_idx >= 0 && hi_idx < twx && (tray.words[s_row + hi_idx as usize] & hi) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Like [`can_part_escape_tray`], but with precomputed tight bounds of `part_solid`.
 pub fn can_part_escape_tray_with_bounds(
     tray_solid: &BitGrid3D,
@@ -249,6 +306,8 @@ pub fn can_part_escape_tray_with_bounds(
         [union_lo, union_hi]
     };
 
+    let sparse_part = SparsePartWords::from_grid(part_solid);
+
     // Tier 1: Straight-line ray sweeps (+Z first, then cardinals, then optional 8 diagonals).
     let cardinals: [[isize; 3]; 6] = [
         [0, 0, 1],
@@ -259,7 +318,8 @@ pub fn can_part_escape_tray_with_bounds(
         [0, 0, -1],
     ];
     for dir in cardinals {
-        if straight_sweep_escapes(tray_solid, part_solid, origin, part_world, escape_box, dir) {
+        check_cancel(cancel)?;
+        if straight_sweep_escapes(tray_solid, &sparse_part, origin, part_world, escape_box, dir) {
             return Ok(true);
         }
     }
@@ -275,7 +335,8 @@ pub fn can_part_escape_tray_with_bounds(
             [-1, -1, -1],
         ];
         for dir in diagonals {
-            if straight_sweep_escapes(tray_solid, part_solid, origin, part_world, escape_box, dir) {
+            check_cancel(cancel)?;
+            if straight_sweep_escapes(tray_solid, &sparse_part, origin, part_world, escape_box, dir) {
                 return Ok(true);
             }
         }
@@ -338,7 +399,7 @@ pub fn can_part_escape_tray_with_bounds(
             let ox = origin[0] as isize + delta[0];
             let oy = origin[1] as isize + delta[1];
             let oz = origin[2] as isize + delta[2];
-            if overlaps_at_signed(tray_solid, part_solid, ox, oy, oz) {
+            if sparse_part.overlaps_at_signed(tray_solid, ox, oy, oz) {
                 continue;
             }
             if shifted_aabb_outside_box(part_world, delta, escape_box) {
@@ -411,16 +472,15 @@ impl Visited {
 
 fn straight_sweep_escapes(
     tray_solid: &BitGrid3D,
-    part_solid: &BitGrid3D,
+    sparse_part: &SparsePartWords,
     origin: [usize; 3],
     part_world: VoxelAabb,
     escape_box: VoxelAabb,
     dir: [isize; 3],
 ) -> bool {
     let blocked = |delta: [isize; 3]| {
-        overlaps_at_signed(
+        sparse_part.overlaps_at_signed(
             tray_solid,
-            part_solid,
             origin[0] as isize + delta[0],
             origin[1] as isize + delta[1],
             origin[2] as isize + delta[2],

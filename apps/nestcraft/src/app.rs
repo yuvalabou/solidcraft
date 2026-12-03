@@ -2497,7 +2497,8 @@ impl NestCraftApp {
     }
 
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input()
+        if ctx.text_edit_focused()
+            || ctx.any_popup_open()
             || self.custom_platform_open
             || self.dup_dialog_open
             || self.move_dialog_open

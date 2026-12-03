@@ -292,7 +292,7 @@ impl NestCraftApp {
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             cancel = true;
-        } else if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        } else if !ctx.text_edit_focused() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             apply = true;
         }
 

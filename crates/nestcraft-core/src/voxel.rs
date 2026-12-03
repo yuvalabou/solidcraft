@@ -2127,6 +2127,28 @@ impl MeshBvh {
 
         let wb_a = world_aabb_of_box(bvh_a.nodes[0].bounds, tf_a);
         let wb_b = world_aabb_of_box(bvh_b.nodes[0].bounds, tf_b);
+        if aabb_min_dist_sq(wb_a, wb_b) > prune_d2 {
+            return false;
+        }
+        // Fast path for isotropic clearance with a rigid `tf_b`: transform `a` into `b`'s local
+        // frame once so `bvh_b`'s node bounds and leaf triangles need zero transforms or rotation
+        // inflation during traversal.
+        if isotropic && is_rigid_transform(tf_b) {
+            let tf_a_in_b = compose_inv_rigid_tf(tf_b, tf_a);
+            let lb_a = world_aabb_of_box(bvh_a.nodes[0].bounds, &tf_a_in_b);
+            return bvh_clearance_violation_local_b_rec(
+                bvh_a,
+                mesh_a,
+                &tf_a_in_b,
+                0,
+                lb_a,
+                bvh_b,
+                mesh_b,
+                0,
+                prune_d2,
+                iso_thresh_d2,
+            );
+        }
         bvh_clearance_violation_rec(
             bvh_a,
             mesh_a,
@@ -2393,6 +2415,144 @@ fn bvh_pair_query(
 #[inline]
 fn aabb_volume(b: Aabb) -> f32 {
     (b[1][0] - b[0][0]).max(0.0) * (b[1][1] - b[0][1]).max(0.0) * (b[1][2] - b[0][2]).max(0.0)
+}
+
+#[inline]
+fn is_rigid_transform(m: &Transform3x4) -> bool {
+    // Check orthonormal rows: R * R^T == I within 1e-3.
+    for r in 0..3 {
+        let dot_self = m[r][0] * m[r][0] + m[r][1] * m[r][1] + m[r][2] * m[r][2];
+        if (dot_self - 1.0).abs() > 1e-3 {
+            return false;
+        }
+        for c in (r + 1)..3 {
+            let dot_cross = m[r][0] * m[c][0] + m[r][1] * m[c][1] + m[r][2] * m[c][2];
+            if dot_cross.abs() > 1e-3 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn compose_inv_rigid_tf(b: &Transform3x4, a: &Transform3x4) -> Transform3x4 {
+    // inv(B) = [R_b^T | -R_b^T * t_b]; inv(B) * A = [R_b^T * R_a | R_b^T * (t_a - t_b)]
+    let dt = [a[0][3] - b[0][3], a[1][3] - b[1][3], a[2][3] - b[2][3]];
+    let mut out = [[0.0_f32; 4]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = b[0][r] * a[0][c] + b[1][r] * a[1][c] + b[2][r] * a[2][c];
+        }
+        out[r][3] = b[0][r] * dt[0] + b[1][r] * dt[1] + b[2][r] * dt[2];
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bvh_clearance_violation_local_b_rec(
+    bvh_a: &MeshBvh,
+    mesh_a: &TriMesh,
+    tf_a_in_b: &Transform3x4,
+    idx_a: u32,
+    lb_a: Aabb,
+    bvh_b: &MeshBvh,
+    mesh_b: &TriMesh,
+    idx_b: u32,
+    prune_d2: f32,
+    iso_thresh_d2: f32,
+) -> bool {
+    let nb = &bvh_b.nodes[idx_b as usize];
+    let lb_b = nb.bounds;
+    if aabb_min_dist_sq(lb_a, lb_b) > prune_d2 {
+        return false;
+    }
+    let na = &bvh_a.nodes[idx_a as usize];
+
+    if na.is_leaf && nb.is_leaf {
+        let a_start = na.left_or_first as usize;
+        let a_end = a_start + na.count_or_right as usize;
+        let b_start = nb.left_or_first as usize;
+        let b_end = b_start + nb.count_or_right as usize;
+        let mut tb_cache = [([[0.0_f32; 3]; 3], [[0.0_f32; 3]; 2]); BVH_LEAF_MAX_TRIS];
+        let nb_tris = (b_end - b_start).min(BVH_LEAF_MAX_TRIS);
+        for (slot, &tb_idx) in tb_cache.iter_mut().zip(&bvh_b.tri_order[b_start..b_start + nb_tris]) {
+            let ib = mesh_b.indices[tb_idx as usize];
+            let p0 = mesh_b.positions[ib[0] as usize];
+            let p1 = mesh_b.positions[ib[1] as usize];
+            let p2 = mesh_b.positions[ib[2] as usize];
+            *slot = ([p0, p1, p2], tri_aabb(p0, p1, p2));
+        }
+        for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
+            let ia = mesh_a.indices[ta_idx as usize];
+            let p0 = transform_point(tf_a_in_b, mesh_a.positions[ia[0] as usize]);
+            let p1 = transform_point(tf_a_in_b, mesh_a.positions[ia[1] as usize]);
+            let p2 = transform_point(tf_a_in_b, mesh_a.positions[ia[2] as usize]);
+            let ta = [p0, p1, p2];
+            let ba = tri_aabb(p0, p1, p2);
+            for &(tb, bb) in &tb_cache[..nb_tris] {
+                if aabb_min_dist_sq(ba, bb) > prune_d2 {
+                    continue;
+                }
+                let (_, _, d2) = tri_tri_closest_points(ta, tb);
+                if d2 <= iso_thresh_d2 {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    if na.is_leaf || (!nb.is_leaf && aabb_volume(lb_b) >= aabb_volume(na.bounds)) {
+        let bl = nb.left_or_first;
+        let br = nb.count_or_right;
+        let dl = aabb_min_dist_sq(lb_a, bvh_b.nodes[bl as usize].bounds);
+        let dr = aabb_min_dist_sq(lb_a, bvh_b.nodes[br as usize].bounds);
+        let order = if dl <= dr { [bl, br] } else { [br, bl] };
+        for child in order {
+            if bvh_clearance_violation_local_b_rec(
+                bvh_a,
+                mesh_a,
+                tf_a_in_b,
+                idx_a,
+                lb_a,
+                bvh_b,
+                mesh_b,
+                child,
+                prune_d2,
+                iso_thresh_d2,
+            ) {
+                return true;
+            }
+        }
+    } else {
+        let al = na.left_or_first;
+        let ar = na.count_or_right;
+        let wl = world_aabb_of_box(bvh_a.nodes[al as usize].bounds, tf_a_in_b);
+        let wr = world_aabb_of_box(bvh_a.nodes[ar as usize].bounds, tf_a_in_b);
+        let order = if aabb_min_dist_sq(wl, lb_b) <= aabb_min_dist_sq(wr, lb_b) {
+            [(al, wl), (ar, wr)]
+        } else {
+            [(ar, wr), (al, wl)]
+        };
+        for (child, lb) in order {
+            if bvh_clearance_violation_local_b_rec(
+                bvh_a,
+                mesh_a,
+                tf_a_in_b,
+                child,
+                lb,
+                bvh_b,
+                mesh_b,
+                idx_b,
+                prune_d2,
+                iso_thresh_d2,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
