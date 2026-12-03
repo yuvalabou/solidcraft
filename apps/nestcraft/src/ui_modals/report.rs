@@ -410,6 +410,55 @@ impl NestCraftApp {
                                 });
                         });
 
+                    if !rep.post_process_breakdown.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Post-Processing Price Breakdown").strong());
+                        ui.add_space(2.0);
+                        egui::Grid::new("report_pp_breakdown_grid")
+                            .striped(true)
+                            .num_columns(4)
+                            .spacing([14.0, 3.0])
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("Post-Process").small().color(t.text_dim));
+                                ui.label(egui::RichText::new("Parts").small().color(t.text_dim));
+                                ui.label(
+                                    egui::RichText::new(format!("Base Cost ({cur})"))
+                                        .small()
+                                        .color(t.text_dim),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("Quoted ({cur})"))
+                                        .small()
+                                        .color(t.text_dim),
+                                );
+                                ui.end_row();
+
+                                let mut cost_sum = 0.0_f64;
+                                let mut quoted_sum = 0.0_f64;
+                                for row in &rep.post_process_breakdown {
+                                    cost_sum += row.cost;
+                                    quoted_sum += row.quoted_price;
+                                    ui.label(&row.label);
+                                    ui.label(format!("{}", row.part_qty));
+                                    ui.label(format_money_1dp(row.cost));
+                                    ui.label(format_money_1dp(row.quoted_price));
+                                    ui.end_row();
+                                }
+                                ui.label(egui::RichText::new("Total Post-Processing").strong());
+                                ui.label("");
+                                ui.label(egui::RichText::new(format_money_1dp(cost_sum)).strong());
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {cur}",
+                                        format_money_1dp(quoted_sum)
+                                    ))
+                                    .strong()
+                                    .color(t.accent),
+                                );
+                                ui.end_row();
+                            });
+                    }
+
                     ui.separator();
                     ui.horizontal(|ui| {
                         if button(ui, "Export PDF...", Button::Primary).clicked() {

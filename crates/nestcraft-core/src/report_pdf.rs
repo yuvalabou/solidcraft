@@ -1,9 +1,10 @@
 //! Pure-Rust native A4 PDF exporter for [`BuildReport`].
 //!
-//! Renders a single-page A4 portrait quotation sheet matching the Pentaho layout
-//! (`tools/quoting_editor/sample.pdf`): optional PNG logo or company header,
-//! creation date, 2-column Build vs. Parts metadata & pricing table, and 4
-//! embedded platform views (large Isometric + stacked Front / Top / Side).
+//! Renders an A4 portrait quotation sheet matching the Pentaho layout
+//! (`tools/quoting_editor/sample.pdf`) on page 1 (optional PNG logo or company header,
+//! creation date, 2-column Build vs. Parts metadata & pricing table, and 4 embedded
+//! platform views), followed on page 2+ by the consolidated parts table and
+//! post-processing price breakdown.
 
 use std::io::{Cursor, Write as _};
 
@@ -11,7 +12,7 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, TextStr};
 
-use crate::report::{BuildReport, format_money_1dp};
+use crate::report::{BuildReport, QuoteLineKind, format_money_1dp};
 use crate::{NestCraftError, Result};
 
 const A4_W_PT: f32 = 595.28;
@@ -34,7 +35,8 @@ struct PlacedImage {
 }
 
 impl BuildReport {
-    /// Export this quote report as a native single-page A4 portrait PDF document.
+    /// Export this quote report as a native A4 portrait PDF document (page 1 quote summary +
+    /// 4 views; page 2+ parts table & post-processing breakdown when parts are present).
     pub fn to_pdf(&self) -> Result<Vec<u8>> {
         let mut placed: Vec<PlacedImage> = Vec::new();
 
@@ -121,16 +123,33 @@ impl BuildReport {
 
         let catalog_id = alloc();
         let pages_id = alloc();
-        let page_id = alloc();
-        let content_id = alloc();
         let font_regular_id = alloc();
         let font_bold_id = alloc();
         let info_id = alloc();
 
         let image_refs: Vec<Ref> = placed.iter().map(|_| alloc()).collect();
 
+        // Build page 2+ (Parts & Post-Processing Breakdown) when parts exist.
+        let parts_pages = build_parts_pages(self);
+        let total_pages = 1 + parts_pages.len();
+
+        let page1_id = alloc();
+        let page1_content_id = alloc();
+        let mut all_page_ids = Vec::with_capacity(total_pages);
+        all_page_ids.push(page1_id);
+
+        let mut extra_page_pairs: Vec<(Ref, Ref, Vec<u8>)> = Vec::with_capacity(parts_pages.len());
+        for content in parts_pages {
+            let pid = alloc();
+            let cid = alloc();
+            all_page_ids.push(pid);
+            extra_page_pairs.push((pid, cid, content));
+        }
+
         pdf.catalog(catalog_id).pages(pages_id);
-        pdf.pages(pages_id).kids([page_id]).count(1);
+        pdf.pages(pages_id)
+            .kids(all_page_ids.iter().copied())
+            .count(all_page_ids.len() as i32);
 
         {
             let mut info = pdf.document_info(info_id);
@@ -153,16 +172,16 @@ impl BuildReport {
             xobj.finish();
         }
 
-        let content_bytes = build_page_content(self, has_logo, &placed);
+        let content_bytes = build_page_content(self, has_logo, &placed, total_pages);
         let compressed_content = deflate_bytes(&content_bytes)?;
-        pdf.stream(content_id, &compressed_content)
+        pdf.stream(page1_content_id, &compressed_content)
             .filter(Filter::FlateDecode);
 
         {
-            let mut page = pdf.page(page_id);
+            let mut page = pdf.page(page1_id);
             page.parent(pages_id);
             page.media_box(Rect::new(0.0, 0.0, A4_W_PT, A4_H_PT));
-            page.contents(content_id);
+            page.contents(page1_content_id);
             let mut resources = page.resources();
             {
                 let mut fonts = resources.fonts();
@@ -178,11 +197,32 @@ impl BuildReport {
             resources.finish();
         }
 
+        for (pid, cid, raw_content) in extra_page_pairs {
+            let compressed = deflate_bytes(&raw_content)?;
+            pdf.stream(cid, &compressed).filter(Filter::FlateDecode);
+            let mut page = pdf.page(pid);
+            page.parent(pages_id);
+            page.media_box(Rect::new(0.0, 0.0, A4_W_PT, A4_H_PT));
+            page.contents(cid);
+            let mut resources = page.resources();
+            {
+                let mut fonts = resources.fonts();
+                fonts.pair(Name(b"F1"), font_regular_id);
+                fonts.pair(Name(b"F2"), font_bold_id);
+            }
+            resources.finish();
+        }
+
         Ok(pdf.finish())
     }
 }
 
-fn build_page_content(rep: &BuildReport, has_logo: bool, placed: &[PlacedImage]) -> Vec<u8> {
+fn build_page_content(
+    rep: &BuildReport,
+    has_logo: bool,
+    placed: &[PlacedImage],
+    total_pages: usize,
+) -> Vec<u8> {
     let mut c = Content::new();
 
     // Draw embedded images first (logo + 4 platform views).
@@ -300,7 +340,446 @@ fn build_page_content(rep: &BuildReport, has_logo: bool, placed: &[PlacedImage])
     draw_text_right(&mut c, b"F1", fs, 498.0, 537.0 - shift, &format_money_1dp(rep.per_part_price));
     draw_text_right(&mut c, b"F1", fs, 550.0, 537.0 - shift, cur);
 
+    if total_pages > 1 {
+        c.set_fill_rgb(0.45, 0.47, 0.52);
+        draw_text_right(&mut c, b"F1", 8.0, 550.0, 28.0, &format!("Page 1 / {total_pages}"));
+    }
+
     c.finish().to_vec()
+}
+
+/// Build page 2+ PDF content streams containing the consolidated Parts table
+/// (with itemized post-process / insert rows) and the aggregated Post-Processing
+/// Price Breakdown table.
+fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
+    if rep.quote_lines.is_empty() {
+        return Vec::new();
+    }
+
+    const LEFT: f32 = 45.0;
+    const RIGHT: f32 = 550.0;
+    const TABLE_W: f32 = RIGHT - LEFT;
+    const BOTTOM_Y: f32 = 54.0;
+    const HEADER_H: f32 = 18.0;
+    const ROW_H: f32 = 15.5;
+    const FS: f32 = 8.0;
+
+    // Column anchors across 45..550 pt.
+    const COL_QTY_R: f32 = 68.0;
+    const COL_PART_L: f32 = 74.0;
+    const COL_PART_MAX_W: f32 = 122.0;
+    const COL_SIZE_R: f32 = 276.0;
+    const COL_VOL_R: f32 = 322.0;
+    const COL_PROC_L: f32 = 330.0;
+    const COL_PROC_MAX_W: f32 = 96.0;
+    const COL_UNIT_R: f32 = 474.0;
+    const COL_TOT_R: f32 = 524.0;
+    const COL_MESH_R: f32 = 550.0;
+
+    let cur = sanitize_pdf_ascii(&rep.config.currency_code);
+    let meta_right = format!(
+        "{}  |  {}  |  {}",
+        rep.machine_name, rep.material.short_code, rep.created_at
+    );
+
+    let start_page = |is_continuation: bool| -> (Content, f32) {
+        let mut c = Content::new();
+        c.set_fill_rgb(0.08, 0.10, 0.14);
+        let title = if is_continuation {
+            "Parts & Post-Processing Breakdown (cont.)"
+        } else {
+            "Parts & Post-Processing Breakdown"
+        };
+        draw_text_left(&mut c, b"F2", 12.0, LEFT, 794.0, title);
+        c.set_fill_rgb(0.38, 0.40, 0.46);
+        draw_text_right(&mut c, b"F1", 8.0, RIGHT, 795.0, &meta_right);
+
+        c.set_stroke_rgb(0.20, 0.22, 0.28);
+        c.set_line_width(0.8);
+        draw_line(&mut c, LEFT, 785.0, RIGHT, 785.0);
+
+        let mut y = 772.0;
+        if !is_continuation {
+            c.set_fill_rgb(0.15, 0.17, 0.22);
+            let count_line = if rep.excluded_oob_count > 0 {
+                format!(
+                    "Included Parts: {}  ({} excluded out-of-bounds)",
+                    rep.included_parts.len(),
+                    rep.excluded_oob_count
+                )
+            } else {
+                format!("Included Parts: {}", rep.included_parts.len())
+            };
+            draw_text_left(&mut c, b"F1", 8.5, LEFT, y, &count_line);
+            y -= 13.0;
+
+            if !rep.insert_procurement.is_empty() {
+                let items: Vec<String> = rep
+                    .insert_procurement
+                    .iter()
+                    .map(|(thread, qty)| format!("{qty}x {thread}"))
+                    .collect();
+                let proc_text = format!("Hardware Procurement: {}", items.join("  |  "));
+                c.set_fill_rgb(0.25, 0.28, 0.34);
+                draw_text_left(
+                    &mut c,
+                    b"F1",
+                    8.5,
+                    LEFT,
+                    y,
+                    &truncate_to_width(&proc_text, 8.5, TABLE_W),
+                );
+                y -= 13.0;
+            }
+            y -= 3.0;
+        }
+        (c, y)
+    };
+
+    let draw_parts_table_header = |c: &mut Content, top_y: f32| -> f32 {
+        let bot_y = top_y - HEADER_H;
+        draw_filled_rect(c, LEFT, bot_y, TABLE_W, HEADER_H, (0.94, 0.95, 0.97));
+        c.set_stroke_rgb(0.55, 0.58, 0.64);
+        c.set_line_width(0.6);
+        draw_line(c, LEFT, top_y, RIGHT, top_y);
+        draw_line(c, LEFT, bot_y, RIGHT, bot_y);
+
+        let text_y = bot_y + 5.5;
+        c.set_fill_rgb(0.10, 0.12, 0.16);
+        draw_text_right(c, b"F2", FS, COL_QTY_R, text_y, "Qty");
+        draw_text_left(c, b"F2", FS, COL_PART_L, text_y, "Part");
+        draw_text_right(c, b"F2", FS, COL_SIZE_R, text_y, "Size (mm)");
+        draw_text_right(c, b"F2", FS, COL_VOL_R, text_y, "Vol (cm3)");
+        draw_text_left(c, b"F2", FS, COL_PROC_L, text_y, "Process / Finish");
+        draw_text_right(c, b"F2", FS, COL_UNIT_R, text_y, &format!("Unit ({cur})"));
+        draw_text_right(c, b"F2", FS, COL_TOT_R, text_y, &format!("Total ({cur})"));
+        draw_text_right(c, b"F2", FS, COL_MESH_R, text_y, "Mesh");
+        bot_y
+    };
+
+    let mut finished_pages: Vec<Content> = Vec::new();
+    let (mut c, mut y) = start_page(false);
+    y = draw_parts_table_header(&mut c, y);
+
+    let mut is_first_row_on_page = true;
+    for line in &rep.quote_lines {
+        if y - ROW_H < BOTTOM_Y {
+            finished_pages.push(c);
+            let (new_c, new_y) = start_page(true);
+            c = new_c;
+            y = draw_parts_table_header(&mut c, new_y);
+            is_first_row_on_page = true;
+        }
+
+        let bot_y = y - ROW_H;
+        let text_y = bot_y + 4.5;
+
+        match line.kind {
+            QuoteLineKind::Part => {
+                if !is_first_row_on_page {
+                    c.set_stroke_rgb(0.82, 0.84, 0.88);
+                    c.set_line_width(0.45);
+                    draw_line(&mut c, LEFT, y, RIGHT, y);
+                }
+                c.set_fill_rgb(0.06, 0.07, 0.10);
+                draw_text_right(&mut c, b"F1", FS, COL_QTY_R, text_y, &format!("{}", line.qty));
+                draw_text_left(
+                    &mut c,
+                    b"F1",
+                    FS,
+                    COL_PART_L,
+                    text_y,
+                    &truncate_to_width(&line.name, FS, COL_PART_MAX_W),
+                );
+                draw_text_right(
+                    &mut c,
+                    b"F1",
+                    FS,
+                    COL_SIZE_R,
+                    text_y,
+                    &format!(
+                        "{:.1}x{:.1}x{:.1}",
+                        line.size_mm[0], line.size_mm[1], line.size_mm[2]
+                    ),
+                );
+                draw_text_right(
+                    &mut c,
+                    b"F1",
+                    FS,
+                    COL_VOL_R,
+                    text_y,
+                    &format!("{:.2}", line.volume_cm3),
+                );
+                let proc_lbl = if line.finishing_label.is_empty() {
+                    "-"
+                } else {
+                    line.finishing_label.as_str()
+                };
+                draw_text_left(
+                    &mut c,
+                    b"F1",
+                    FS,
+                    COL_PROC_L,
+                    text_y,
+                    &truncate_to_width(proc_lbl, FS, COL_PROC_MAX_W),
+                );
+                draw_text_right(
+                    &mut c,
+                    b"F1",
+                    FS,
+                    COL_UNIT_R,
+                    text_y,
+                    &format_money_1dp(line.unit_price),
+                );
+                draw_text_right(
+                    &mut c,
+                    b"F1",
+                    FS,
+                    COL_TOT_R,
+                    text_y,
+                    &format_money_1dp(line.line_total),
+                );
+                if line.is_manifold {
+                    c.set_fill_rgb(0.10, 0.42, 0.22);
+                    draw_text_right(&mut c, b"F1", FS, COL_MESH_R, text_y, "OK");
+                } else {
+                    c.set_fill_rgb(0.75, 0.12, 0.12);
+                    draw_text_right(&mut c, b"F2", FS, COL_MESH_R, text_y, "Err");
+                }
+            }
+            QuoteLineKind::Addon => {
+                draw_filled_rect(&mut c, LEFT, bot_y, TABLE_W, ROW_H, (0.965, 0.97, 0.98));
+                c.set_fill_rgb(0.38, 0.41, 0.47);
+                draw_text_right(&mut c, b"F1", FS, COL_QTY_R, text_y, &format!("{}", line.qty));
+                let indented = format!("  + {}", line.name);
+                draw_text_left(
+                    &mut c,
+                    b"F1",
+                    FS,
+                    COL_PART_L,
+                    text_y,
+                    &truncate_to_width(&indented, FS, COL_PART_MAX_W),
+                );
+                c.set_fill_rgb(0.12, 0.15, 0.22);
+                draw_text_left(
+                    &mut c,
+                    b"F1",
+                    FS,
+                    COL_PROC_L,
+                    text_y,
+                    &truncate_to_width(&line.finishing_label, FS, COL_PROC_MAX_W),
+                );
+                draw_text_right(
+                    &mut c,
+                    b"F1",
+                    FS,
+                    COL_UNIT_R,
+                    text_y,
+                    &format_money_1dp(line.unit_price),
+                );
+                draw_text_right(
+                    &mut c,
+                    b"F1",
+                    FS,
+                    COL_TOT_R,
+                    text_y,
+                    &format_money_1dp(line.line_total),
+                );
+            }
+        }
+
+        y = bot_y;
+        is_first_row_on_page = false;
+    }
+
+    // Parts table total footer row.
+    if y - HEADER_H < BOTTOM_Y {
+        finished_pages.push(c);
+        let (new_c, new_y) = start_page(true);
+        c = new_c;
+        y = draw_parts_table_header(&mut c, new_y);
+    }
+    let parts_total: f64 = rep.quote_lines.iter().map(|l| l.line_total).sum();
+    let tot_bot = y - HEADER_H;
+    draw_filled_rect(&mut c, LEFT, tot_bot, TABLE_W, HEADER_H, (0.92, 0.94, 0.96));
+    c.set_stroke_rgb(0.45, 0.50, 0.58);
+    c.set_line_width(0.8);
+    draw_line(&mut c, LEFT, y, RIGHT, y);
+    draw_line(&mut c, LEFT, tot_bot, RIGHT, tot_bot);
+    let tot_text_y = tot_bot + 5.5;
+    c.set_fill_rgb(0.06, 0.07, 0.10);
+    draw_text_right(
+        &mut c,
+        b"F2",
+        FS,
+        COL_QTY_R,
+        tot_text_y,
+        &format!("{}", rep.included_parts.len()),
+    );
+    draw_text_left(&mut c, b"F2", FS, COL_PART_L, tot_text_y, "Parts & Post-Processing Total");
+    draw_text_right(
+        &mut c,
+        b"F2",
+        FS,
+        COL_TOT_R,
+        tot_text_y,
+        &format_money_1dp(parts_total),
+    );
+    draw_text_right(&mut c, b"F2", FS, COL_MESH_R, tot_text_y, &cur);
+    y = tot_bot;
+
+    // Aggregated Post-Processing Price Breakdown sub-table.
+    if !rep.post_process_breakdown.is_empty() {
+        const PP_RIGHT: f32 = 430.0;
+        const PP_W: f32 = PP_RIGHT - LEFT;
+        const PP_PROC_L: f32 = LEFT + 4.0;
+        const PP_PROC_MAX_W: f32 = 178.0;
+        const PP_PARTS_R: f32 = 268.0;
+        const PP_COST_R: f32 = 348.0;
+        const PP_QUOTED_R: f32 = PP_RIGHT - 4.0;
+
+        let draw_pp_header = |c: &mut Content, top_y: f32| -> f32 {
+            let bot_y = top_y - HEADER_H;
+            draw_filled_rect(c, LEFT, bot_y, PP_W, HEADER_H, (0.94, 0.95, 0.97));
+            c.set_stroke_rgb(0.55, 0.58, 0.64);
+            c.set_line_width(0.6);
+            draw_line(c, LEFT, top_y, PP_RIGHT, top_y);
+            draw_line(c, LEFT, bot_y, PP_RIGHT, bot_y);
+            let ty = bot_y + 5.5;
+            c.set_fill_rgb(0.10, 0.12, 0.16);
+            draw_text_left(c, b"F2", FS, PP_PROC_L, ty, "Post-Process");
+            draw_text_right(c, b"F2", FS, PP_PARTS_R, ty, "Parts");
+            draw_text_right(c, b"F2", FS, PP_COST_R, ty, &format!("Base Cost ({cur})"));
+            draw_text_right(c, b"F2", FS, PP_QUOTED_R, ty, &format!("Quoted ({cur})"));
+            bot_y
+        };
+
+        let min_block_h = 22.0 + HEADER_H + ROW_H + HEADER_H;
+        if y - min_block_h < BOTTOM_Y {
+            finished_pages.push(c);
+            let (new_c, new_y) = start_page(true);
+            c = new_c;
+            y = new_y;
+        } else {
+            y -= 20.0;
+        }
+
+        c.set_fill_rgb(0.08, 0.10, 0.14);
+        draw_text_left(&mut c, b"F2", 10.0, LEFT, y, "Post-Processing Price Breakdown");
+        y -= 8.0;
+        y = draw_pp_header(&mut c, y);
+
+        let mut pp_cost_sum = 0.0_f64;
+        let mut pp_quoted_sum = 0.0_f64;
+        for (idx, row) in rep.post_process_breakdown.iter().enumerate() {
+            if y - ROW_H < BOTTOM_Y {
+                finished_pages.push(c);
+                let (new_c, new_y) = start_page(true);
+                c = new_c;
+                y = draw_pp_header(&mut c, new_y);
+            }
+            let bot_y = y - ROW_H;
+            if idx % 2 == 1 {
+                draw_filled_rect(&mut c, LEFT, bot_y, PP_W, ROW_H, (0.975, 0.98, 0.99));
+            }
+            let ty = bot_y + 4.5;
+            c.set_fill_rgb(0.08, 0.10, 0.14);
+            draw_text_left(
+                &mut c,
+                b"F1",
+                FS,
+                PP_PROC_L,
+                ty,
+                &truncate_to_width(&row.label, FS, PP_PROC_MAX_W),
+            );
+            draw_text_right(&mut c, b"F1", FS, PP_PARTS_R, ty, &format!("{}", row.part_qty));
+            draw_text_right(&mut c, b"F1", FS, PP_COST_R, ty, &format_money_1dp(row.cost));
+            draw_text_right(
+                &mut c,
+                b"F1",
+                FS,
+                PP_QUOTED_R,
+                ty,
+                &format_money_1dp(row.quoted_price),
+            );
+            pp_cost_sum += row.cost;
+            pp_quoted_sum += row.quoted_price;
+            y = bot_y;
+        }
+
+        if y - HEADER_H < BOTTOM_Y {
+            finished_pages.push(c);
+            let (new_c, new_y) = start_page(true);
+            c = new_c;
+            y = draw_pp_header(&mut c, new_y);
+        }
+        let pp_tot_bot = y - HEADER_H;
+        draw_filled_rect(&mut c, LEFT, pp_tot_bot, PP_W, HEADER_H, (0.92, 0.94, 0.96));
+        c.set_stroke_rgb(0.45, 0.50, 0.58);
+        c.set_line_width(0.8);
+        draw_line(&mut c, LEFT, y, PP_RIGHT, y);
+        draw_line(&mut c, LEFT, pp_tot_bot, PP_RIGHT, pp_tot_bot);
+        let ty = pp_tot_bot + 5.5;
+        c.set_fill_rgb(0.06, 0.07, 0.10);
+        draw_text_left(&mut c, b"F2", FS, PP_PROC_L, ty, "Total Post-Processing");
+        draw_text_right(&mut c, b"F2", FS, PP_COST_R, ty, &format_money_1dp(pp_cost_sum));
+        draw_text_right(
+            &mut c,
+            b"F2",
+            FS,
+            PP_QUOTED_R,
+            ty,
+            &format!("{} {cur}", format_money_1dp(pp_quoted_sum)),
+        );
+    }
+
+    finished_pages.push(c);
+
+    // Stamp page numbers ("Page 2 / N", ...) onto every generated parts page.
+    let total_pages = 1 + finished_pages.len();
+    finished_pages
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mut page_c)| {
+            page_c.set_fill_rgb(0.45, 0.47, 0.52);
+            draw_text_right(
+                &mut page_c,
+                b"F1",
+                8.0,
+                RIGHT,
+                28.0,
+                &format!("Page {} / {total_pages}", idx + 2),
+            );
+            page_c.finish().to_vec()
+        })
+        .collect()
+}
+
+fn draw_filled_rect(c: &mut Content, x: f32, y: f32, w: f32, h: f32, rgb: (f32, f32, f32)) {
+    c.save_state();
+    c.set_fill_rgb(rgb.0, rgb.1, rgb.2);
+    c.rect(x, y, w, h);
+    c.fill_nonzero();
+    c.restore_state();
+}
+
+fn truncate_to_width(text: &str, font_size: f32, max_w: f32) -> String {
+    let clean = sanitize_pdf_ascii(text);
+    if approx_helvetica_width(&clean, font_size) <= max_w {
+        return clean;
+    }
+    let ell_w = approx_helvetica_width("...", font_size);
+    let budget = (max_w - ell_w).max(0.0);
+    let mut out = String::new();
+    for ch in clean.chars() {
+        out.push(ch);
+        if approx_helvetica_width(&out, font_size) > budget {
+            out.pop();
+            break;
+        }
+    }
+    out.push_str("...");
+    out
 }
 
 fn draw_line(c: &mut Content, x0: f32, y0: f32, x1: f32, y1: f32) {
@@ -561,6 +1040,76 @@ mod tests {
         rep.views.iso_png = b"corrupt".to_vec();
 
         let pdf_bytes = rep.to_pdf().expect("pdf must succeed despite corrupt images");
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        assert!(pdf_bytes.windows(5).any(|w| w == b"%%EOF"));
+        assert!(pdf_bytes.windows(8).any(|w| w == b"/Count 1"));
+    }
+
+    #[test]
+    fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
+        use crate::model::{PartQuotingParams, ThreadedInsertSpec};
+
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        let p1 = job.add_part("Enclosure", unit_cube_mesh());
+        if let Some(proto) = job.part_mut(p1) {
+            proto.quoting = PartQuotingParams {
+                amt_blast: true,
+                dye_dipping: true,
+                dye_color: "Black".to_owned(),
+                paint_coating: false,
+                paint_spec: String::new(),
+                inserts: vec![ThreadedInsertSpec::from_catalog("m3", 4)],
+                shop_notes: String::new(),
+            };
+        }
+        job.add_instance(
+            p1,
+            [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]],
+        )
+        .expect("place");
+
+        let rep = BuildReport::generate(&job);
+        let parts_pages = build_parts_pages(&rep);
+        assert_eq!(parts_pages.len(), 1);
+        let page2_text = String::from_utf8_lossy(&parts_pages[0]);
+        assert!(page2_text.contains("Parts & Post-Processing Breakdown"));
+        assert!(page2_text.contains("Enclosure"));
+        assert!(page2_text.contains("Base Print"));
+        assert!(page2_text.contains("AMT BLAST"));
+        assert!(page2_text.contains("Dye: Black"));
+        assert!(page2_text.contains("4x M3"));
+        assert!(page2_text.contains("Post-Processing Price Breakdown"));
+        assert!(page2_text.contains("Inserts: M3"));
+        assert!(page2_text.contains("Page 2 / 2"));
+
+        let pdf_bytes = rep.to_pdf().expect("pdf");
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        assert!(pdf_bytes.windows(8).any(|w| w == b"/Count 2"));
+    }
+
+    #[test]
+    fn pdf_export_paginates_large_parts_tables() {
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        for i in 0..55 {
+            let pid = job.add_part(&format!("Part_{i:02}"), unit_cube_mesh());
+            if let Some(proto) = job.part_mut(pid) {
+                proto.quoting.amt_blast = true;
+            }
+            job.add_instance(
+                pid,
+                [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]],
+            )
+            .expect("place");
+        }
+
+        let rep = BuildReport::generate(&job);
+        let parts_pages = build_parts_pages(&rep);
+        assert!(
+            parts_pages.len() >= 3,
+            "expected multi-page pagination for 110 quote lines, got {}",
+            parts_pages.len()
+        );
+        let pdf_bytes = rep.to_pdf().expect("multi-page pdf");
         assert!(pdf_bytes.starts_with(b"%PDF-"));
         assert!(pdf_bytes.windows(5).any(|w| w == b"%%EOF"));
     }
