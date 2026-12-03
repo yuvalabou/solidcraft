@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::app::NestCraftApp;
 use nestcraft_core::model::{
-    BuildJob, InstanceId, RotationConstraint, THREADED_INSERT_CATALOG, ThreadedInsertSpec,
+    BuildJob, InstanceId, PartId, RotationConstraint, THREADED_INSERT_CATALOG, ThreadedInsertSpec,
 };
 use nestcraft_core::report::{compute_part_addons_cost, format_money_1dp};
 use solidcraft_theme::Tokens;
@@ -342,7 +342,7 @@ impl NestCraftApp {
                 self.rotate_selected_90(axis);
             }
 
-            // Per-part post-processing, threaded inserts, and shop notes (shared by prototype).
+            // Per-part post-processing, threaded inserts, and shop notes.
             let selected_part_id = self
                 .job
                 .instances
@@ -350,9 +350,10 @@ impl NestCraftApp {
                 .find(|i| i.id == sel_id)
                 .map(|i| i.part_id);
             if let Some(part_id) = selected_part_id {
-                let mut quoting_changed = false;
+                let target_part_ids = self.selected_part_ids();
                 let cur = self.quoting_config.currency_code.clone();
                 let cfg_snapshot = self.quoting_config.clone();
+                let mut edits: Vec<PostProcessEdit> = Vec::new();
 
                 ui.add_space(t.space_6);
                 ui.separator();
@@ -360,20 +361,22 @@ impl NestCraftApp {
                     .id_salt("part_finishing_hardware_sec")
                     .default_open(false)
                     .show(ui, |ui| {
-                        if let Some(proto) = self.job.part_mut(part_id) {
+                        if target_part_ids.len() > 1 {
+                            status_line(
+                                ui,
+                                &format!("Applies to {} selected parts", target_part_ids.len()),
+                                StatusTone::Dim,
+                            );
+                        }
+                        if let Some(proto) = self.job.part(part_id) {
                             let area_cm2 = proto.mesh.surface_area_mm2 / 100.0;
-                            let q = &mut proto.quoting;
+                            let mut q = proto.quoting.clone();
 
                             if checkbox_row(ui, "part_amt_blast", "AMT BLAST Vapor Smooth", q.amt_blast) {
-                                q.amt_blast = !q.amt_blast;
-                                quoting_changed = true;
+                                edits.push(PostProcessEdit::SetAmtBlast(!q.amt_blast));
                             }
                             if checkbox_row(ui, "part_dye_dip", "Dye Dipping", q.dye_dipping) {
-                                q.dye_dipping = !q.dye_dipping;
-                                if q.dye_dipping && q.dye_color.trim().is_empty() {
-                                    q.dye_color = "Black".to_owned();
-                                }
-                                quoting_changed = true;
+                                edits.push(PostProcessEdit::SetDyeDipping(!q.dye_dipping));
                             }
                             if q.dye_dipping {
                                 row(ui, "Dye Color", |ui| {
@@ -385,14 +388,13 @@ impl NestCraftApp {
                                         )
                                         .changed()
                                     {
-                                        quoting_changed = true;
+                                        edits.push(PostProcessEdit::SetDyeColor(q.dye_color.clone()));
                                     }
                                 });
                             }
 
                             if checkbox_row(ui, "part_paint_uv", "Spray Paint / UV Coat", q.paint_coating) {
-                                q.paint_coating = !q.paint_coating;
-                                quoting_changed = true;
+                                edits.push(PostProcessEdit::SetPaintCoating(!q.paint_coating));
                             }
                             if q.paint_coating {
                                 row(ui, "Paint Spec", |ui| {
@@ -404,7 +406,7 @@ impl NestCraftApp {
                                         )
                                         .changed()
                                     {
-                                        quoting_changed = true;
+                                        edits.push(PostProcessEdit::SetPaintSpec(q.paint_spec.clone()));
                                     }
                                 });
                             }
@@ -413,13 +415,14 @@ impl NestCraftApp {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new("Threaded Inserts").strong());
                                 if button(ui, "+ Add", Button::Small).clicked() {
-                                    q.inserts.push(ThreadedInsertSpec::from_catalog("m3", 2));
-                                    quoting_changed = true;
+                                    edits.push(PostProcessEdit::AddInsert(
+                                        ThreadedInsertSpec::from_catalog("m3", 2),
+                                    ));
                                 }
                             });
 
-                            let mut remove_idx: Option<usize> = None;
                             for (idx, ins) in q.inserts.iter_mut().enumerate() {
+                                let mut ins_changed = false;
                                 ui.horizontal(|ui| {
                                     egui::ComboBox::from_id_salt(("part_ins_thread", part_id.0, idx))
                                         .selected_text(&ins.thread)
@@ -433,7 +436,7 @@ impl NestCraftApp {
                                                     ins.thread = entry.thread.to_owned();
                                                     ins.unit_hw_cost = entry.unit_hw_cost;
                                                     ins.unit_labor_cost = entry.unit_labor_cost;
-                                                    quoting_changed = true;
+                                                    ins_changed = true;
                                                 }
                                             }
                                         });
@@ -446,16 +449,18 @@ impl NestCraftApp {
                                         )
                                         .changed()
                                     {
-                                        quoting_changed = true;
+                                        ins_changed = true;
                                     }
                                     if button(ui, "✕", Button::Small).clicked() {
-                                        remove_idx = Some(idx);
+                                        edits.push(PostProcessEdit::RemoveInsert(idx));
                                     }
                                 });
-                            }
-                            if let Some(idx) = remove_idx {
-                                q.inserts.remove(idx);
-                                quoting_changed = true;
+                                if ins_changed {
+                                    edits.push(PostProcessEdit::UpdateInsert {
+                                        index: idx,
+                                        spec: ins.clone(),
+                                    });
+                                }
                             }
 
                             ui.add_space(4.0);
@@ -468,11 +473,12 @@ impl NestCraftApp {
                                     )
                                     .changed()
                                 {
-                                    quoting_changed = true;
+                                    edits.push(PostProcessEdit::SetShopNotes(q.shop_notes.clone()));
                                 }
                             });
 
-                            let (fin_cost, ins_cost) = compute_part_addons_cost(area_cm2, q, &cfg_snapshot);
+                            let (fin_cost, ins_cost) =
+                                compute_part_addons_cost(area_cm2, &proto.quoting, &cfg_snapshot);
                             let total_addon = fin_cost + ins_cost;
                             if total_addon > 0.005 {
                                 value_row(
@@ -484,10 +490,83 @@ impl NestCraftApp {
                         }
                     });
 
-                if quoting_changed && self.report_dialog_open {
-                    self.regenerate_report_preview();
+                if !edits.is_empty() {
+                    for edit in &edits {
+                        self.apply_post_process_to_selected(edit);
+                    }
+                    if self.report_dialog_open {
+                        self.regenerate_report_preview();
+                    }
                 }
             }
         });
     }
+
+    /// Collect all unique `PartId`s for the currently selected instances.
+    pub(crate) fn selected_part_ids(&self) -> Vec<PartId> {
+        let mut ids = Vec::new();
+        for inst in &self.job.instances {
+            if self.selected_set.contains(&inst.id) && !ids.contains(&inst.part_id) {
+                ids.push(inst.part_id);
+            }
+        }
+        if ids.is_empty()
+            && let Some(sel_id) = self.selected
+            && let Some(inst) = self.job.instances.iter().find(|i| i.id == sel_id)
+        {
+            ids.push(inst.part_id);
+        }
+        ids
+    }
+
+    /// Apply a single post-processing / hardware edit individually to every selected part.
+    pub(crate) fn apply_post_process_to_selected(&mut self, edit: &PostProcessEdit) {
+        for pid in self.selected_part_ids() {
+            let Some(proto) = self.job.part_mut(pid) else {
+                continue;
+            };
+            let q = &mut proto.quoting;
+            match edit {
+                PostProcessEdit::SetAmtBlast(v) => q.amt_blast = *v,
+                PostProcessEdit::SetDyeDipping(v) => {
+                    q.dye_dipping = *v;
+                    if q.dye_dipping && q.dye_color.trim().is_empty() {
+                        q.dye_color = "Black".to_owned();
+                    }
+                }
+                PostProcessEdit::SetDyeColor(c) => q.dye_color.clone_from(c),
+                PostProcessEdit::SetPaintCoating(v) => q.paint_coating = *v,
+                PostProcessEdit::SetPaintSpec(s) => q.paint_spec.clone_from(s),
+                PostProcessEdit::AddInsert(spec) => q.inserts.push(spec.clone()),
+                PostProcessEdit::UpdateInsert { index, spec } => {
+                    if let Some(existing) = q.inserts.get_mut(*index) {
+                        *existing = spec.clone();
+                    }
+                }
+                PostProcessEdit::RemoveInsert(index) => {
+                    if *index < q.inserts.len() {
+                        q.inserts.remove(*index);
+                    }
+                }
+                PostProcessEdit::SetShopNotes(notes) => q.shop_notes.clone_from(notes),
+            }
+        }
+    }
+}
+
+/// An individual post-processing or hardware edit to apply to all selected parts.
+#[derive(Debug, Clone)]
+pub(crate) enum PostProcessEdit {
+    SetAmtBlast(bool),
+    SetDyeDipping(bool),
+    SetDyeColor(String),
+    SetPaintCoating(bool),
+    SetPaintSpec(String),
+    AddInsert(ThreadedInsertSpec),
+    UpdateInsert {
+        index: usize,
+        spec: ThreadedInsertSpec,
+    },
+    RemoveInsert(usize),
+    SetShopNotes(String),
 }
