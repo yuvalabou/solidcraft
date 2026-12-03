@@ -315,15 +315,7 @@ impl ReportViews {
 
 /// Return `true` when `wb` lies completely inside `job`'s machine build envelope.
 pub fn is_bounds_inside_machine(job: &BuildJob, wb: Aabb) -> bool {
-    const EPS: f32 = 1e-2;
-    let ([min_x, min_y], [max_x, max_y]) = job.bed_xy_bounds();
-    let max_z = job.machine.size_mm()[2];
-    wb[0][0] >= min_x - EPS
-        && wb[1][0] <= max_x + EPS
-        && wb[0][1] >= min_y - EPS
-        && wb[1][1] <= max_y + EPS
-        && wb[0][2] >= job.min_z_mm - EPS
-        && wb[1][2] <= max_z + EPS
+    job.is_bounds_on_bed(wb)
 }
 
 /// Per-instance line item in a generated build report.

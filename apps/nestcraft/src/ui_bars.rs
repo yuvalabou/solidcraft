@@ -788,20 +788,28 @@ impl NestCraftApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let [_, _, wz] = self.job.machine.size_mm();
-                        let max_z = self.job.max_z_mm();
-                        let layers = (max_z / 0.1).ceil() as u32;
+                        let bed = self.job.bed_metrics();
+                        let layers = (bed.max_z_mm / 0.1).ceil() as u32;
                         let metrics = format!(
-                            "Parts: {} ({} unique)   |   Vol: {:.2} cm³   |   Max Z: {:.1} / {:.0} mm ({layers} layers @ 0.10 mm)   |   Density: {:.2}%",
-                            self.job.instances.len(),
-                            self.job.parts.len(),
-                            self.job.total_part_volume_mm3() / 1000.0,
-                            max_z,
+                            "Bed: {} nested ({} unique), {} outside   |   Vol: {:.2} cm³   |   Max Z: {:.1} / {:.0} mm ({layers} layers @ 0.10 mm)   |   Density: {:.2}%",
+                            bed.on_bed_count,
+                            bed.on_bed_unique,
+                            bed.outside_count,
+                            bed.volume_mm3 / 1000.0,
+                            bed.max_z_mm,
                             wz,
-                            self.job.packing_density_pct(),
+                            bed.packing_density_pct,
                         );
-                        ui.label(egui::RichText::new(metrics).size(t.font_small).color(t.text)).backing_on_hover_text(
-                            "Build summary: total instances (unique parts) | total sintered volume (cm³) | max Z vs platform height (0.10 mm layers) | occupied cake density = volume / (W × D × max Z)",
-                        );
+                        let tooltip = if bed.hidden_count > 0 {
+                            format!(
+                                "On-bed build summary (visible instances inside machine envelope): nested instances (unique parts) and outside count | sintered volume on bed (cm³) | max Z on bed vs platform height (0.10 mm layers) | occupied cake density on bed = volume / (W × D × max Z)\n({} hidden instance(s) excluded)",
+                                bed.hidden_count
+                            )
+                        } else {
+                            "On-bed build summary (visible instances inside machine envelope): nested instances (unique parts) and outside count | sintered volume on bed (cm³) | max Z on bed vs platform height (0.10 mm layers) | occupied cake density on bed = volume / (W × D × max Z)".to_owned()
+                        };
+                        ui.label(egui::RichText::new(metrics).size(t.font_small).color(t.text))
+                            .backing_on_hover_text(tooltip);
                     });
                 });
             });

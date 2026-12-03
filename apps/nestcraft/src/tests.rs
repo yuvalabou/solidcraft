@@ -967,7 +967,8 @@ use solidcraft_viewport::StandardView;
     #[test]
     fn projection_toggle_and_default_view_axes() {
         let mut app = NestCraftApp::new();
-        assert!(!app.is_orthographic());
+        assert!(app.is_orthographic());
+        assert_eq!(app.camera.fov, 0.0);
 
         // Default view looks from Front-Left (+X right, +Y far/away).
         let (right, _, back) = app.camera.basis();
@@ -975,17 +976,18 @@ use solidcraft_viewport::StandardView;
         assert!(back.y < 0.0, "Default view should put +Y far/away: back={back:?}");
 
         let initial_hh = app.camera.half_height();
-        app.toggle_projection();
-        assert!(app.is_orthographic());
-        assert_eq!(app.camera.fov, 0.0);
-        assert!((app.camera.half_height() - initial_hh).abs() < 1e-6);
-
         let reset_cam = app.default_camera_for_job();
         assert_eq!(reset_cam.fov, 0.0);
         assert!((reset_cam.yaw - std::f64::consts::FRAC_PI_4).abs() < 1e-9);
 
         app.toggle_projection();
         assert!(!app.is_orthographic());
+        assert!(app.camera.fov > 0.0);
+        assert!((app.camera.half_height() - initial_hh).abs() < 1e-6);
+
+        app.toggle_projection();
+        assert!(app.is_orthographic());
+        assert_eq!(app.camera.fov, 0.0);
         assert!((app.camera.half_height() - initial_hh).abs() < 1e-6);
     }
 
@@ -1191,6 +1193,17 @@ use solidcraft_viewport::StandardView;
         assert!(!slot_supports_no_build_zone(2));
         assert!(no_build_zone_dir_for_slot(2).is_none());
 
+        // P110 & P110 Velocis are locked to PA2200; P100 is locked to PA3200GB.
+        assert_eq!(slot_fixed_material_id(0), Some("pa2200"));
+        assert_eq!(slot_fixed_material_id(1), Some("pa2200"));
+        assert_eq!(slot_fixed_material_id(2), Some("pa3200gb"));
+        assert_eq!(slot_fixed_material_id(3), None);
+        assert_eq!(slot_fixed_material_id(4), None);
+        assert_eq!(slot_fixed_material_id(5), None);
+        assert_eq!(presets[0].material_id, "pa2200");
+        assert_eq!(presets[1].material_id, "pa2200");
+        assert_eq!(presets[2].material_id, "pa3200gb");
+
         // HT403P and SS403P share [400, 400, 450] Center origin with distinct default materials.
         assert_eq!(presets[3].size_mm, [400.0, 400.0, 450.0]);
         assert_eq!(presets[4].size_mm, [400.0, 400.0, 450.0]);
@@ -1201,6 +1214,12 @@ use solidcraft_viewport::StandardView;
 
         let mut app = NestCraftApp::new();
         app.machine_presets = presets;
+        app.apply_machine_slot(0);
+        assert_eq!(app.job.material_id, "pa2200");
+        app.apply_machine_slot(1);
+        assert_eq!(app.job.material_id, "pa2200");
+        app.apply_machine_slot(2);
+        assert_eq!(app.job.material_id, "pa3200gb");
         app.apply_machine_slot(3);
         assert_eq!(app.job.material_id, "pa2200");
         app.apply_machine_slot(4);
@@ -1248,8 +1267,11 @@ use solidcraft_viewport::StandardView;
         assert_eq!(migrated[0].size_mm, [195.0, 245.0, 325.0]);
         assert_eq!(migrated[1].name, "EOS Formiga P110 Velocis");
         assert_eq!(migrated[1].size_mm, [195.0, 245.0, 325.0]);
+        assert_eq!(migrated[0].material_id, "pa2200");
+        assert_eq!(migrated[1].material_id, "pa2200");
         assert_eq!(migrated[2].name, "EOS Formiga P100");
         assert_eq!(migrated[2].size_mm, [195.0, 245.0, 325.0]);
+        assert_eq!(migrated[2].material_id, "pa3200gb");
         assert_eq!(migrated[3].size_mm, [390.0, 390.0, 440.0]);
         assert_eq!(migrated[4].name, "Farsoon SS403P");
         assert_eq!(migrated[4].size_mm, [390.0, 390.0, 440.0]);

@@ -1,5 +1,6 @@
 //! Core NestCraft data model: triangle meshes, machine profiles, part instances, and build jobs.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -674,6 +675,25 @@ fn transform_aabb(bounds: Aabb, m: &Transform3x4) -> Aabb {
     [min, max]
 }
 
+/// Summary metrics for visible part instances lying inside the machine build envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BedMetrics {
+    /// Number of visible instances lying inside the machine envelope.
+    pub on_bed_count: usize,
+    /// Number of unique part prototypes represented among `on_bed_count`.
+    pub on_bed_unique: usize,
+    /// Number of visible instances lying outside the machine envelope.
+    pub outside_count: usize,
+    /// Number of hidden instances excluded from on-bed and outside counts.
+    pub hidden_count: usize,
+    /// Total sintered volume (mm³) of on-bed visible instances.
+    pub volume_mm3: f64,
+    /// Highest Z coordinate (mm) reached by any on-bed visible instance (`0.0` if none).
+    pub max_z_mm: f32,
+    /// Occupied cake density (%) on the bed: `volume_mm3 / (W * D * max_z_mm) * 100`.
+    pub packing_density_pct: f64,
+}
+
 /// Complete NestCraft build job state.
 #[derive(Debug, Clone)]
 pub struct BuildJob {
@@ -1066,6 +1086,71 @@ impl BuildJob {
         let [wx, wy, _] = self.machine.size_mm();
         let used_box_vol = f64::from(wx) * f64::from(wy) * max_z;
         (self.total_part_volume_mm3() / used_box_vol) * 100.0
+    }
+
+    /// Return `true` when `wb` lies completely inside the machine build envelope.
+    pub fn is_bounds_on_bed(&self, wb: Aabb) -> bool {
+        const EPS: f32 = 1e-2;
+        let ([min_x, min_y], [max_x, max_y]) = self.bed_xy_bounds();
+        let max_z = self.machine.size_mm()[2];
+        wb[0][0] >= min_x - EPS
+            && wb[1][0] <= max_x + EPS
+            && wb[0][1] >= min_y - EPS
+            && wb[1][1] <= max_y + EPS
+            && wb[0][2] >= self.min_z_mm - EPS
+            && wb[1][2] <= max_z + EPS
+    }
+
+    /// Compute build summary metrics for visible instances currently on the bed (inside the machine envelope),
+    /// along with counts of visible instances outside the bed and hidden instances.
+    pub fn bed_metrics(&self) -> BedMetrics {
+        let mut on_bed_count = 0usize;
+        let mut outside_count = 0usize;
+        let mut hidden_count = 0usize;
+        let mut unique_on_bed: HashSet<PartId> = HashSet::new();
+        let mut volume_mm3 = 0.0_f64;
+        let mut max_z_mm = 0.0_f32;
+
+        for inst in &self.instances {
+            if !self.is_instance_visible(inst) {
+                hidden_count += 1;
+                continue;
+            }
+            let Some(proto) = self.part(inst.part_id) else {
+                continue;
+            };
+            let wb = inst.mesh_world_bounds(&proto.mesh);
+            if self.is_bounds_on_bed(wb) {
+                on_bed_count += 1;
+                unique_on_bed.insert(inst.part_id);
+                volume_mm3 += proto.mesh.volume_mm3;
+                max_z_mm = max_z_mm.max(wb[1][2]);
+            } else {
+                outside_count += 1;
+            }
+        }
+
+        let [wx, wy, _] = self.machine.size_mm();
+        let packing_density_pct = if on_bed_count > 0 && max_z_mm > 1e-6 {
+            let used_box_vol = f64::from(wx) * f64::from(wy) * f64::from(max_z_mm);
+            if used_box_vol > 1e-6 {
+                (volume_mm3 / used_box_vol) * 100.0
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        BedMetrics {
+            on_bed_count,
+            on_bed_unique: unique_on_bed.len(),
+            outside_count,
+            hidden_count,
+            volume_mm3,
+            max_z_mm,
+            packing_density_pct,
+        }
     }
 
     /// Check whether an instance's world AABB lies inside the machine envelope with `wall_margin_mm`.
@@ -2461,5 +2546,65 @@ mod tests {
         nbz.rotation_deg = inst_euler;
         let nbz_wb = nbz.world_bounds();
         assert!(((nbz_wb[1][2] - nbz_wb[0][2]) - 6.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn bed_metrics_only_counts_visible_on_bed_instances() {
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        let mesh_a = unit_cube();
+        let mesh_b = unit_cube();
+        let pid_a = job.add_part("BoxA", Arc::clone(&mesh_a));
+        let pid_b = job.add_part("BoxB", Arc::clone(&mesh_b));
+
+        // Empty bed.
+        let empty = job.bed_metrics();
+        assert_eq!(empty.on_bed_count, 0);
+        assert_eq!(empty.on_bed_unique, 0);
+        assert_eq!(empty.outside_count, 0);
+        assert_eq!(empty.hidden_count, 0);
+        assert_eq!(empty.max_z_mm, 0.0);
+        assert_eq!(empty.volume_mm3, 0.0);
+        assert_eq!(empty.packing_density_pct, 0.0);
+
+        // Two instances of A on bed (Z up to 10 and 20 mm).
+        let on_bed_1 = job
+            .add_instance(pid_a, transform_from_translation_euler_deg([40.0, 40.0, 0.0], [0.0; 3]))
+            .expect("on_bed_1");
+        let _on_bed_2 = job
+            .add_instance(pid_a, transform_from_translation_euler_deg([80.0, 40.0, 10.0], [0.0; 3]))
+            .expect("on_bed_2");
+
+        // One taller-placed instance of B outside the bed (+X overflow) — must NOT affect vol/max_z/unique.
+        let _outside_b = job
+            .add_instance(pid_b, transform_from_translation_euler_deg([400.0, 40.0, 100.0], [0.0; 3]))
+            .expect("outside_b");
+
+        // One hidden instance of B on the bed — must be excluded from on_bed and outside.
+        let hidden_b = job
+            .add_instance(pid_b, transform_from_translation_euler_deg([120.0, 40.0, 50.0], [0.0; 3]))
+            .expect("hidden_b");
+        job.set_instance_hidden(hidden_b, true);
+
+        let m = job.bed_metrics();
+        assert_eq!(m.on_bed_count, 2);
+        assert_eq!(m.on_bed_unique, 1);
+        assert_eq!(m.outside_count, 1);
+        assert_eq!(m.hidden_count, 1);
+        assert!((m.max_z_mm - 20.0).abs() < 1e-3);
+        let expected_vol = 2.0 * mesh_a.volume_mm3;
+        assert!((m.volume_mm3 - expected_vol).abs() < 1e-3);
+        let [wx, wy, _] = job.machine.size_mm();
+        let expected_density = (expected_vol / (f64::from(wx) * f64::from(wy) * 20.0)) * 100.0;
+        assert!((m.packing_density_pct - expected_density).abs() < 1e-4);
+
+        // Moving on_bed_1 outside reduces on_bed_count to 1 and increments outside_count to 2.
+        if let Some(inst) = job.instances.iter_mut().find(|i| i.id == on_bed_1) {
+            inst.transform = transform_from_translation_euler_deg([-100.0, 40.0, 0.0], [0.0; 3]);
+        }
+        let m2 = job.bed_metrics();
+        assert_eq!(m2.on_bed_count, 1);
+        assert_eq!(m2.on_bed_unique, 1);
+        assert_eq!(m2.outside_count, 2);
+        assert_eq!(m2.hidden_count, 1);
     }
 }

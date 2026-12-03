@@ -498,6 +498,23 @@ pub(crate) fn slot_supports_no_build_zone(slot: usize) -> bool {
     slot != P100_MACHINE_SLOT
 }
 
+/// Fixed material ID for machines locked to a single powder, or `None` when selectable.
+pub(crate) fn slot_fixed_material_id(slot: usize) -> Option<&'static str> {
+    match slot {
+        0 | 1 => Some("pa2200"),
+        P100_MACHINE_SLOT => Some("pa3200gb"),
+        _ => None,
+    }
+}
+
+fn normalize_fixed_slot_materials(presets: &mut [MachinePresetConfig; MACHINE_SLOT_COUNT]) {
+    for (slot, preset) in presets.iter_mut().enumerate() {
+        if let Some(fixed) = slot_fixed_material_id(slot) {
+            preset.material_id = fixed.to_owned();
+        }
+    }
+}
+
 fn default_preset_material_id() -> String {
     "pa2200".to_owned()
 }
@@ -542,7 +559,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             min_z_mm: 0.0,
             clearance_mm: 2.5,
             bed_origin: BedOriginCfg::FrontLeft,
-            material_id: "pa2200".to_owned(),
+            material_id: "pa3200gb".to_owned(),
         },
         MachinePresetConfig {
             name: "Farsoon HT403P".to_owned(),
@@ -617,7 +634,8 @@ pub(crate) fn load_machine_presets_from_dir(
     dir: &Path,
 ) -> Option<[MachinePresetConfig; MACHINE_SLOT_COUNT]> {
     let bytes = std::fs::read(dir.join("machines.json")).ok()?;
-    if let Ok(presets) = serde_json::from_slice::<[MachinePresetConfig; MACHINE_SLOT_COUNT]>(&bytes) {
+    if let Ok(mut presets) = serde_json::from_slice::<[MachinePresetConfig; MACHINE_SLOT_COUNT]>(&bytes) {
+        normalize_fixed_slot_materials(&mut presets);
         return Some(presets);
     }
     let legacy = serde_json::from_slice::<[MachinePresetConfig; 3]>(&bytes).ok()?;
@@ -649,6 +667,7 @@ pub(crate) fn load_machine_presets_from_dir(
     migrated[4].bed_origin = old_ht403.bed_origin;
 
     migrated[5] = old_custom;
+    normalize_fixed_slot_materials(&mut migrated);
     Some(migrated)
 }
 
@@ -972,7 +991,9 @@ impl NestCraftApp {
         job.material_id = p0.material_id.clone();
         job.no_build_zone = load_no_build_zone_for_slot(0);
         let nest3d_config = nestcraft_core::nest3d::Nest3dConfig::from_job(&job);
-        let camera = viewport::default_camera_with_origin(&job.machine, job.bed_origin);
+        let mut camera = viewport::default_camera_with_origin(&job.machine, job.bed_origin);
+        camera.distance *= (camera.fov * 0.5).tan() / 0.4;
+        camera.fov = 0.0;
         let custom_name = p0.name.clone();
         let custom_size_mm = job.machine.size_mm();
         let custom_wall_margin = job.wall_margin_mm;
@@ -1125,7 +1146,7 @@ impl NestCraftApp {
             custom_clearance,
             custom_bed_origin,
             custom_material_id,
-            orthographic_view: false,
+            orthographic_view: true,
             new_group_name: String::new(),
             view_bar_rect: None,
             repair_badge_rect: None,
@@ -1159,13 +1180,17 @@ impl NestCraftApp {
     pub(crate) fn apply_machine_slot(&mut self, slot: usize) {
         let idx = slot.min(MACHINE_SLOT_COUNT - 1);
         self.active_machine_slot = idx;
+        let material_id = slot_fixed_material_id(idx)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.machine_presets[idx].material_id.clone());
+        self.machine_presets[idx].material_id = material_id.clone();
         let p = &self.machine_presets[idx];
         self.job.machine = MachineProfile::custom(&p.name, p.size_mm);
         self.job.wall_margin_mm = p.wall_margin_mm;
         self.job.min_z_mm = p.min_z_mm;
         self.job.clearance_mm = p.clearance_mm;
         self.job.bed_origin = p.bed_origin.into();
-        self.job.material_id = p.material_id.clone();
+        self.job.material_id = material_id;
         self.quoting_config.apply_machine_defaults(&self.job.machine);
         self.job.no_build_zone = load_no_build_zone_for_slot(idx);
         self.camera = self.default_camera_for_job();

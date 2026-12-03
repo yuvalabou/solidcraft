@@ -166,31 +166,37 @@ impl NestCraftApp {
                                 self.refresh_collision_check();
                             }
                         });
-                        row(ui, "Material", |ui| {
-                            let cur = nestcraft_core::report::material_by_id(&self.job.material_id);
-                            egui::ComboBox::from_id_salt("sls_material_combo")
-                                .selected_text(cur.name)
-                                .width(150.0)
-                                .show_ui(ui, |ui| {
-                                    for mat in nestcraft_core::report::SLS_MATERIALS {
-                                        if ui
-                                            .selectable_label(self.job.material_id == mat.id, mat.name)
-                                            .clicked()
-                                        {
-                                            self.job.material_id = mat.id.to_owned();
-                                            let slot = self.active_machine_slot.min(MACHINE_SLOT_COUNT - 1);
-                                            self.machine_presets[slot].material_id = mat.id.to_owned();
-                                            if let Some(dir) = nestcraft_data_dir() {
-                                                let _ = save_machine_presets_to_dir(&dir, &self.machine_presets);
+                        if let Some(fixed_id) = slot_fixed_material_id(self.active_machine_slot) {
+                            let cur = nestcraft_core::report::material_by_id(fixed_id);
+                            value_row(ui, "Material", cur.name)
+                                .backing_on_hover_text("Fixed material for this machine");
+                        } else {
+                            row(ui, "Material", |ui| {
+                                let cur = nestcraft_core::report::material_by_id(&self.job.material_id);
+                                egui::ComboBox::from_id_salt("sls_material_combo")
+                                    .selected_text(cur.name)
+                                    .width(150.0)
+                                    .show_ui(ui, |ui| {
+                                        for mat in nestcraft_core::report::SLS_MATERIALS {
+                                            if ui
+                                                .selectable_label(self.job.material_id == mat.id, mat.name)
+                                                .clicked()
+                                            {
+                                                self.job.material_id = mat.id.to_owned();
+                                                let slot = self.active_machine_slot.min(MACHINE_SLOT_COUNT - 1);
+                                                self.machine_presets[slot].material_id = mat.id.to_owned();
+                                                if let Some(dir) = nestcraft_data_dir() {
+                                                    let _ = save_machine_presets_to_dir(&dir, &self.machine_presets);
+                                                }
+                                                if self.report_dialog_open {
+                                                    self.regenerate_report_preview();
+                                                }
+                                                self.status = format!("Material: {}", mat.name);
                                             }
-                                            if self.report_dialog_open {
-                                                self.regenerate_report_preview();
-                                            }
-                                            self.status = format!("Material: {}", mat.name);
                                         }
-                                    }
-                                });
-                        });
+                                    });
+                            });
+                        }
                     });
 
                     ui.add_space(t.space_12);

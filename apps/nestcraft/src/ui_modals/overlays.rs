@@ -2,9 +2,9 @@ use super::{centered_modal_window, centered_progress_window};
 use crate::app::*;
 use nestcraft_core::model::{BedOrigin, MachineProfile};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_kit::container::{Container, Surface};
+use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
 use solidcraft_ui_kit::{
-    Button, Segments, StatusTone, button, checkbox_row, row, segmented, status_line,
+    Button, Segments, StatusTone, button, checkbox_row, row, segmented, status_line, value_row,
 };
 
 impl NestCraftApp {
@@ -126,22 +126,28 @@ impl NestCraftApp {
                     };
                 }
             });
-            row(ui, "Default Material", |ui| {
-                let cur = nestcraft_core::report::material_by_id(&self.custom_material_id);
-                egui::ComboBox::from_id_salt("cfg_material_combo")
-                    .selected_text(cur.name)
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        for mat in nestcraft_core::report::SLS_MATERIALS {
-                            if ui
-                                .selectable_label(self.custom_material_id == mat.id, mat.name)
-                                .clicked()
-                            {
-                                self.custom_material_id = mat.id.to_owned();
+            if let Some(fixed_id) = slot_fixed_material_id(slot) {
+                let cur = nestcraft_core::report::material_by_id(fixed_id);
+                value_row(ui, "Material", cur.name)
+                    .backing_on_hover_text("Fixed material for this machine");
+            } else {
+                row(ui, "Default Material", |ui| {
+                    let cur = nestcraft_core::report::material_by_id(&self.custom_material_id);
+                    egui::ComboBox::from_id_salt("cfg_material_combo")
+                        .selected_text(cur.name)
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for mat in nestcraft_core::report::SLS_MATERIALS {
+                                if ui
+                                    .selectable_label(self.custom_material_id == mat.id, mat.name)
+                                    .clicked()
+                                {
+                                    self.custom_material_id = mat.id.to_owned();
+                                }
                             }
-                        }
-                    });
-            });
+                        });
+                });
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 if button(ui, "Apply", Button::Primary).clicked() {
@@ -174,7 +180,9 @@ impl NestCraftApp {
                 min_z_mm: self.custom_min_z,
                 clearance_mm: self.custom_clearance,
                 bed_origin: self.custom_bed_origin.into(),
-                material_id: self.custom_material_id.clone(),
+                material_id: slot_fixed_material_id(slot)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.custom_material_id.clone()),
             };
             if let Some(dir) = nestcraft_data_dir()
                 && let Err(e) = save_machine_presets_to_dir(&dir, &self.machine_presets)
