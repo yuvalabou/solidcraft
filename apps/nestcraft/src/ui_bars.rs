@@ -459,10 +459,16 @@ impl NestCraftApp {
                                 {
                                     self.request_merge_selected_parts();
                                 }
+                                if icon_label_button(ui, "Repair Mesh", "sls_orient_lock", !self.selected_set.is_empty(), false)
+                                    .backing_on_hover_text("Auto-fix non-manifold edges, holes, and inverted normals on selected part(s)")
+                                    .clicked()
+                                {
+                                    self.repair_selected_parts();
+                                }
 
                                 StageBar::separator(ui);
 
-                                const PLACEHOLDERS: [(&str, &str, &str); 6] = [
+                                const PLACEHOLDERS: [(&str, &str, &str); 5] = [
                                     (
                                         "Shell",
                                         "mesh_body",
@@ -472,11 +478,6 @@ impl NestCraftApp {
                                         "Labels",
                                         "sls_duplicate",
                                         "Add embossed or engraved part labels & serial numbers (coming soon)",
-                                    ),
-                                    (
-                                        "Repair Mesh",
-                                        "sls_orient_lock",
-                                        "Auto-fix non-manifold edges, holes, and inverted normals (coming soon)",
                                     ),
                                     (
                                         "Boolean",

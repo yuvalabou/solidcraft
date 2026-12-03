@@ -421,6 +421,18 @@ pub(crate) struct NestCraftApp {
     pub(crate) new_group_name: String,
     pub(crate) view_bar_rect: Option<egui::Rect>,
     pub(crate) repair_badge_rect: Option<egui::Rect>,
+    pub(crate) error_inspect: Option<MeshErrorInspection>,
+    pub(crate) error_hud_rect: Option<egui::Rect>,
+}
+
+/// Active isolated mesh-error inspection state in the 3D viewport.
+#[derive(Clone)]
+pub(crate) struct MeshErrorInspection {
+    pub(crate) part_id: PartId,
+    pub(crate) transform: nestcraft_core::model::Transform3x4,
+    pub(crate) errors: manifold::MeshErrors,
+    pub(crate) prev_camera: Camera,
+    pub(crate) xray_edges: bool,
 }
 
 pub(crate) fn default_true() -> bool {
@@ -1117,6 +1129,8 @@ impl NestCraftApp {
             new_group_name: String::new(),
             view_bar_rect: None,
             repair_badge_rect: None,
+            error_inspect: None,
+            error_hud_rect: None,
         }
     }
 
@@ -1359,6 +1373,173 @@ impl NestCraftApp {
         }
         self.mark_dirty();
         self.status = format!("Split '{}' into {count} shell parts.", proto.name);
+    }
+
+    pub(crate) fn repair_part_mesh(&mut self, part_id: PartId) -> bool {
+        let Some(proto) = self.job.part(part_id).cloned() else {
+            return false;
+        };
+        let (repaired, summary) = match manifold::repair_mesh(&proto.mesh) {
+            Ok(res) => res,
+            Err(e) => {
+                self.status = format!("Failed to repair '{}': {e}", proto.name);
+                return false;
+            }
+        };
+        if !self.job.replace_part_mesh(part_id, Arc::new(repaired)) {
+            return false;
+        }
+        self.scene_cache.parts.remove(&part_id);
+        self.manifold_cache.insert(part_id, summary.after.clone());
+        self.part_thumbs.remove(&part_id);
+        self.refresh_error_inspection();
+        self.mark_dirty();
+
+        let mut details = Vec::new();
+        if summary.welded_vertices > 0 {
+            details.push(format!("welded {} verts", summary.welded_vertices));
+        }
+        let dropped = summary.removed_degenerate_tris
+            + summary.removed_duplicate_tris
+            + summary.removed_non_manifold_tris;
+        if dropped > 0 {
+            details.push(format!("removed {dropped} bad tris"));
+        }
+        if summary.filled_hole_tris > 0 {
+            details.push(format!("filled {} hole tris", summary.filled_hole_tris));
+        }
+        if summary.flipped_tris > 0 {
+            details.push(format!("flipped {} tris", summary.flipped_tris));
+        }
+        let detail_str = if details.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", details.join(", "))
+        };
+
+        if summary.after.is_watertight_manifold() {
+            self.status = format!("Repaired '{}' — now watertight{detail_str}.", proto.name);
+        } else {
+            self.status = format!(
+                "Partially repaired '{}' ({} open · {} flipped · {} non-manifold remaining){detail_str}.",
+                proto.name,
+                summary.after.boundary_edge_count,
+                summary.after.flipped_edge_count,
+                summary.after.non_manifold_edge_count,
+            );
+        }
+        true
+    }
+
+    pub(crate) fn repair_selected_parts(&mut self) {
+        let mut part_ids: Vec<PartId> = Vec::new();
+        for &iid in &self.selected_set {
+            if let Some(inst) = self.job.instances.iter().find(|i| i.id == iid)
+                && !part_ids.contains(&inst.part_id)
+            {
+                part_ids.push(inst.part_id);
+            }
+        }
+        if part_ids.is_empty() {
+            return;
+        }
+        part_ids.sort_by_key(|pid| pid.0);
+
+        self.push_undo();
+        let mut repaired_count = 0_usize;
+        let mut watertight_count = 0_usize;
+        for &pid in &part_ids {
+            if self.repair_part_mesh(pid) {
+                repaired_count += 1;
+                if self
+                    .manifold_cache
+                    .get(&pid)
+                    .is_some_and(ManifoldReport::is_watertight_manifold)
+                {
+                    watertight_count += 1;
+                }
+            }
+        }
+
+        if repaired_count == 0 {
+            self.undo_stack.pop();
+        } else if part_ids.len() > 1 {
+            self.status = format!(
+                "Repaired {repaired_count} part(s) ({watertight_count} watertight)."
+            );
+        }
+    }
+
+    pub(crate) fn open_error_inspection(&mut self, part_id: PartId, instance_id: Option<InstanceId>) {
+        let Some(proto) = self.job.part(part_id).cloned() else {
+            return;
+        };
+        let transform = instance_id
+            .and_then(|iid| self.job.instances.iter().find(|i| i.id == iid))
+            .or_else(|| self.job.instances.iter().find(|i| i.part_id == part_id))
+            .map(|inst| inst.transform)
+            .unwrap_or(viewport::INSPECT_DEFAULT_TRANSFORM);
+        let errors = manifold::collect_mesh_errors(&proto.mesh);
+        let prev_camera = self
+            .error_inspect
+            .as_ref()
+            .map(|prev| prev.prev_camera.clone())
+            .unwrap_or_else(|| self.camera.clone());
+        let xray_edges = self.error_inspect.as_ref().is_none_or(|prev| prev.xray_edges);
+
+        self.rotate_gizmo_open = false;
+        self.drag_state = None;
+        self.rotate_drag = None;
+        self.clear_align_face_mode();
+        self.zoom_rect_mode = false;
+        self.zoom_rect = None;
+
+        let wb = proto.mesh.world_bounds(&transform);
+        viewport::frame_camera_on_bounds(&mut self.camera, wb, 1.35);
+
+        self.error_inspect = Some(MeshErrorInspection {
+            part_id,
+            transform,
+            errors,
+            prev_camera,
+            xray_edges,
+        });
+        self.mark_dirty();
+        self.status = format!("Inspecting mesh errors for '{}' (Esc to exit).", proto.name);
+    }
+
+    pub(crate) fn close_error_inspection(&mut self) {
+        if let Some(insp) = self.error_inspect.take() {
+            self.camera = insp.prev_camera;
+            self.error_hud_rect = None;
+            self.mark_dirty();
+            self.status = "Exited mesh error inspection.".to_owned();
+        }
+    }
+
+    pub(crate) fn zoom_camera_to_mesh_errors(&mut self) {
+        let Some(insp) = &self.error_inspect else {
+            return;
+        };
+        let Some(local_bounds) = insp.errors.bounds() else {
+            return;
+        };
+        let world_bounds = viewport::transform_local_aabb(local_bounds, &insp.transform);
+        viewport::frame_camera_on_bounds(&mut self.camera, world_bounds, 2.2);
+    }
+
+    pub(crate) fn refresh_error_inspection(&mut self) {
+        let Some(part_id) = self.error_inspect.as_ref().map(|i| i.part_id) else {
+            return;
+        };
+        if let Some(proto) = self.job.part(part_id) {
+            let errors = manifold::collect_mesh_errors(&proto.mesh);
+            if let Some(insp) = &mut self.error_inspect {
+                insp.errors = errors;
+            }
+        } else {
+            self.close_error_inspection();
+        }
     }
 
     pub(crate) fn request_shells_to_parts(&mut self, ids: Vec<InstanceId>) {
@@ -1948,6 +2129,10 @@ impl NestCraftApp {
         self.color_picker_undo_pushed = false;
         self.clear_align_face_mode();
         self.below_zero_import_dialog.clear();
+        self.scene_cache.parts.clear();
+        self.manifold_cache.clear();
+        self.part_thumbs.clear();
+        self.refresh_error_inspection();
         self.mark_dirty();
     }
 
@@ -2376,6 +2561,10 @@ impl NestCraftApp {
                 return;
             }
             if !cmd && !alt && i.key_pressed(egui::Key::Escape) {
+                if self.error_inspect.is_some() {
+                    self.close_error_inspection();
+                    return;
+                }
                 if self.align_face_target.is_some() {
                     self.clear_align_face_mode();
                     self.status = "Cancelled face alignment".to_owned();
@@ -4082,13 +4271,26 @@ impl NestCraftApp {
             self.drag_state = None;
         }
         let tokens = Tokens::get();
-        let scene = viewport::build_gpu_scene_with_exclude(
-            &self.job,
-            &self.selected_set,
-            &tokens,
-            &mut self.scene_cache,
-            self.moving_target.as_ref(),
-        );
+        let scene = if let Some(insp) = &self.error_inspect
+            && let Some(proto) = self.job.part(insp.part_id)
+        {
+            viewport::build_mesh_error_scene(
+                proto,
+                insp.transform,
+                &insp.errors,
+                &tokens,
+                &mut self.scene_cache,
+                insp.xray_edges,
+            )
+        } else {
+            viewport::build_gpu_scene_with_exclude(
+                &self.job,
+                &self.selected_set,
+                &tokens,
+                &mut self.scene_cache,
+                self.moving_target.as_ref(),
+            )
+        };
         if let Ok(mut guard) = self.scene_slot.lock() {
             *guard = Some(scene);
         }

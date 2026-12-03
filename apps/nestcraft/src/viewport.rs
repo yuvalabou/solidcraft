@@ -3,8 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use nestcraft_core::manifold::MeshErrors;
 use nestcraft_core::model::{
-    Aabb, BedOrigin, BuildJob, InstanceId, MachineProfile, PartId, Transform3x4, TriMesh, transform_point,
+    Aabb, BedOrigin, BuildJob, IDENTITY_TRANSFORM, InstanceId, MachineProfile, PartId, PartPrototype,
+    Transform3x4, TriMesh, transform_point,
 };
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::{Camera, StandardView, UpAxis};
@@ -375,12 +377,142 @@ pub fn build_moving_scene(
     scene
 }
 
-fn draw_box_wireframe(
+/// Build an isolated [`GpuScene`] showing only `proto` (translucent neutral gray)
+/// overlaid with color-coded 3D error edges (open = red, flipped = amber, non-manifold = magenta,
+/// degenerate = cyan) and a locator box when defects are tiny relative to the part.
+pub fn build_mesh_error_scene(
+    proto: &PartPrototype,
+    transform: Transform3x4,
+    errors: &MeshErrors,
+    tokens: &Tokens,
+    cache: &mut SceneCache,
+    xray_edges: bool,
+) -> GpuScene {
+    let mut scene = GpuScene::with_palette(Palette::default());
+
+    let part_ghost = scene.color([148, 156, 168, 115]);
+    let box_color = scene.color(tokens.grid_major.to_array());
+    let open_color = scene.color([255, 56, 56, 255]);
+    let flipped_color = scene.color([255, 196, 36, 255]);
+    let non_manifold_color = scene.color([232, 64, 255, 255]);
+    let degen_color = scene.color([48, 224, 255, 255]);
+    let locator_color = scene.color([255, 96, 96, 220]);
+
+    let tris = cache.part_tris(proto.id, &proto.mesh);
+    let mut part_mesh = InstancedMesh {
+        key: u64::from(proto.id.0),
+        tris,
+        instances: Vec::new(),
+        look: InstanceLook::Faded,
+        levels: Vec::new(),
+        closed: false,
+        edges: None,
+    };
+    part_mesh.place(transform, part_ghost);
+    scene.instanced.push(part_mesh);
+
+    let wb = proto.mesh.world_bounds(&transform);
+    draw_box_wireframe(&mut scene, wb[0], wb[1], box_color, 1.0);
+
+    for &[a, b] in &errors.boundary_edges {
+        scene.line(
+            transform_point(&transform, a),
+            transform_point(&transform, b),
+            open_color,
+            3.8,
+            xray_edges,
+        );
+    }
+    for &[a, b] in &errors.flipped_edges {
+        scene.line(
+            transform_point(&transform, a),
+            transform_point(&transform, b),
+            flipped_color,
+            3.5,
+            xray_edges,
+        );
+    }
+    for &[a, b] in &errors.non_manifold_edges {
+        scene.line(
+            transform_point(&transform, a),
+            transform_point(&transform, b),
+            non_manifold_color,
+            3.8,
+            xray_edges,
+        );
+    }
+    for &[a, b, c] in &errors.degenerate_tris {
+        let pa = transform_point(&transform, a);
+        let pb = transform_point(&transform, b);
+        let pc = transform_point(&transform, c);
+        scene.line(pa, pb, degen_color, 3.2, xray_edges);
+        scene.line(pb, pc, degen_color, 3.2, xray_edges);
+        scene.line(pc, pa, degen_color, 3.2, xray_edges);
+    }
+
+    // If defects occupy a tiny region compared to the part, draw a locator box around them
+    // so micro-cracks or 4-edge slits are immediately visible from full-part view.
+    if let Some([elo, ehi]) = errors.bounds() {
+        let [wlo, whi] = transform_local_aabb([elo, ehi], &transform);
+        let part_diag = aabb_diag(wb);
+        let err_diag = aabb_diag([wlo, whi]);
+        if err_diag < part_diag * 0.25 {
+            let pad = (part_diag * 0.025).clamp(0.5, 4.0);
+            let lo = [wlo[0] - pad, wlo[1] - pad, wlo[2] - pad];
+            let hi = [whi[0] + pad, whi[1] + pad, whi[2] + pad];
+            draw_box_wireframe_on_top(&mut scene, lo, hi, locator_color, 1.6, true);
+        }
+    }
+
+    scene
+}
+
+pub fn transform_local_aabb([lo, hi]: Aabb, transform: &Transform3x4) -> Aabb {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for &x in &[lo[0], hi[0]] {
+        for &y in &[lo[1], hi[1]] {
+            for &z in &[lo[2], hi[2]] {
+                let p = transform_point(transform, [x, y, z]);
+                for k in 0..3 {
+                    min[k] = min[k].min(p[k]);
+                    max[k] = max[k].max(p[k]);
+                }
+            }
+        }
+    }
+    [min, max]
+}
+
+fn aabb_diag([lo, hi]: Aabb) -> f32 {
+    let dx = hi[0] - lo[0];
+    let dy = hi[1] - lo[1];
+    let dz = hi[2] - lo[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Frame `camera` cleanly onto world-space bounding box `[lo, hi]`.
+pub fn frame_camera_on_bounds(camera: &mut Camera, [lo, hi]: Aabb, margin: f64) {
+    let center = [
+        f64::from(lo[0] + hi[0]) * 0.5,
+        f64::from(lo[1] + hi[1]) * 0.5,
+        f64::from(lo[2] + hi[2]) * 0.5,
+    ];
+    let diag = f64::from(aabb_diag([lo, hi])).max(1.0);
+    camera.target = center.into();
+    camera.distance = (diag * margin).max(4.0);
+}
+
+/// Default transform for inspecting a part prototype that has no placed instance.
+pub const INSPECT_DEFAULT_TRANSFORM: Transform3x4 = IDENTITY_TRANSFORM;
+
+fn draw_box_wireframe_on_top(
     scene: &mut GpuScene,
     lo: [f32; 3],
     hi: [f32; 3],
     color: PaletteIndex,
     width: f32,
+    on_top: bool,
 ) {
     let [x0, y0, z0] = lo;
     let [x1, y1, z1] = hi;
@@ -399,8 +531,18 @@ fn draw_box_wireframe(
         ([x0, y1, z0], [x0, y1, z1]),
     ];
     for (a, b) in edges {
-        scene.line(a, b, color, width, false);
+        scene.line(a, b, color, width, on_top);
     }
+}
+
+fn draw_box_wireframe(
+    scene: &mut GpuScene,
+    lo: [f32; 3],
+    hi: [f32; 3],
+    color: PaletteIndex,
+    width: f32,
+) {
+    draw_box_wireframe_on_top(scene, lo, hi, color, width, false);
 }
 
 fn draw_rect_z(

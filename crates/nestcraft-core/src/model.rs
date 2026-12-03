@@ -784,6 +784,16 @@ impl BuildJob {
         self.parts.iter_mut().find(|p| p.id == id)
     }
 
+    /// Replace the mesh of part prototype `part_id`, returning `true` if found.
+    pub fn replace_part_mesh(&mut self, part_id: PartId, mesh: Arc<TriMesh>) -> bool {
+        if let Some(proto) = self.part_mut(part_id) {
+            proto.mesh = mesh;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Reuse an existing prototype with matching `name` and bit-identical geometry, or
     /// create a new prototype sharing the existing `Arc<TriMesh>` if only geometry matches.
     ///

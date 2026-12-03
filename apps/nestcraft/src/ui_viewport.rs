@@ -67,6 +67,7 @@ impl NestCraftApp {
             let over_view_bar = resp.hover_pos().is_some_and(|p| {
                 self.view_bar_rect.is_some_and(|r| r.contains(p))
                     || self.repair_badge_rect.is_some_and(|r| r.contains(p))
+                    || self.error_hud_rect.is_some_and(|r| r.contains(p))
             });
 
             if self.selected_set.is_empty() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -83,14 +84,25 @@ impl NestCraftApp {
                             && i.constraint != RotationConstraint::Fixed
                     })
                     .all(|i| i.constraint == RotationConstraint::ZOnly);
-            let gizmo = if self.rotate_gizmo_open && self.align_face_target.is_none() && !self.zoom_rect_mode {
+            let inspecting_errors = self.error_inspect.is_some();
+            let gizmo = if !inspecting_errors && self.rotate_gizmo_open && self.align_face_target.is_none() && !self.zoom_rect_mode {
                 viewport::project_rotation_gizmo(&self.job, &self.selected_set, &self.camera, rect, z_only_gizmo)
             } else {
                 None
             };
-            let centerpoints = viewport::selected_centerpoints(&self.job, &self.selected_set, &self.camera, rect);
-            let rot_handle = viewport::selected_rotation_handle(&self.job, &self.selected_set, &self.camera, rect);
-            let pointer_hover = resp.hover_pos().filter(|_| !over_compass && !over_view_bar && self.align_face_target.is_none() && !self.zoom_rect_mode);
+            let centerpoints = if inspecting_errors {
+                Vec::new()
+            } else {
+                viewport::selected_centerpoints(&self.job, &self.selected_set, &self.camera, rect)
+            };
+            let rot_handle = if inspecting_errors {
+                None
+            } else {
+                viewport::selected_rotation_handle(&self.job, &self.selected_set, &self.camera, rect)
+            };
+            let pointer_hover = resp.hover_pos().filter(|_| {
+                !inspecting_errors && !over_compass && !over_view_bar && self.align_face_target.is_none() && !self.zoom_rect_mode
+            });
             let hovered_rot = rot_handle.filter(|(p, _)| pointer_hover.is_some_and(|hp| hp.distance(*p) <= 12.0));
             let hovered_ring_axis: Option<usize> = if hovered_rot.is_none()
                 && let (Some(g), Some(hp)) = (&gizmo, pointer_hover)
@@ -1018,7 +1030,7 @@ impl NestCraftApp {
             }
 
             let faulty_ids = self.faulty_placed_instance_ids();
-            if !faulty_ids.is_empty() && rect.width() >= 180.0 && rect.height() >= 120.0 {
+            if self.error_inspect.is_none() && !faulty_ids.is_empty() && rect.width() >= 180.0 && rect.height() >= 120.0 {
                 let badge_max_rect = egui::Rect::from_min_max(
                     rect.right_bottom() - egui::vec2(220.0, 52.0),
                     rect.right_bottom() - egui::vec2(12.0, 12.0),
@@ -1087,6 +1099,154 @@ impl NestCraftApp {
                 self.repair_badge_rect = Some(badge_resp.inner.rect);
             } else {
                 self.repair_badge_rect = None;
+            }
+
+            if let Some(insp) = self.error_inspect.clone() {
+                let part_name = self
+                    .job
+                    .part(insp.part_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Part".to_owned());
+                let open_n = insp.errors.boundary_edges.len();
+                let flip_n = insp.errors.flipped_edges.len();
+                let nm_n = insp.errors.non_manifold_edges.len();
+                let degen_n = insp.errors.degenerate_tris.len();
+                let has_errors = !insp.errors.is_empty();
+
+                let hud_max_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 12.0, rect.top() + 12.0),
+                    egui::pos2((rect.right() - 120.0).max(rect.left() + 220.0), rect.top() + 92.0),
+                );
+                let mut do_exit = false;
+                let mut do_zoom_errors = false;
+                let mut do_frame_part = false;
+                let mut do_toggle_xray = false;
+                let mut do_repair = false;
+
+                let hud_resp = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(hud_max_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(t.panel.gamma_multiply(0.95))
+                            .stroke(egui::Stroke::new(
+                                1.25,
+                                if has_errors { t.error } else { t.accent },
+                            ))
+                            .corner_radius(t.radius_sm)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("Mesh Errors: {part_name}"))
+                                                .small()
+                                                .strong()
+                                                .color(t.form_ink),
+                                        );
+                                        ui.separator();
+                                        if !has_errors {
+                                            ui.label(
+                                                egui::RichText::new("Watertight — no errors")
+                                                    .small()
+                                                    .strong()
+                                                    .color(t.accent),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                egui::RichText::new(format!("● {open_n} open"))
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(255, 72, 72)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("● {flip_n} flipped"))
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(255, 196, 36)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("● {nm_n} non-manifold"))
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(232, 64, 255)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("● {degen_n} degen"))
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(48, 224, 255)),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(has_errors, egui::Button::new("Zoom to Errors").small())
+                                            .backing_on_hover_text("Frame camera tightly onto the error edges")
+                                            .clicked()
+                                        {
+                                            do_zoom_errors = true;
+                                        }
+                                        if ui
+                                            .small_button("Frame Part")
+                                            .backing_on_hover_text("Frame camera on the entire isolated part")
+                                            .clicked()
+                                        {
+                                            do_frame_part = true;
+                                        }
+                                        let xray_lbl = if insp.xray_edges { "X-Ray: On" } else { "X-Ray: Off" };
+                                        if ui
+                                            .small_button(xray_lbl)
+                                            .backing_on_hover_text("Draw error edges through the mesh")
+                                            .clicked()
+                                        {
+                                            do_toggle_xray = true;
+                                        }
+                                        if has_errors
+                                            && ui
+                                                .small_button("Fix")
+                                                .backing_on_hover_text("Run auto-repair on this part")
+                                                .clicked()
+                                        {
+                                            do_repair = true;
+                                        }
+                                        if ui
+                                            .small_button("Exit (Esc)")
+                                            .backing_on_hover_text("Return to build chamber view")
+                                            .clicked()
+                                        {
+                                            do_exit = true;
+                                        }
+                                    });
+                                });
+                            })
+                            .response
+                    },
+                );
+                self.error_hud_rect = Some(hud_resp.inner.rect);
+
+                if do_zoom_errors {
+                    self.zoom_camera_to_mesh_errors();
+                }
+                if do_frame_part
+                    && let Some(proto) = self.job.part(insp.part_id)
+                {
+                    let wb = proto.mesh.world_bounds(&insp.transform);
+                    viewport::frame_camera_on_bounds(&mut self.camera, wb, 1.35);
+                }
+                if do_toggle_xray {
+                    if let Some(cur) = &mut self.error_inspect {
+                        cur.xray_edges = !cur.xray_edges;
+                    }
+                    self.mark_dirty();
+                }
+                if do_repair {
+                    self.push_undo();
+                    self.repair_part_mesh(insp.part_id);
+                }
+                if do_exit {
+                    self.close_error_inspection();
+                }
+            } else {
+                self.error_hud_rect = None;
             }
         });
     }

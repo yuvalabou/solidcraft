@@ -567,6 +567,100 @@ use solidcraft_viewport::StandardView;
         assert_eq!(app.faulty_placed_instance_ids(), vec![faulty_id]);
     }
 
+    fn open_cube_mesh() -> TriMesh {
+        let positions = vec![
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 10.0, 10.0],
+        ];
+        // Cube missing the +Z top face (2 triangles).
+        let indices = vec![
+            [0, 3, 2],
+            [0, 2, 1],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 3, 7],
+            [2, 7, 6],
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
+        ];
+        TriMesh::from_indexed(positions, indices).expect("open cube")
+    }
+
+    #[test]
+    fn repair_part_mesh_updates_prototype_and_clears_faulty_flag() {
+        let mut app = NestCraftApp::new();
+        let pid = app.job.add_part("BrokenCube".to_owned(), Arc::new(open_cube_mesh()));
+        let iid = app.job.add_instance_on_floor_next(pid).expect("instance");
+
+        assert_eq!(app.faulty_placed_instance_ids(), vec![iid]);
+
+        app.push_undo();
+        assert!(app.repair_part_mesh(pid));
+        assert!(app.faulty_placed_instance_ids().is_empty());
+        assert!(
+            app.manifold_report(pid)
+                .is_some_and(|r| r.is_watertight_manifold())
+        );
+
+        // Undo restores the original non-watertight mesh and re-flags the instance.
+        assert!(app.undo());
+        assert_eq!(app.faulty_placed_instance_ids(), vec![iid]);
+    }
+
+    #[test]
+    fn repair_selected_parts_dedups_prototypes_and_uses_single_undo() {
+        let mut app = NestCraftApp::new();
+        let pid = app.job.add_part("BrokenCube".to_owned(), Arc::new(open_cube_mesh()));
+        let id1 = app.job.add_instance_on_floor_next(pid).expect("inst1");
+        let id2 = app.job.add_instance_on_floor_next(pid).expect("inst2");
+        app.selected_set.insert(id1);
+        app.selected_set.insert(id2);
+        app.selected = Some(id1);
+
+        assert_eq!(app.faulty_placed_instance_ids().len(), 2);
+        let undo_before = app.undo_stack.len();
+
+        app.repair_selected_parts();
+        assert_eq!(app.undo_stack.len(), undo_before + 1);
+        assert!(app.faulty_placed_instance_ids().is_empty());
+
+        // Single undo reverts both instances back to the original broken prototype.
+        assert!(app.undo());
+        assert_eq!(app.faulty_placed_instance_ids().len(), 2);
+    }
+
+    #[test]
+    fn error_inspection_isolates_part_zooms_to_errors_and_restores_camera_on_exit() {
+        let mut app = NestCraftApp::new();
+        let pid = app.job.add_part("BrokenCube".to_owned(), Arc::new(open_cube_mesh()));
+        let iid = app.job.add_instance_on_floor_next(pid).expect("inst");
+        let orig_cam = app.camera.clone();
+
+        app.open_error_inspection(pid, Some(iid));
+        let insp = app.error_inspect.as_ref().expect("inspection active");
+        assert_eq!(insp.part_id, pid);
+        assert_eq!(insp.errors.boundary_edges.len(), 4);
+        assert!(app.scene_dirty);
+        app.sync_scene_if_dirty();
+        assert!(!app.scene_dirty);
+
+        let part_dist = app.camera.distance;
+        app.zoom_camera_to_mesh_errors();
+        assert!(app.camera.distance > 0.0 && app.camera.distance <= part_dist * 2.0);
+
+        app.close_error_inspection();
+        assert!(app.error_inspect.is_none());
+        assert!((app.camera.distance - orig_cam.distance).abs() < 1e-6);
+    }
+
     #[test]
     fn rotate_transform_around_pivot_rotates_90_deg_around_z() {
         let orig = [
@@ -1925,4 +2019,62 @@ use solidcraft_viewport::StandardView;
         assert_eq!(loaded.company_name, "Hirsh Prototypes");
         assert!((loaded.part_margin - 1.35).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_process_applies_individually_to_all_selected_parts() {
+        use crate::ui_parts_panel::inspector::PostProcessEdit;
+        use nestcraft_core::model::ThreadedInsertSpec;
+
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        app.add_sample_part();
+        app.add_sample_part();
+        assert_eq!(app.job.instances.len(), 3);
+
+        let id0 = app.job.instances[0].id;
+        let id1 = app.job.instances[1].id;
+        let id2 = app.job.instances[2].id;
+        let pid0 = app.job.instances[0].part_id;
+        let pid1 = app.job.instances[1].part_id;
+        let pid2 = app.job.instances[2].part_id;
+        assert_ne!(pid0, pid1);
+        assert_ne!(pid1, pid2);
+
+        // Give part 1 pre-existing individual settings that must be preserved.
+        if let Some(p1) = app.job.part_mut(pid1) {
+            p1.quoting.paint_coating = true;
+            p1.quoting.paint_spec = "Matte Grey".to_owned();
+            p1.quoting.dye_color = "Navy".to_owned();
+        }
+
+        // Select parts 0 and 1 (leave part 2 unselected).
+        app.select_instance(Some(id0));
+        app.toggle_select_instance(id1);
+        assert_eq!(app.selected_part_ids(), vec![pid0, pid1]);
+
+        app.apply_post_process_to_selected(&PostProcessEdit::SetAmtBlast(true));
+        app.apply_post_process_to_selected(&PostProcessEdit::SetDyeDipping(true));
+        app.apply_post_process_to_selected(&PostProcessEdit::AddInsert(
+            ThreadedInsertSpec::from_catalog("m3", 4),
+        ));
+        app.apply_post_process_to_selected(&PostProcessEdit::SetShopNotes("Check threads".to_owned()));
+
+        let q0 = &app.job.part(pid0).expect("part 0").quoting;
+        let q1 = &app.job.part(pid1).expect("part 1").quoting;
+        let q2 = &app.job.part(pid2).expect("part 2").quoting;
+
+        assert!(q0.amt_blast && q1.amt_blast && !q2.amt_blast);
+        assert!(q0.dye_dipping && q1.dye_dipping && !q2.dye_dipping);
+        assert_eq!(q0.dye_color, "Black");
+        assert_eq!(q1.dye_color, "Navy");
+        assert!(!q0.paint_coating);
+        assert!(q1.paint_coating && q1.paint_spec == "Matte Grey");
+        assert_eq!(q0.inserts.len(), 1);
+        assert_eq!(q1.inserts.len(), 1);
+        assert!(q2.inserts.is_empty());
+        assert_eq!(q0.shop_notes, "Check threads");
+        assert_eq!(q1.shop_notes, "Check threads");
+        assert!(q2.shop_notes.is_empty());
+        let _ = id2;
     }

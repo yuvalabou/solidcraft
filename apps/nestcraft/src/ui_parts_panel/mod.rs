@@ -1,6 +1,6 @@
 //! Left sidebar: Build Parts Browser and Selected Part configuration.
 
-mod inspector;
+pub(crate) mod inspector;
 mod tree;
 
 use crate::app::{NestCraftApp, render_part_thumbnail};
@@ -169,6 +169,7 @@ impl NestCraftApp {
                     | TreeAction::SetColor(_, _)
                     | TreeAction::PickColor(_)
                     | TreeAction::ShellsToParts(_)
+                    | TreeAction::InspectErrors(_, _)
                     | TreeAction::AlignFace(_)
                     | TreeAction::OpenScale(_)
                     | TreeAction::OpenSinterbox(_)
@@ -316,6 +317,12 @@ impl NestCraftApp {
                 }
                 TreeAction::SplitShells(pid) => {
                     self.split_part_shells(pid);
+                }
+                TreeAction::RepairMesh(pid) => {
+                    self.repair_part_mesh(pid);
+                }
+                TreeAction::InspectErrors(pid, iid) => {
+                    self.open_error_inspection(pid, iid);
                 }
                 TreeAction::ShellsToParts(id) => {
                     let ids = if self.selected_set.contains(&id) {

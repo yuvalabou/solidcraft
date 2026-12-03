@@ -31,6 +31,8 @@ pub(super) enum TreeAction {
     DeleteGroup(GroupId),
     RemoveEmptyGroups,
     SplitShells(PartId),
+    RepairMesh(PartId),
+    InspectErrors(PartId, Option<InstanceId>),
     ShellsToParts(InstanceId),
     AlignFace(InstanceId),
     OpenScale(InstanceId),
@@ -56,6 +58,7 @@ pub(super) struct CachedInstanceRow {
     pub above_floor: bool,
     pub in_nbz: bool,
     pub group_hidden: bool,
+    pub non_manifold: bool,
     pub tooltip: Option<String>,
 }
 
@@ -149,6 +152,9 @@ impl PartsPanelCache {
                         let above_floor = job.is_instance_above_floor(inst.id);
                         let in_nbz = job.is_instance_in_no_build_zone(inst.id);
                         let visible = job.is_instance_visible(inst);
+                        let non_manifold = manifold_cache
+                            .get(&inst.part_id)
+                            .is_some_and(|r| !r.is_watertight_manifold());
                         let mut tag = String::new();
                         if inst.hidden {
                             tag.push_str(" [HIDDEN]");
@@ -165,6 +171,9 @@ impl PartsPanelCache {
                         if in_nbz {
                             tag.push_str(" [NBZ]");
                         }
+                        if non_manifold {
+                            tag.push_str(" [!]");
+                        }
                         let label = format!("#{} {part_name}{tag}", inst.id.0);
                         self.rows.push(TreeRow::GroupMember(CachedInstanceRow {
                             id: inst.id,
@@ -179,6 +188,7 @@ impl PartsPanelCache {
                             above_floor,
                             in_nbz,
                             group_hidden: group.hidden,
+                            non_manifold,
                             tooltip: None,
                         }));
                     }
@@ -260,6 +270,7 @@ impl PartsPanelCache {
                     above_floor,
                     in_nbz,
                     group_hidden: false,
+                    non_manifold,
                     tooltip: Some(tooltip),
                 }));
                 continue;
@@ -313,6 +324,7 @@ impl PartsPanelCache {
                         above_floor,
                         in_nbz,
                         group_hidden: false,
+                        non_manifold,
                         tooltip: None,
                     }));
                 }
@@ -346,7 +358,9 @@ fn compute_tree_fingerprint(
             r.is_watertight_manifold().hash(&mut hasher);
             r.shell_count.hash(&mut hasher);
             r.boundary_edge_count.hash(&mut hasher);
+            r.non_manifold_edge_count.hash(&mut hasher);
             r.flipped_edge_count.hash(&mut hasher);
+            r.degenerate_triangle_count.hash(&mut hasher);
         } else {
             false.hash(&mut hasher);
         }
@@ -512,7 +526,24 @@ pub(super) fn draw_parts_tree(
                         let resp = ui
                             .horizontal(|ui| {
                                 ui.add_space(ui.spacing().indent);
-                                ui.selectable_label(is_sel, rich)
+                                let lbl = ui.selectable_label(is_sel, rich);
+                                if inst.non_manifold {
+                                    if ui
+                                        .small_button("Fix")
+                                        .backing_on_hover_text("Auto-repair mesh (weld, fix winding, fill holes)")
+                                        .clicked()
+                                    {
+                                        actions.push(TreeAction::RepairMesh(inst.part_id));
+                                    }
+                                    if ui
+                                        .small_button("Errors")
+                                        .backing_on_hover_text("Isolate part and highlight mesh errors in 3D")
+                                        .clicked()
+                                    {
+                                        actions.push(TreeAction::InspectErrors(inst.part_id, Some(inst.id)));
+                                    }
+                                }
+                                lbl
                             })
                             .inner;
                         handle_instance_click(&resp, ui, inst.id, actions);
@@ -558,7 +589,24 @@ pub(super) fn draw_parts_tree(
                                             .tint(thumb_tint),
                                     );
                                 }
-                                ui.selectable_label(is_sel, rich)
+                                let lbl = ui.selectable_label(is_sel, rich);
+                                if inst.non_manifold {
+                                    if ui
+                                        .small_button("Fix")
+                                        .backing_on_hover_text("Auto-repair mesh (weld, fix winding, fill holes)")
+                                        .clicked()
+                                    {
+                                        actions.push(TreeAction::RepairMesh(inst.part_id));
+                                    }
+                                    if ui
+                                        .small_button("Errors")
+                                        .backing_on_hover_text("Isolate part and highlight mesh errors in 3D")
+                                        .clicked()
+                                    {
+                                        actions.push(TreeAction::InspectErrors(inst.part_id, Some(inst.id)));
+                                    }
+                                }
+                                lbl
                             })
                             .inner;
                         if let Some(tip) = &inst.tooltip {
@@ -605,6 +653,22 @@ pub(super) fn draw_parts_tree(
                                     .clicked()
                             {
                                 actions.push(TreeAction::SplitShells(*part_id));
+                            }
+                            if *non_manifold {
+                                if ui
+                                    .small_button("Fix")
+                                    .backing_on_hover_text("Auto-repair mesh (weld, fix winding, fill holes)")
+                                    .clicked()
+                                {
+                                    actions.push(TreeAction::RepairMesh(*part_id));
+                                }
+                                if ui
+                                    .small_button("Errors")
+                                    .backing_on_hover_text("Isolate part and highlight mesh errors in 3D")
+                                    .clicked()
+                                {
+                                    actions.push(TreeAction::InspectErrors(*part_id, None));
+                                }
                             }
                         });
                     }
@@ -743,6 +807,14 @@ fn draw_instance_context_menu(
         }
         if ui.button("Shells to Parts").clicked() {
             actions.push(TreeAction::ShellsToParts(inst.id));
+            ui.close();
+        }
+        if ui.button("Repair Mesh").clicked() {
+            actions.push(TreeAction::RepairMesh(inst.part_id));
+            ui.close();
+        }
+        if ui.button("Show Mesh Errors").clicked() {
+            actions.push(TreeAction::InspectErrors(inst.part_id, Some(inst.id)));
             ui.close();
         }
         if ui
