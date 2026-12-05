@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 
 use schemars::Schema;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::check::schema_keys;
 use super::features::{BoxParams, ExtrudeParams};
@@ -660,6 +661,7 @@ fn ui_prefs_theme_options_output_schema_matches_serialized_reply() {
         ]
         .into(),
         theme_option_notices: vec![ThemeOptionNotice { id: "removed".into(), kind: ThemeOptionNoticeKind::UnknownOption }],
+        theme_accent: None,
     };
     let reply = PrefsReply { options, settings: [("theme".into(), json!("a")), ("theme_options".into(), json!({"a":{"enabled":true}}))].into() };
     let value = serde_json::to_value(&reply).unwrap();
@@ -1191,7 +1193,13 @@ fn picks_are_still_looked_up_one_at_a_time() {
         "invalid parameters for `solid.fillet`: Body1 has no edge 999"
     );
     let far = error(&mut s, "solid.fillet", fillet(json!([[100, 100, 100], [1, 2]])));
-    assert!(far.starts_with("invalid parameters for `solid.fillet`: no edge at [100, 100, 100]"), "{far}");
+    assert!(far.starts_with("invalid parameters for `solid.fillet`: edge pick 1 of 2: no edge at [100, 100, 100]"), "{far}");
+    // In a long list the refusal says which entry it is, not only where (#26245); a lone pick
+    // needs no number.
+    let second = error(&mut s, "solid.fillet", fillet(json!([{"body": "Body1", "index": 0}, [100, 100, 100], [1, 2]])));
+    assert!(second.starts_with("invalid parameters for `solid.fillet`: edge pick 2 of 3: no edge at [100, 100, 100]"), "{second}");
+    let lone = error(&mut s, "solid.fillet", fillet(json!([[100, 100, 100]])));
+    assert!(lone.starts_with("invalid parameters for `solid.fillet`: no edge at [100, 100, 100]"), "{lone}");
     let unknown = error(&mut s, "solid.shell", json!({"thickness": 1, "faces": ["NoSuchFace"]}));
     assert!(!unknown.is_empty());
     assert_eq!(error(&mut s, "solid.shell", json!({"thickness": 1, "faces": ["NoSuchFace", true]})), unknown, "the name is looked up first");
@@ -1509,21 +1517,28 @@ fn step_and_component_link_schema_keys_and_replies() {
     assert_keys(
         input_schema_for::<InsertStepParams>(),
         &[
+            "angle",
+            "axis",
             "body_index",
             "envelope",
             "flatten",
             "folder",
+            "format",
             "history",
             "link",
             "matrix",
             "name",
             "names",
+            "options",
+            "origin",
             "overwrite",
+            "parent",
             "path",
             "reader",
             "split_folder",
             "split_to_files",
             "tolerance",
+            "translate",
             "up",
         ],
     );
