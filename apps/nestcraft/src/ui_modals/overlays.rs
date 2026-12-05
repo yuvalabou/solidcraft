@@ -220,7 +220,11 @@ impl NestCraftApp {
                 })
                 .inner
             });
-            self.export_stl_selected_only = scope_idx == 1;
+            let new_selected_only = scope_idx == 1;
+            if new_selected_only != self.export_stl_selected_only {
+                self.export_stl_selected_only = new_selected_only;
+                self.export_stl_collision_error = None;
+            }
 
             row(ui, "Prefix (ASCII)", |ui| {
                 if ui
@@ -273,6 +277,10 @@ impl NestCraftApp {
                 &self.export_stl_suffix,
             );
             status_line(ui, &format!("Preview: {preview_stem}.stl"), StatusTone::Dim);
+            if let Some(err) = &self.export_stl_collision_error {
+                ui.add_space(4.0);
+                status_line(ui, err, StatusTone::Error);
+            }
 
             ui.separator();
             ui.horizontal(|ui| {
@@ -290,19 +298,34 @@ impl NestCraftApp {
         }
 
         if do_export {
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                match self.export_individual_stls(&dir) {
-                    Ok(n) => {
-                        self.status = format!("Exported {n} STL file(s) to {}", dir.display());
-                        self.export_stl_dialog_open = false;
+            match self.check_export_stl_bed_collisions() {
+                Err((msg, colliding_ids)) => {
+                    self.export_stl_collision_error = Some(msg.clone());
+                    self.status = msg;
+                    if self.scene_cache.collision_ids != colliding_ids {
+                        self.scene_cache.collision_ids = colliding_ids;
+                        self.mark_dirty();
                     }
-                    Err(e) => {
-                        self.status = e;
+                }
+                Ok(()) => {
+                    self.export_stl_collision_error = None;
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        match self.export_individual_stls(&dir) {
+                            Ok(n) => {
+                                self.status = format!("Exported {n} STL file(s) to {}", dir.display());
+                                self.export_stl_dialog_open = false;
+                            }
+                            Err(e) => {
+                                self.export_stl_collision_error = Some(e.clone());
+                                self.status = e;
+                            }
+                        }
                     }
                 }
             }
         } else if cancel || !open {
             self.export_stl_dialog_open = false;
+            self.export_stl_collision_error = None;
         }
     }
 

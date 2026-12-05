@@ -27,6 +27,7 @@ mod view_spec;
 
 pub use analysis::AnalysisMode;
 pub use analysis::SceneAnalysis;
+pub use cad_values::Vec3;
 pub use camera::Camera;
 pub use camera::CameraAnim;
 pub use camera::FrameFace;
@@ -68,6 +69,5 @@ pub use scene::section_hatch;
 pub use scene::section_hatch_line;
 pub use scene::section_hatch_of;
 pub use scene::section_plane_frame;
-pub use solidcore_record::Vec3;
 pub use solidcore_tess::Mesh;
 pub use view_spec::ViewSpec;

@@ -338,6 +338,63 @@ pub fn detect_collisions_with_progress(
     assemble_report(clearance, pitch, &pair_results)
 }
 
+/// Fast exact BVH hard-collision & touch check for visible parts on the build bed.
+///
+/// Returns all colliding or touching `(a, b)` pairs (sorted deterministically with
+/// `a.0 <= b.0`) whose triangle meshes intersect or touch (`MeshBvh::violates_clearance`
+/// at `0.0 mm`, catching piercing intersections, coplanar face-to-face contact, and
+/// grazing edge/vertex contact within `1e-3 mm`) or where one connected component is
+/// strictly contained inside the other (exact solid-angle generalized winding number).
+///
+/// Unlike [`detect_collisions`], this skips clearance-distance queries and overlap
+/// voxel/quad extraction, making it suitable as a fast pre-export safety gate.
+/// When `subset_ids` is `Some(ids)`, only visible on-bed instances in `ids` are tested
+/// against each other.
+pub fn detect_exact_bvh_bed_collisions(
+    job: &BuildJob,
+    subset_ids: Option<&HashSet<InstanceId>>,
+) -> Vec<CollisionPair> {
+    let mut part_accel = HashMap::new();
+    // Pad broadphase AABBs slightly (0.02 mm) so exact face-to-face / grazing touches
+    // are never skipped by floating-point boundary rounding.
+    let mut entries = build_entries(job, 0.02, &mut part_accel);
+    if let Some(allowed) = subset_ids {
+        entries.retain(|e| allowed.contains(&e.id));
+    }
+    let candidate_pairs = collect_candidate_pairs(&entries, None, |e| e.id, |e| e.wb_pad);
+    if candidate_pairs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut pairs: Vec<CollisionPair> = candidate_pairs
+        .par_iter()
+        .filter_map(|&(i, j)| {
+            let (ea, eb) = if entries[i].id.0 <= entries[j].id.0 {
+                (&entries[i], &entries[j])
+            } else {
+                (&entries[j], &entries[i])
+            };
+            if !aabbs_overlap(ea.wb_pad, eb.wb_pad) {
+                return None;
+            }
+            let touches_or_intersects = MeshBvh::violates_clearance(
+                &ea.bvh, ea.mesh, &ea.tf, &eb.bvh, eb.mesh, &eb.tf, 0.0, 0.0,
+            );
+            let collides = touches_or_intersects
+                || any_component_strictly_inside(ea, eb)
+                || any_component_strictly_inside(eb, ea);
+            collides.then_some(CollisionPair {
+                a: ea.id,
+                b: eb.id,
+                is_hard_intersection: true,
+            })
+        })
+        .collect();
+
+    pairs.sort_unstable_by_key(|p| (p.a.0, p.b.0));
+    pairs
+}
+
 struct Entry<'a> {
     id: InstanceId,
     part_id: PartId,
@@ -1891,5 +1948,47 @@ mod tests {
         let cached_rep = cache.sync(&job, 2.0);
         assert!(cached_rep.pairs.is_empty());
         assert_eq!(cache.last_tested_pairs(), 0);
+    }
+
+    #[test]
+    fn exact_bvh_bed_collisions_detects_intersections_and_containment_only() {
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        job.clearance_mm = 5.0;
+        let big = job.add_part("Big30", cube_mesh(30.0));
+        let small = job.add_part("Small10", cube_mesh(10.0));
+
+        // Two parts spaced 1 mm apart (violates 5 mm clearance, but NOT a hard BVH collision).
+        let a = job.add_instance(big, translated(10.0, 10.0, 0.0)).expect("a");
+        let b = job.add_instance(big, translated(41.0, 10.0, 0.0)).expect("b");
+        assert!(
+            detect_exact_bvh_bed_collisions(&job, None).is_empty(),
+            "clearance-only proximity must not trigger exact hard BVH collision"
+        );
+
+        // Exact face-to-face coplanar touch (x = 40.0 on both cubes, 0 mm gap) MUST be caught.
+        let touch = job.add_instance(big, translated(40.0, 50.0, 0.0)).expect("touch");
+        let touch_ref = job.add_instance(big, translated(10.0, 50.0, 0.0)).expect("touch_ref");
+        let touching = detect_exact_bvh_bed_collisions(&job, None);
+        assert_eq!(touching.len(), 1, "coplanar face-to-face touch must be caught");
+        assert_eq!((touching[0].a, touching[0].b), (touch, touch_ref));
+
+        // Remove the touching test pair before testing containment.
+        job.instances.retain(|inst| inst.id != touch && inst.id != touch_ref);
+
+        // Place small cube strictly inside `a` (containment without surface intersection).
+        let inner = job.add_instance(small, translated(20.0, 20.0, 10.0)).expect("inner");
+        let contained = detect_exact_bvh_bed_collisions(&job, None);
+        assert_eq!(contained.len(), 1);
+        assert_eq!((contained[0].a, contained[0].b), (a, inner));
+        assert!(contained[0].is_hard_intersection);
+
+        // Subset containing only `a` and `b` has no collision.
+        let subset: HashSet<InstanceId> = [a, b].into_iter().collect();
+        assert!(detect_exact_bvh_bed_collisions(&job, Some(&subset)).is_empty());
+
+        // Overlapping parts off the bed (+X overflow) are ignored.
+        let _off_a = job.add_instance(small, translated(240.0, 10.0, 0.0)).expect("off_a");
+        let _off_b = job.add_instance(small, translated(242.0, 10.0, 0.0)).expect("off_b");
+        assert_eq!(detect_exact_bvh_bed_collisions(&job, None).len(), 1);
     }
 }

@@ -382,6 +382,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) export_stl_suffix: String,
     pub(crate) export_stl_include_id: bool,
     pub(crate) export_stl_apply_transform: bool,
+    pub(crate) export_stl_collision_error: Option<String>,
     pub(crate) drag_state: Option<DragState>,
     pub(crate) rotate_gizmo_open: bool,
     pub(crate) rotate_drag: Option<RotateDragState>,
@@ -1111,6 +1112,7 @@ impl NestCraftApp {
             export_stl_suffix: String::new(),
             export_stl_include_id: true,
             export_stl_apply_transform: true,
+            export_stl_collision_error: None,
             drag_state: None,
             rotate_gizmo_open: false,
             rotate_drag: None,
@@ -4050,6 +4052,52 @@ impl NestCraftApp {
         }
     }
 
+    /// Exact BVH hard-collision gate for STL job export.
+    ///
+    /// Returns `Err((message, colliding_ids))` if any exported visible parts on the build bed
+    /// collide on exact mesh-to-mesh BVH intersection or containment.
+    pub(crate) fn check_export_stl_bed_collisions(
+        &self,
+    ) -> Result<(), (String, HashSet<InstanceId>)> {
+        let subset = self.export_stl_selected_only.then_some(&self.selected_set);
+        let pairs = nestcraft_core::collision::detect_exact_bvh_bed_collisions(&self.job, subset);
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let mut colliding_ids = HashSet::with_capacity(pairs.len() * 2);
+        let label_for = |id: InstanceId| -> String {
+            self.job
+                .instances
+                .iter()
+                .find(|inst| inst.id == id)
+                .and_then(|inst| self.job.part(inst.part_id))
+                .map_or_else(
+                    || format!("#{}", id.0),
+                    |proto| format!("{} #{}", proto.name, id.0),
+                )
+        };
+        let mut preview = Vec::with_capacity(pairs.len().min(4));
+        for (idx, pair) in pairs.iter().enumerate() {
+            colliding_ids.insert(pair.a);
+            colliding_ids.insert(pair.b);
+            if idx < 4 {
+                preview.push(format!("{} <-> {}", label_for(pair.a), label_for(pair.b)));
+            }
+        }
+        let extra = if pairs.len() > 4 {
+            format!(" (+{} more)", pairs.len() - 4)
+        } else {
+            String::new()
+        };
+        let msg = format!(
+            "STL export blocked: {} colliding part pair(s) on bed (exact BVH): {}{}",
+            pairs.len(),
+            preview.join(", "),
+            extra
+        );
+        Err((msg, colliding_ids))
+    }
+
     pub(crate) fn export_individual_stls(&self, dir: &Path) -> Result<usize, String> {
         let instances: Vec<&nestcraft_core::model::PartInstance> = self
             .job
@@ -4066,6 +4114,8 @@ impl NestCraftApp {
         if instances.is_empty() {
             return Err("No matching parts to export".to_owned());
         }
+        self.check_export_stl_bed_collisions()
+            .map_err(|(msg, _)| msg)?;
         std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
         let mut used_names: HashSet<String> = HashSet::new();
         let mut count = 0usize;

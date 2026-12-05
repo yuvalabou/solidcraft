@@ -2100,3 +2100,53 @@ use solidcraft_viewport::StandardView;
         assert!(q2.shop_notes.is_empty());
         let _ = id2;
     }
+
+    #[test]
+    fn export_individual_stls_blocks_when_bed_parts_collide_on_exact_bvh() {
+        let dir = std::env::temp_dir().join(format!(
+            "nestcraft_export_bvh_collision_guard_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        app.add_sample_part();
+        assert_eq!(app.job.instances.len(), 2);
+
+        // Move instance 1 directly on top of instance 0 so they collide on the bed.
+        let tf0 = app.job.instances[0].transform;
+        app.job.instances[1].transform = tf0;
+
+        let err = app
+            .export_individual_stls(&dir)
+            .expect_err("colliding bed parts must block STL export");
+        assert!(
+            err.contains("STL export blocked") && err.contains("exact BVH"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            !dir.exists(),
+            "blocked STL export must not create output directory or write files"
+        );
+
+        // Selected-only export of a single part should still succeed even if another pair collides.
+        let id0 = app.job.instances[0].id;
+        app.select_instance(Some(id0));
+        app.export_stl_selected_only = true;
+        let exported_single = app
+            .export_individual_stls(&dir)
+            .expect("single selected part does not collide with itself");
+        assert_eq!(exported_single, 1);
+
+        // Separate the two parts on the bed and export all visible parts.
+        let _ = std::fs::remove_dir_all(&dir);
+        app.export_stl_selected_only = false;
+        app.job.instances[1].transform[0][3] = tf0[0][3] + 80.0;
+        let exported_all = app
+            .export_individual_stls(&dir)
+            .expect("separated bed parts should export cleanly");
+        assert_eq!(exported_all, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
