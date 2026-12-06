@@ -349,6 +349,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) sinterbox_single_gap: f32,
     pub(crate) label_ui: crate::ui_modals::labels::LabelUiState,
     pub(crate) sprue_ui: crate::ui_modals::sprue::SprueUiState,
+    pub(crate) measure_ui: crate::ui_modals::measure::MeasureUiState,
     pub(crate) boolean_ui: crate::ui_modals::boolean::BooleanUiState,
     pub(crate) split_ui: crate::ui_modals::split::SplitUiState,
     pub(crate) color_picker_open: bool,
@@ -1087,6 +1088,7 @@ impl NestCraftApp {
             sinterbox_single_gap: custom_clearance,
             label_ui: crate::ui_modals::labels::LabelUiState::default(),
             sprue_ui: crate::ui_modals::sprue::SprueUiState::default(),
+            measure_ui: crate::ui_modals::measure::MeasureUiState::default(),
             boolean_ui: crate::ui_modals::boolean::BooleanUiState::default(),
             split_ui: crate::ui_modals::split::SplitUiState::default(),
             color_picker_open: false,
@@ -1554,6 +1556,9 @@ impl NestCraftApp {
         }
         if self.sprue_ui.open {
             self.close_sprue_studio();
+        }
+        if self.measure_ui.open {
+            self.close_measure_studio();
         }
         self.zoom_rect_mode = false;
         self.zoom_rect = None;
@@ -2645,6 +2650,7 @@ impl NestCraftApp {
             || self.sinterbox_dialog_open
             || self.label_ui.open
             || self.sprue_ui.open
+            || self.measure_ui.open
             || self.color_picker_open
             || self.export_stl_dialog_open
             || self.report_dialog_open
@@ -4725,6 +4731,13 @@ impl NestCraftApp {
                 inst.color,
                 preview.as_ref(),
                 show_full_cluster,
+                &tokens,
+                &mut self.scene_cache,
+            )
+        } else if self.measure_ui.open {
+            viewport::build_measure_studio_scene(
+                &self.job,
+                &self.measure_ui,
                 &tokens,
                 &mut self.scene_cache,
             )

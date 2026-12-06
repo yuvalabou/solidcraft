@@ -2382,3 +2382,91 @@ use solidcraft_viewport::StandardView;
         assert_eq!(new_proto.name, "BoxA (Subtracted)");
         assert!((new_proto.mesh.volume_mm3 - 4000.0).abs() < 5.0);
     }
+
+    #[test]
+    fn measure_studio_workflow_isolated_single_and_multi_part() {
+        use crate::ui_modals::measure::{MeasureToolMode, MeasurementData};
+        use nestcraft_core::measure::{SnapCandidate, SnapKind};
+        use nestcraft_core::model::transform_from_translation_euler_deg;
+        use nestcraft_core::primitives::{box_mesh, cylinder_mesh};
+
+        let mut app = NestCraftApp::new();
+        let cyl = Arc::new(cylinder_mesh(16.0, 20.0, 32).unwrap());
+        let slab = Arc::new(box_mesh(20.0, 20.0, 0.5).unwrap());
+        let pc = app.job.add_part("Cyl16", cyl);
+        let ps = app.job.add_part("ThinSlab", slab);
+        let ic = app
+            .job
+            .add_instance(pc, transform_from_translation_euler_deg([20.0, 20.0, 0.0], [0.0; 3]))
+            .unwrap();
+        let is = app
+            .job
+            .add_instance(ps, transform_from_translation_euler_deg([60.0, 20.0, 0.0], [0.0; 3]))
+            .unwrap();
+
+        // 1. Multi-part selection opens Measure Studio isolating both parts and saves camera.
+        app.select_instance(Some(ic));
+        app.selected_set.insert(is);
+        let orig_cam = app.camera;
+        app.open_measure_studio(None);
+        assert!(app.measure_ui.open);
+        assert_eq!(app.measure_ui.target_instance_ids, vec![ic, is]);
+        assert!(app.measure_ui.feature_index.is_some());
+        assert_eq!(app.measure_ui.bvh_cache.len(), 2);
+
+        // 2. Point-to-point measurement between the two isolated parts.
+        app.on_measure_click(SnapCandidate {
+            world_point: [20.0, 20.0, 0.0],
+            world_normal: [0.0, 0.0, 1.0],
+            instance_id: ic,
+            tri_index: 0,
+            edge_index: None,
+            kind: SnapKind::Vertex,
+        });
+        assert_eq!(app.measure_ui.pending_picks.len(), 1);
+        app.on_measure_click(SnapCandidate {
+            world_point: [60.0, 20.0, 0.0],
+            world_normal: [0.0, 0.0, 1.0],
+            instance_id: is,
+            tri_index: 0,
+            edge_index: None,
+            kind: SnapKind::Vertex,
+        });
+        assert!(app.measure_ui.pending_picks.is_empty());
+        assert_eq!(app.measure_ui.measurements.len(), 1);
+        match &app.measure_ui.measurements[0].data {
+            MeasurementData::PointToPoint(m) => assert!((m.distance_mm - 40.0).abs() < 1e-4),
+            other => panic!("expected PointToPoint, got {other:?}"),
+        }
+
+        // 3. Auto circular detection on the cylinder's first sharp edge.
+        app.measure_ui.mode = MeasureToolMode::CircularAuto;
+        app.on_measure_click(SnapCandidate {
+            world_point: [28.0, 20.0, 0.0],
+            world_normal: [0.0, 0.0, 1.0],
+            instance_id: ic,
+            tri_index: 0,
+            edge_index: Some(0),
+            kind: SnapKind::EdgePoint,
+        });
+        assert_eq!(app.measure_ui.measurements.len(), 2);
+        match &app.measure_ui.measurements[1].data {
+            MeasurementData::Circular(c) => {
+                assert!((c.diameter_mm - 16.0).abs() < 0.1, "diam={}", c.diameter_mm);
+            }
+            other => panic!("expected Circular, got {other:?}"),
+        }
+
+        // 4. Wall thickness heatmap flags the 0.5 mm thin slab below 0.8 mm threshold.
+        app.run_measure_thickness_heatmap();
+        let rep = app.measure_ui.heatmap_report.as_ref().expect("heatmap report");
+        assert!(rep.total_thin_tris > 0);
+        assert!(rep.min_thickness_mm.is_some_and(|t| (t - 0.5).abs() < 0.05));
+
+        // 5. Closing Measure Studio restores original camera and clears caches.
+        app.close_measure_studio();
+        assert!(!app.measure_ui.open);
+        assert_eq!(app.camera.distance, orig_cam.distance);
+        assert!(app.measure_ui.feature_index.is_none());
+        assert!(app.measure_ui.bvh_cache.is_empty());
+    }

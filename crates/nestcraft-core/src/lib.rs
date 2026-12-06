@@ -18,6 +18,7 @@ pub mod interlock;
 pub mod io;
 pub mod label;
 pub mod manifold;
+pub mod measure;
 pub mod model;
 pub mod nest2d;
 pub mod nest3d;

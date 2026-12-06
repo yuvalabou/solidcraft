@@ -6,6 +6,7 @@ mod failed_print;
 mod gravity_settle;
 pub(crate) mod labels;
 mod library;
+pub(crate) mod measure;
 mod nest2d;
 mod nest3d;
 pub(crate) mod nest3d_profiler;

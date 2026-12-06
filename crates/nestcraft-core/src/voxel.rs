@@ -2062,6 +2062,98 @@ impl MeshBvh {
         }
     }
 
+    /// Cast a local-space ray `(origin + t * dir)` against `mesh` and return the closest hit
+    /// `(t, tri_index)` within `[t_min, t_max]`, optionally skipping `exclude_tri`.
+    pub fn raycast(
+        &self,
+        mesh: &TriMesh,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+        exclude_tri: Option<usize>,
+    ) -> Option<(f32, usize)> {
+        if self.nodes.is_empty()
+            || !t_min.is_finite()
+            || !t_max.is_finite()
+            || t_min > t_max
+            || !origin.iter().all(|v| v.is_finite())
+            || !dir.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let dir_len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+        if dir_len_sq <= 1e-18 {
+            return None;
+        }
+
+        let mut best_t = t_max;
+        let mut best_tri: Option<usize> = None;
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        ray_aabb_t(origin, dir, self.nodes[0].bounds, t_min, best_t)?;
+        stack.push(0);
+
+        while let Some(idx) = stack.pop() {
+            let Some(node) = self.nodes.get(idx as usize) else {
+                continue;
+            };
+            if node.is_leaf {
+                let start = node.left_or_first as usize;
+                let end = start.saturating_add(node.count_or_right as usize).min(self.tri_order.len());
+                for &tri_u32 in &self.tri_order[start..end] {
+                    let tri_i = tri_u32 as usize;
+                    if exclude_tri == Some(tri_i) {
+                        continue;
+                    }
+                    let Some(&[i0, i1, i2]) = mesh.indices.get(tri_i) else {
+                        continue;
+                    };
+                    let (Some(&a), Some(&b), Some(&c)) = (
+                        mesh.positions.get(i0 as usize),
+                        mesh.positions.get(i1 as usize),
+                        mesh.positions.get(i2 as usize),
+                    ) else {
+                        continue;
+                    };
+                    if let Some(t) = ray_tri_hit(origin, dir, a, b, c)
+                        && t >= t_min
+                        && t < best_t
+                    {
+                        best_t = t;
+                        best_tri = Some(tri_i);
+                    }
+                }
+            } else {
+                let l_idx = node.left_or_first;
+                let r_idx = node.count_or_right;
+                let tl = self
+                    .nodes
+                    .get(l_idx as usize)
+                    .and_then(|n| ray_aabb_t(origin, dir, n.bounds, t_min, best_t));
+                let tr = self
+                    .nodes
+                    .get(r_idx as usize)
+                    .and_then(|n| ray_aabb_t(origin, dir, n.bounds, t_min, best_t));
+                match (tl, tr) {
+                    (Some(a), Some(b)) => {
+                        if a <= b {
+                            stack.push(r_idx);
+                            stack.push(l_idx);
+                        } else {
+                            stack.push(l_idx);
+                            stack.push(r_idx);
+                        }
+                    }
+                    (Some(_), None) => stack.push(l_idx),
+                    (None, Some(_)) => stack.push(r_idx),
+                    (None, None) => {}
+                }
+            }
+        }
+
+        best_tri.map(|tri_i| (best_t, tri_i))
+    }
+
     /// Find the closest surface points `(point_a_world, point_b_world, dist_mm)` between `mesh_a`
     /// and `mesh_b` under world transforms `tf_a` and `tf_b`, pruning branches farther than `max_dist_mm`.
     pub fn min_distance_between(
@@ -2224,6 +2316,74 @@ fn merge_aabb(a: Aabb, b: Aabb) -> Aabb {
         [a[0][0].min(b[0][0]), a[0][1].min(b[0][1]), a[0][2].min(b[0][2])],
         [a[1][0].max(b[1][0]), a[1][1].max(b[1][1]), a[1][2].max(b[1][2])],
     ]
+}
+
+fn ray_aabb_t(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    [lo, hi]: Aabb,
+    t_min: f32,
+    t_max: f32,
+) -> Option<f32> {
+    let mut t0 = t_min;
+    let mut t1 = t_max;
+    for k in 0..3 {
+        if dir[k].abs() < 1e-12 {
+            if origin[k] < lo[k] || origin[k] > hi[k] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir[k];
+            let mut a = (lo[k] - origin[k]) * inv;
+            let mut b = (hi[k] - origin[k]) * inv;
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some(t0)
+}
+
+fn ray_tri_hit(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) -> Option<f32> {
+    let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let p = [
+        dir[1] * e2[2] - dir[2] * e2[1],
+        dir[2] * e2[0] - dir[0] * e2[2],
+        dir[0] * e2[1] - dir[1] * e2[0],
+    ];
+    let det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = [origin[0] - a[0], origin[1] - a[1], origin[2] - a[2]];
+    let u = (tvec[0] * p[0] + tvec[1] * p[1] + tvec[2] * p[2]) * inv_det;
+    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+        return None;
+    }
+    let q = [
+        tvec[1] * e1[2] - tvec[2] * e1[1],
+        tvec[2] * e1[0] - tvec[0] * e1[2],
+        tvec[0] * e1[1] - tvec[1] * e1[0],
+    ];
+    let v = (dir[0] * q[0] + dir[1] * q[1] + dir[2] * q[2]) * inv_det;
+    if v < -1e-6 || u + v > 1.0 + 1e-6 {
+        return None;
+    }
+    let t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv_det;
+    if t.is_finite() { Some(t) } else { None }
 }
 
 fn build_bvh_rec(

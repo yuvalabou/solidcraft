@@ -274,6 +274,9 @@ impl NestCraftApp {
         if self.sprue_ui.open {
             self.close_sprue_studio();
         }
+        if self.measure_ui.open {
+            self.close_measure_studio();
+        }
         self.rotate_gizmo_open = false;
         self.drag_state = None;
         self.rotate_drag = None;

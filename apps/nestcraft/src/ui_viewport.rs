@@ -87,7 +87,8 @@ impl NestCraftApp {
             let inspecting_errors = self.error_inspect.is_some();
             let label_studio = self.label_ui.open;
             let sprue_studio = self.sprue_ui.open;
-            let isolated_view = inspecting_errors || label_studio || sprue_studio;
+            let measure_studio = self.measure_ui.open;
+            let isolated_view = inspecting_errors || label_studio || sprue_studio || measure_studio;
             let gizmo = if !isolated_view && self.rotate_gizmo_open && self.align_face_target.is_none() && !self.zoom_rect_mode {
                 viewport::project_rotation_gizmo(&self.job, &self.selected_set, &self.camera, rect, z_only_gizmo)
             } else {
@@ -487,14 +488,27 @@ impl NestCraftApp {
             let over_studio_hud = resp.hover_pos().is_some_and(|p| {
                 self.label_ui.hud_rect.is_some_and(|r| r.contains(p))
                     || self.sprue_ui.hud_rect.is_some_and(|r| r.contains(p))
+                    || self.measure_ui.hud_rect.is_some_and(|r| r.contains(p))
             });
-            if studio_picking
+            if (studio_picking || measure_studio)
                 && !over_compass
                 && !over_view_bar
                 && !over_studio_hud
                 && resp.hovered()
             {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if measure_studio
+                && !over_compass
+                && !over_view_bar
+                && !over_studio_hud
+                && self.compass_drag.at.is_none()
+                && let Some(pos) = resp.hover_pos()
+            {
+                self.measure_ui.hovered_snap =
+                    viewport::pick_measure_snap(&self.job, &self.camera, rect, pos, &self.measure_ui);
+            } else if measure_studio {
+                self.measure_ui.hovered_snap = None;
             }
             if !over_compass
                 && !over_view_bar
@@ -533,7 +547,8 @@ impl NestCraftApp {
             }
 
             let primary_click = resp.clicked_by(egui::PointerButton::Primary)
-                || (studio_picking && resp.drag_stopped_by(egui::PointerButton::Primary));
+                || ((studio_picking || measure_studio)
+                    && resp.drag_stopped_by(egui::PointerButton::Primary));
             if !editing_locked
                 && !over_compass
                 && !over_view_bar
@@ -571,6 +586,12 @@ impl NestCraftApp {
                 } else if split_picking {
                     if let Some(pick) = viewport::pick_face(&self.job, &self.camera, rect, pos, None) {
                         self.on_split_face_picked(&pick);
+                    }
+                } else if measure_studio {
+                    if let Some(snap) =
+                        viewport::pick_measure_snap(&self.job, &self.camera, rect, pos, &self.measure_ui)
+                    {
+                        self.on_measure_click(snap);
                     }
                 } else if isolated_view {
                     // Isolated viewport (Part Repair / Label Studio): ignore build-chamber part selection clicks.
@@ -641,6 +662,7 @@ impl NestCraftApp {
                 let mut assign_group: Option<GroupId> = None;
                 let mut align_face = false;
                 let mut open_split = false;
+                let mut open_measure = false;
                 let mut shells_to_parts = false;
                 let mut merge_parts = false;
                 let mut export_sel = false;
@@ -743,6 +765,10 @@ impl NestCraftApp {
                     }
                     if icon_label_button(ui, "Cut / Split...", "resize", true, false).clicked() {
                         open_split = true;
+                        ui.close();
+                    }
+                    if icon_label_button(ui, "Measure...", "resize", true, false).clicked() {
+                        open_measure = true;
                         ui.close();
                     }
                     if ui.button("Shells to Parts").clicked() {
@@ -868,6 +894,9 @@ impl NestCraftApp {
                 } else if open_split {
                     self.viewport_ctx_menu = None;
                     self.open_split_dialog();
+                } else if open_measure {
+                    self.viewport_ctx_menu = None;
+                    self.open_measure_studio(None);
                 } else if shells_to_parts {
                     self.viewport_ctx_menu = None;
                     let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
@@ -1002,6 +1031,125 @@ impl NestCraftApp {
                     let badge_rect = egui::Rect::from_center_size(badge_pos, galley.size() + egui::vec2(12.0, 6.0));
                     p.rect_filled(badge_rect, 4.0, t.panel.gamma_multiply(0.92));
                     p.rect_stroke(badge_rect, 4.0, egui::Stroke::new(1.0, axis_colors[rd.axis.min(2)]), egui::StrokeKind::Inside);
+                    p.galley(badge_rect.min + egui::vec2(6.0, 3.0), galley, t.text);
+                }
+            }
+
+            if measure_studio {
+                let p = ui.painter_at(rect);
+
+                // 1. Live rubber-band preview & snap reticle
+                if let Some(snap) = self.measure_ui.hovered_snap
+                    && let Some(sp) =
+                        viewport::project_world_to_screen(&self.job, &self.camera, rect, snap.world_point)
+                {
+                    // Live rubber-band line from last pending pick to hovered snap
+                    if let Some(last) = self.measure_ui.pending_picks.last()
+                        && matches!(
+                            self.measure_ui.mode,
+                            crate::ui_modals::measure::MeasureToolMode::PointToPoint
+                                | crate::ui_modals::measure::MeasureToolMode::Circular3Pt
+                        )
+                        && let Some(p0_sp) = viewport::project_world_to_screen(
+                            &self.job,
+                            &self.camera,
+                            rect,
+                            last.snap.world_point,
+                        )
+                    {
+                        p.line_segment([p0_sp, sp], egui::Stroke::new(1.5, t.accent));
+                        let live_m = nestcraft_core::measure::measure_point_to_point(
+                            last.snap.world_point,
+                            snap.world_point,
+                        );
+                        let mid = egui::pos2(0.5 * (p0_sp.x + sp.x), 0.5 * (p0_sp.y + sp.y) - 14.0);
+                        let lbl = format!("{:.2} mm", live_m.distance_mm);
+                        let galley = p.layout_no_wrap(lbl, egui::FontId::monospace(11.0), t.text);
+                        let br = egui::Rect::from_center_size(mid, galley.size() + egui::vec2(10.0, 4.0));
+                        p.rect_filled(br, 3.0, t.panel.gamma_multiply(0.90));
+                        p.rect_stroke(br, 3.0, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+                        p.galley(br.min + egui::vec2(5.0, 2.0), galley, t.text);
+                    }
+
+                    // Snap reticle shape by SnapKind
+                    let snap_col = match snap.kind {
+                        nestcraft_core::measure::SnapKind::Vertex => egui::Color32::from_rgb(250, 204, 21),
+                        nestcraft_core::measure::SnapKind::EdgeMidpoint => egui::Color32::from_rgb(52, 211, 153),
+                        nestcraft_core::measure::SnapKind::EdgePoint => egui::Color32::from_rgb(245, 176, 44),
+                        nestcraft_core::measure::SnapKind::FaceCenter => egui::Color32::from_rgb(192, 132, 252),
+                        nestcraft_core::measure::SnapKind::Surface => t.accent,
+                    };
+                    match snap.kind {
+                        nestcraft_core::measure::SnapKind::Vertex => {
+                            let r = egui::Rect::from_center_size(sp, egui::vec2(10.0, 10.0));
+                            p.rect_stroke(r, 0.0, egui::Stroke::new(2.0, snap_col), egui::StrokeKind::Outside);
+                        }
+                        nestcraft_core::measure::SnapKind::EdgeMidpoint => {
+                            let r = 6.5;
+                            let pts = vec![
+                                egui::pos2(sp.x, sp.y - r),
+                                egui::pos2(sp.x + r, sp.y),
+                                egui::pos2(sp.x, sp.y + r),
+                                egui::pos2(sp.x - r, sp.y),
+                                egui::pos2(sp.x, sp.y - r),
+                            ];
+                            p.add(egui::Shape::line(pts, egui::Stroke::new(2.0, snap_col)));
+                        }
+                        nestcraft_core::measure::SnapKind::FaceCenter => {
+                            let r = 6.5;
+                            let pts = vec![
+                                egui::pos2(sp.x, sp.y - r),
+                                egui::pos2(sp.x + r, sp.y + r * 0.8),
+                                egui::pos2(sp.x - r, sp.y + r * 0.8),
+                                egui::pos2(sp.x, sp.y - r),
+                            ];
+                            p.add(egui::Shape::line(pts, egui::Stroke::new(2.0, snap_col)));
+                        }
+                        nestcraft_core::measure::SnapKind::EdgePoint
+                        | nestcraft_core::measure::SnapKind::Surface => {
+                            p.circle_stroke(sp, 5.5, egui::Stroke::new(2.0, snap_col));
+                        }
+                    }
+                    let tag_galley = p.layout_no_wrap(
+                        snap.kind.label().to_owned(),
+                        egui::FontId::proportional(10.5),
+                        snap_col,
+                    );
+                    let tag_pos = sp + egui::vec2(10.0, -14.0);
+                    let tag_rect = egui::Rect::from_min_size(
+                        tag_pos - egui::vec2(3.0, 1.0),
+                        tag_galley.size() + egui::vec2(6.0, 2.0),
+                    );
+                    p.rect_filled(tag_rect, 3.0, t.panel.gamma_multiply(0.86));
+                    p.galley(tag_pos, tag_galley, snap_col);
+                }
+
+                // 2. Projected 2D dimension callout pills for all visible measurements
+                for entry in &self.measure_ui.measurements {
+                    if !entry.visible {
+                        continue;
+                    }
+                    let anchor = entry.data.badge_anchor();
+                    let Some(sp) =
+                        viewport::project_world_to_screen(&self.job, &self.camera, rect, anchor)
+                    else {
+                        continue;
+                    };
+                    let accent = entry.data.accent_color();
+                    let is_sel = self.measure_ui.selected_measurement == Some(entry.id);
+                    let lbl = format!("#{} {}", entry.id, entry.data.badge_label());
+                    let galley = p.layout_no_wrap(lbl, egui::FontId::monospace(11.5), t.text);
+                    let badge_pos = sp + egui::vec2(0.0, -16.0);
+                    let badge_rect =
+                        egui::Rect::from_center_size(badge_pos, galley.size() + egui::vec2(12.0, 6.0));
+                    p.line_segment([sp, badge_rect.center_bottom()], egui::Stroke::new(1.0, accent.gamma_multiply(0.75)));
+                    p.rect_filled(badge_rect, 4.0, t.panel.gamma_multiply(0.94));
+                    p.rect_stroke(
+                        badge_rect,
+                        4.0,
+                        egui::Stroke::new(if is_sel { 1.8 } else { 1.1 }, accent),
+                        egui::StrokeKind::Inside,
+                    );
                     p.galley(badge_rect.min + egui::vec2(6.0, 3.0), galley, t.text);
                 }
             }
@@ -1581,6 +1729,115 @@ impl NestCraftApp {
                 }
             } else {
                 self.sprue_ui.hud_rect = None;
+            }
+
+            if self.measure_ui.open && !self.measure_ui.target_instance_ids.is_empty() {
+                let target_title = if self.measure_ui.target_instance_ids.len() == 1 {
+                    let tid = self.measure_ui.target_instance_ids[0];
+                    self.job
+                        .instances
+                        .iter()
+                        .find(|i| i.id == tid)
+                        .and_then(|i| self.job.part(i.part_id))
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| "Part".to_owned())
+                } else {
+                    format!("{} selected parts", self.measure_ui.target_instance_ids.len())
+                };
+                let hud_max_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 12.0, rect.top() + 12.0),
+                    egui::pos2((rect.right() - 120.0).max(rect.left() + 280.0), rect.top() + 92.0),
+                );
+                let mut do_frame = false;
+                let mut do_toggle_xray = false;
+                let mut do_clear = false;
+                let mut do_exit = false;
+                let mode_lbl = self.measure_ui.mode.label();
+                let xray_now = self.measure_ui.xray_parts;
+
+                let hud_resp = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(hud_max_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(t.panel.gamma_multiply(0.95))
+                            .stroke(egui::Stroke::new(1.25, t.accent))
+                            .corner_radius(t.radius_sm)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("Measure Studio: {target_title}"))
+                                                .small()
+                                                .strong()
+                                                .color(t.form_ink),
+                                        );
+                                        ui.separator();
+                                        ui.label(
+                                            egui::RichText::new(format!("● {mode_lbl}"))
+                                                .small()
+                                                .color(t.accent),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .small_button("Frame")
+                                            .backing_on_hover_text("Frame camera on isolated part(s)")
+                                            .clicked()
+                                        {
+                                            do_frame = true;
+                                        }
+                                        if ui
+                                            .small_button(if xray_now { "Solid" } else { "X-Ray" })
+                                            .backing_on_hover_text("Toggle translucent X-Ray part view")
+                                            .clicked()
+                                        {
+                                            do_toggle_xray = true;
+                                        }
+                                        if !self.measure_ui.measurements.is_empty()
+                                            && ui
+                                                .small_button("Clear")
+                                                .backing_on_hover_text("Remove all measurements")
+                                                .clicked()
+                                        {
+                                            do_clear = true;
+                                        }
+                                        if ui
+                                            .small_button("Exit (Esc)")
+                                            .backing_on_hover_text("Return to build chamber view")
+                                            .clicked()
+                                        {
+                                            do_exit = true;
+                                        }
+                                    });
+                                });
+                            })
+                            .response
+                    },
+                );
+                self.measure_ui.hud_rect = Some(hud_resp.inner.rect);
+
+                if do_frame {
+                    self.frame_measure_studio();
+                }
+                if do_toggle_xray {
+                    self.measure_ui.xray_parts = !xray_now;
+                    self.mark_dirty();
+                }
+                if do_clear {
+                    self.measure_ui.measurements.clear();
+                    self.measure_ui.pending_picks.clear();
+                    self.measure_ui.selected_measurement = None;
+                    self.mark_dirty();
+                }
+                if do_exit {
+                    self.close_measure_studio();
+                }
+            } else {
+                self.measure_ui.hud_rect = None;
             }
         });
     }

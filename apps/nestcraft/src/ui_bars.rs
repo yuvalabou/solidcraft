@@ -626,17 +626,54 @@ impl NestCraftApp {
                                 self.toggle_stair_highlight();
                             }
 
-                            const PLACEHOLDERS: [(&str, &str, &str); 4] = [
-                                (
-                                    "Measure",
-                                    "resize",
-                                    "Measure point-to-point distance, angles, and diameters (coming soon)",
-                                ),
-                                (
-                                    "Wall Thickness",
-                                    "mesh_body",
-                                    "Check thin walls below critical SLS threshold (coming soon)",
-                                ),
+                            let has_sel = !self.selected_set.is_empty();
+                            let measure_active = self.measure_ui.open
+                                && self.measure_ui.mode
+                                    != crate::ui_modals::measure::MeasureToolMode::ThicknessHeatmap;
+                            if icon_label_button(
+                                ui,
+                                "Measure",
+                                "resize",
+                                has_sel || self.measure_ui.open,
+                                measure_active,
+                            )
+                            .backing_on_hover_text(
+                                "Open isolated Measure Studio for point-to-point, edge-to-edge, circular, face-to-face, and wall thickness measurements",
+                            )
+                            .clicked()
+                            {
+                                if self.measure_ui.open && measure_active {
+                                    self.close_measure_studio();
+                                } else {
+                                    self.open_measure_studio(None);
+                                }
+                            }
+
+                            let heatmap_active = self.measure_ui.open
+                                && self.measure_ui.mode
+                                    == crate::ui_modals::measure::MeasureToolMode::ThicknessHeatmap;
+                            if icon_label_button(
+                                ui,
+                                "Wall Thickness",
+                                "mesh_body",
+                                has_sel || self.measure_ui.open,
+                                heatmap_active,
+                            )
+                            .backing_on_hover_text(
+                                "Inspect thin walls below critical SLS threshold in Measure Studio",
+                            )
+                            .clicked()
+                            {
+                                if self.measure_ui.open && heatmap_active {
+                                    self.close_measure_studio();
+                                } else {
+                                    self.open_measure_studio(Some(
+                                        crate::ui_modals::measure::MeasureToolMode::ThicknessHeatmap,
+                                    ));
+                                }
+                            }
+
+                            const PLACEHOLDERS: [(&str, &str, &str); 2] = [
                                 (
                                     "Up / Downskin",
                                     "sls_duplicate",

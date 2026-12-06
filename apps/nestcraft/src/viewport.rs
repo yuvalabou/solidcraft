@@ -661,6 +661,525 @@ pub fn build_sprue_studio_scene(
     scene
 }
 
+/// Draw a 3D crosshair marker centered at `p` with half-size `r`.
+fn draw_crosshair_3d(
+    scene: &mut GpuScene,
+    p: [f32; 3],
+    r: f32,
+    col: PaletteIndex,
+    width: f32,
+    on_top: bool,
+) {
+    scene.line([p[0] - r, p[1], p[2]], [p[0] + r, p[1], p[2]], col, width, on_top);
+    scene.line([p[0], p[1] - r, p[2]], [p[0], p[1] + r, p[2]], col, width, on_top);
+    scene.line([p[0], p[1], p[2] - r], [p[0], p[1], p[2] + r], col, width, on_top);
+}
+
+/// Draw a 3D circle ring centered at `center` with unit `normal` and `radius`.
+fn draw_circle_3d(
+    scene: &mut GpuScene,
+    center: [f32; 3],
+    normal: [f32; 3],
+    radius: f32,
+    col: PaletteIndex,
+    width: f32,
+    on_top: bool,
+) {
+    let ref_v = if normal[0].abs() < 0.9 {
+        [1.0_f32, 0.0, 0.0]
+    } else {
+        [0.0_f32, 1.0, 0.0]
+    };
+    let ux = normal[1] * ref_v[2] - normal[2] * ref_v[1];
+    let uy = normal[2] * ref_v[0] - normal[0] * ref_v[2];
+    let uz = normal[0] * ref_v[1] - normal[1] * ref_v[0];
+    let ulen = (ux * ux + uy * uy + uz * uz).sqrt();
+    if ulen < 1e-6 {
+        return;
+    }
+    let u = [ux / ulen, uy / ulen, uz / ulen];
+    let v = [
+        normal[1] * u[2] - normal[2] * u[1],
+        normal[2] * u[0] - normal[0] * u[2],
+        normal[0] * u[1] - normal[1] * u[0],
+    ];
+    const SEGS: usize = 48;
+    let mut prev = [
+        center[0] + radius * u[0],
+        center[1] + radius * u[1],
+        center[2] + radius * u[2],
+    ];
+    for i in 1..=SEGS {
+        let a = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+        let (s, c) = a.sin_cos();
+        let cur = [
+            center[0] + radius * (c * u[0] + s * v[0]),
+            center[1] + radius * (c * u[1] + s * v[1]),
+            center[2] + radius * (c * u[2] + s * v[2]),
+        ];
+        scene.line(prev, cur, col, width, on_top);
+        prev = cur;
+    }
+    // Draw a diameter chord through the center.
+    let d0 = [
+        center[0] - radius * u[0],
+        center[1] - radius * u[1],
+        center[2] - radius * u[2],
+    ];
+    let d1 = [
+        center[0] + radius * u[0],
+        center[1] + radius * u[1],
+        center[2] + radius * u[2],
+    ];
+    scene.line(d0, d1, col, (width * 0.75).max(1.2), on_top);
+}
+
+/// Append wall-thickness heatmap faces into `scene`.
+pub fn append_thickness_heatmap(
+    scene: &mut GpuScene,
+    rep: &nestcraft_core::measure::WallThicknessReport,
+) {
+    if rep.faces.is_empty() {
+        return;
+    }
+    let mut palette = [PaletteIndex(0); nestcraft_core::measure::THICKNESS_BANDS];
+    for (idx, slot) in palette.iter_mut().enumerate() {
+        let rgba = nestcraft_core::measure::thickness_rgba(
+            nestcraft_core::measure::band_severity(idx),
+        );
+        *slot = scene.color(rgba);
+    }
+    for face in &rep.faces {
+        let col = palette[(face.band as usize).min(palette.len() - 1)];
+        for v in face.verts {
+            scene.tri(v, face.normal, col);
+        }
+    }
+}
+
+/// Build an isolated 3D scene for the Measure Studio viewport showing only the selected
+/// target part(s), optional sharp edges, optional wall-thickness heatmap, and all active
+/// 3D measurement graphics.
+pub fn build_measure_studio_scene(
+    job: &BuildJob,
+    state: &crate::ui_modals::measure::MeasureUiState,
+    tokens: &Tokens,
+    cache: &mut SceneCache,
+) -> GpuScene {
+    let mut scene = GpuScene::with_palette(Palette::default());
+    let look = if state.xray_parts {
+        InstanceLook::Faded
+    } else {
+        InstanceLook::Opaque
+    };
+
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+
+    for &iid in &state.target_instance_ids {
+        let Some(inst) = job.instances.iter().find(|i| i.id == iid) else {
+            continue;
+        };
+        let Some(proto) = job.part(inst.part_id) else {
+            continue;
+        };
+        let fill_rgba = inst
+            .color
+            .map(|[r, g, b]| [r, g, b, if state.xray_parts { 115 } else { 255 }])
+            .unwrap_or([186, 196, 210, if state.xray_parts { 115 } else { 255 }]);
+        let part_col = scene.color(fill_rgba);
+        let tris = cache.part_tris(proto.id, &proto.mesh);
+        let mut part_mesh = InstancedMesh {
+            key: u64::from(proto.id.0) ^ (u64::from(iid.0) << 32),
+            tris,
+            instances: Vec::new(),
+            look,
+            levels: Vec::new(),
+            closed: false,
+            edges: None,
+        };
+        part_mesh.place(inst.transform, part_col);
+        scene.instanced.push(part_mesh);
+
+        let wb = inst.mesh_world_bounds(&proto.mesh);
+        for k in 0..3 {
+            lo[k] = lo[k].min(wb[0][k]);
+            hi[k] = hi[k].max(wb[1][k]);
+        }
+        any = true;
+    }
+
+    if !any {
+        return scene;
+    }
+
+    let wb = [lo, hi];
+    let box_col = scene.color(tokens.grid_major.to_array());
+    draw_box_wireframe(&mut scene, wb[0], wb[1], box_col, 1.0);
+
+    let diag = aabb_diag(wb).max(10.0);
+    let axis_len = (diag * 0.20).clamp(5.0, 40.0);
+    let cross_r = (diag * 0.015).clamp(0.4, 3.0);
+    let o = wb[0];
+    let ax_x = scene.color(tokens.axis_x.to_array());
+    let ax_y = scene.color(tokens.axis_y.to_array());
+    let ax_z = scene.color(tokens.axis_z.to_array());
+    scene.line(o, [o[0] + axis_len, o[1], o[2]], ax_x, 2.2, false);
+    scene.line(o, [o[0], o[1] + axis_len, o[2]], ax_y, 2.2, false);
+    scene.line(o, [o[0], o[1], o[2] + axis_len], ax_z, 2.2, false);
+
+    // Optional sharp feature edges overlay
+    if state.show_sharp_edges
+        && let Some(index) = &state.feature_index
+    {
+        let edge_col = scene.color([72, 92, 114, 195]);
+        for e in &index.edges {
+            scene.line(e.a, e.b, edge_col, 1.15, false);
+        }
+    }
+
+    // Optional full-part wall thickness heatmap overlay
+    if state.heatmap_visible
+        && let Some(rep) = &state.heatmap_report
+    {
+        append_thickness_heatmap(&mut scene, rep);
+    }
+
+    // Palette colors for active measurements
+    let col_pt = scene.color([36, 184, 245, 255]);
+    let col_edge = scene.color([245, 176, 44, 255]);
+    let col_circ = scene.color([52, 211, 153, 255]);
+    let col_thick_ok = scene.color([34, 197, 94, 255]);
+    let col_thick_warn = scene.color([239, 68, 68, 255]);
+    let col_face = scene.color([192, 132, 252, 255]);
+    let col_face_fill = scene.color([192, 132, 252, 120]);
+    let col_pending = scene.color(tokens.accent.to_array());
+
+    for entry in &state.measurements {
+        if !entry.visible {
+            continue;
+        }
+        let line_w = if state.selected_measurement == Some(entry.id) {
+            3.2
+        } else {
+            2.2
+        };
+        match &entry.data {
+            crate::ui_modals::measure::MeasurementData::PointToPoint(m) => {
+                scene.line(m.p0, m.p1, col_pt, line_w, true);
+                draw_crosshair_3d(&mut scene, m.p0, cross_r, col_pt, 1.8, true);
+                draw_crosshair_3d(&mut scene, m.p1, cross_r, col_pt, 1.8, true);
+                if state.show_delta_legs {
+                    let px = [m.p1[0], m.p0[1], m.p0[2]];
+                    let pxy = [m.p1[0], m.p1[1], m.p0[2]];
+                    scene.line(m.p0, px, ax_x, 1.2, true);
+                    scene.line(px, pxy, ax_y, 1.2, true);
+                    scene.line(pxy, m.p1, ax_z, 1.2, true);
+                }
+            }
+            crate::ui_modals::measure::MeasurementData::EdgeToEdge(m) => {
+                scene.line(m.edge_a.0, m.edge_a.1, col_edge, line_w + 0.6, true);
+                scene.line(m.edge_b.0, m.edge_b.1, col_edge, line_w + 0.6, true);
+                scene.line(m.closest_a, m.closest_b, col_pt, line_w, true);
+                draw_crosshair_3d(&mut scene, m.closest_a, cross_r * 0.85, col_pt, 1.6, true);
+                draw_crosshair_3d(&mut scene, m.closest_b, cross_r * 0.85, col_pt, 1.6, true);
+            }
+            crate::ui_modals::measure::MeasurementData::Circular(m) => {
+                draw_circle_3d(&mut scene, m.center, m.normal, m.radius_mm, col_circ, line_w, true);
+                draw_crosshair_3d(&mut scene, m.center, cross_r, col_circ, 1.8, true);
+            }
+            crate::ui_modals::measure::MeasurementData::WallThickness(m) => {
+                let col = if m.below_threshold {
+                    col_thick_warn
+                } else {
+                    col_thick_ok
+                };
+                scene.line(m.entry_point, m.exit_point, col, line_w + 0.6, true);
+                draw_crosshair_3d(&mut scene, m.entry_point, cross_r * 0.9, col, 1.8, true);
+                draw_crosshair_3d(&mut scene, m.exit_point, cross_r * 0.9, col, 1.8, true);
+            }
+            crate::ui_modals::measure::MeasurementData::FaceToFace(m) => {
+                for &[a, b, c] in &m.face_a_tris {
+                    scene.hover_face_tri(a, m.normal_a, col_face_fill);
+                    scene.hover_face_tri(b, m.normal_a, col_face_fill);
+                    scene.hover_face_tri(c, m.normal_a, col_face_fill);
+                }
+                for &[a, b, c] in &m.face_b_tris {
+                    scene.hover_face_tri(a, m.normal_b, col_face_fill);
+                    scene.hover_face_tri(b, m.normal_b, col_face_fill);
+                    scene.hover_face_tri(c, m.normal_b, col_face_fill);
+                }
+                scene.line(m.closest_a, m.closest_b, col_face, line_w + 0.4, true);
+                draw_crosshair_3d(&mut scene, m.closest_a, cross_r * 0.9, col_face, 1.8, true);
+                draw_crosshair_3d(&mut scene, m.closest_b, cross_r * 0.9, col_face, 1.8, true);
+            }
+        }
+    }
+
+    // Pending in-progress picks
+    for pick in &state.pending_picks {
+        draw_crosshair_3d(&mut scene, pick.snap.world_point, cross_r * 1.1, col_pending, 2.2, true);
+        if let Some((ea, eb)) = pick.edge_segment {
+            scene.line(ea, eb, col_pending, 3.0, true);
+        }
+        if let Some((tris, n)) = &pick.face_region {
+            for &[a, b, c] in tris {
+                scene.hover_face_tri(a, *n, col_face_fill);
+                scene.hover_face_tri(b, *n, col_face_fill);
+                scene.hover_face_tri(c, *n, col_face_fill);
+            }
+        }
+    }
+
+    scene
+}
+
+/// Project a single 3D world-space point into egui viewport coordinates.
+pub fn project_world_to_screen(
+    job: &BuildJob,
+    cam: &Camera,
+    rect: egui::Rect,
+    pt: [f32; 3],
+) -> Option<egui::Pos2> {
+    let w = f64::from(rect.width().max(1.0));
+    let h = f64::from(rect.height().max(1.0));
+    let [mw, md, mh] = job.machine.size_mm();
+    let radius = f64::from((mw * mw + md * md + mh * mh).sqrt()) * 2.0;
+    let (px, py, _) = cam.to_screen(
+        [f64::from(pt[0]), f64::from(pt[1]), f64::from(pt[2])].into(),
+        w,
+        h,
+        radius,
+    )?;
+    Some(egui::pos2(rect.left() + px as f32, rect.top() + py as f32))
+}
+
+/// Pick the best snapped point on the isolated Measure Studio target instances under `pointer`.
+pub fn pick_measure_snap(
+    job: &BuildJob,
+    cam: &Camera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    state: &crate::ui_modals::measure::MeasureUiState,
+) -> Option<nestcraft_core::measure::SnapCandidate> {
+    use nestcraft_core::measure::{SnapCandidate, SnapKind};
+
+    let prefer_edges = matches!(
+        state.mode,
+        crate::ui_modals::measure::MeasureToolMode::EdgeToEdge
+            | crate::ui_modals::measure::MeasureToolMode::CircularAuto
+    );
+    let surface_only = matches!(
+        state.mode,
+        crate::ui_modals::measure::MeasureToolMode::WallThickness
+            | crate::ui_modals::measure::MeasureToolMode::FaceToFace
+    );
+
+    // 1. Ray-mesh hit restricted to isolated target instances.
+    let mut best_face: Option<(f32, FacePick)> = None;
+    let (ray_origin, ray_dir) = screen_ray(cam, rect, pointer)?;
+    for &iid in &state.target_instance_ids {
+        if let Some(pick) = pick_face(job, cam, rect, pointer, Some(iid)) {
+            let d2 = (pick.world_point[0] - ray_origin[0]).powi(2)
+                + (pick.world_point[1] - ray_origin[1]).powi(2)
+                + (pick.world_point[2] - ray_origin[2]).powi(2);
+            if best_face.as_ref().is_none_or(|(bd2, _)| d2 < *bd2) {
+                best_face = Some((d2, pick));
+            }
+        }
+    }
+    let face_hit = best_face.map(|(_, p)| p);
+
+    if surface_only {
+        let hit = face_hit?;
+        return Some(SnapCandidate {
+            world_point: hit.world_point,
+            world_normal: hit.world_normal,
+            instance_id: hit.instance_id,
+            tri_index: hit.tri_index,
+            edge_index: None,
+            kind: SnapKind::Surface,
+        });
+    }
+
+    let snap_px: f32 = if prefer_edges { 16.0 } else { 12.0 };
+    let max_depth_from_hit = face_hit.as_ref().map(|h| {
+        let d = ((h.world_point[0] - ray_origin[0]).powi(2)
+            + (h.world_point[1] - ray_origin[1]).powi(2)
+            + (h.world_point[2] - ray_origin[2]).powi(2))
+        .sqrt();
+        d + 3.0
+    });
+
+    let point_depth = |p: [f32; 3]| -> f32 {
+        (p[0] - ray_origin[0]) * ray_dir[0]
+            + (p[1] - ray_origin[1]) * ray_dir[1]
+            + (p[2] - ray_origin[2]) * ray_dir[2]
+    };
+
+    if let Some(index) = &state.feature_index {
+        // 2. Sharp feature edge snap (priority for EdgeToEdge / CircularAuto, or when edge/midpoint snap enabled).
+        if prefer_edges || state.snaps.vertex || state.snaps.midpoint || state.snaps.edge {
+            // Vertex snap (when not strictly edge-only mode).
+            if !prefer_edges && state.snaps.vertex {
+                let mut best_v: Option<(f32, usize)> = None;
+                for (vi, v) in index.vertices.iter().enumerate() {
+                    if let Some(max_d) = max_depth_from_hit
+                        && point_depth(v.pos) > max_d
+                    {
+                        continue;
+                    }
+                    let Some(sp) = project_world_to_screen(job, cam, rect, v.pos) else {
+                        continue;
+                    };
+                    let d_px = sp.distance(pointer);
+                    if d_px <= snap_px && best_v.is_none_or(|(bd, _)| d_px < bd) {
+                        best_v = Some((d_px, vi));
+                    }
+                }
+                if let Some((_, vi)) = best_v {
+                    let v = &index.vertices[vi];
+                    let (wn, tri_i) = face_hit
+                        .as_ref()
+                        .map_or(([0.0, 0.0, 1.0], 0), |h| (h.world_normal, h.tri_index));
+                    return Some(SnapCandidate {
+                        world_point: v.pos,
+                        world_normal: wn,
+                        instance_id: v.instance_id,
+                        tri_index: tri_i,
+                        edge_index: v.edges.first().copied(),
+                        kind: SnapKind::Vertex,
+                    });
+                }
+            }
+
+            // Edge midpoint snap (when not strictly edge-only mode).
+            if !prefer_edges && state.snaps.midpoint {
+                let mut best_m: Option<(f32, usize)> = None;
+                for (ei, e) in index.edges.iter().enumerate() {
+                    if let Some(max_d) = max_depth_from_hit
+                        && point_depth(e.midpoint) > max_d
+                    {
+                        continue;
+                    }
+                    let Some(sp) = project_world_to_screen(job, cam, rect, e.midpoint) else {
+                        continue;
+                    };
+                    let d_px = sp.distance(pointer);
+                    if d_px <= snap_px * 0.9 && best_m.is_none_or(|(bd, _)| d_px < bd) {
+                        best_m = Some((d_px, ei));
+                    }
+                }
+                if let Some((_, ei)) = best_m {
+                    let e = index.edges[ei];
+                    let (wn, tri_i) = face_hit
+                        .as_ref()
+                        .map_or(([0.0, 0.0, 1.0], 0), |h| (h.world_normal, h.tri_index));
+                    return Some(SnapCandidate {
+                        world_point: e.midpoint,
+                        world_normal: wn,
+                        instance_id: e.instance_id,
+                        tri_index: tri_i,
+                        edge_index: Some(ei),
+                        kind: SnapKind::EdgeMidpoint,
+                    });
+                }
+            }
+
+            // Closest point on sharp feature edge.
+            if prefer_edges || state.snaps.edge {
+                let mut best_e: Option<(f32, f32, usize, [f32; 3])> = None;
+                for (ei, e) in index.edges.iter().enumerate() {
+                    let (Some(sa), Some(sb)) = (
+                        project_world_to_screen(job, cam, rect, e.a),
+                        project_world_to_screen(job, cam, rect, e.b),
+                    ) else {
+                        continue;
+                    };
+                    let ab = sb - sa;
+                    let len_sq = ab.length_sq();
+                    let t = if len_sq > 1e-4 {
+                        ((pointer - sa).dot(ab) / len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    let proj = sa + ab * t;
+                    let d_px = proj.distance(pointer);
+                    if d_px > snap_px {
+                        continue;
+                    }
+                    let wp = [
+                        e.a[0] + (e.b[0] - e.a[0]) * t,
+                        e.a[1] + (e.b[1] - e.a[1]) * t,
+                        e.a[2] + (e.b[2] - e.a[2]) * t,
+                    ];
+                    let depth = point_depth(wp);
+                    if let Some(max_d) = max_depth_from_hit
+                        && depth > max_d + 2.0
+                    {
+                        continue;
+                    }
+                    // Prefer closest in screen space; tie-break by nearer depth.
+                    let better = match best_e {
+                        None => true,
+                        Some((bd_px, bd_depth, _, _)) => {
+                            d_px < bd_px - 1.5 || ((d_px - bd_px).abs() <= 1.5 && depth < bd_depth)
+                        }
+                    };
+                    if better {
+                        best_e = Some((d_px, depth, ei, wp));
+                    }
+                }
+                if let Some((_, _, ei, wp)) = best_e {
+                    let e = index.edges[ei];
+                    let (wn, tri_i) = face_hit
+                        .as_ref()
+                        .map_or(([0.0, 0.0, 1.0], 0), |h| (h.world_normal, h.tri_index));
+                    return Some(SnapCandidate {
+                        world_point: wp,
+                        world_normal: wn,
+                        instance_id: e.instance_id,
+                        tri_index: tri_i,
+                        edge_index: Some(ei),
+                        kind: SnapKind::EdgePoint,
+                    });
+                }
+            }
+        }
+    }
+
+    // If EdgeToEdge or CircularAuto didn't find a sharp edge near cursor, don't fall back to arbitrary surface.
+    if prefer_edges {
+        return None;
+    }
+
+    let hit = face_hit?;
+    // Face center snap
+    if state.snaps.face_center
+        && let Some(fc_sp) = project_world_to_screen(job, cam, rect, hit.face_center)
+        && fc_sp.distance(pointer) <= snap_px
+    {
+        return Some(SnapCandidate {
+            world_point: hit.face_center,
+            world_normal: hit.world_normal,
+            instance_id: hit.instance_id,
+            tri_index: hit.tri_index,
+            edge_index: None,
+            kind: SnapKind::FaceCenter,
+        });
+    }
+
+    Some(SnapCandidate {
+        world_point: hit.world_point,
+        world_normal: hit.world_normal,
+        instance_id: hit.instance_id,
+        tri_index: hit.tri_index,
+        edge_index: None,
+        kind: SnapKind::Surface,
+    })
+}
+
 pub fn frame_camera_on_bounds(camera: &mut Camera, [lo, hi]: Aabb, margin: f64) {
     let center = [
         f64::from(lo[0] + hi[0]) * 0.5,
