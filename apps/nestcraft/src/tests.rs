@@ -2311,3 +2311,74 @@ use solidcraft_viewport::StandardView;
         assert_eq!(app.job.groups.len(), 1);
         assert_eq!(app.job.instances.len(), 5, "4 parts + 1 tree sprue mesh");
     }
+
+    #[test]
+    fn boolean_dialog_selection_swap_and_apply_result() {
+        use nestcraft_core::boolean::{BooleanOp, BooleanOptions, mesh_boolean_multi};
+        use nestcraft_core::model::transform_from_translation_euler_deg;
+        use nestcraft_core::primitives::box_mesh;
+
+        let mut app = NestCraftApp::new();
+        let mesh_a = Arc::new(box_mesh(20.0, 20.0, 20.0).unwrap());
+        let mesh_b = Arc::new(box_mesh(20.0, 20.0, 20.0).unwrap());
+        let pa = app.job.add_part("BoxA", mesh_a);
+        let pb = app.job.add_part("BoxB", mesh_b);
+        let ia = app
+            .job
+            .add_instance(pa, transform_from_translation_euler_deg([0.0, 0.0, 0.0], [0.0; 3]))
+            .unwrap();
+        let ib = app
+            .job
+            .add_instance(pb, transform_from_translation_euler_deg([10.0, 0.0, 0.0], [0.0; 3]))
+            .unwrap();
+
+        app.select_instance(Some(ia));
+        app.selected_set.insert(ib);
+
+        app.open_boolean_dialog();
+        assert!(app.boolean_ui.open);
+        assert_eq!(app.boolean_ui.target_id, Some(ia));
+        assert_eq!(app.boolean_ui.tool_ids, vec![ib]);
+        assert!(app.scene_cache.boolean_role_colors.is_some());
+
+        // Swap A <-> B
+        assert!(app.boolean_ui.swap_target_and_tool());
+        assert_eq!(app.boolean_ui.target_id, Some(ib));
+        assert_eq!(app.boolean_ui.tool_ids, vec![ia]);
+
+        // Compute transformed world-space Difference and apply (keep_originals = false)
+        let wa = app
+            .job
+            .part(pa)
+            .unwrap()
+            .mesh
+            .transformed(&app.job.instance(ia).unwrap().transform)
+            .unwrap();
+        let wb = app
+            .job
+            .part(pb)
+            .unwrap()
+            .mesh
+            .transformed(&app.job.instance(ib).unwrap().transform)
+            .unwrap();
+        let res = mesh_boolean_multi(
+            &wa,
+            &[&wb],
+            BooleanOp::Difference,
+            BooleanOptions::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(res.report.is_watertight_manifold());
+
+        let new_id = app
+            .job
+            .apply_boolean_result(&[ia, ib], ia, BooleanOp::Difference.suffix(), res.mesh, false)
+            .unwrap();
+        assert_eq!(app.job.instances.len(), 1);
+        assert_eq!(app.job.instances[0].id, new_id);
+        let new_proto = app.job.part(app.job.instances[0].part_id).unwrap();
+        assert_eq!(new_proto.name, "BoxA (Subtracted)");
+        assert!((new_proto.mesh.volume_mm3 - 4000.0).abs() < 5.0);
+    }

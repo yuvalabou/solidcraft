@@ -375,6 +375,9 @@ impl NestCraftApp {
                 TreeAction::MergeSelected => {
                     self.request_merge_selected_parts();
                 }
+                TreeAction::OpenBoolean => {
+                    self.open_boolean_dialog();
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 //! Draggable modal dialogs and drag-and-drop overlay.
 
+pub(crate) mod boolean;
 mod cleaning_sheet;
 mod failed_print;
 mod gravity_settle;

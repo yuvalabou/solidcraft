@@ -46,6 +46,7 @@ pub struct SceneCache {
     pub parts: HashMap<PartId, Arc<SharedTris>>,
     pub no_build_zone: Option<(Arc<TriMesh>, Arc<SharedTris>)>,
     pub thermal_colors: Option<HashMap<InstanceId, [u8; 4]>>,
+    pub boolean_role_colors: Option<HashMap<InstanceId, [u8; 4]>>,
     pub collision_ids: HashSet<InstanceId>,
     pub interlock_ids: HashSet<InstanceId>,
     pub max_z_limit_mm: Option<f32>,
@@ -222,7 +223,17 @@ pub fn build_gpu_scene_with_exclude(
         let in_interlock = cache.interlock_ids.contains(&inst.id);
         let valid = above_floor && !in_nbz && !in_collision && !in_interlock;
         let is_selected = selected.contains(&inst.id);
-        let color = if let Some(t_rgba) = cache.thermal_colors.as_ref().and_then(|m| m.get(&inst.id)) {
+        let color = if let Some(role_rgba) = cache
+            .boolean_role_colors
+            .as_ref()
+            .and_then(|m| m.get(&inst.id))
+        {
+            let mut rgba = *role_rgba;
+            if inst.transparent {
+                rgba[3] = 128;
+            }
+            scene.color(rgba)
+        } else if let Some(t_rgba) = cache.thermal_colors.as_ref().and_then(|m| m.get(&inst.id)) {
             let mut rgba = *t_rgba;
             if inst.transparent {
                 rgba[3] = 128;

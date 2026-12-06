@@ -43,6 +43,7 @@ pub(super) enum TreeAction {
     CleaningSheetGroup(GroupId),
     SelectGroup(GroupId),
     MergeSelected,
+    OpenBoolean,
 }
 
 #[derive(Clone)]
@@ -830,6 +831,16 @@ fn draw_instance_context_menu(
             .clicked()
         {
             actions.push(TreeAction::MergeSelected);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                rc.selected_set.len() >= 2,
+                egui::Button::new("Boolean..."),
+            )
+            .clicked()
+        {
+            actions.push(TreeAction::OpenBoolean);
             ui.close();
         }
         if icon_label_button(ui, "Create Sinterbox...", "sls_sinterbox", true, false).clicked() {

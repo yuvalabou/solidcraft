@@ -477,19 +477,28 @@ impl NestCraftApp {
                                 {
                                     self.open_sprue_studio();
                                 }
+                                if icon_label_button(
+                                    ui,
+                                    "Boolean",
+                                    "sls_auto_nest",
+                                    self.job.instances.len() >= 2 && self.calc_task.is_none(),
+                                    self.boolean_ui.open,
+                                )
+                                .backing_on_hover_text(
+                                    "Boolean Union, Subtract (A - B), or Intersect between parts on the build bed",
+                                )
+                                .clicked()
+                                {
+                                    self.open_boolean_dialog();
+                                }
 
                                 StageBar::separator(ui);
 
-                                const PLACEHOLDERS: [(&str, &str, &str); 4] = [
+                                const PLACEHOLDERS: [(&str, &str, &str); 3] = [
                                     (
                                         "Shell",
                                         "mesh_body",
                                         "Hollow selected part with configurable wall thickness & drain holes (coming soon)",
-                                    ),
-                                    (
-                                        "Boolean",
-                                        "sls_auto_nest",
-                                        "Union, subtract, or intersect selected parts (coming soon)",
                                     ),
                                     (
                                         "Cut / Split",

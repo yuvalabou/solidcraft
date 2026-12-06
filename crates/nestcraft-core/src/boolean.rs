@@ -1,21 +1,73 @@
-//! Local AABB-filtered 3D triangle-mesh boolean operations (`Union`, `Difference`)
-//! for NestCraft part labeling (extrude/emboss and subtract/engrave).
+//! 3D triangle-mesh boolean operations (`Union`, `Difference`, `Intersection`)
+//! for NestCraft part editing and 3D part labeling.
 //!
-//! Only triangles overlapping the tool's bounding box are split and classified;
-//! all untouched triangles of the base part are copied verbatim without remeshing.
+//! Uses BVH-accelerated triangle-triangle intersection with coplanar 2D overlap
+//! clipping, conforming per-triangle subdivision, and coplanar-aware ray-casting
+//! classification. Triangles outside the overlapping AABB region are copied
+//! verbatim without remeshing.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use rayon::prelude::*;
+
+use crate::manifold::{ManifoldReport, analyze_mesh, repair_mesh};
 use crate::model::{Aabb, TriMesh, aabbs_overlap, tri_aabb};
-use crate::Result;
+use crate::{NestCraftError, Result};
 
 /// Supported 3D mesh boolean operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BooleanOp {
-    /// `part ∪ tool` (clean single-shell emboss/extrude).
+    /// `part ∪ tool` (clean single-shell union / emboss).
     Union,
-    /// `part \ tool` (engrave/subtract).
+    /// `part \ tool` (subtract / engrave).
     Difference,
+    /// `part ∩ tool` (common overlapping volume).
+    Intersection,
+}
+
+impl BooleanOp {
+    /// Short suffix label used when naming resulting parts.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Union => "Union",
+            Self::Difference => "Subtracted",
+            Self::Intersection => "Intersect",
+        }
+    }
+
+    /// Human-readable operation verb for status messages.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Union => "Union",
+            Self::Difference => "Subtract",
+            Self::Intersection => "Intersect",
+        }
+    }
+}
+
+/// Configuration options for [`mesh_boolean_multi`].
+#[derive(Debug, Clone, Copy)]
+pub struct BooleanOptions {
+    /// Automatically run [`repair_mesh`] if the raw boolean output is not watertight manifold.
+    pub auto_repair: bool,
+}
+
+impl Default for BooleanOptions {
+    fn default() -> Self {
+        Self { auto_repair: true }
+    }
+}
+
+/// Output of [`mesh_boolean_multi`] including manifold diagnostics.
+#[derive(Debug, Clone)]
+pub struct BooleanResult {
+    /// Resulting welded triangle mesh.
+    pub mesh: TriMesh,
+    /// Manifold validation report on the final mesh.
+    pub report: ManifoldReport,
+    /// Whether automatic mesh repair was applied.
+    pub repaired: bool,
 }
 
 /// Fast watertight shell merge: appends `tool` triangles directly onto `part` without
@@ -33,14 +85,81 @@ pub fn merge_meshes_fast(part: &TriMesh, tool: &TriMesh) -> Result<TriMesh> {
     TriMesh::from_indexed(positions, indices)
 }
 
+/// Perform a 3D mesh boolean operation between `part` and `tool`.
+///
+/// Alias of [`mesh_boolean_local`]; triangles outside the overlapping AABB are
+/// preserved verbatim (for `Union` / `Difference`) or discarded (for `Intersection`).
+pub fn mesh_boolean(part: &TriMesh, tool: &TriMesh, op: BooleanOp) -> Result<TriMesh> {
+    mesh_boolean_local(part, tool, op)
+}
+
+/// Fold a boolean operation across a `target` mesh and one or more `tools` sequentially.
+///
+/// For `Union` this computes `target ∪ tool_0 ∪ tool_1 ...`;
+/// for `Difference` this computes `((target \ tool_0) \ tool_1) ...`;
+/// for `Intersection` this computes `((target ∩ tool_0) ∩ tool_1) ...`.
+pub fn mesh_boolean_multi(
+    target: &TriMesh,
+    tools: &[&TriMesh],
+    op: BooleanOp,
+    options: BooleanOptions,
+    progress: Option<&dyn Fn(usize, usize)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<BooleanResult> {
+    if tools.is_empty() {
+        return Err(NestCraftError::InvalidInput(
+            "Select at least one tool mesh for boolean operation".to_owned(),
+        ));
+    }
+
+    let total = tools.len();
+    let mut acc = target.clone();
+    for (idx, tool) in tools.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(NestCraftError::InvalidInput("Boolean operation cancelled".to_owned()));
+        }
+        acc = mesh_boolean_local(&acc, tool, op)?;
+        if let Some(cb) = progress {
+            cb(idx + 1, total);
+        }
+    }
+
+    let mut report = analyze_mesh(&acc);
+    let mut repaired = false;
+    if options.auto_repair && !report.is_watertight_manifold()
+        && let Ok((fixed, _summary)) = repair_mesh(&acc)
+    {
+        let fixed_report = analyze_mesh(&fixed);
+        // Keep the repaired mesh if it is watertight or has fewer defects.
+        if fixed_report.is_watertight_manifold()
+            || fixed_report.boundary_edge_count <= report.boundary_edge_count
+        {
+            acc = fixed;
+            report = fixed_report;
+            repaired = true;
+        }
+    }
+
+    Ok(BooleanResult {
+        mesh: acc,
+        report,
+        repaired,
+    })
+}
+
 /// Perform a local AABB-filtered boolean operation between `part` and `tool`.
 ///
-/// Triangles of `part` whose AABB does not overlap `tool.bounds` are preserved verbatim.
+/// Triangles outside the overlapping AABB region are preserved verbatim (when kept
+/// by `op`) without remeshing.
 pub fn mesh_boolean_local(part: &TriMesh, tool: &TriMesh, op: BooleanOp) -> Result<TriMesh> {
     let pad = 1e-3_f32;
     let tool_aabb: Aabb = [
         [tool.bounds[0][0] - pad, tool.bounds[0][1] - pad, tool.bounds[0][2] - pad],
         [tool.bounds[1][0] + pad, tool.bounds[1][1] + pad, tool.bounds[1][2] + pad],
+    ];
+    let part_aabb: Aabb = [
+        [part.bounds[0][0] - pad, part.bounds[0][1] - pad, part.bounds[0][2] - pad],
+        [part.bounds[1][0] + pad, part.bounds[1][1] + pad, part.bounds[1][2] + pad],
     ];
 
     let mut untouched_part: Vec<usize> = Vec::new();
@@ -61,115 +180,240 @@ pub fn mesh_boolean_local(part: &TriMesh, tool: &TriMesh, op: BooleanOp) -> Resu
         }
     }
 
-    if local_part.is_empty() {
+    let mut untouched_tool: Vec<usize> = Vec::new();
+    let mut local_tool: Vec<usize> = Vec::new();
+    for (ti, &[a, b, c]) in tool.indices.iter().enumerate() {
+        let ta = tri_aabb(
+            tool.positions[a as usize],
+            tool.positions[b as usize],
+            tool.positions[c as usize],
+        );
+        if aabbs_overlap(ta, part_aabb) {
+            local_tool.push(ti);
+        } else {
+            untouched_tool.push(ti);
+        }
+    }
+
+    if local_part.is_empty() || local_tool.is_empty() {
         return match op {
             BooleanOp::Difference => Ok(part.clone()),
             BooleanOp::Union => merge_meshes_fast(part, tool),
+            BooleanOp::Intersection => Err(NestCraftError::InvalidInput(
+                "Selected parts do not intersect (empty result)".to_owned(),
+            )),
         };
-    }
-
-    let tool_aabbs: Vec<Aabb> = tool
-        .indices
-        .iter()
-        .map(|&[a, b, c]| {
-            tri_aabb(
-                tool.positions[a as usize],
-                tool.positions[b as usize],
-                tool.positions[c as usize],
-            )
-        })
-        .collect();
-
-    // Collect intersection segments for each local part triangle and each tool triangle.
-    let mut part_segs: Vec<Vec<([f32; 3], [f32; 3])>> = vec![Vec::new(); local_part.len()];
-    let mut tool_segs: Vec<Vec<([f32; 3], [f32; 3])>> = vec![Vec::new(); tool.indices.len()];
-
-    for (li, &pi) in local_part.iter().enumerate() {
-        let pa = local_part_aabbs[li];
-        let pt = part.indices[pi];
-        let p0 = part.positions[pt[0] as usize];
-        let p1 = part.positions[pt[1] as usize];
-        let p2 = part.positions[pt[2] as usize];
-
-        for (ti, &ta) in tool_aabbs.iter().enumerate() {
-            if !aabbs_overlap(pa, ta) {
-                continue;
-            }
-            let tt = tool.indices[ti];
-            let q0 = tool.positions[tt[0] as usize];
-            let q1 = tool.positions[tt[1] as usize];
-            let q2 = tool.positions[tt[2] as usize];
-
-            if let Some((s0, s1)) = tri_tri_intersect_segment_f64([p0, p1, p2], [q0, q1, q2])
-                && dist_sq_3d(s0, s1) > 1e-12
-            {
-                part_segs[li].push((s0, s1));
-                tool_segs[ti].push((s0, s1));
-            }
-        }
     }
 
     let part_bvh = RayBvh::build(part);
     let tool_bvh = RayBvh::build(tool);
 
-    let mut out_tris: Vec<[[f32; 3]; 3]> =
-        Vec::with_capacity(untouched_part.len() + local_part.len() * 4 + tool.indices.len() * 2);
+    // Collect intersection segments for each local part triangle and each overlapping tool triangle
+    // using BVH AABB culling (parallelized on larger meshes).
+    let collect_for_local_part = |li: usize| -> (Vec<([f32; 3], [f32; 3])>, Vec<(usize, ([f32; 3], [f32; 3]))>) {
+        let pi = local_part[li];
+        let pa = local_part_aabbs[li];
+        let padded_pa = [
+            [pa[0][0] - 1e-4, pa[0][1] - 1e-4, pa[0][2] - 1e-4],
+            [pa[1][0] + 1e-4, pa[1][1] + 1e-4, pa[1][2] + 1e-4],
+        ];
+        let pt = part.indices[pi];
+        let tri_p = [
+            part.positions[pt[0] as usize],
+            part.positions[pt[1] as usize],
+            part.positions[pt[2] as usize],
+        ];
 
-    // 1. Copy all untouched part triangles verbatim.
-    for &pi in &untouched_part {
-        let t = part.indices[pi];
-        out_tris.push([
-            part.positions[t[0] as usize],
-            part.positions[t[1] as usize],
-            part.positions[t[2] as usize],
-        ]);
+        let mut candidates = Vec::new();
+        tool_bvh.query_aabb(padded_pa, &mut candidates);
+
+        let mut p_segs = Vec::new();
+        let mut t_segs = Vec::new();
+
+        for ti in candidates {
+            let tt = tool.indices[ti];
+            let tri_q = [
+                tool.positions[tt[0] as usize],
+                tool.positions[tt[1] as usize],
+                tool.positions[tt[2] as usize],
+            ];
+            let ta = tri_aabb(tri_q[0], tri_q[1], tri_q[2]);
+            if !aabbs_overlap(padded_pa, ta) {
+                continue;
+            }
+
+            if let Some((cp_p, cp_q)) = tri_tri_intersect_coplanar_f64(tri_p, tri_q) {
+                p_segs.extend(cp_p);
+                for seg in cp_q {
+                    t_segs.push((ti, seg));
+                }
+            } else if let Some((s0, s1)) = tri_tri_intersect_segment_f64(tri_p, tri_q)
+                && dist_sq_3d(s0, s1) > 1e-12
+            {
+                p_segs.push((s0, s1));
+                t_segs.push((ti, (s0, s1)));
+            }
+        }
+        (p_segs, t_segs)
+    };
+
+    let pair_results: Vec<_> = if local_part.len() >= 128 {
+        (0..local_part.len())
+            .into_par_iter()
+            .map(collect_for_local_part)
+            .collect()
+    } else {
+        (0..local_part.len()).map(collect_for_local_part).collect()
+    };
+
+    let mut part_segs: Vec<Vec<([f32; 3], [f32; 3])>> = Vec::with_capacity(local_part.len());
+    let mut tool_segs: Vec<Vec<([f32; 3], [f32; 3])>> = vec![Vec::new(); tool.indices.len()];
+    for (p_segs, t_segs) in pair_results {
+        part_segs.push(p_segs);
+        for (ti, seg) in t_segs {
+            tool_segs[ti].push(seg);
+        }
+    }
+
+    let mut out_tris: Vec<[[f32; 3]; 3]> = Vec::with_capacity(
+        untouched_part.len() + untouched_tool.len() + local_part.len() * 4 + local_tool.len() * 2,
+    );
+
+    // 1. Copy untouched triangles verbatim according to `op`.
+    if matches!(op, BooleanOp::Union | BooleanOp::Difference) {
+        for &pi in &untouched_part {
+            let t = part.indices[pi];
+            out_tris.push([
+                part.positions[t[0] as usize],
+                part.positions[t[1] as usize],
+                part.positions[t[2] as usize],
+            ]);
+        }
+    }
+    if matches!(op, BooleanOp::Union) {
+        for &ti in &untouched_tool {
+            let t = tool.indices[ti];
+            out_tris.push([
+                tool.positions[t[0] as usize],
+                tool.positions[t[1] as usize],
+                tool.positions[t[2] as usize],
+            ]);
+        }
     }
 
     // 2. Split and classify local part triangles against `tool`.
-    for (li, &pi) in local_part.iter().enumerate() {
+    let classify_part_tri = |li: usize| -> Vec<[[f32; 3]; 3]> {
+        let pi = local_part[li];
         let t = part.indices[pi];
         let tri = [
             part.positions[t[0] as usize],
             part.positions[t[1] as usize],
             part.positions[t[2] as usize],
         ];
+        let n_p = tri_unit_normal(tri);
         let subs = split_triangle_by_segments(tri, &part_segs[li]);
+        let mut kept = Vec::with_capacity(subs.len());
         for sub in subs {
             let c = tri_centroid(sub);
-            let inside_tool = tool_bvh.point_inside(tool, c);
-            // Both Union and Difference keep part surface that is OUTSIDE tool.
-            if !inside_tool {
-                out_tris.push(sub);
+            let keep = if let Some(same_orient) =
+                n_p.and_then(|n| tool_bvh.find_coplanar_hit(tool, c, n, 1e-4))
+            {
+                match op {
+                    BooleanOp::Union | BooleanOp::Intersection => same_orient,
+                    BooleanOp::Difference => !same_orient,
+                }
+            } else {
+                let inside_tool = tool_bvh.point_inside(tool, c);
+                match op {
+                    BooleanOp::Union | BooleanOp::Difference => !inside_tool,
+                    BooleanOp::Intersection => inside_tool,
+                }
+            };
+            if keep {
+                kept.push(sub);
             }
+        }
+        kept
+    };
+
+    if local_part.len() >= 128 {
+        let chunks: Vec<_> = (0..local_part.len())
+            .into_par_iter()
+            .map(classify_part_tri)
+            .collect();
+        for chunk in chunks {
+            out_tris.extend(chunk);
+        }
+    } else {
+        for li in 0..local_part.len() {
+            out_tris.extend(classify_part_tri(li));
         }
     }
 
-    // 3. Split and classify tool triangles against `part`.
-    for (ti, &t) in tool.indices.iter().enumerate() {
+    // 3. Split and classify local tool triangles against `part`.
+    let classify_tool_tri = |ti: usize| -> Vec<[[f32; 3]; 3]> {
+        let t = tool.indices[ti];
         let tri = [
             tool.positions[t[0] as usize],
             tool.positions[t[1] as usize],
             tool.positions[t[2] as usize],
         ];
+        let n_t = tri_unit_normal(tri);
         let subs = split_triangle_by_segments(tri, &tool_segs[ti]);
+        let mut kept = Vec::with_capacity(subs.len());
         for sub in subs {
             let c = tri_centroid(sub);
+            // Coplanar overlaps are already resolved deterministically on `part`'s pass.
+            if n_t
+                .and_then(|n| part_bvh.find_coplanar_hit(part, c, n, 1e-4))
+                .is_some()
+            {
+                continue;
+            }
             let inside_part = part_bvh.point_inside(part, c);
             match op {
                 BooleanOp::Difference => {
                     // Keep tool surface INSIDE part with flipped winding (cavity walls).
                     if inside_part {
-                        out_tris.push([sub[0], sub[2], sub[1]]);
+                        kept.push([sub[0], sub[2], sub[1]]);
                     }
                 }
                 BooleanOp::Union => {
                     // Keep tool surface OUTSIDE part with original outward winding.
                     if !inside_part {
-                        out_tris.push(sub);
+                        kept.push(sub);
+                    }
+                }
+                BooleanOp::Intersection => {
+                    // Keep tool surface INSIDE part with original outward winding.
+                    if inside_part {
+                        kept.push(sub);
                     }
                 }
             }
         }
+        kept
+    };
+
+    if local_tool.len() >= 128 {
+        let chunks: Vec<_> = local_tool
+            .par_iter()
+            .copied()
+            .map(classify_tool_tri)
+            .collect();
+        for chunk in chunks {
+            out_tris.extend(chunk);
+        }
+    } else {
+        for &ti in &local_tool {
+            out_tris.extend(classify_tool_tri(ti));
+        }
+    }
+
+    if out_tris.is_empty() {
+        return Err(NestCraftError::InvalidInput(
+            "Boolean operation produced an empty mesh".to_owned(),
+        ));
     }
 
     weld_triangles_to_mesh(&out_tris, 1e-4)
@@ -337,6 +581,98 @@ impl RayBvh {
             }
         }
         hits
+    }
+
+    /// Collect all triangle indices whose BVH leaf bounds overlap `query`.
+    pub(crate) fn query_aabb(&self, query: Aabb, out: &mut Vec<usize>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp];
+            let node = &self.nodes[ni];
+            if !aabbs_overlap(node.bounds, query) {
+                continue;
+            }
+            if node.count > 0 {
+                let end = node.left_or_first + node.count;
+                out.extend_from_slice(&self.tri_order[node.left_or_first..end]);
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.left_or_first;
+                stack[sp + 1] = node.right;
+                sp += 2;
+            }
+        }
+    }
+
+    /// Check if `point` lies on a triangle of `mesh` whose plane is coplanar with `(point, normal)`.
+    ///
+    /// Returns `Some(true)` if the matching triangle has the same normal orientation (`dot > 0`),
+    /// `Some(false)` if opposite orientation (`dot < 0`), or `None` if no coplanar triangle covers `point`.
+    pub(crate) fn find_coplanar_hit(
+        &self,
+        mesh: &TriMesh,
+        point: [f32; 3],
+        normal: [f32; 3],
+        eps: f32,
+    ) -> Option<bool> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let query: Aabb = [
+            [point[0] - eps, point[1] - eps, point[2] - eps],
+            [point[0] + eps, point[1] + eps, point[2] + eps],
+        ];
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp];
+            let node = &self.nodes[ni];
+            if !aabbs_overlap(node.bounds, query) {
+                continue;
+            }
+            if node.count > 0 {
+                let end = node.left_or_first + node.count;
+                for &ti in &self.tri_order[node.left_or_first..end] {
+                    let [a, b, c] = mesh.indices[ti];
+                    let p0 = mesh.positions[a as usize];
+                    let p1 = mesh.positions[b as usize];
+                    let p2 = mesh.positions[c as usize];
+                    let e1 = sub3(p1, p0);
+                    let e2 = sub3(p2, p0);
+                    let n = cross3(e1, e2);
+                    let n_len = len3(n);
+                    if n_len < 1e-10 {
+                        continue;
+                    }
+                    let n_unit = scale3(n, 1.0 / n_len);
+                    let dn = dot3(normal, n_unit);
+                    if dn.abs() < 0.9995 {
+                        continue;
+                    }
+                    let plane_dist = dot3(sub3(point, p0), n_unit).abs();
+                    if plane_dist > eps {
+                        continue;
+                    }
+                    if point_in_tri_3d_coplanar(point, p0, p1, p2) {
+                        return Some(dn > 0.0);
+                    }
+                }
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.left_or_first;
+                stack[sp + 1] = node.right;
+                sp += 2;
+            }
+        }
+        None
     }
 }
 
@@ -839,6 +1175,141 @@ fn point_in_tri_2d_f64(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bo
     (c1 >= eps && c2 >= eps && c3 >= eps) || (c1 <= -eps && c2 <= -eps && c3 <= -eps)
 }
 
+/// Detect coplanar triangles `t1` and `t2` and extract 2D overlap boundary segments
+/// to split both triangles conformingly.
+///
+/// Returns `Some((segs_for_t1, segs_for_t2))` when `t1` and `t2` are coplanar (even if
+/// they do not overlap, so the caller skips non-coplanar edge-triangle intersection),
+/// or `None` when the triangles are not coplanar.
+fn tri_tri_intersect_coplanar_f64(
+    t1: [[f32; 3]; 3],
+    t2: [[f32; 3]; 3],
+) -> Option<(Vec<([f32; 3], [f32; 3])>, Vec<([f32; 3], [f32; 3])>)> {
+    let to64 = |p: [f32; 3]| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+    let a = [to64(t1[0]), to64(t1[1]), to64(t1[2])];
+    let b = [to64(t2[0]), to64(t2[1]), to64(t2[2])];
+
+    let e1 = sub3_f64(a[1], a[0]);
+    let e2 = sub3_f64(a[2], a[0]);
+    let n1 = cross3_f64(e1, e2);
+    let n1_len = len3_f64(n1);
+    if n1_len < 1e-12 {
+        return None;
+    }
+    let n1_u = scale3_f64(n1, 1.0 / n1_len);
+
+    let n2 = cross3_f64(sub3_f64(b[1], b[0]), sub3_f64(b[2], b[0]));
+    let n2_len = len3_f64(n2);
+    if n2_len < 1e-12 {
+        return None;
+    }
+    let n2_u = scale3_f64(n2, 1.0 / n2_len);
+
+    if dot3_f64(n1_u, n2_u).abs() < 0.9995 {
+        return None;
+    }
+    for &bk in &b {
+        if dot3_f64(sub3_f64(bk, a[0]), n1_u).abs() > 1e-4 {
+            return None;
+        }
+    }
+
+    let u_len = len3_f64(e1);
+    if u_len < 1e-12 {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let u_dir = scale3_f64(e1, 1.0 / u_len);
+    let v_dir = cross3_f64(n1_u, u_dir);
+    let origin = a[0];
+
+    let proj = |p: [f64; 3]| -> [f64; 2] {
+        let d = sub3_f64(p, origin);
+        [dot3_f64(d, u_dir), dot3_f64(d, v_dir)]
+    };
+    let lift = |p: [f64; 2]| -> [f32; 3] {
+        [
+            (origin[0] + u_dir[0] * p[0] + v_dir[0] * p[1]) as f32,
+            (origin[1] + u_dir[1] * p[0] + v_dir[1] * p[1]) as f32,
+            (origin[2] + u_dir[2] * p[0] + v_dir[2] * p[1]) as f32,
+        ]
+    };
+
+    let mut a2 = [proj(a[0]), proj(a[1]), proj(a[2])];
+    let mut b2 = [proj(b[0]), proj(b[1]), proj(b[2])];
+    if cross2d(a2[0], a2[1], a2[2]) < 0.0 {
+        a2.swap(1, 2);
+    }
+    if cross2d(b2[0], b2[1], b2[2]) < 0.0 {
+        b2.swap(1, 2);
+    }
+
+    let mut segs_on_t1 = Vec::new();
+    for i in 0..3 {
+        if let Some((p0, p1)) = clip_segment_to_ccw_tri_2d(b2[i], b2[(i + 1) % 3], a2)
+            && dist_sq_2d(p0, p1) > 1e-12
+        {
+            segs_on_t1.push((lift(p0), lift(p1)));
+        }
+    }
+
+    let mut segs_on_t2 = Vec::new();
+    for i in 0..3 {
+        if let Some((p0, p1)) = clip_segment_to_ccw_tri_2d(a2[i], a2[(i + 1) % 3], b2)
+            && dist_sq_2d(p0, p1) > 1e-12
+        {
+            segs_on_t2.push((lift(p0), lift(p1)));
+        }
+    }
+
+    Some((segs_on_t1, segs_on_t2))
+}
+
+/// Clip a 2D segment `(p0, p1)` against a CCW triangle `tri` using Cyrus–Beck half-plane clipping.
+fn clip_segment_to_ccw_tri_2d(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    tri: [[f64; 2]; 3],
+) -> Option<([f64; 2], [f64; 2])> {
+    let mut t_enter = 0.0_f64;
+    let mut t_leave = 1.0_f64;
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+
+    for i in 0..3 {
+        let a = tri[i];
+        let b = tri[(i + 1) % 3];
+        // Inward normal for CCW edge a -> b is (-(b.y - a.y), b.x - a.x).
+        let nx = -(b[1] - a[1]);
+        let ny = b[0] - a[0];
+        let num = nx * (p0[0] - a[0]) + ny * (p0[1] - a[1]);
+        let den = nx * dx + ny * dy;
+        if den.abs() < 1e-14 {
+            if num < -1e-7 {
+                return None;
+            }
+        } else {
+            let t = -num / den;
+            if den > 0.0 {
+                // Entering half-plane
+                t_enter = t_enter.max(t);
+            } else {
+                // Leaving half-plane
+                t_leave = t_leave.min(t);
+            }
+            if t_enter > t_leave + 1e-7 {
+                return None;
+            }
+        }
+    }
+
+    let t0 = t_enter.clamp(0.0, 1.0);
+    let t1 = t_leave.clamp(0.0, 1.0);
+    if t1 <= t0 + 1e-7 {
+        return None;
+    }
+    Some(([p0[0] + dx * t0, p0[1] + dy * t0], [p0[0] + dx * t1, p0[1] + dy * t1]))
+}
+
 /// High-precision `f64` triangle-triangle intersection segment.
 fn tri_tri_intersect_segment_f64(
     t1: [[f32; 3]; 3],
@@ -1090,6 +1561,66 @@ fn tri_centroid(tri: [[f32; 3]; 3]) -> [f32; 3] {
     ]
 }
 
+#[inline]
+fn tri_unit_normal(tri: [[f32; 3]; 3]) -> Option<[f32; 3]> {
+    let n = cross3(sub3(tri[1], tri[0]), sub3(tri[2], tri[0]));
+    let l = len3(n);
+    (l > 1e-10).then(|| scale3(n, 1.0 / l))
+}
+
+fn point_in_tri_3d_coplanar(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> bool {
+    let to64 = |q: [f32; 3]| [f64::from(q[0]), f64::from(q[1]), f64::from(q[2])];
+    let p = to64(p);
+    let a = to64(a);
+    let b = to64(b);
+    let c = to64(c);
+    let v0 = sub3_f64(b, a);
+    let v1 = sub3_f64(c, a);
+    let v2 = sub3_f64(p, a);
+    let d00 = dot3_f64(v0, v0);
+    let d01 = dot3_f64(v0, v1);
+    let d11 = dot3_f64(v1, v1);
+    let d20 = dot3_f64(v2, v0);
+    let d21 = dot3_f64(v2, v1);
+    let denom = d00 * d11 - d01 * d01;
+    if denom.abs() < 1e-18 {
+        return false;
+    }
+    let v = (d11 * d20 - d01 * d21) / denom;
+    let w = (d00 * d21 - d01 * d20) / denom;
+    let u = 1.0 - v - w;
+    u >= -1e-4 && v >= -1e-4 && w >= -1e-4
+}
+
+#[inline]
+fn sub3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn dot3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn len3_f64(v: [f64; 3]) -> f64 {
+    dot3_f64(v, v).sqrt()
+}
+
+#[inline]
+fn scale3_f64(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,5 +1690,100 @@ mod tests {
             "volume {} != 16200",
             res.volume_mm3
         );
+    }
+
+    #[test]
+    fn boolean_intersection_overlapping_boxes_is_watertight_with_exact_volume() {
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let b = make_box([5.0, 2.0, 3.0], [15.0, 12.0, 13.0]);
+        let res = mesh_boolean(&a, &b, BooleanOp::Intersection).unwrap();
+        let report = analyze_mesh(&res);
+        assert!(
+            report.is_watertight_manifold(),
+            "intersection result must be watertight manifold: {report:?}"
+        );
+        // Overlap box: [5..10] x [2..10] x [3..10] = 5 * 8 * 7 = 280 mm³
+        assert!(
+            (res.volume_mm3 - 280.0).abs() < 2.0,
+            "volume {} != 280",
+            res.volume_mm3
+        );
+    }
+
+    #[test]
+    fn boolean_coplanar_z0_union_difference_intersection() {
+        // Two overlapping boxes resting on exact Z=0 and sharing top Z=10, Y=0, Y=10 faces.
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let b = make_box([5.0, 0.0, 0.0], [15.0, 10.0, 10.0]);
+
+        let u = mesh_boolean(&a, &b, BooleanOp::Union).unwrap();
+        let ru = analyze_mesh(&u);
+        assert!(ru.is_watertight_manifold(), "coplanar union: {ru:?}");
+        assert!((u.volume_mm3 - 1500.0).abs() < 2.0, "union vol {}", u.volume_mm3);
+
+        let d = mesh_boolean(&a, &b, BooleanOp::Difference).unwrap();
+        let rd = analyze_mesh(&d);
+        assert!(rd.is_watertight_manifold(), "coplanar diff: {rd:?}");
+        assert!((d.volume_mm3 - 500.0).abs() < 2.0, "diff vol {}", d.volume_mm3);
+
+        let i = mesh_boolean(&a, &b, BooleanOp::Intersection).unwrap();
+        let ri = analyze_mesh(&i);
+        assert!(ri.is_watertight_manifold(), "coplanar intersect: {ri:?}");
+        assert!((i.volume_mm3 - 500.0).abs() < 2.0, "intersect vol {}", i.volume_mm3);
+    }
+
+    #[test]
+    fn boolean_touching_face_union_removes_internal_wall() {
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let b = make_box([10.0, 0.0, 0.0], [20.0, 10.0, 10.0]);
+
+        let u = mesh_boolean(&a, &b, BooleanOp::Union).unwrap();
+        let ru = analyze_mesh(&u);
+        assert!(ru.is_watertight_manifold(), "touching union: {ru:?}");
+        assert!((u.volume_mm3 - 2000.0).abs() < 2.0, "touching union vol {}", u.volume_mm3);
+
+        let d = mesh_boolean(&a, &b, BooleanOp::Difference).unwrap();
+        let rd = analyze_mesh(&d);
+        assert!(rd.is_watertight_manifold(), "touching diff: {rd:?}");
+        assert!((d.volume_mm3 - 1000.0).abs() < 2.0, "touching diff vol {}", d.volume_mm3);
+
+        assert!(
+            mesh_boolean(&a, &b, BooleanOp::Intersection).is_err(),
+            "touching faces with zero overlap volume must return error"
+        );
+    }
+
+    #[test]
+    fn boolean_multi_tool_difference_cuts_multiple_pockets() {
+        let base = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 10.0]); // 8000 mm³
+        let t1 = make_box([5.0, 5.0, 8.0], [15.0, 15.0, 12.0]); // cuts 10*10*2 = 200 mm³
+        let t2 = make_box([25.0, 5.0, 8.0], [35.0, 15.0, 12.0]); // cuts 10*10*2 = 200 mm³
+        let res = mesh_boolean_multi(
+            &base,
+            &[&t1, &t2],
+            BooleanOp::Difference,
+            BooleanOptions::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            res.report.is_watertight_manifold(),
+            "multi-tool diff must be watertight: {:?}",
+            res.report
+        );
+        assert!(
+            (res.mesh.volume_mm3 - 7600.0).abs() < 5.0,
+            "multi-tool diff vol {} != 7600",
+            res.mesh.volume_mm3
+        );
+    }
+
+    #[test]
+    fn boolean_empty_cases_return_error() {
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let disjoint = make_box([30.0, 0.0, 0.0], [40.0, 10.0, 10.0]);
+        assert!(mesh_boolean(&a, &disjoint, BooleanOp::Intersection).is_err());
+        assert!(mesh_boolean(&a, &a, BooleanOp::Difference).is_err());
     }
 }

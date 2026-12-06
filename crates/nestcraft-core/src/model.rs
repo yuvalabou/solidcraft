@@ -278,6 +278,26 @@ impl TriMesh {
 
         translate_aabb(rot_aabb, [m[0][3], m[1][3], m[2][3]])
     }
+
+    /// Return a new [`TriMesh`] with all vertices transformed into world coordinates by `m`.
+    ///
+    /// Preserves outward triangle winding when `m` has negative determinant (mirror).
+    pub fn transformed(&self, m: &Transform3x4) -> Result<Self> {
+        let positions: Vec<[f32; 3]> = self
+            .positions
+            .iter()
+            .map(|&p| transform_point(m, p))
+            .collect();
+        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        let indices = if det < 0.0 {
+            self.indices.iter().map(|&[a, b, c]| [a, c, b]).collect()
+        } else {
+            self.indices.clone()
+        };
+        Self::from_indexed(positions, indices)
+    }
 }
 
 fn translate_aabb(aabb: Aabb, t: [f32; 3]) -> Aabb {
@@ -1770,6 +1790,60 @@ impl BuildJob {
         if !keep_sources {
             for src in &sources {
                 self.remove_instance(src.id);
+            }
+        }
+        Ok(new_id)
+    }
+
+    /// Look up a placed instance by [`InstanceId`].
+    pub fn instance(&self, id: InstanceId) -> Option<&PartInstance> {
+        self.instances.iter().find(|i| i.id == id)
+    }
+
+    /// Insert a world-space mesh produced by a boolean operation into the build job,
+    /// optionally removing the participating source instances.
+    pub fn apply_boolean_result(
+        &mut self,
+        source_ids: &[InstanceId],
+        target_id: InstanceId,
+        op_suffix: &str,
+        mesh: TriMesh,
+        keep_originals: bool,
+    ) -> Result<InstanceId> {
+        let target_inst = self.instance(target_id).cloned();
+        let target_name = target_inst
+            .as_ref()
+            .and_then(|inst| self.part(inst.part_id))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Part".to_owned());
+
+        let sources: Vec<PartInstance> = self
+            .instances
+            .iter()
+            .filter(|i| source_ids.contains(&i.id))
+            .cloned()
+            .collect();
+
+        let name = format!("{target_name} ({op_suffix})");
+        let pid = self.add_part(name, Arc::new(mesh));
+        let new_id = self.add_instance(pid, IDENTITY_TRANSFORM)?;
+
+        let shared_group = target_inst.as_ref().and_then(|t| t.group_id).or_else(|| {
+            sources.first().and_then(|s| s.group_id).filter(|gid| {
+                sources.iter().all(|s| s.group_id == Some(*gid))
+            })
+        });
+        let inherited_color = target_inst.as_ref().and_then(|t| t.color);
+        let inherited_transparent = target_inst.as_ref().is_some_and(|t| t.transparent);
+        if let Some(new_inst) = self.instances.iter_mut().find(|i| i.id == new_id) {
+            new_inst.group_id = shared_group;
+            new_inst.color = inherited_color;
+            new_inst.transparent = inherited_transparent;
+        }
+
+        if !keep_originals {
+            for &id in source_ids {
+                self.remove_instance(id);
             }
         }
         Ok(new_id)

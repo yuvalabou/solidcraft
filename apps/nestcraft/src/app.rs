@@ -119,6 +119,16 @@ pub(crate) enum CalcOutcome {
         item_count: usize,
         total_parts: usize,
     },
+    BooleanReady {
+        mesh: nestcraft_core::model::TriMesh,
+        report: nestcraft_core::manifold::ManifoldReport,
+        repaired: bool,
+        op: nestcraft_core::boolean::BooleanOp,
+        target_id: InstanceId,
+        source_ids: Vec<InstanceId>,
+        keep_originals: bool,
+    },
+    BooleanFailed(String),
 }
 
 pub(crate) struct BackgroundCalcTask {
@@ -334,6 +344,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) sinterbox_single_gap: f32,
     pub(crate) label_ui: crate::ui_modals::labels::LabelUiState,
     pub(crate) sprue_ui: crate::ui_modals::sprue::SprueUiState,
+    pub(crate) boolean_ui: crate::ui_modals::boolean::BooleanUiState,
     pub(crate) color_picker_open: bool,
     pub(crate) color_picker_rgb: [u8; 3],
     pub(crate) color_picker_undo_pushed: bool,
@@ -1070,6 +1081,7 @@ impl NestCraftApp {
             sinterbox_single_gap: custom_clearance,
             label_ui: crate::ui_modals::labels::LabelUiState::default(),
             sprue_ui: crate::ui_modals::sprue::SprueUiState::default(),
+            boolean_ui: crate::ui_modals::boolean::BooleanUiState::default(),
             color_picker_open: false,
             color_picker_rgb: [220, 220, 220],
             color_picker_undo_pushed: false,
@@ -3667,6 +3679,63 @@ impl NestCraftApp {
                                 self.status = format!("Failed to open cleaning sheet: {e}");
                             }
                         }
+                    }
+                    CalcOutcome::BooleanReady {
+                        mesh,
+                        report,
+                        repaired,
+                        op,
+                        target_id,
+                        source_ids,
+                        keep_originals,
+                    } => {
+                        let tri_count = mesh.indices.len();
+                        let vol_cm3 = mesh.volume_mm3 / 1000.0;
+                        self.push_undo();
+                        match self.job.apply_boolean_result(
+                            &source_ids,
+                            target_id,
+                            op.suffix(),
+                            mesh,
+                            keep_originals,
+                        ) {
+                            Ok(new_id) => {
+                                if !keep_originals {
+                                    for id in &source_ids {
+                                        self.euler_edit.remove(id);
+                                    }
+                                }
+                                self.boolean_ui.open = false;
+                                self.boolean_ui.last_error = None;
+                                self.sync_boolean_role_colors();
+                                self.select_instance(Some(new_id));
+                                self.mark_dirty();
+                                let quality = if report.is_watertight_manifold() {
+                                    if repaired {
+                                        "watertight, auto-repaired"
+                                    } else {
+                                        "watertight"
+                                    }
+                                } else {
+                                    "non-manifold — run Repair Mesh if needed"
+                                };
+                                self.status = format!(
+                                    "Boolean {} complete: #{} ({tri_count} tris, {vol_cm3:.2} cm³, {quality})",
+                                    op.display_name(),
+                                    new_id.0
+                                );
+                            }
+                            Err(e) => {
+                                self.undo_stack.pop();
+                                let msg = format!("Boolean {} failed: {e}", op.display_name());
+                                self.boolean_ui.last_error = Some(msg.clone());
+                                self.status = msg;
+                            }
+                        }
+                    }
+                    CalcOutcome::BooleanFailed(err) => {
+                        self.boolean_ui.last_error = Some(err.clone());
+                        self.status = format!("Boolean failed: {err}");
                     }
                 }
                 if self.interlock_check_active && self.interlock_dirty && self.calc_task.is_none() {
