@@ -71,7 +71,7 @@ fn boolean_union_box_boss_is_watertight_and_increases_volume() {
 fn boolean_intersection_overlapping_boxes_is_watertight_with_exact_volume() {
     let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     let b = make_box([5.0, 2.0, 3.0], [15.0, 12.0, 13.0]);
-    let res = mesh_boolean(&a, &b, BooleanOp::Intersection).unwrap();
+    let res = mesh_boolean_local(&a, &b, BooleanOp::Intersection).unwrap();
     let report = analyze_mesh(&res);
     assert!(
         report.is_watertight_manifold(),
@@ -91,17 +91,17 @@ fn boolean_coplanar_z0_union_difference_intersection() {
     let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     let b = make_box([5.0, 0.0, 0.0], [15.0, 10.0, 10.0]);
 
-    let u = mesh_boolean(&a, &b, BooleanOp::Union).unwrap();
+    let u = mesh_boolean_local(&a, &b, BooleanOp::Union).unwrap();
     let ru = analyze_mesh(&u);
     assert!(ru.is_watertight_manifold(), "coplanar union: {ru:?}");
     assert!((u.volume_mm3 - 1500.0).abs() < 2.0, "union vol {}", u.volume_mm3);
 
-    let d = mesh_boolean(&a, &b, BooleanOp::Difference).unwrap();
+    let d = mesh_boolean_local(&a, &b, BooleanOp::Difference).unwrap();
     let rd = analyze_mesh(&d);
     assert!(rd.is_watertight_manifold(), "coplanar diff: {rd:?}");
     assert!((d.volume_mm3 - 500.0).abs() < 2.0, "diff vol {}", d.volume_mm3);
 
-    let i = mesh_boolean(&a, &b, BooleanOp::Intersection).unwrap();
+    let i = mesh_boolean_local(&a, &b, BooleanOp::Intersection).unwrap();
     let ri = analyze_mesh(&i);
     assert!(ri.is_watertight_manifold(), "coplanar intersect: {ri:?}");
     assert!((i.volume_mm3 - 500.0).abs() < 2.0, "intersect vol {}", i.volume_mm3);
@@ -112,18 +112,18 @@ fn boolean_touching_face_union_removes_internal_wall() {
     let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     let b = make_box([10.0, 0.0, 0.0], [20.0, 10.0, 10.0]);
 
-    let u = mesh_boolean(&a, &b, BooleanOp::Union).unwrap();
+    let u = mesh_boolean_local(&a, &b, BooleanOp::Union).unwrap();
     let ru = analyze_mesh(&u);
     assert!(ru.is_watertight_manifold(), "touching union: {ru:?}");
     assert!((u.volume_mm3 - 2000.0).abs() < 2.0, "touching union vol {}", u.volume_mm3);
 
-    let d = mesh_boolean(&a, &b, BooleanOp::Difference).unwrap();
+    let d = mesh_boolean_local(&a, &b, BooleanOp::Difference).unwrap();
     let rd = analyze_mesh(&d);
     assert!(rd.is_watertight_manifold(), "touching diff: {rd:?}");
     assert!((d.volume_mm3 - 1000.0).abs() < 2.0, "touching diff vol {}", d.volume_mm3);
 
     assert!(
-        mesh_boolean(&a, &b, BooleanOp::Intersection).is_err(),
+        mesh_boolean_local(&a, &b, BooleanOp::Intersection).is_err(),
         "touching faces with zero overlap volume must return error"
     );
 }
@@ -158,6 +158,6 @@ fn boolean_multi_tool_difference_cuts_multiple_pockets() {
 fn boolean_empty_cases_return_error() {
     let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
     let disjoint = make_box([30.0, 0.0, 0.0], [40.0, 10.0, 10.0]);
-    assert!(mesh_boolean(&a, &disjoint, BooleanOp::Intersection).is_err());
-    assert!(mesh_boolean(&a, &a, BooleanOp::Difference).is_err());
+    assert!(mesh_boolean_local(&a, &disjoint, BooleanOp::Intersection).is_err());
+    assert!(mesh_boolean_local(&a, &a, BooleanOp::Difference).is_err());
 }

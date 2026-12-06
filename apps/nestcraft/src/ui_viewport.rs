@@ -1,16 +1,13 @@
 //! Interactive 3D viewport rendering and pointer/handle interactions.
 
 use crate::app::*;
+use crate::ui_parts_panel::{InstanceContextMenuInfo, draw_shared_instance_context_menu};
 use crate::viewport;
 
-use nestcraft_core::model::{
-    GroupId, InstanceId,
-    RotationConstraint,
-};
+use nestcraft_core::model::{InstanceId, RotationConstraint};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
 use solidcraft_ui_kit::view_compass::{self, Compass, ViewAction, ViewAxes};
-use solidcraft_ui_kit::icon_label_button;
 use solidcraft_viewport::vec::Vec3Ops as _;
 use solidcraft_viewport_egui::{ViewportCallback, paint_background};
 use solidcraft_viewport_gpu::view::Frame;
@@ -64,11 +61,13 @@ impl NestCraftApp {
             let over_compass = resp
                 .hover_pos()
                 .is_some_and(|p| p.distance(compass_centre) <= 52.0 || p.distance(home_centre) <= 14.0);
+            let over_studio_hud = resp
+                .hover_pos()
+                .is_some_and(|p| self.studio_hud_rect.is_some_and(|r| r.contains(p)));
             let over_view_bar = resp.hover_pos().is_some_and(|p| {
                 self.view_bar_rect.is_some_and(|r| r.contains(p))
                     || self.repair_badge_rect.is_some_and(|r| r.contains(p))
-                    || self.error_hud_rect.is_some_and(|r| r.contains(p))
-            });
+            }) || over_studio_hud;
 
             if self.selected_set.is_empty() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.rotate_gizmo_open = false;
@@ -328,27 +327,20 @@ impl NestCraftApp {
                     rd.angle_rad += d_angle;
                     let pivot = rd.pivot;
                     let angle_rad = rd.angle_rad;
-                    if rd.instances.len() > 8 {
-                        let by_id: std::collections::HashMap<InstanceId, [[f32; 4]; 3]> =
-                            rd.instances.iter().copied().collect();
-                        for inst in &mut self.job.instances {
-                            if let Some(orig) = by_id.get(&inst.id) {
-                                inst.transform = rotate_transform_around_pivot(*orig, pivot, w_axis, angle_rad);
-                                self.euler_edit.remove(&inst.id);
-                            }
+                    let by_id: std::collections::HashMap<InstanceId, [[f32; 4]; 3]> =
+                        rd.instances.iter().copied().collect();
+                    self.for_each_selected_mut(|inst| {
+                        if let Some(orig) = by_id.get(&inst.id) {
+                            inst.transform = rotate_transform_around_pivot(*orig, pivot, w_axis, angle_rad);
                         }
-                    } else {
-                        for (id, orig) in &rd.instances {
-                            if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == *id) {
-                                inst.transform = rotate_transform_around_pivot(*orig, pivot, w_axis, angle_rad);
-                                self.euler_edit.remove(id);
-                            }
-                        }
+                    });
+                    for id in by_id.keys() {
+                        self.euler_edit.remove(id);
                     }
                     if self.collision_check_active && d_angle.abs() > 1e-5 {
                         self.update_live_drag_collision();
                     }
-                    if self.stair_highlight_open && d_angle.abs() > 1e-5 {
+                    if self.stair.open && d_angle.abs() > 1e-5 {
                         self.refresh_stair_highlight();
                     }
                 } else if let Some(bs) = &mut self.box_select {
@@ -386,33 +378,21 @@ impl NestCraftApp {
                         if ds.min_allowed_dz.is_finite() {
                             delta[2] = delta[2].max(ds.min_allowed_dz);
                         }
-                        if ds.instances.len() > 8 {
-                            let by_id: std::collections::HashMap<InstanceId, [f32; 3]> =
-                                ds.instances.iter().copied().collect();
-                            for inst in &mut self.job.instances {
-                                if let Some(start_tr) = by_id.get(&inst.id) {
-                                    inst.set_translation([
-                                        start_tr[0] + delta[0],
-                                        start_tr[1] + delta[1],
-                                        start_tr[2] + delta[2],
-                                    ]);
-                                }
+                        let by_id: std::collections::HashMap<InstanceId, [f32; 3]> =
+                            ds.instances.iter().copied().collect();
+                        self.for_each_selected_mut(|inst| {
+                            if let Some(start_tr) = by_id.get(&inst.id) {
+                                inst.set_translation([
+                                    start_tr[0] + delta[0],
+                                    start_tr[1] + delta[1],
+                                    start_tr[2] + delta[2],
+                                ]);
                             }
-                        } else {
-                            for (id, start_tr) in &ds.instances {
-                                if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == *id) {
-                                    inst.set_translation([
-                                        start_tr[0] + delta[0],
-                                        start_tr[1] + delta[1],
-                                        start_tr[2] + delta[2],
-                                    ]);
-                                }
-                            }
-                        }
+                        });
                         if self.collision_check_active && resp.drag_delta().length_sq() > 0.01 {
                             self.update_live_drag_collision();
                         }
-                        if self.stair_highlight_open && resp.drag_delta().length_sq() > 0.01 {
+                        if self.stair.open && resp.drag_delta().length_sq() > 0.01 {
                             self.refresh_stair_highlight();
                         }
                     }
@@ -430,18 +410,12 @@ impl NestCraftApp {
                     if sel_rect.width() > 3.0 || sel_rect.height() > 3.0 {
                         let hits = viewport::instances_in_screen_rect(&self.job, &self.camera, rect, sel_rect);
                         if !bs.additive {
-                            self.selected_set.clear();
+                            self.select_instances(&hits);
+                        } else if !hits.is_empty() {
+                            let mut ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
+                            ids.extend_from_slice(&hits);
+                            self.select_instances(&ids);
                         }
-                        for id in &hits {
-                            self.selected_set.insert(*id);
-                        }
-                        self.selected = if bs.additive {
-                            hits.last().copied().or(self.selected)
-                        } else {
-                            hits.last().copied()
-                        };
-                        self.selection_anchor = self.selected;
-                        self.mark_dirty();
                     }
                 }
                 if let Some((start, end)) = self.zoom_rect.take() {
@@ -468,13 +442,13 @@ impl NestCraftApp {
                             let rep = self.collision_cache.report();
                             self.apply_collision_report(&rep, true);
                         } else if !had_moving {
-                            self.refresh_collision_check();
+                            self.start_collision_check(false);
                         }
                     } else {
                         self.clear_collision_highlight();
                     }
                     if self.interlock_check_active && !had_moving {
-                        self.refresh_interlock_check();
+                        self.start_interlock_check(false);
                     }
                 }
             }
@@ -485,11 +459,6 @@ impl NestCraftApp {
             let sprue_active_iid = self.sprue_ui.target_instance_id;
             let split_picking = self.split_ui.open && self.split_ui.picking_face;
             let studio_picking = label_picking || sprue_picking || split_picking;
-            let over_studio_hud = resp.hover_pos().is_some_and(|p| {
-                self.label_ui.hud_rect.is_some_and(|r| r.contains(p))
-                    || self.sprue_ui.hud_rect.is_some_and(|r| r.contains(p))
-                    || self.measure_ui.hud_rect.is_some_and(|r| r.contains(p))
-            });
             if (studio_picking || measure_studio)
                 && !over_compass
                 && !over_view_bar
@@ -563,7 +532,6 @@ impl NestCraftApp {
                         self.label_ui.picked_world_point = Some(pick.world_point);
                         self.label_ui.picked_world_normal = Some(pick.world_normal);
                         self.label_ui.picked_face_center = Some(pick.face_center);
-                        self.label_ui.picked_instance_id = Some(pick.instance_id);
                         self.label_ui.offset_uv_mm = [0.0, 0.0];
                         self.label_ui.show_preview = true;
                         self.mark_dirty();
@@ -643,277 +611,31 @@ impl NestCraftApp {
                 }
             }
 
-            if self.viewport_ctx_menu.is_some() {
-                let mut open_move = false;
-                let mut open_scale = false;
-                let mut open_sinterbox = false;
-                let mut open_sprue = false;
-                let mut open_dup = false;
-                let mut drop_floor = false;
-                let mut center_xy = false;
-                let mut put_aside = false;
-                let mut rot_z = false;
-                let mut toggle_hide = false;
-                let mut toggle_transparent = false;
-                let mut toggle_lock = false;
-                let mut color_choice: Option<ColorMenuChoice> = None;
-                let mut group_sel = false;
-                let mut ungroup_sel = false;
-                let mut assign_group: Option<GroupId> = None;
-                let mut align_face = false;
-                let mut open_split = false;
-                let mut open_measure = false;
-                let mut shells_to_parts = false;
-                let mut merge_parts = false;
-                let mut export_sel = false;
-                let mut cleaning_sheet_sel = false;
-                let mut delete_sel = false;
-
-                let any_in_group = self
-                    .job
-                    .instances
-                    .iter()
-                    .any(|i| self.selected_set.contains(&i.id) && i.group_id.is_some());
-
-                let is_hidden = self
+            if let Some(ctx_id) = self.viewport_ctx_menu {
+                let target_inst = self
                     .selected
                     .and_then(|id| self.job.instances.iter().find(|i| i.id == id))
-                    .is_some_and(|i| i.hidden);
-                let is_transparent = self
-                    .selected
-                    .and_then(|id| self.job.instances.iter().find(|i| i.id == id))
-                    .is_some_and(|i| i.transparent);
-                let is_locked = self
-                    .selected
-                    .and_then(|id| self.job.instances.iter().find(|i| i.id == id))
-                    .is_some_and(|i| i.locked);
-
-                Container::new(ctx, Surface::Popup).context_menu(&resp).show(|ui| {
-                    if ui.button("Move... (M)").clicked() {
-                        open_move = true;
-                        ui.close();
+                    .or_else(|| self.job.instances.iter().find(|i| i.id == ctx_id));
+                if let Some(inst) = target_inst {
+                    let info = InstanceContextMenuInfo {
+                        id: inst.id,
+                        part_id: inst.part_id,
+                        hidden: inst.hidden,
+                        transparent: inst.transparent,
+                        locked: inst.locked,
+                        in_group: self
+                            .job
+                            .instances
+                            .iter()
+                            .any(|i| self.selected_set.contains(&i.id) && i.group_id.is_some()),
+                        is_selected: true,
+                        selected_count: self.selected_set.len(),
+                        from_viewport: true,
+                    };
+                    if let Some(action) = draw_shared_instance_context_menu(ctx, &resp, info, &self.job.groups) {
+                        self.viewport_ctx_menu = None;
+                        self.apply_instance_context_action(action);
                     }
-                    if ui.button("Scale... (Ctrl+S)").clicked() {
-                        open_scale = true;
-                        ui.close();
-                    }
-                    if ui.button("Duplicate... (Ctrl+D)").clicked() {
-                        open_dup = true;
-                        ui.close();
-                    }
-                    if ui.button("Drop to Min Z (Ctrl+Down)").clicked() {
-                        drop_floor = true;
-                        ui.close();
-                    }
-                    if ui.button("Center XY (C)").clicked() {
-                        center_xy = true;
-                        ui.close();
-                    }
-                    if ui.button("Put Aside").clicked() {
-                        put_aside = true;
-                        ui.close();
-                    }
-                    if ui.button("Rotate +90° Z (R)").clicked() {
-                        rot_z = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(if is_hidden { "Show (H)" } else { "Hide (H)" }).clicked() {
-                        toggle_hide = true;
-                        ui.close();
-                    }
-                    if ui
-                        .button(if is_transparent {
-                            "Opaque"
-                        } else {
-                            "Transparent (50%)"
-                        })
-                        .clicked()
-                    {
-                        toggle_transparent = true;
-                        ui.close();
-                    }
-                    if ui.button(if is_locked { "Unlock (L)" } else { "Lock (L)" }).clicked() {
-                        toggle_lock = true;
-                        ui.close();
-                    }
-                    if let Some(choice) = show_color_submenu(ui) {
-                        color_choice = Some(choice);
-                    }
-                    if ui.button("Group Selected").clicked() {
-                        group_sel = true;
-                        ui.close();
-                    }
-                    if any_in_group && ui.button("Ungroup").clicked() {
-                        ungroup_sel = true;
-                        ui.close();
-                    }
-                    if !self.job.groups.is_empty() {
-                        show_submenu(ui, "Assign to Group", |ui| {
-                            for g in &self.job.groups {
-                                if ui.button(&g.name).clicked() {
-                                    assign_group = Some(g.id);
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                    ui.separator();
-                    if icon_label_button(ui, "Align Face to Z", "sls_orient_lock", true, false).clicked() {
-                        align_face = true;
-                        ui.close();
-                    }
-                    if icon_label_button(ui, "Cut / Split...", "resize", true, false).clicked() {
-                        open_split = true;
-                        ui.close();
-                    }
-                    if icon_label_button(ui, "Measure...", "resize", true, false).clicked() {
-                        open_measure = true;
-                        ui.close();
-                    }
-                    if ui.button("Shells to Parts").clicked() {
-                        shells_to_parts = true;
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(
-                            self.selected_set.len() >= 2,
-                            egui::Button::new("Merge Selected Parts"),
-                        )
-                        .clicked()
-                    {
-                        merge_parts = true;
-                        ui.close();
-                    }
-                    if icon_label_button(ui, "Create Sinterbox...", "sls_sinterbox", true, false).clicked() {
-                        open_sinterbox = true;
-                        ui.close();
-                    }
-                    if icon_label_button(ui, "Create Sprue Tree...", "sls_sinterbox", true, false).clicked() {
-                        open_sprue = true;
-                        ui.close();
-                    }
-                    if ui.button(export_part_menu_label(self.selected_set.len())).clicked() {
-                        export_sel = true;
-                        ui.close();
-                    }
-                    if icon_label_button(
-                        ui,
-                        "Cleaning Sheet (Selected)...",
-                        "sls_cleaning_sheet",
-                        true,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        cleaning_sheet_sel = true;
-                        ui.close();
-                    }
-                    if ui.button("Delete (Del)").clicked() {
-                        delete_sel = true;
-                        ui.close();
-                    }
-                });
-
-                if open_move {
-                    self.viewport_ctx_menu = None;
-                    self.open_move_dialog();
-                } else if open_scale {
-                    self.viewport_ctx_menu = None;
-                    self.open_scale_dialog();
-                } else if open_sinterbox {
-                    self.viewport_ctx_menu = None;
-                    self.open_sinterbox_dialog();
-                } else if open_sprue {
-                    self.viewport_ctx_menu = None;
-                    self.open_sprue_studio();
-                } else if open_dup {
-                    self.viewport_ctx_menu = None;
-                    self.open_duplicate_dialog();
-                } else if drop_floor {
-                    self.viewport_ctx_menu = None;
-                    self.push_undo();
-                    let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
-                    if self.job.drop_instances_to_floor_as_group(&ids) {
-                        self.mark_dirty();
-                        self.status = "Dropped selection to Min Z".to_owned();
-                    } else {
-                        self.undo_stack.pop();
-                    }
-                } else if center_xy {
-                    self.viewport_ctx_menu = None;
-                    if let Some(sel) = self.selected {
-                        self.push_undo();
-                        if self.job.center_instance_xy(sel) {
-                            self.mark_dirty();
-                            self.status = "Centered part in XY".to_owned();
-                        } else {
-                            self.undo_stack.pop();
-                        }
-                    }
-                } else if put_aside {
-                    self.viewport_ctx_menu = None;
-                    self.put_aside_selected();
-                } else if rot_z {
-                    self.viewport_ctx_menu = None;
-                    self.rotate_selected_90(2);
-                } else if toggle_hide {
-                    self.viewport_ctx_menu = None;
-                    self.toggle_selected_hidden();
-                } else if toggle_transparent {
-                    self.viewport_ctx_menu = None;
-                    self.toggle_selected_transparent();
-                } else if toggle_lock {
-                    self.viewport_ctx_menu = None;
-                    self.toggle_selected_locked();
-                } else if let Some(choice) = color_choice {
-                    self.viewport_ctx_menu = None;
-                    match choice {
-                        ColorMenuChoice::OpenPicker => self.open_color_picker(),
-                        ColorMenuChoice::Set(c) => self.set_selected_color(c),
-                    }
-                } else if group_sel {
-                    self.viewport_ctx_menu = None;
-                    self.group_selected_parts(String::new());
-                } else if ungroup_sel {
-                    self.viewport_ctx_menu = None;
-                    self.ungroup_selected_parts();
-                } else if let Some(gid) = assign_group {
-                    self.viewport_ctx_menu = None;
-                    self.push_undo();
-                    let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
-                    for id in ids {
-                        let _ = self.job.set_instance_group(id, Some(gid));
-                    }
-                    self.mark_dirty();
-                } else if align_face {
-                    self.viewport_ctx_menu = None;
-                    if let Some(sel) = self.selected {
-                        self.start_align_face_mode(sel);
-                    }
-                } else if open_split {
-                    self.viewport_ctx_menu = None;
-                    self.open_split_dialog();
-                } else if open_measure {
-                    self.viewport_ctx_menu = None;
-                    self.open_measure_studio(None);
-                } else if shells_to_parts {
-                    self.viewport_ctx_menu = None;
-                    let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
-                    self.shells_to_parts_for(ids);
-                } else if merge_parts {
-                    self.viewport_ctx_menu = None;
-                    self.merge_selected_parts();
-                } else if export_sel {
-                    self.viewport_ctx_menu = None;
-                    self.export_stl_selected_only = true;
-                    self.export_stl_dialog_open = true;
-                } else if cleaning_sheet_sel {
-                    self.viewport_ctx_menu = None;
-                    self.open_cleaning_sheet_dialog(true);
-                } else if delete_sel {
-                    self.viewport_ctx_menu = None;
-                    self.delete_selected();
                 }
             }
 
@@ -1333,12 +1055,7 @@ impl NestCraftApp {
                             faulty_ids.len()
                         );
                         if click_resp.backing_on_hover_text(tip).clicked() {
-                            self.selected_set.clear();
-                            for &id in &faulty_ids {
-                                self.selected_set.insert(id);
-                            }
-                            self.selected = faulty_ids.last().copied();
-                            self.selection_anchor = self.selected;
+                            self.select_instances(&faulty_ids);
                             self.status = format!("Selected {} part(s) with mesh errors", faulty_ids.len());
                         }
                         frame_resp.response
@@ -1348,6 +1065,8 @@ impl NestCraftApp {
             } else {
                 self.repair_badge_rect = None;
             }
+
+            self.studio_hud_rect = None;
 
             if let Some(insp) = self.error_inspect.clone() {
                 let part_name = self
@@ -1360,116 +1079,84 @@ impl NestCraftApp {
                 let nm_n = insp.errors.non_manifold_edges.len();
                 let degen_n = insp.errors.degenerate_tris.len();
                 let has_errors = !insp.errors.is_empty();
-
-                let hud_max_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 12.0, rect.top() + 12.0),
-                    egui::pos2((rect.right() - 120.0).max(rect.left() + 220.0), rect.top() + 92.0),
-                );
-                let mut do_exit = false;
                 let mut do_zoom_errors = false;
                 let mut do_frame_part = false;
                 let mut do_toggle_xray = false;
                 let mut do_repair = false;
 
-                let hud_resp = ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(hud_max_rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                let (hud_rect, do_exit) = draw_studio_hud(
+                    ui,
+                    rect,
+                    t,
+                    if has_errors { t.error } else { t.accent },
+                    &format!("Mesh Errors: {part_name}"),
+                    220.0,
                     |ui| {
-                        egui::Frame::new()
-                            .fill(t.panel.gamma_multiply(0.95))
-                            .stroke(egui::Stroke::new(
-                                1.25,
-                                if has_errors { t.error } else { t.accent },
-                            ))
-                            .corner_radius(t.radius_sm)
-                            .inner_margin(egui::Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("Mesh Errors: {part_name}"))
-                                                .small()
-                                                .strong()
-                                                .color(t.form_ink),
-                                        );
-                                        ui.separator();
-                                        if !has_errors {
-                                            ui.label(
-                                                egui::RichText::new("Watertight — no errors")
-                                                    .small()
-                                                    .strong()
-                                                    .color(t.accent),
-                                            );
-                                        } else {
-                                            ui.label(
-                                                egui::RichText::new(format!("● {open_n} open"))
-                                                    .small()
-                                                    .color(egui::Color32::from_rgb(255, 72, 72)),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format!("● {flip_n} flipped"))
-                                                    .small()
-                                                    .color(egui::Color32::from_rgb(255, 196, 36)),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format!("● {nm_n} non-manifold"))
-                                                    .small()
-                                                    .color(egui::Color32::from_rgb(232, 64, 255)),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format!("● {degen_n} degen"))
-                                                    .small()
-                                                    .color(egui::Color32::from_rgb(48, 224, 255)),
-                                            );
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add_enabled(has_errors, egui::Button::new("Zoom to Errors").small())
-                                            .backing_on_hover_text("Frame camera tightly onto the error edges")
-                                            .clicked()
-                                        {
-                                            do_zoom_errors = true;
-                                        }
-                                        if ui
-                                            .small_button("Frame Part")
-                                            .backing_on_hover_text("Frame camera on the entire isolated part")
-                                            .clicked()
-                                        {
-                                            do_frame_part = true;
-                                        }
-                                        let xray_lbl = if insp.xray_edges { "X-Ray: On" } else { "X-Ray: Off" };
-                                        if ui
-                                            .small_button(xray_lbl)
-                                            .backing_on_hover_text("Draw error edges through the mesh")
-                                            .clicked()
-                                        {
-                                            do_toggle_xray = true;
-                                        }
-                                        if has_errors
-                                            && ui
-                                                .small_button("Fix")
-                                                .backing_on_hover_text("Run auto-repair on this part")
-                                                .clicked()
-                                        {
-                                            do_repair = true;
-                                        }
-                                        if ui
-                                            .small_button("Exit (Esc)")
-                                            .backing_on_hover_text("Return to build chamber view")
-                                            .clicked()
-                                        {
-                                            do_exit = true;
-                                        }
-                                    });
-                                });
-                            })
-                            .response
+                        ui.separator();
+                        if !has_errors {
+                            ui.label(
+                                egui::RichText::new("Watertight — no errors")
+                                    .small()
+                                    .strong()
+                                    .color(t.accent),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!("● {open_n} open"))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(255, 72, 72)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("● {flip_n} flipped"))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(255, 196, 36)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("● {nm_n} non-manifold"))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(232, 64, 255)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("● {degen_n} degen"))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(48, 224, 255)),
+                            );
+                        }
+                    },
+                    |ui| {
+                        if ui
+                            .add_enabled(has_errors, egui::Button::new("Zoom to Errors").small())
+                            .backing_on_hover_text("Frame camera tightly onto the error edges")
+                            .clicked()
+                        {
+                            do_zoom_errors = true;
+                        }
+                        if ui
+                            .small_button("Frame Part")
+                            .backing_on_hover_text("Frame camera on the entire isolated part")
+                            .clicked()
+                        {
+                            do_frame_part = true;
+                        }
+                        let xray_lbl = if insp.xray_edges { "X-Ray: On" } else { "X-Ray: Off" };
+                        if ui
+                            .small_button(xray_lbl)
+                            .backing_on_hover_text("Draw error edges through the mesh")
+                            .clicked()
+                        {
+                            do_toggle_xray = true;
+                        }
+                        if has_errors
+                            && ui
+                                .small_button("Fix")
+                                .backing_on_hover_text("Run auto-repair on this part")
+                                .clicked()
+                        {
+                            do_repair = true;
+                        }
                     },
                 );
-                self.error_hud_rect = Some(hud_resp.inner.rect);
+                self.studio_hud_rect = Some(hud_rect);
 
                 if do_zoom_errors {
                     self.zoom_camera_to_mesh_errors();
@@ -1493,117 +1180,71 @@ impl NestCraftApp {
                 if do_exit {
                     self.close_error_inspection();
                 }
-            } else {
-                self.error_hud_rect = None;
-            }
-
-            if self.label_ui.open
+            } else if self.label_ui.open
                 && let Some((active_iid, batch_idx)) = self.label_ui.active_target()
             {
                 let total = self.label_ui.target_instance_ids.len();
-                let part_name = self
-                    .job
-                    .instances
-                    .iter()
-                    .find(|i| i.id == active_iid)
-                    .and_then(|i| self.job.part(i.part_id))
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "Part".to_owned());
+                let part_name = instance_part_name(&self.job, active_iid);
                 let is_subtract = self.label_ui.operation_idx != 0;
-                let hud_max_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 12.0, rect.top() + 12.0),
-                    egui::pos2((rect.right() - 120.0).max(rect.left() + 240.0), rect.top() + 92.0),
-                );
                 let mut do_frame = false;
                 let mut do_prev = false;
                 let mut do_next = false;
-                let mut do_exit = false;
 
-                let hud_resp = ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(hud_max_rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                let (hud_rect, do_exit) = draw_studio_hud(
+                    ui,
+                    rect,
+                    t,
+                    if is_subtract { t.error } else { t.accent },
+                    &format!("Part Labels: {part_name}"),
+                    240.0,
                     |ui| {
-                        egui::Frame::new()
-                            .fill(t.panel.gamma_multiply(0.95))
-                            .stroke(egui::Stroke::new(
-                                1.25,
-                                if is_subtract { t.error } else { t.accent },
-                            ))
-                            .corner_radius(t.radius_sm)
-                            .inner_margin(egui::Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("Part Labels: {part_name}"))
-                                                .small()
-                                                .strong()
-                                                .color(t.form_ink),
-                                        );
-                                        if total > 1 {
-                                            ui.separator();
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "Part {}/{}",
-                                                    batch_idx + 1,
-                                                    total
-                                                ))
-                                                .small()
-                                                .color(t.text_dim),
-                                            );
-                                        }
-                                        ui.separator();
-                                        let mode_txt = if is_subtract {
-                                            "● Subtract (Engrave)"
-                                        } else {
-                                            "● Extrude (Emboss)"
-                                        };
-                                        ui.label(
-                                            egui::RichText::new(mode_txt)
-                                                .small()
-                                                .color(if is_subtract { t.error } else { t.accent }),
-                                        );
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .small_button("Frame Part")
-                                            .backing_on_hover_text("Frame camera on the isolated part")
-                                            .clicked()
-                                        {
-                                            do_frame = true;
-                                        }
-                                        if total > 1 {
-                                            if ui
-                                                .small_button("◀ Prev")
-                                                .backing_on_hover_text("Preview previous part in batch")
-                                                .clicked()
-                                            {
-                                                do_prev = true;
-                                            }
-                                            if ui
-                                                .small_button("Next ▶")
-                                                .backing_on_hover_text("Preview next part in batch")
-                                                .clicked()
-                                            {
-                                                do_next = true;
-                                            }
-                                        }
-                                        if ui
-                                            .small_button("Exit (Esc)")
-                                            .backing_on_hover_text("Return to build chamber view")
-                                            .clicked()
-                                        {
-                                            do_exit = true;
-                                        }
-                                    });
-                                });
-                            })
-                            .response
+                        if total > 1 {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!("Part {}/{}", batch_idx + 1, total))
+                                    .small()
+                                    .color(t.text_dim),
+                            );
+                        }
+                        ui.separator();
+                        let mode_txt = if is_subtract {
+                            "● Subtract (Engrave)"
+                        } else {
+                            "● Extrude (Emboss)"
+                        };
+                        ui.label(
+                            egui::RichText::new(mode_txt)
+                                .small()
+                                .color(if is_subtract { t.error } else { t.accent }),
+                        );
+                    },
+                    |ui| {
+                        if ui
+                            .small_button("Frame Part")
+                            .backing_on_hover_text("Frame camera on the isolated part")
+                            .clicked()
+                        {
+                            do_frame = true;
+                        }
+                        if total > 1 {
+                            if ui
+                                .small_button("◀ Prev")
+                                .backing_on_hover_text("Preview previous part in batch")
+                                .clicked()
+                            {
+                                do_prev = true;
+                            }
+                            if ui
+                                .small_button("Next ▶")
+                                .backing_on_hover_text("Preview next part in batch")
+                                .clicked()
+                            {
+                                do_next = true;
+                            }
+                        }
                     },
                 );
-                self.label_ui.hud_rect = Some(hud_resp.inner.rect);
+                self.studio_hud_rect = Some(hud_rect);
 
                 if do_frame {
                     self.frame_active_label_part();
@@ -1621,28 +1262,10 @@ impl NestCraftApp {
                 if do_exit {
                     self.close_labels_studio();
                 }
-            } else {
-                self.label_ui.hud_rect = None;
-            }
-
-            if self.sprue_ui.open
+            } else if self.sprue_ui.open
                 && let Some(target_id) = self.sprue_ui.target_instance_id
             {
-                let part_name = self
-                    .job
-                    .instances
-                    .iter()
-                    .find(|i| i.id == target_id)
-                    .and_then(|i| self.job.part(i.part_id))
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "Part".to_owned());
-                let hud_max_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 12.0, rect.top() + 12.0),
-                    egui::pos2((rect.right() - 120.0).max(rect.left() + 260.0), rect.top() + 92.0),
-                );
-                let mut do_frame = false;
-                let mut do_toggle_view = false;
-                let mut do_exit = false;
+                let part_name = instance_part_name(&self.job, target_id);
                 let show_full = self.sprue_ui.view_mode_idx == 1;
                 let mode_txt = if !self.sprue_ui.connect_spine {
                     format!("● Splinter ×{}", self.sprue_ui.copies)
@@ -1651,70 +1274,45 @@ impl NestCraftApp {
                 } else {
                     format!("● Tree ×{}", self.sprue_ui.copies)
                 };
+                let mut do_frame = false;
+                let mut do_toggle_view = false;
 
-                let hud_resp = ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(hud_max_rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                let (hud_rect, do_exit) = draw_studio_hud(
+                    ui,
+                    rect,
+                    t,
+                    t.accent,
+                    &format!("Sprue Studio: {part_name}"),
+                    260.0,
                     |ui| {
-                        egui::Frame::new()
-                            .fill(t.panel.gamma_multiply(0.95))
-                            .stroke(egui::Stroke::new(1.25, t.accent))
-                            .corner_radius(t.radius_sm)
-                            .inner_margin(egui::Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("Sprue Studio: {part_name}"))
-                                                .small()
-                                                .strong()
-                                                .color(t.form_ink),
-                                        );
-                                        ui.separator();
-                                        ui.label(
-                                            egui::RichText::new(&mode_txt)
-                                                .small()
-                                                .color(t.accent),
-                                        );
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        let view_btn_lbl = if show_full {
-                                            "Focus Part & Anchor"
-                                        } else {
-                                            "Show Full Cluster"
-                                        };
-                                        if ui
-                                            .small_button(view_btn_lbl)
-                                            .backing_on_hover_text(
-                                                "Toggle between close-up anchor picking and full cluster preview",
-                                            )
-                                            .clicked()
-                                        {
-                                            do_toggle_view = true;
-                                        }
-                                        if ui
-                                            .small_button("Frame")
-                                            .backing_on_hover_text("Frame camera on current studio view")
-                                            .clicked()
-                                        {
-                                            do_frame = true;
-                                        }
-                                        if ui
-                                            .small_button("Exit (Esc)")
-                                            .backing_on_hover_text("Return to build chamber view")
-                                            .clicked()
-                                        {
-                                            do_exit = true;
-                                        }
-                                    });
-                                });
-                            })
-                            .response
+                        ui.separator();
+                        ui.label(egui::RichText::new(&mode_txt).small().color(t.accent));
+                    },
+                    |ui| {
+                        let view_btn_lbl = if show_full {
+                            "Focus Part & Anchor"
+                        } else {
+                            "Show Full Cluster"
+                        };
+                        if ui
+                            .small_button(view_btn_lbl)
+                            .backing_on_hover_text(
+                                "Toggle between close-up anchor picking and full cluster preview",
+                            )
+                            .clicked()
+                        {
+                            do_toggle_view = true;
+                        }
+                        if ui
+                            .small_button("Frame")
+                            .backing_on_hover_text("Frame camera on current studio view")
+                            .clicked()
+                        {
+                            do_frame = true;
+                        }
                     },
                 );
-                self.sprue_ui.hud_rect = Some(hud_resp.inner.rect);
+                self.studio_hud_rect = Some(hud_rect);
 
                 if do_toggle_view {
                     self.sprue_ui.view_mode_idx = if show_full { 0 } else { 1 };
@@ -1727,98 +1325,60 @@ impl NestCraftApp {
                 if do_exit {
                     self.close_sprue_studio();
                 }
-            } else {
-                self.sprue_ui.hud_rect = None;
-            }
-
-            if self.measure_ui.open && !self.measure_ui.target_instance_ids.is_empty() {
+            } else if self.measure_ui.open && !self.measure_ui.target_instance_ids.is_empty() {
                 let target_title = if self.measure_ui.target_instance_ids.len() == 1 {
-                    let tid = self.measure_ui.target_instance_ids[0];
-                    self.job
-                        .instances
-                        .iter()
-                        .find(|i| i.id == tid)
-                        .and_then(|i| self.job.part(i.part_id))
-                        .map(|p| p.name.clone())
-                        .unwrap_or_else(|| "Part".to_owned())
+                    instance_part_name(&self.job, self.measure_ui.target_instance_ids[0])
                 } else {
                     format!("{} selected parts", self.measure_ui.target_instance_ids.len())
                 };
-                let hud_max_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 12.0, rect.top() + 12.0),
-                    egui::pos2((rect.right() - 120.0).max(rect.left() + 280.0), rect.top() + 92.0),
-                );
+                let mode_lbl = self.measure_ui.mode.label();
+                let xray_now = self.measure_ui.xray_parts;
+                let has_measurements = !self.measure_ui.measurements.is_empty();
                 let mut do_frame = false;
                 let mut do_toggle_xray = false;
                 let mut do_clear = false;
-                let mut do_exit = false;
-                let mode_lbl = self.measure_ui.mode.label();
-                let xray_now = self.measure_ui.xray_parts;
 
-                let hud_resp = ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(hud_max_rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                let (hud_rect, do_exit) = draw_studio_hud(
+                    ui,
+                    rect,
+                    t,
+                    t.accent,
+                    &format!("Measure Studio: {target_title}"),
+                    280.0,
                     |ui| {
-                        egui::Frame::new()
-                            .fill(t.panel.gamma_multiply(0.95))
-                            .stroke(egui::Stroke::new(1.25, t.accent))
-                            .corner_radius(t.radius_sm)
-                            .inner_margin(egui::Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("Measure Studio: {target_title}"))
-                                                .small()
-                                                .strong()
-                                                .color(t.form_ink),
-                                        );
-                                        ui.separator();
-                                        ui.label(
-                                            egui::RichText::new(format!("● {mode_lbl}"))
-                                                .small()
-                                                .color(t.accent),
-                                        );
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .small_button("Frame")
-                                            .backing_on_hover_text("Frame camera on isolated part(s)")
-                                            .clicked()
-                                        {
-                                            do_frame = true;
-                                        }
-                                        if ui
-                                            .small_button(if xray_now { "Solid" } else { "X-Ray" })
-                                            .backing_on_hover_text("Toggle translucent X-Ray part view")
-                                            .clicked()
-                                        {
-                                            do_toggle_xray = true;
-                                        }
-                                        if !self.measure_ui.measurements.is_empty()
-                                            && ui
-                                                .small_button("Clear")
-                                                .backing_on_hover_text("Remove all measurements")
-                                                .clicked()
-                                        {
-                                            do_clear = true;
-                                        }
-                                        if ui
-                                            .small_button("Exit (Esc)")
-                                            .backing_on_hover_text("Return to build chamber view")
-                                            .clicked()
-                                        {
-                                            do_exit = true;
-                                        }
-                                    });
-                                });
-                            })
-                            .response
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!("● {mode_lbl}"))
+                                .small()
+                                .color(t.accent),
+                        );
+                    },
+                    |ui| {
+                        if ui
+                            .small_button("Frame")
+                            .backing_on_hover_text("Frame camera on isolated part(s)")
+                            .clicked()
+                        {
+                            do_frame = true;
+                        }
+                        if ui
+                            .small_button(if xray_now { "Solid" } else { "X-Ray" })
+                            .backing_on_hover_text("Toggle translucent X-Ray part view")
+                            .clicked()
+                        {
+                            do_toggle_xray = true;
+                        }
+                        if has_measurements
+                            && ui
+                                .small_button("Clear")
+                                .backing_on_hover_text("Remove all measurements")
+                                .clicked()
+                        {
+                            do_clear = true;
+                        }
                     },
                 );
-                self.measure_ui.hud_rect = Some(hud_resp.inner.rect);
+                self.studio_hud_rect = Some(hud_rect);
 
                 if do_frame {
                     self.frame_measure_studio();
@@ -1836,11 +1396,79 @@ impl NestCraftApp {
                 if do_exit {
                     self.close_measure_studio();
                 }
-            } else {
-                self.measure_ui.hud_rect = None;
             }
         });
     }
+}
+
+fn instance_part_name(job: &nestcraft_core::model::BuildJob, id: InstanceId) -> String {
+    job.instances
+        .iter()
+        .find(|i| i.id == id)
+        .and_then(|i| job.part(i.part_id))
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "Part".to_owned())
+}
+
+/// Draw a top-left floating Studio HUD overlay (Error Inspection, Label, Sprue, or Measure Studio).
+/// Returns `(hud_rect, exit_clicked)`.
+#[allow(clippy::too_many_arguments)]
+fn draw_studio_hud(
+    ui: &mut egui::Ui,
+    viewport_rect: egui::Rect,
+    t: &Tokens,
+    border_color: egui::Color32,
+    title: &str,
+    min_width: f32,
+    add_header_status: impl FnOnce(&mut egui::Ui),
+    add_buttons: impl FnOnce(&mut egui::Ui),
+) -> (egui::Rect, bool) {
+    let hud_max_rect = egui::Rect::from_min_max(
+        egui::pos2(viewport_rect.left() + 12.0, viewport_rect.top() + 12.0),
+        egui::pos2(
+            (viewport_rect.right() - 120.0).max(viewport_rect.left() + min_width),
+            viewport_rect.top() + 92.0,
+        ),
+    );
+    let mut exit_clicked = false;
+    let hud_resp = ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(hud_max_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Min)),
+        |ui| {
+            egui::Frame::new()
+                .fill(t.panel.gamma_multiply(0.95))
+                .stroke(egui::Stroke::new(1.25, border_color))
+                .corner_radius(t.radius_sm)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(title)
+                                    .small()
+                                    .strong()
+                                    .color(t.form_ink),
+                            );
+                            add_header_status(ui);
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            add_buttons(ui);
+                            if ui
+                                .small_button("Exit (Esc)")
+                                .backing_on_hover_text("Return to build chamber view")
+                                .clicked()
+                            {
+                                exit_clicked = true;
+                            }
+                        });
+                    });
+                })
+                .response
+        },
+    );
+    (hud_resp.inner.rect, exit_clicked)
 }
 
 /// Shortest Euclidean distance from point `p` to 2D line segment `a`–`b`.

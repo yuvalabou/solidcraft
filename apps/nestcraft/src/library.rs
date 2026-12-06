@@ -203,7 +203,7 @@ pub(crate) fn load_library_entries_from_dir(dir: &Path) -> Vec<LibraryPartEntry>
             triangle_count: mesh.indices.len(),
         });
     }
-    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries.sort_by_key(|a| a.name.to_lowercase());
     entries
 }
 
@@ -287,7 +287,7 @@ impl NestCraftApp {
     pub(crate) fn add_current_parametric_part(&mut self) {
         let shape = self.library.current_shape();
         let name = self.library.effective_name();
-        match shape.build_mesh() {
+        match nestcraft_core::primitives::generate_primitive_mesh(&shape) {
             Ok(mesh) => {
                 self.library.last_error = None;
                 self.insert_library_mesh(name, mesh);
@@ -308,7 +308,7 @@ impl NestCraftApp {
         };
         let shape = self.library.current_shape();
         let name = self.library.effective_name();
-        match shape.build_mesh() {
+        match nestcraft_core::primitives::generate_primitive_mesh(&shape) {
             Ok(mesh) => match save_mesh_to_library_dir(&dir, &name, &mesh) {
                 Ok(entry) => {
                     self.library.last_error = None;

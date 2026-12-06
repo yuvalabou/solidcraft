@@ -3,7 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use crate::app::{ColorMenuChoice, export_part_menu_label, show_color_submenu, show_submenu};
+use super::{
+    InstanceContextAction, InstanceContextMenuInfo, draw_shared_instance_context_menu,
+    hash_no_build_zone,
+};
 use nestcraft_core::manifold::ManifoldReport;
 use nestcraft_core::model::{BuildJob, GroupId, InstanceId, PartGroup, PartId, PartInstance};
 use solidcraft_theme::Tokens;
@@ -15,36 +18,14 @@ pub(super) enum TreeAction {
     ToggleSelect(InstanceId),
     SelectRange(InstanceId),
     ToggleInstanceHidden(InstanceId, bool),
-    ToggleInstanceTransparent(InstanceId, bool),
-    ToggleInstanceLock(InstanceId, bool),
-    SetColor(InstanceId, Option<[u8; 3]>),
-    PickColor(InstanceId),
-    Duplicate(InstanceId),
-    DropToFloor(InstanceId),
-    CenterXy(InstanceId),
-    PutAside(InstanceId),
-    ExportParts(InstanceId),
-    DeleteInstance(InstanceId),
-    SetInstanceGroup(InstanceId, Option<GroupId>),
-    GroupSelected(InstanceId),
-    UngroupSelected(InstanceId),
+    Instance(InstanceContextAction),
     ToggleGroupHidden(GroupId, bool),
     DeleteGroup(GroupId),
     RemoveEmptyGroups,
     SplitShells(PartId),
-    RepairMesh(PartId),
-    InspectErrors(PartId, Option<InstanceId>),
-    ShellsToParts(InstanceId),
-    AlignFace(InstanceId),
-    OpenScale(InstanceId),
-    OpenSinterbox(InstanceId),
     OpenSinterboxGroup(GroupId),
-    CleaningSheet(InstanceId),
     CleaningSheetGroup(GroupId),
     SelectGroup(GroupId),
-    MergeSelected,
-    OpenBoolean,
-    OpenSplit(InstanceId),
 }
 
 #[derive(Clone)]
@@ -63,6 +44,59 @@ pub(super) struct CachedInstanceRow {
     pub group_hidden: bool,
     pub non_manifold: bool,
     pub tooltip: Option<String>,
+}
+
+impl CachedInstanceRow {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        job: &BuildJob,
+        inst: &PartInstance,
+        base_label: String,
+        group_hidden: bool,
+        non_manifold: bool,
+        verbose_tags: bool,
+        show_non_manifold_tag: bool,
+        tooltip: Option<String>,
+    ) -> Self {
+        let above_floor = job.is_instance_above_floor(inst.id);
+        let in_nbz = job.is_instance_in_no_build_zone(inst.id);
+        let visible = job.is_instance_visible(inst);
+        let mut label = base_label;
+        if inst.hidden {
+            label.push_str(if verbose_tags { " [HIDDEN]" } else { " [H]" });
+        }
+        if inst.transparent {
+            label.push_str(" [50%]");
+        }
+        if inst.locked {
+            label.push_str(if verbose_tags { " [LOCK]" } else { " [L]" });
+        }
+        if !above_floor {
+            label.push_str(" [Z<0]");
+        }
+        if in_nbz {
+            label.push_str(" [NBZ]");
+        }
+        if show_non_manifold_tag && non_manifold {
+            label.push_str(" [!]");
+        }
+        Self {
+            id: inst.id,
+            part_id: inst.part_id,
+            group_id: inst.group_id,
+            label,
+            color: inst.color,
+            hidden: inst.hidden,
+            visible,
+            transparent: inst.transparent,
+            locked: inst.locked,
+            above_floor,
+            in_nbz,
+            group_hidden,
+            non_manifold,
+            tooltip,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -152,48 +186,19 @@ impl PartsPanelCache {
                     for &inst in members {
                         self.tree_order.push(inst.id);
                         let part_name = job.part(inst.part_id).map(|p| p.name.as_str()).unwrap_or("Part");
-                        let above_floor = job.is_instance_above_floor(inst.id);
-                        let in_nbz = job.is_instance_in_no_build_zone(inst.id);
-                        let visible = job.is_instance_visible(inst);
                         let non_manifold = manifold_cache
                             .get(&inst.part_id)
                             .is_some_and(|r| !r.is_watertight_manifold());
-                        let mut tag = String::new();
-                        if inst.hidden {
-                            tag.push_str(" [HIDDEN]");
-                        }
-                        if inst.transparent {
-                            tag.push_str(" [50%]");
-                        }
-                        if inst.locked {
-                            tag.push_str(" [LOCK]");
-                        }
-                        if !above_floor {
-                            tag.push_str(" [Z<0]");
-                        }
-                        if in_nbz {
-                            tag.push_str(" [NBZ]");
-                        }
-                        if non_manifold {
-                            tag.push_str(" [!]");
-                        }
-                        let label = format!("#{} {part_name}{tag}", inst.id.0);
-                        self.rows.push(TreeRow::GroupMember(CachedInstanceRow {
-                            id: inst.id,
-                            part_id: inst.part_id,
-                            group_id: inst.group_id,
-                            label,
-                            color: inst.color,
-                            hidden: inst.hidden,
-                            visible,
-                            transparent: inst.transparent,
-                            locked: inst.locked,
-                            above_floor,
-                            in_nbz,
-                            group_hidden: group.hidden,
+                        self.rows.push(TreeRow::GroupMember(CachedInstanceRow::build(
+                            job,
+                            inst,
+                            format!("#{} {part_name}", inst.id.0),
+                            group.hidden,
                             non_manifold,
-                            tooltip: None,
-                        }));
+                            true,
+                            true,
+                            None,
+                        )));
                     }
                 }
             }
@@ -237,45 +242,16 @@ impl PartsPanelCache {
             if count == 1 {
                 let inst = instances[0];
                 self.tree_order.push(inst.id);
-                let above_floor = job.is_instance_above_floor(inst.id);
-                let in_nbz = job.is_instance_in_no_build_zone(inst.id);
-                let visible = job.is_instance_visible(inst);
-                let mut tag = String::new();
-                if inst.hidden {
-                    tag.push_str(" [H]");
-                }
-                if inst.transparent {
-                    tag.push_str(" [50%]");
-                }
-                if inst.locked {
-                    tag.push_str(" [L]");
-                }
-                if !above_floor {
-                    tag.push_str(" [Z<0]");
-                }
-                if in_nbz {
-                    tag.push_str(" [NBZ]");
-                }
-                if non_manifold {
-                    tag.push_str(" [!]");
-                }
-                let label = format!("#{} {}{tag}", inst.id.0, proto.name);
-                self.rows.push(TreeRow::SinglePart(CachedInstanceRow {
-                    id: inst.id,
-                    part_id: inst.part_id,
-                    group_id: inst.group_id,
-                    label,
-                    color: inst.color,
-                    hidden: inst.hidden,
-                    visible,
-                    transparent: inst.transparent,
-                    locked: inst.locked,
-                    above_floor,
-                    in_nbz,
-                    group_hidden: false,
+                self.rows.push(TreeRow::SinglePart(CachedInstanceRow::build(
+                    job,
+                    inst,
+                    format!("#{} {}", inst.id.0, proto.name),
+                    false,
                     non_manifold,
-                    tooltip: Some(tooltip),
-                }));
+                    false,
+                    true,
+                    Some(tooltip),
+                )));
                 continue;
             }
 
@@ -293,43 +269,17 @@ impl PartsPanelCache {
             if expanded {
                 for &inst in instances {
                     self.tree_order.push(inst.id);
-                    let above_floor = job.is_instance_above_floor(inst.id);
-                    let in_nbz = job.is_instance_in_no_build_zone(inst.id);
-                    let visible = job.is_instance_visible(inst);
                     let pos = inst.translation();
-                    let mut tag = String::new();
-                    if inst.hidden {
-                        tag.push_str(" [H]");
-                    }
-                    if inst.transparent {
-                        tag.push_str(" [50%]");
-                    }
-                    if inst.locked {
-                        tag.push_str(" [L]");
-                    }
-                    if !above_floor {
-                        tag.push_str(" [Z<0]");
-                    }
-                    if in_nbz {
-                        tag.push_str(" [NBZ]");
-                    }
-                    let label = format!("#{} ({:.0}, {:.0}, {:.0}){tag}", inst.id.0, pos[0], pos[1], pos[2]);
-                    self.rows.push(TreeRow::ProtoInstance(CachedInstanceRow {
-                        id: inst.id,
-                        part_id: inst.part_id,
-                        group_id: inst.group_id,
-                        label,
-                        color: inst.color,
-                        hidden: inst.hidden,
-                        visible,
-                        transparent: inst.transparent,
-                        locked: inst.locked,
-                        above_floor,
-                        in_nbz,
-                        group_hidden: false,
+                    self.rows.push(TreeRow::ProtoInstance(CachedInstanceRow::build(
+                        job,
+                        inst,
+                        format!("#{} ({:.0}, {:.0}, {:.0})", inst.id.0, pos[0], pos[1], pos[2]),
+                        false,
                         non_manifold,
-                        tooltip: None,
-                    }));
+                        false,
+                        false,
+                        None,
+                    )));
                 }
             }
         }
@@ -386,21 +336,7 @@ fn compute_tree_fingerprint(
         }
     }
 
-    if let Some(zone) = &job.no_build_zone {
-        true.hash(&mut hasher);
-        zone.enabled.hash(&mut hasher);
-        zone.clearance_mm.to_bits().hash(&mut hasher);
-        for v in zone.position {
-            v.to_bits().hash(&mut hasher);
-        }
-        for v in zone.rotation_deg {
-            v.to_bits().hash(&mut hasher);
-        }
-        zone.mesh.indices.len().hash(&mut hasher);
-        zone.mesh.volume_mm3.to_bits().hash(&mut hasher);
-    } else {
-        false.hash(&mut hasher);
-    }
+    hash_no_build_zone(job, &mut hasher);
     hasher.finish()
 }
 
@@ -519,32 +455,13 @@ pub(super) fn draw_parts_tree(
                     }
                     TreeRow::GroupMember(inst) => {
                         let is_sel = rc.selected_set.contains(&inst.id);
-                        let rich = if !inst.above_floor || inst.in_nbz {
-                            egui::RichText::new(&inst.label).color(rc.t.form_error)
-                        } else if inst.hidden || inst.group_hidden {
-                            egui::RichText::new(&inst.label).color(rc.t.form_dim)
-                        } else {
-                            egui::RichText::new(&inst.label)
-                        };
+                        let rich = instance_label_text(inst, rc.t, false);
                         let resp = ui
                             .horizontal(|ui| {
                                 ui.add_space(ui.spacing().indent);
                                 let lbl = ui.selectable_label(is_sel, rich);
                                 if inst.non_manifold {
-                                    if ui
-                                        .small_button("Fix")
-                                        .backing_on_hover_text("Auto-repair mesh (weld, fix winding, fill holes)")
-                                        .clicked()
-                                    {
-                                        actions.push(TreeAction::RepairMesh(inst.part_id));
-                                    }
-                                    if ui
-                                        .small_button("Errors")
-                                        .backing_on_hover_text("Isolate part and highlight mesh errors in 3D")
-                                        .clicked()
-                                    {
-                                        actions.push(TreeAction::InspectErrors(inst.part_id, Some(inst.id)));
-                                    }
+                                    draw_manifold_buttons(ui, inst.part_id, Some(inst.id), actions);
                                 }
                                 lbl
                             })
@@ -557,17 +474,7 @@ pub(super) fn draw_parts_tree(
                     }
                     TreeRow::SinglePart(inst) => {
                         let is_sel = rc.selected_set.contains(&inst.id);
-                        let rich = if !inst.above_floor || inst.in_nbz {
-                            egui::RichText::new(&inst.label)
-                                .size(rc.t.font_small)
-                                .color(rc.t.form_error)
-                        } else if !inst.visible {
-                            egui::RichText::new(&inst.label)
-                                .size(rc.t.font_small)
-                                .color(rc.t.form_dim)
-                        } else {
-                            egui::RichText::new(&inst.label).size(rc.t.font_small)
-                        };
+                        let rich = instance_label_text(inst, rc.t, true);
                         let thumb_tint = if let Some([r, g, b]) = inst.color {
                             egui::Color32::from_rgb(r, g, b)
                         } else if !inst.visible {
@@ -594,20 +501,7 @@ pub(super) fn draw_parts_tree(
                                 }
                                 let lbl = ui.selectable_label(is_sel, rich);
                                 if inst.non_manifold {
-                                    if ui
-                                        .small_button("Fix")
-                                        .backing_on_hover_text("Auto-repair mesh (weld, fix winding, fill holes)")
-                                        .clicked()
-                                    {
-                                        actions.push(TreeAction::RepairMesh(inst.part_id));
-                                    }
-                                    if ui
-                                        .small_button("Errors")
-                                        .backing_on_hover_text("Isolate part and highlight mesh errors in 3D")
-                                        .clicked()
-                                    {
-                                        actions.push(TreeAction::InspectErrors(inst.part_id, Some(inst.id)));
-                                    }
+                                    draw_manifold_buttons(ui, inst.part_id, Some(inst.id), actions);
                                 }
                                 lbl
                             })
@@ -658,36 +552,13 @@ pub(super) fn draw_parts_tree(
                                 actions.push(TreeAction::SplitShells(*part_id));
                             }
                             if *non_manifold {
-                                if ui
-                                    .small_button("Fix")
-                                    .backing_on_hover_text("Auto-repair mesh (weld, fix winding, fill holes)")
-                                    .clicked()
-                                {
-                                    actions.push(TreeAction::RepairMesh(*part_id));
-                                }
-                                if ui
-                                    .small_button("Errors")
-                                    .backing_on_hover_text("Isolate part and highlight mesh errors in 3D")
-                                    .clicked()
-                                {
-                                    actions.push(TreeAction::InspectErrors(*part_id, None));
-                                }
+                                draw_manifold_buttons(ui, *part_id, None, actions);
                             }
                         });
                     }
                     TreeRow::ProtoInstance(inst) => {
                         let is_sel = rc.selected_set.contains(&inst.id);
-                        let rich = if !inst.above_floor || inst.in_nbz {
-                            egui::RichText::new(&inst.label)
-                                .size(rc.t.font_small)
-                                .color(rc.t.form_error)
-                        } else if !inst.visible {
-                            egui::RichText::new(&inst.label)
-                                .size(rc.t.font_small)
-                                .color(rc.t.form_dim)
-                        } else {
-                            egui::RichText::new(&inst.label).size(rc.t.font_small)
-                        };
+                        let rich = instance_label_text(inst, rc.t, true);
                         let resp = ui
                             .horizontal(|ui| {
                                 ui.add_space(ui.spacing().indent);
@@ -727,6 +598,45 @@ fn handle_instance_click(
     }
 }
 
+fn instance_label_text(inst: &CachedInstanceRow, t: &Tokens, small: bool) -> egui::RichText {
+    let mut text = egui::RichText::new(&inst.label);
+    if small {
+        text = text.size(t.font_small);
+    }
+    if !inst.above_floor || inst.in_nbz {
+        text.color(t.form_error)
+    } else if !inst.visible || inst.hidden || inst.group_hidden {
+        text.color(t.form_dim)
+    } else {
+        text
+    }
+}
+
+fn draw_manifold_buttons(
+    ui: &mut egui::Ui,
+    part_id: PartId,
+    instance_id: Option<InstanceId>,
+    actions: &mut Vec<TreeAction>,
+) {
+    if ui
+        .small_button("Fix")
+        .backing_on_hover_text("Auto-repair mesh (weld, fix winding, fill holes)")
+        .clicked()
+    {
+        actions.push(TreeAction::Instance(InstanceContextAction::RepairMesh(part_id)));
+    }
+    if ui
+        .small_button("Errors")
+        .backing_on_hover_text("Isolate part and highlight mesh errors in 3D")
+        .clicked()
+    {
+        actions.push(TreeAction::Instance(InstanceContextAction::InspectErrors(
+            part_id,
+            instance_id,
+        )));
+    }
+}
+
 fn draw_instance_context_menu(
     resp: &egui::Response,
     rc: &TreeRenderCtx<'_>,
@@ -734,136 +644,18 @@ fn draw_instance_context_menu(
     is_sel: bool,
     actions: &mut Vec<TreeAction>,
 ) {
-    Container::new(rc.ctx, Surface::Popup).context_menu(resp).show(|ui| {
-        if ui.button("Duplicate").clicked() {
-            actions.push(TreeAction::Duplicate(inst.id));
-            ui.close();
-        }
-        if ui.button("Drop to Z = 0").clicked() {
-            actions.push(TreeAction::DropToFloor(inst.id));
-            ui.close();
-        }
-        if ui.button("Center XY").clicked() {
-            actions.push(TreeAction::CenterXy(inst.id));
-            ui.close();
-        }
-        if ui.button("Put Aside").clicked() {
-            actions.push(TreeAction::PutAside(inst.id));
-            ui.close();
-        }
-        ui.separator();
-        if ui.button(if inst.hidden { "Show" } else { "Hide" }).clicked() {
-            actions.push(TreeAction::ToggleInstanceHidden(inst.id, !inst.hidden));
-            ui.close();
-        }
-        if ui
-            .button(if inst.transparent {
-                "Opaque"
-            } else {
-                "Transparent (50%)"
-            })
-            .clicked()
-        {
-            actions.push(TreeAction::ToggleInstanceTransparent(inst.id, !inst.transparent));
-            ui.close();
-        }
-        if ui.button(if inst.locked { "Unlock" } else { "Lock" }).clicked() {
-            actions.push(TreeAction::ToggleInstanceLock(inst.id, !inst.locked));
-            ui.close();
-        }
-        if let Some(choice) = show_color_submenu(ui) {
-            match choice {
-                ColorMenuChoice::OpenPicker => {
-                    actions.push(TreeAction::PickColor(inst.id));
-                }
-                ColorMenuChoice::Set(c) => {
-                    actions.push(TreeAction::SetColor(inst.id, c));
-                }
-            }
-        }
-        if ui.button("Group Selected").clicked() {
-            actions.push(TreeAction::GroupSelected(inst.id));
-            ui.close();
-        }
-        if inst.group_id.is_some() && ui.button("Ungroup").clicked() {
-            actions.push(TreeAction::UngroupSelected(inst.id));
-            ui.close();
-        }
-        if !rc.groups.is_empty() {
-            show_submenu(ui, "Assign to Group", |ui| {
-                for g in rc.groups {
-                    if ui.button(&g.name).clicked() {
-                        actions.push(TreeAction::SetInstanceGroup(inst.id, Some(g.id)));
-                        ui.close();
-                    }
-                }
-                if inst.group_id.is_some() && ui.button("None (Ungroup)").clicked() {
-                    actions.push(TreeAction::SetInstanceGroup(inst.id, None));
-                    ui.close();
-                }
-            });
-        }
-        ui.separator();
-        if icon_label_button(ui, "Align Face to Z", "sls_orient_lock", true, false).clicked() {
-            actions.push(TreeAction::AlignFace(inst.id));
-            ui.close();
-        }
-        if ui.button("Scale... (Ctrl+S)").clicked() {
-            actions.push(TreeAction::OpenScale(inst.id));
-            ui.close();
-        }
-        if ui.button("Shells to Parts").clicked() {
-            actions.push(TreeAction::ShellsToParts(inst.id));
-            ui.close();
-        }
-        if ui.button("Repair Mesh").clicked() {
-            actions.push(TreeAction::RepairMesh(inst.part_id));
-            ui.close();
-        }
-        if ui.button("Show Mesh Errors").clicked() {
-            actions.push(TreeAction::InspectErrors(inst.part_id, Some(inst.id)));
-            ui.close();
-        }
-        if ui
-            .add_enabled(
-                rc.selected_set.len() >= 2,
-                egui::Button::new("Merge Selected Parts"),
-            )
-            .clicked()
-        {
-            actions.push(TreeAction::MergeSelected);
-            ui.close();
-        }
-        if ui
-            .add_enabled(
-                rc.selected_set.len() >= 2,
-                egui::Button::new("Boolean..."),
-            )
-            .clicked()
-        {
-            actions.push(TreeAction::OpenBoolean);
-            ui.close();
-        }
-        if icon_label_button(ui, "Cut / Split...", "resize", true, false).clicked() {
-            actions.push(TreeAction::OpenSplit(inst.id));
-            ui.close();
-        }
-        if icon_label_button(ui, "Create Sinterbox...", "sls_sinterbox", true, false).clicked() {
-            actions.push(TreeAction::OpenSinterbox(inst.id));
-            ui.close();
-        }
-        let export_count = if is_sel { rc.selected_set.len() } else { 1 };
-        if ui.button(export_part_menu_label(export_count)).clicked() {
-            actions.push(TreeAction::ExportParts(inst.id));
-            ui.close();
-        }
-        if icon_label_button(ui, "Cleaning Sheet (Selected)...", "sls_cleaning_sheet", true, false).clicked() {
-            actions.push(TreeAction::CleaningSheet(inst.id));
-            ui.close();
-        }
-        if ui.button("Delete").clicked() {
-            actions.push(TreeAction::DeleteInstance(inst.id));
-            ui.close();
-        }
-    });
+    let info = InstanceContextMenuInfo {
+        id: inst.id,
+        part_id: inst.part_id,
+        hidden: inst.hidden,
+        transparent: inst.transparent,
+        locked: inst.locked,
+        in_group: inst.group_id.is_some(),
+        is_selected: is_sel,
+        selected_count: rc.selected_set.len(),
+        from_viewport: false,
+    };
+    if let Some(action) = draw_shared_instance_context_menu(rc.ctx, resp, info, rc.groups) {
+        actions.push(TreeAction::Instance(action));
+    }
 }

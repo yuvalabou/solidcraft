@@ -23,12 +23,11 @@ use crate::model::{
     Aabb, BuildJob, InstanceId, PartId, RotationConstraint, Transform3x4, TriMesh, clamp_finite,
 };
 use crate::nest3d::{
-    ClearanceMode, Nest3dConfig, OrientationFreedom, instance_inside_raw_machine, nbz_violated,
+    ClearanceMode, Nest3dConfig, OrientationFreedom, compute_effective_max_z,
+    compute_part_half_clearance_xy_z, instance_inside_raw_machine, nbz_violated,
     pair_violates_clearance,
 };
-use crate::voxel::{
-    MeshBvh, adaptive_part_half_clearance_mm, is_cancelled, rotation_from_transform,
-};
+use crate::voxel::{MeshBvh, is_cancelled, rotation_from_transform};
 use crate::{NestCraftError, Result};
 
 /// Scale from millimetre job coordinates into metres for numerically crisp Rapier contacts
@@ -101,13 +100,13 @@ impl Default for GravitySettleConfig {
 impl GravitySettleConfig {
     /// Seed standalone settle settings from `job` margins and clearance.
     pub fn from_job(job: &BuildJob) -> Self {
-        let clearance = job.clearance_mm.max(0.0);
+        let seed = Nest3dConfig::from_job(job);
         Self {
-            min_distance_mm: clearance,
-            adaptive_max_distance_mm: (clearance * 2.0).max(clearance + 1.5),
-            min_z_distance_mm: (clearance + 1.0).max(clearance),
-            wall_margin_mm: job.wall_margin_mm.max(0.0),
-            min_z_mm: job.min_z_mm.max(0.0),
+            min_distance_mm: seed.min_distance_mm,
+            adaptive_max_distance_mm: seed.adaptive_max_distance_mm,
+            min_z_distance_mm: seed.min_z_distance_mm,
+            wall_margin_mm: seed.wall_margin_mm,
+            min_z_mm: seed.min_z_mm,
             ..Self::default()
         }
     }
@@ -139,41 +138,19 @@ impl GravitySettleConfig {
 
     /// Effective Z ceiling inside the machine envelope, clamped to `[min_z + 1.0, machine_z - wall_margin]`.
     pub fn effective_max_z(&self, job: &BuildJob) -> f32 {
-        let [_, _, wz] = job.machine.size_mm();
-        let wm = clamp_finite(self.wall_margin_mm, 0.0, 0.0, 500.0);
-        let min_z = clamp_finite(self.min_z_mm, 0.0, 0.0, 2000.0);
-        let ceiling = (wz - wm).max(min_z + 1.0);
-        match self.max_z_limit_mm {
-            Some(cap) => clamp_finite(cap, ceiling, min_z + 1.0, ceiling),
-            None => ceiling,
-        }
+        compute_effective_max_z(job, self.wall_margin_mm, self.min_z_mm, self.max_z_limit_mm)
     }
 
     /// Half-clearance `(r_xy_mm, r_z_mm)` for a prototype with solid volume `volume_mm3`.
     pub fn part_half_clearance_xy_z(&self, volume_mm3: f64) -> (f32, f32) {
-        let min_xy = self.min_distance_mm.max(0.0);
-        let min_z = if self.separate_z_distance {
-            self.min_z_distance_mm.max(0.0)
-        } else {
-            min_xy
-        };
-        match self.clearance_mode {
-            ClearanceMode::Fixed => (0.5 * min_xy, 0.5 * min_z),
-            ClearanceMode::AdaptiveByPartMass => {
-                let max_xy = self.adaptive_max_distance_mm.max(min_xy);
-                let r_xy = adaptive_part_half_clearance_mm(volume_mm3, min_xy, max_xy);
-                let r_z = if self.separate_z_distance {
-                    if min_xy > 1e-4 {
-                        r_xy * (min_z / min_xy)
-                    } else {
-                        0.5 * min_z
-                    }
-                } else {
-                    r_xy
-                };
-                (r_xy, r_z)
-            }
-        }
+        compute_part_half_clearance_xy_z(
+            self.min_distance_mm,
+            self.clearance_mode,
+            self.adaptive_max_distance_mm,
+            self.separate_z_distance,
+            self.min_z_distance_mm,
+            volume_mm3,
+        )
     }
 }
 
@@ -459,27 +436,6 @@ pub fn gravity_settle_with_callbacks(
         stop_and_apply,
         progress,
     )
-}
-
-fn mesh_local_bounds(mesh: &TriMesh) -> Aabb {
-    let mut lo = [f32::INFINITY; 3];
-    let mut hi = [f32::NEG_INFINITY; 3];
-    for &p in &mesh.positions {
-        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
-            continue;
-        }
-        lo[0] = lo[0].min(p[0]);
-        lo[1] = lo[1].min(p[1]);
-        lo[2] = lo[2].min(p[2]);
-        hi[0] = hi[0].max(p[0]);
-        hi[1] = hi[1].max(p[1]);
-        hi[2] = hi[2].max(p[2]);
-    }
-    if lo[0].is_finite() {
-        [lo, hi]
-    } else {
-        [[0.0; 3], [0.0; 3]]
-    }
 }
 
 #[inline]
@@ -806,9 +762,8 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
     unique_part_ids.dedup();
 
     let mut bvh_map: HashMap<PartId, MeshBvh> = HashMap::with_capacity(unique_part_ids.len());
-    let mut local_bounds_map: HashMap<PartId, Aabb> = HashMap::with_capacity(unique_part_ids.len());
     if unique_part_ids.len() > 1 {
-        let built: Result<Vec<(PartId, MeshBvh, Aabb)>> = unique_part_ids
+        let built: Result<Vec<(PartId, MeshBvh)>> = unique_part_ids
             .par_iter()
             .map(|&pid| {
                 if is_cancelled(cancel) {
@@ -817,12 +772,11 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
                 let proto = job
                     .part(pid)
                     .ok_or_else(|| NestCraftError::InvalidInput("missing part prototype".to_owned()))?;
-                Ok((pid, MeshBvh::build(&proto.mesh), mesh_local_bounds(&proto.mesh)))
+                Ok((pid, MeshBvh::build(&proto.mesh)))
             })
             .collect();
-        for (pid, bvh, lb) in built? {
+        for (pid, bvh) in built? {
             bvh_map.insert(pid, bvh);
-            local_bounds_map.insert(pid, lb);
         }
     } else if let Some(&pid) = unique_part_ids.first() {
         if is_cancelled(cancel) {
@@ -830,7 +784,6 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
         }
         if let Some(proto) = job.part(pid) {
             bvh_map.insert(pid, MeshBvh::build(&proto.mesh));
-            local_bounds_map.insert(pid, mesh_local_bounds(&proto.mesh));
         }
     }
 
@@ -1143,10 +1096,7 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
             .build();
         colliders.insert_with_parent(col, rb, &mut bodies);
 
-        let local_bounds = local_bounds_map
-            .get(&inst.part_id)
-            .copied()
-            .unwrap_or_else(|| mesh_local_bounds(&proto.mesh));
+        let local_bounds = proto.mesh.bounds;
         dynamic_parts.push(DynamicPart {
             inst_idx: idx,
             inst_id: inst.id,

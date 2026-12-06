@@ -38,7 +38,6 @@ fn template_resolves_serial_padding_and_tokens() {
         serial_padding: 2,
     };
     assert!(tpl.has_serial_token());
-    assert!(tpl.varies_per_instance());
     assert_eq!(tpl.resolve(0, "Bracket", InstanceId(7)), "Bracket-0010-#7");
     assert_eq!(tpl.resolve(1, "Bracket", InstanceId(8)), "Bracket-0015-#8");
 
@@ -47,7 +46,6 @@ fn template_resolves_serial_padding_and_tokens() {
         ..Default::default()
     };
     assert!(!plain.has_serial_token());
-    assert!(!plain.varies_per_instance());
     assert_eq!(plain.resolve(3, "Bracket", InstanceId(1)), "REV-B");
 }
 

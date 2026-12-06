@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use super::{copies_preset_row, dense_segmented_row, floating_tool_window, global_side_picker};
 use crate::app::{NestCraftApp, distribute_compact_grid};
 use crate::viewport;
 use nestcraft_core::label::{
@@ -12,11 +13,8 @@ use nestcraft_core::label::{
 };
 use nestcraft_core::model::InstanceId;
 use nestcraft_core::text_mesh::TextAlign;
-use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
-use solidcraft_ui_kit::{
-    Button, Segments, StatusTone, button, checkbox_row, row, segmented, status_line,
-};
-use solidcraft_viewport::Camera;
+use solidcraft_ui_kit::container::BackingTooltipExt as _;
+use solidcraft_ui_kit::{Button, StatusTone, button, checkbox_row, row, status_line};
 
 #[derive(Debug, Clone)]
 pub(crate) enum FontSource {
@@ -36,8 +34,6 @@ pub(crate) struct LabelUiState {
     pub(crate) open: bool,
     pub(crate) target_instance_ids: Vec<InstanceId>,
     pub(crate) active_preview_idx: usize,
-    pub(crate) prev_camera: Option<Camera>,
-    pub(crate) hud_rect: Option<egui::Rect>,
     pub(crate) show_preview: bool,
     pub(crate) single_copies: usize,
     pub(crate) single_gap_mm: f32,
@@ -52,13 +48,11 @@ pub(crate) struct LabelUiState {
     pub(crate) letter_spacing: f32,
     pub(crate) line_spacing: f32,
     pub(crate) align_idx: usize,
-    pub(crate) font_weight: f32,
     pub(crate) placement_mode_idx: usize,
     pub(crate) global_side: GlobalAxisSide,
     pub(crate) picked_world_point: Option<[f32; 3]>,
     pub(crate) picked_world_normal: Option<[f32; 3]>,
     pub(crate) picked_face_center: Option<[f32; 3]>,
-    pub(crate) picked_instance_id: Option<InstanceId>,
     pub(crate) snap_to_global_xyz: bool,
     pub(crate) picked_anchor_idx: usize,
     pub(crate) rotation_deg: f32,
@@ -77,8 +71,6 @@ impl Default for LabelUiState {
             open: false,
             target_instance_ids: Vec::new(),
             active_preview_idx: 0,
-            prev_camera: None,
-            hud_rect: None,
             show_preview: true,
             single_copies: 1,
             single_gap_mm: 4.0,
@@ -93,13 +85,11 @@ impl Default for LabelUiState {
             letter_spacing: 1.0,
             line_spacing: 1.25,
             align_idx: 1,
-            font_weight: 600.0,
             placement_mode_idx: 0,
             global_side: GlobalAxisSide::PosZ,
             picked_world_point: None,
             picked_world_normal: None,
             picked_face_center: None,
-            picked_instance_id: None,
             snap_to_global_xyz: true,
             picked_anchor_idx: 0,
             rotation_deg: 0.0,
@@ -246,7 +236,7 @@ impl LabelUiState {
             letter_spacing: self.letter_spacing,
             line_spacing: self.line_spacing,
             align,
-            font_weight: self.font_weight,
+            font_weight: 600.0,
             font_index,
             rotation_deg: self.rotation_deg,
             offset_uv_mm: self.offset_uv_mm,
@@ -257,36 +247,12 @@ impl LabelUiState {
 
 impl NestCraftApp {
     pub(crate) fn open_labels_dialog(&mut self) {
-        let selected_ids: Vec<InstanceId> = self
-            .job
-            .instances
-            .iter()
-            .filter(|i| self.selected_set.contains(&i.id))
-            .map(|i| i.id)
-            .collect();
+        let selected_ids = self.ordered_selected_ids();
         if selected_ids.is_empty() {
             self.status = "Select at least one part to label.".to_owned();
             return;
         }
-        if self.error_inspect.is_some() {
-            self.close_error_inspection();
-        }
-        if self.sprue_ui.open {
-            self.close_sprue_studio();
-        }
-        if self.measure_ui.open {
-            self.close_measure_studio();
-        }
-        self.rotate_gizmo_open = false;
-        self.drag_state = None;
-        self.rotate_drag = None;
-        self.clear_align_face_mode();
-        self.zoom_rect_mode = false;
-        self.zoom_rect = None;
-
-        if !self.label_ui.open {
-            self.label_ui.prev_camera = Some(self.camera);
-        }
+        self.enter_isolated_studio();
         self.label_ui.ensure_fonts_loaded();
         self.label_ui.target_instance_ids = selected_ids;
         self.label_ui.active_preview_idx = 0;
@@ -302,13 +268,7 @@ impl NestCraftApp {
         if !self.label_ui.open {
             return;
         }
-        if let Some(prev_cam) = self.label_ui.prev_camera.take() {
-            self.camera = prev_cam;
-        }
-        self.label_ui.open = false;
-        self.label_ui.hud_rect = None;
-        self.clear_align_face_mode();
-        self.mark_dirty();
+        self.close_active_studio();
         self.status = "Exited Part Label Studio.".to_owned();
     }
 
@@ -344,17 +304,7 @@ impl NestCraftApp {
         let mut browse_font = false;
         let mut preview_changed = false;
 
-        let content = ctx.content_rect();
-        let anchor_pos = egui::pos2(content.right() - 16.0, content.top() + 92.0);
-
-        Container::new(ctx, Surface::Window)
-            .window("Part Text Labels")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .movable(true)
-            .pivot(egui::Align2::RIGHT_TOP)
-            .default_pos(anchor_pos)
+        floating_tool_window(ctx, "Part Text Labels", &mut open, 92.0)
             .show(ctx, |ui| {
                 // --- Multiline Text & Serial Template ---
                 row(ui, "Text / Template", |ui| {
@@ -443,31 +393,11 @@ impl NestCraftApp {
                     selected_ids.len()
                 };
                 if single_selected {
-                    row(ui, "Copies", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut self.label_ui.single_copies)
-                                    .range(1..=200)
-                                    .speed(0.2)
-                                    .prefix("×"),
-                            );
-                            for preset in [1usize, 4, 6, 9, 12] {
-                                let lbl = if preset == 1 {
-                                    "1".to_owned()
-                                } else {
-                                    format!("×{preset}")
-                                };
-                                let tone = if self.label_ui.single_copies == preset {
-                                    Button::Primary
-                                } else {
-                                    Button::Small
-                                };
-                                if button(ui, lbl, tone).clicked() {
-                                    self.label_ui.single_copies = preset;
-                                }
-                            }
-                        });
-                    });
+                    let _ = copies_preset_row(
+                        ui,
+                        &mut self.label_ui.single_copies,
+                        &[1, 4, 6, 9, 12],
+                    );
                     if self.label_ui.single_copies > 1 {
                         let grid = distribute_compact_grid(
                             self.label_ui.single_copies,
@@ -634,46 +564,28 @@ impl NestCraftApp {
                     });
                 });
 
-                if self.label_ui.template_pattern.contains('\n') {
-                    let prev_align = self.label_ui.align_idx;
-                    row(ui, "Align", |ui| {
-                        ui.push_id("label_align_seg", |ui| {
-                            segmented(
-                                ui,
-                                &mut self.label_ui.align_idx,
-                                &["Left", "Center", "Right"],
-                                Segments {
-                                    dense: true,
-                                    ..Default::default()
-                                },
-                            )
-                        })
-                        .inner
-                    });
-                    if self.label_ui.align_idx != prev_align {
-                        preview_changed = true;
-                    }
+                if self.label_ui.template_pattern.contains('\n')
+                    && dense_segmented_row(
+                        ui,
+                        "label_align_seg",
+                        "Align",
+                        &mut self.label_ui.align_idx,
+                        &["Left", "Center", "Right"],
+                    )
+                {
+                    preview_changed = true;
                 }
 
                 ui.separator();
 
                 // --- Operation (Extrude vs Subtract) ---
-                let prev_op = self.label_ui.operation_idx;
-                row(ui, "Operation", |ui| {
-                    ui.push_id("label_op_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut self.label_ui.operation_idx,
-                            &["Extrude (Emboss)", "Subtract (Engrave)"],
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                });
-                if self.label_ui.operation_idx != prev_op {
+                if dense_segmented_row(
+                    ui,
+                    "label_op_seg",
+                    "Operation",
+                    &mut self.label_ui.operation_idx,
+                    &["Extrude (Emboss)", "Subtract (Engrave)"],
+                ) {
                     preview_changed = true;
                 }
 
@@ -691,64 +603,27 @@ impl NestCraftApp {
                 ui.separator();
 
                 // --- Placement & Global XYZ Snap ---
-                let prev_place = self.label_ui.placement_mode_idx;
-                row(ui, "Placement", |ui| {
-                    ui.push_id("label_place_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut self.label_ui.placement_mode_idx,
-                            &["Global XYZ Side", "Pick on Part"],
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                });
-                if self.label_ui.placement_mode_idx != prev_place {
+                if dense_segmented_row(
+                    ui,
+                    "label_place_seg",
+                    "Placement",
+                    &mut self.label_ui.placement_mode_idx,
+                    &["Global XYZ Side", "Pick on Part"],
+                ) {
                     preview_changed = true;
                 }
 
                 if self.label_ui.placement_mode_idx == 0 {
-                    row(ui, "Global Side", |ui| {
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                for side in [
-                                    GlobalAxisSide::PosZ,
-                                    GlobalAxisSide::NegZ,
-                                    GlobalAxisSide::NegY,
-                                ] {
-                                    let tone = if self.label_ui.global_side == side {
-                                        Button::Primary
-                                    } else {
-                                        Button::Small
-                                    };
-                                    if button(ui, side.label(), tone).clicked() {
-                                        self.label_ui.global_side = side;
-                                        preview_changed = true;
-                                    }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                for side in [
-                                    GlobalAxisSide::PosY,
-                                    GlobalAxisSide::PosX,
-                                    GlobalAxisSide::NegX,
-                                ] {
-                                    let tone = if self.label_ui.global_side == side {
-                                        Button::Primary
-                                    } else {
-                                        Button::Small
-                                    };
-                                    if button(ui, side.label(), tone).clicked() {
-                                        self.label_ui.global_side = side;
-                                        preview_changed = true;
-                                    }
-                                }
-                            });
-                        });
-                    });
+                    if global_side_picker(
+                        ui,
+                        &mut self.label_ui.global_side,
+                        &[
+                            [GlobalAxisSide::PosZ, GlobalAxisSide::NegZ, GlobalAxisSide::NegY],
+                            [GlobalAxisSide::PosY, GlobalAxisSide::PosX, GlobalAxisSide::NegX],
+                        ],
+                    ) {
+                        preview_changed = true;
+                    }
                 } else {
                     if let Some(pt) = self.label_ui.picked_world_point {
                         status_line(
@@ -777,22 +652,13 @@ impl NestCraftApp {
                         preview_changed = true;
                     }
 
-                    let prev_anchor = self.label_ui.picked_anchor_idx;
-                    row(ui, "Anchor", |ui| {
-                        ui.push_id("label_anchor_seg", |ui| {
-                            segmented(
-                                ui,
-                                &mut self.label_ui.picked_anchor_idx,
-                                &["Click Position", "Center on Face"],
-                                Segments {
-                                    dense: true,
-                                    ..Default::default()
-                                },
-                            )
-                        })
-                        .inner
-                    });
-                    if self.label_ui.picked_anchor_idx != prev_anchor {
+                    if dense_segmented_row(
+                        ui,
+                        "label_anchor_seg",
+                        "Anchor",
+                        &mut self.label_ui.picked_anchor_idx,
+                        &["Click Position", "Center on Face"],
+                    ) {
                         preview_changed = true;
                     }
                 }
@@ -972,11 +838,7 @@ impl NestCraftApp {
                     self.part_thumbs.remove(pid);
                 }
                 if target_ids.len() > selected_ids.len() {
-                    self.selected_set.clear();
-                    for &id in &target_ids {
-                        self.selected_set.insert(id);
-                    }
-                    self.selected = target_ids.first().copied();
+                    self.select_instances(&target_ids);
                     self.label_ui.target_instance_ids = target_ids;
                     self.label_ui.active_preview_idx = 0;
                     self.label_ui.single_copies = 1;

@@ -28,20 +28,17 @@ const MAX_NESTC_MESH_BYTES: u64 = 256 * 1024 * 1024;
 
 const NMESH_MAGIC: [u8; 4] = *b"NME1";
 const NMESH_VERSION: u16 = 1;
-const NMESH_FLAG_POS_SHUFFLED: u16 = 0x0001;
-const NMESH_FLAG_IDX_DELTA_VARINT: u16 = 0x0002;
-const NMESH_DEFAULT_FLAGS: u16 = NMESH_FLAG_POS_SHUFFLED | NMESH_FLAG_IDX_DELTA_VARINT;
-const NMESH_KNOWN_FLAGS: u16 = NMESH_FLAG_POS_SHUFFLED | NMESH_FLAG_IDX_DELTA_VARINT;
+const NMESH_DEFAULT_FLAGS: u16 = 0x0001 | 0x0002;
 const NMESH_HEADER_BYTES: usize = 16;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct NestcProject {
     version: u32,
-    machine: NestcMachine,
+    machine: MachineProfile,
     clearance_mm: f32,
     wall_margin_mm: f32,
     min_z_mm: f32,
-    bed_origin: NestcBedOrigin,
+    bed_origin: BedOrigin,
     #[serde(default = "default_material_id")]
     material_id: String,
     parts: Vec<NestcPart>,
@@ -55,53 +52,6 @@ fn default_material_id() -> String {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-enum NestcMachine {
-    FormigaP110,
-    FarsoonHT403P,
-    Custom { name: String, size_mm: [f32; 3] },
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-enum NestcBedOrigin {
-    FrontLeft,
-    Center,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-enum NestcRotationConstraint {
-    Free,
-    ZOnly,
-    Fixed,
-}
-
-/// Summary geometry metadata stored in `project.json` so browsers/reports can inspect parts
-/// without decompressing `.nmesh` geometry blobs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct NestcMeshMeta {
-    vertex_count: u32,
-    triangle_count: u32,
-    bounds: [[f32; 3]; 2],
-    volume_mm3: f64,
-    surface_area_mm2: f64,
-}
-
-impl NestcMeshMeta {
-    fn from_mesh(mesh: &TriMesh) -> Result<Self> {
-        let vertex_count = u32::try_from(mesh.positions.len())
-            .map_err(|_| NestCraftError::InvalidInput("mesh vertex count exceeds u32".to_owned()))?;
-        let triangle_count = u32::try_from(mesh.indices.len())
-            .map_err(|_| NestCraftError::InvalidInput("mesh triangle count exceeds u32".to_owned()))?;
-        Ok(Self {
-            vertex_count,
-            triangle_count,
-            bounds: mesh.bounds,
-            volume_mm3: mesh.volume_mm3,
-            surface_area_mm2: mesh.surface_area_mm2,
-        })
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
 struct NestcPart {
     id: u32,
     name: String,
@@ -111,9 +61,7 @@ struct NestcPart {
     indices: Vec<[u32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mesh_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    mesh_meta: Option<NestcMeshMeta>,
-    default_constraint: NestcRotationConstraint,
+    default_constraint: RotationConstraint,
     #[serde(default, skip_serializing_if = "PartQuotingParams::is_empty")]
     quoting: PartQuotingParams,
 }
@@ -130,7 +78,7 @@ struct NestcInstance {
     id: u32,
     part_id: u32,
     transform: Transform3x4,
-    constraint: NestcRotationConstraint,
+    constraint: RotationConstraint,
     locked: bool,
     hidden: bool,
     #[serde(default)]
@@ -149,8 +97,6 @@ struct NestcNoBuildZone {
     indices: Vec<[u32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mesh_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    mesh_meta: Option<NestcMeshMeta>,
     position: [f32; 3],
     rotation_deg: [f32; 3],
     clearance_mm: f32,
@@ -159,32 +105,9 @@ struct NestcNoBuildZone {
     locked: bool,
 }
 
-fn to_nestc_constraint(c: RotationConstraint) -> NestcRotationConstraint {
-    match c {
-        RotationConstraint::Free => NestcRotationConstraint::Free,
-        RotationConstraint::ZOnly => NestcRotationConstraint::ZOnly,
-        RotationConstraint::Fixed => NestcRotationConstraint::Fixed,
-    }
-}
-
-fn from_nestc_constraint(c: NestcRotationConstraint) -> RotationConstraint {
-    match c {
-        NestcRotationConstraint::Free => RotationConstraint::Free,
-        NestcRotationConstraint::ZOnly => RotationConstraint::ZOnly,
-        NestcRotationConstraint::Fixed => RotationConstraint::Fixed,
-    }
-}
-
-/// Encode a [`TriMesh`] into a lossless `.nmesh` binary blob using the default filters
+/// Encode a [`TriMesh`] into a lossless `.nmesh` binary blob
 /// (byte-lane shuffled IEEE-754 positions + delta zigzag varint triangle indices).
 pub fn encode_nmesh(mesh: &TriMesh) -> Result<Vec<u8>> {
-    encode_nmesh_with_flags(mesh, NMESH_DEFAULT_FLAGS)
-}
-
-fn encode_nmesh_with_flags(mesh: &TriMesh, flags: u16) -> Result<Vec<u8>> {
-    if (flags & !NMESH_KNOWN_FLAGS) != 0 {
-        return Err(NestCraftError::InvalidInput(format!("unsupported nmesh flags: {flags:#x}")));
-    }
     if mesh.positions.is_empty() || mesh.indices.is_empty() {
         return Err(NestCraftError::InvalidInput("cannot encode empty mesh".to_owned()));
     }
@@ -194,70 +117,50 @@ fn encode_nmesh_with_flags(mesh: &TriMesh, flags: u16) -> Result<Vec<u8>> {
         .map_err(|_| NestCraftError::InvalidInput("mesh triangle count exceeds u32".to_owned()))?;
 
     let pos_bytes = mesh.positions.len().saturating_mul(12);
-    let idx_est = if (flags & NMESH_FLAG_IDX_DELTA_VARINT) != 0 {
-        mesh.indices.len().saturating_mul(6)
-    } else {
-        mesh.indices.len().saturating_mul(12)
-    };
+    let idx_est = mesh.indices.len().saturating_mul(6);
     let mut out = Vec::with_capacity(NMESH_HEADER_BYTES + pos_bytes + idx_est);
 
     out.extend_from_slice(&NMESH_MAGIC);
     out.extend_from_slice(&NMESH_VERSION.to_le_bytes());
-    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&NMESH_DEFAULT_FLAGS.to_le_bytes());
     out.extend_from_slice(&v_count.to_le_bytes());
     out.extend_from_slice(&t_count.to_le_bytes());
 
-    if (flags & NMESH_FLAG_POS_SHUFFLED) != 0 {
-        let v = mesh.positions.len();
-        let start = out.len();
-        out.resize(start + v * 12, 0);
-        let region = &mut out[start..];
-        let (xs, rest) = region.split_at_mut(v * 4);
-        let (ys, zs) = rest.split_at_mut(v * 4);
-        let [x0, x1, x2, x3] = split4(xs, v);
-        let [y0, y1, y2, y3] = split4(ys, v);
-        let [z0, z1, z2, z3] = split4(zs, v);
-        for (i, p) in mesh.positions.iter().enumerate() {
-            let bx = p[0].to_bits().to_le_bytes();
-            let by = p[1].to_bits().to_le_bytes();
-            let bz = p[2].to_bits().to_le_bytes();
-            x0[i] = bx[0];
-            x1[i] = bx[1];
-            x2[i] = bx[2];
-            x3[i] = bx[3];
-            y0[i] = by[0];
-            y1[i] = by[1];
-            y2[i] = by[2];
-            y3[i] = by[3];
-            z0[i] = bz[0];
-            z1[i] = bz[1];
-            z2[i] = bz[2];
-            z3[i] = bz[3];
-        }
-    } else {
-        for p in &mesh.positions {
-            for c in p {
-                out.extend_from_slice(&c.to_bits().to_le_bytes());
-            }
-        }
+    let v = mesh.positions.len();
+    let start = out.len();
+    out.resize(start + v * 12, 0);
+    let region = &mut out[start..];
+    let (xs, rest) = region.split_at_mut(v * 4);
+    let (ys, zs) = rest.split_at_mut(v * 4);
+    let [x0, x1, x2, x3] = split4(xs, v);
+    let [y0, y1, y2, y3] = split4(ys, v);
+    let [z0, z1, z2, z3] = split4(zs, v);
+    for (i, p) in mesh.positions.iter().enumerate() {
+        let bx = p[0].to_bits().to_le_bytes();
+        let by = p[1].to_bits().to_le_bytes();
+        let bz = p[2].to_bits().to_le_bytes();
+        x0[i] = bx[0];
+        x1[i] = bx[1];
+        x2[i] = bx[2];
+        x3[i] = bx[3];
+        y0[i] = by[0];
+        y1[i] = by[1];
+        y2[i] = by[2];
+        y3[i] = by[3];
+        z0[i] = bz[0];
+        z1[i] = bz[1];
+        z2[i] = bz[2];
+        z3[i] = bz[3];
     }
 
-    if (flags & NMESH_FLAG_IDX_DELTA_VARINT) != 0 {
-        let mut prev: i64 = 0;
-        for tri in &mesh.indices {
-            for &idx in tri {
-                let cur = i64::from(idx);
-                let delta = cur - prev;
-                let zz = ((delta << 1) ^ (delta >> 63)) as u64;
-                write_uvarint(zz, &mut out);
-                prev = cur;
-            }
-        }
-    } else {
-        for tri in &mesh.indices {
-            for &idx in tri {
-                out.extend_from_slice(&idx.to_le_bytes());
-            }
+    let mut prev: i64 = 0;
+    for tri in &mesh.indices {
+        for &idx in tri {
+            let cur = i64::from(idx);
+            let delta = cur - prev;
+            let zz = ((delta << 1) ^ (delta >> 63)) as u64;
+            write_uvarint(zz, &mut out);
+            prev = cur;
         }
     }
 
@@ -317,8 +220,8 @@ pub fn decode_nmesh(bytes: &[u8]) -> Result<TriMesh> {
         return Err(NestCraftError::InvalidInput(format!("unsupported .nmesh version {version}")));
     }
     let flags = u16::from_le_bytes([header[6], header[7]]);
-    if (flags & !NMESH_KNOWN_FLAGS) != 0 {
-        return Err(NestCraftError::InvalidInput(format!("unknown .nmesh flags {flags:#x}")));
+    if flags != NMESH_DEFAULT_FLAGS {
+        return Err(NestCraftError::InvalidInput(format!("unsupported .nmesh flags {flags:#x}")));
     }
     let v_count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
     let t_count = u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize;
@@ -339,58 +242,37 @@ pub fn decode_nmesh(bytes: &[u8]) -> Result<TriMesh> {
         .get(pos_bytes..)
         .ok_or_else(|| NestCraftError::InvalidInput("truncated .nmesh index payload".to_owned()))?;
 
-    if (flags & NMESH_FLAG_IDX_DELTA_VARINT) != 0 {
-        let min_idx_bytes = t_count
-            .checked_mul(3)
-            .ok_or_else(|| NestCraftError::InvalidInput(".nmesh triangle count overflow".to_owned()))?;
-        if idx_slice.len() < min_idx_bytes {
-            return Err(NestCraftError::InvalidInput("truncated .nmesh varint index payload".to_owned()));
-        }
-    } else {
-        let exact_idx_bytes = t_count
-            .checked_mul(12)
-            .ok_or_else(|| NestCraftError::InvalidInput(".nmesh triangle count overflow".to_owned()))?;
-        if idx_slice.len() != exact_idx_bytes {
-            return Err(NestCraftError::InvalidInput("invalid .nmesh raw index payload length".to_owned()));
-        }
+    let min_idx_bytes = t_count
+        .checked_mul(3)
+        .ok_or_else(|| NestCraftError::InvalidInput(".nmesh triangle count overflow".to_owned()))?;
+    if idx_slice.len() < min_idx_bytes {
+        return Err(NestCraftError::InvalidInput("truncated .nmesh varint index payload".to_owned()));
     }
 
     let mut positions = Vec::new();
     positions
         .try_reserve_exact(v_count)
         .map_err(|_| NestCraftError::InvalidInput(".nmesh vertex allocation failed".to_owned()))?;
-    if (flags & NMESH_FLAG_POS_SHUFFLED) != 0 {
-        let axis_stride = v_count * 4;
-        let (x_planes, rest) = pos_slice.split_at(axis_stride);
-        let (y_planes, z_planes) = rest.split_at(axis_stride);
-        let (x0, xr) = x_planes.split_at(v_count);
-        let (x1, xr) = xr.split_at(v_count);
-        let (x2, x3) = xr.split_at(v_count);
-        let (y0, yr) = y_planes.split_at(v_count);
-        let (y1, yr) = yr.split_at(v_count);
-        let (y2, y3) = yr.split_at(v_count);
-        let (z0, zr) = z_planes.split_at(v_count);
-        let (z1, zr) = zr.split_at(v_count);
-        let (z2, z3) = zr.split_at(v_count);
-        for i in 0..v_count {
-            let x = f32::from_le_bytes([x0[i], x1[i], x2[i], x3[i]]);
-            let y = f32::from_le_bytes([y0[i], y1[i], y2[i], y3[i]]);
-            let z = f32::from_le_bytes([z0[i], z1[i], z2[i], z3[i]]);
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                return Err(NestCraftError::InvalidInput(".nmesh contains non-finite vertex".to_owned()));
-            }
-            positions.push([x, y, z]);
+    let axis_stride = v_count * 4;
+    let (x_planes, rest) = pos_slice.split_at(axis_stride);
+    let (y_planes, z_planes) = rest.split_at(axis_stride);
+    let (x0, xr) = x_planes.split_at(v_count);
+    let (x1, xr) = xr.split_at(v_count);
+    let (x2, x3) = xr.split_at(v_count);
+    let (y0, yr) = y_planes.split_at(v_count);
+    let (y1, yr) = yr.split_at(v_count);
+    let (y2, y3) = yr.split_at(v_count);
+    let (z0, zr) = z_planes.split_at(v_count);
+    let (z1, zr) = zr.split_at(v_count);
+    let (z2, z3) = zr.split_at(v_count);
+    for i in 0..v_count {
+        let x = f32::from_le_bytes([x0[i], x1[i], x2[i], x3[i]]);
+        let y = f32::from_le_bytes([y0[i], y1[i], y2[i], y3[i]]);
+        let z = f32::from_le_bytes([z0[i], z1[i], z2[i], z3[i]]);
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(NestCraftError::InvalidInput(".nmesh contains non-finite vertex".to_owned()));
         }
-    } else {
-        for chunk in pos_slice.as_chunks::<12>().0 {
-            let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let z = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                return Err(NestCraftError::InvalidInput(".nmesh contains non-finite vertex".to_owned()));
-            }
-            positions.push([x, y, z]);
-        }
+        positions.push([x, y, z]);
     }
 
     let mut indices = Vec::new();
@@ -401,39 +283,27 @@ pub fn decode_nmesh(bytes: &[u8]) -> Result<TriMesh> {
         u32::try_from(v_count)
             .map_err(|_| NestCraftError::InvalidInput(".nmesh vertex count exceeds u32".to_owned()))?,
     );
-    if (flags & NMESH_FLAG_IDX_DELTA_VARINT) != 0 {
-        let mut cursor = 0_usize;
-        let mut prev: i64 = 0;
-        for _ in 0..t_count {
-            let mut tri = [0_u32; 3];
-            for slot in &mut tri {
-                let zz = read_uvarint(idx_slice, &mut cursor)?;
-                let delta = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
-                let cur = prev
-                    .checked_add(delta)
-                    .ok_or_else(|| NestCraftError::InvalidInput(".nmesh index delta overflow".to_owned()))?;
-                if cur < 0 || cur >= v_limit {
-                    return Err(NestCraftError::InvalidInput(".nmesh triangle index out of range".to_owned()));
-                }
-                *slot = u32::try_from(cur)
-                    .map_err(|_| NestCraftError::InvalidInput(".nmesh index conversion error".to_owned()))?;
-                prev = cur;
+    let mut cursor = 0_usize;
+    let mut prev: i64 = 0;
+    for _ in 0..t_count {
+        let mut tri = [0_u32; 3];
+        for slot in &mut tri {
+            let zz = read_uvarint(idx_slice, &mut cursor)?;
+            let delta = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
+            let cur = prev
+                .checked_add(delta)
+                .ok_or_else(|| NestCraftError::InvalidInput(".nmesh index delta overflow".to_owned()))?;
+            if cur < 0 || cur >= v_limit {
+                return Err(NestCraftError::InvalidInput(".nmesh triangle index out of range".to_owned()));
             }
-            indices.push(tri);
+            *slot = u32::try_from(cur)
+                .map_err(|_| NestCraftError::InvalidInput(".nmesh index conversion error".to_owned()))?;
+            prev = cur;
         }
-        if cursor != idx_slice.len() {
-            return Err(NestCraftError::InvalidInput("trailing bytes in .nmesh index stream".to_owned()));
-        }
-    } else {
-        for chunk in idx_slice.as_chunks::<12>().0 {
-            let i0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let i1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let i2 = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-            if (i0 as usize) >= v_count || (i1 as usize) >= v_count || (i2 as usize) >= v_count {
-                return Err(NestCraftError::InvalidInput(".nmesh raw triangle index out of range".to_owned()));
-            }
-            indices.push([i0, i1, i2]);
-        }
+        indices.push(tri);
+    }
+    if cursor != idx_slice.len() {
+        return Err(NestCraftError::InvalidInput("trailing bytes in .nmesh index stream".to_owned()));
     }
 
     TriMesh::from_indexed(positions, indices)
@@ -513,18 +383,8 @@ pub fn write_nestc_with_progress(
         cb(300, TOTAL, "Serializing project metadata...");
     }
 
-    let machine = match &job.machine {
-        MachineProfile::FormigaP110 => NestcMachine::FormigaP110,
-        MachineProfile::FarsoonHT403P => NestcMachine::FarsoonHT403P,
-        MachineProfile::Custom { name, size_mm } => NestcMachine::Custom {
-            name: name.clone(),
-            size_mm: *size_mm,
-        },
-    };
-    let bed_origin = match job.bed_origin {
-        BedOrigin::FrontLeft => NestcBedOrigin::FrontLeft,
-        BedOrigin::Center => NestcBedOrigin::Center,
-    };
+    let machine = job.machine.clone();
+    let bed_origin = job.bed_origin;
 
     let mut parts = Vec::with_capacity(active_parts.len());
     for p in active_parts {
@@ -539,8 +399,7 @@ pub fn write_nestc_with_progress(
             positions: Vec::new(),
             indices: Vec::new(),
             mesh_ref: Some(mesh_ref),
-            mesh_meta: Some(NestcMeshMeta::from_mesh(&p.mesh)?),
-            default_constraint: to_nestc_constraint(p.default_constraint),
+            default_constraint: p.default_constraint,
             quoting: p.quoting.clone(),
         });
     }
@@ -560,7 +419,7 @@ pub fn write_nestc_with_progress(
             id: i.id.0,
             part_id: i.part_id.0,
             transform: i.transform,
-            constraint: to_nestc_constraint(i.constraint),
+            constraint: i.constraint,
             locked: i.locked,
             hidden: i.hidden,
             transparent: i.transparent,
@@ -580,7 +439,6 @@ pub fn write_nestc_with_progress(
                 positions: Vec::new(),
                 indices: Vec::new(),
                 mesh_ref: Some(mesh_ref),
-                mesh_meta: Some(NestcMeshMeta::from_mesh(&z.mesh)?),
                 position: z.position,
                 rotation_deg: z.rotation_deg,
                 clearance_mm: z.clearance_mm,
@@ -748,9 +606,7 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
     let decoded_meshes = decode_unique_mesh_refs(bytes, &mut archive, &unique_refs)?;
 
     let machine = match project.machine {
-        NestcMachine::FormigaP110 => MachineProfile::FormigaP110,
-        NestcMachine::FarsoonHT403P => MachineProfile::FarsoonHT403P,
-        NestcMachine::Custom { name, size_mm } => {
+        MachineProfile::Custom { name, size_mm } => {
             if !size_mm.iter().all(|v| v.is_finite() && *v > 0.0) {
                 return Err(NestCraftError::InvalidInput(
                     "invalid custom machine dimensions in .nestc".to_owned(),
@@ -758,15 +614,13 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
             }
             MachineProfile::custom(name, size_mm)
         }
+        other => other,
     };
     let mut job = BuildJob::new(machine);
     job.clearance_mm = project.clearance_mm;
     job.wall_margin_mm = project.wall_margin_mm;
     job.min_z_mm = project.min_z_mm;
-    job.bed_origin = match project.bed_origin {
-        NestcBedOrigin::FrontLeft => BedOrigin::FrontLeft,
-        NestcBedOrigin::Center => BedOrigin::Center,
-    };
+    job.bed_origin = project.bed_origin;
     job.material_id = project.material_id;
 
     let mut max_part_id = 0_u32;
@@ -788,7 +642,7 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
             id: pid,
             name: p.name,
             mesh,
-            default_constraint: from_nestc_constraint(p.default_constraint),
+            default_constraint: p.default_constraint,
             quoting: p.quoting,
         });
     }
@@ -832,7 +686,7 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
             id: InstanceId(i.id),
             part_id: pid,
             transform: i.transform,
-            constraint: from_nestc_constraint(i.constraint),
+            constraint: i.constraint,
             locked: i.locked,
             hidden: i.hidden,
             transparent: i.transparent,

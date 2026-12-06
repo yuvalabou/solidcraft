@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::model::{BuildJob, GroupId, InstanceId, PartId, Transform3x4};
-use crate::report::{is_bounds_inside_machine, material_by_id};
+use crate::report::{escape_xml, is_bounds_inside_machine, material_by_id};
 
 /// Which instances from the build job to include on the cleaning sheet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -261,22 +261,22 @@ impl CleaningSheet {
 
         for (idx, item) in self.items.iter().enumerate() {
             let num = idx + 1;
-            let name_esc = escape_html(&item.name);
+            let name_esc = escape_xml(&item.name);
             let group_html = item
                 .group_name
                 .as_deref()
                 .filter(|g| !g.trim().is_empty())
-                .map(|g| format!("<span class=\"pill group-pill\">{}</span>", escape_html(g)))
+                .map(|g| format!("<span class=\"pill group-pill\">{}</span>", escape_xml(g)))
                 .unwrap_or_default();
             let finish_pills_html: String = item
                 .finishing_badges
                 .iter()
-                .map(|b| format!("<span class=\"pill finish-pill\">{}</span>", escape_html(b)))
+                .map(|b| format!("<span class=\"pill finish-pill\">{}</span>", escape_xml(b)))
                 .collect();
             let notes_html = if item.shop_notes.is_empty() {
                 String::new()
             } else {
-                format!("<div class=\"shop-note\">{}</div>", escape_html(&item.shop_notes))
+                format!("<div class=\"shop-note\">{}</div>", escape_xml(&item.shop_notes))
             };
             let color_dot = item
                 .color_rgb
@@ -772,17 +772,17 @@ impl CleaningSheet {
 </script>\n\
 </body>\n\
 </html>\n",
-            title = escape_html(&self.job_title),
+            title = escape_xml(&self.job_title),
             page_css = page_css,
             initial_layout = initial_layout,
             initial_layout_json = if initial_layout == "table" { "'table'" } else { "'grid-3'" },
             initial_orient_json = if initial_orient == "landscape" { "'landscape'" } else { "'portrait'" },
-            machine = escape_html(&self.machine_name),
+            machine = escape_xml(&self.machine_name),
             mx = self.machine_size_mm[0],
             my = self.machine_size_mm[1],
             mz = self.machine_size_mm[2],
-            material = escape_html(&self.material_name),
-            scope = escape_html(&self.scope_label),
+            material = escape_xml(&self.material_name),
+            scope = escape_xml(&self.scope_label),
             count_summary = count_summary,
             empty_notice = empty_notice,
             dims_th = dims_th,
@@ -802,7 +802,7 @@ fn render_thumb_imgs_html(item: &CleaningSheetItem, is_dual: bool) -> String {
         let _ = write!(
             out,
             "<img class=\"thumb-img\" src=\"data:image/png;base64,{b64}\" alt=\"{}\">",
-            escape_html(&item.name)
+            escape_xml(&item.name)
         );
     }
     if is_dual
@@ -813,7 +813,7 @@ fn render_thumb_imgs_html(item: &CleaningSheetItem, is_dual: bool) -> String {
         let _ = write!(
             out,
             "<img class=\"thumb-img\" src=\"data:image/png;base64,{b64}\" alt=\"{} (opposite)\">",
-            escape_html(&item.name)
+            escape_xml(&item.name)
         );
     }
     out.push_str("</div>");
@@ -848,14 +848,6 @@ fn sort_items(items: &mut [CleaningSheetItem], sort: CleaningSheetSort) {
             .then_with(|| a.part_id.0.cmp(&b.part_id.0))
             .then_with(|| first_inst(a).cmp(&first_inst(b)))
     });
-}
-
-fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 /// Encode raw bytes as standard RFC 4648 base64 without external dependencies.

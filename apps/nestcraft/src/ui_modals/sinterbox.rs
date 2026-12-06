@@ -9,15 +9,15 @@ use solidcraft_ui_kit::{
 
 impl NestCraftApp {
     pub(crate) fn draw_sinterbox_modal(&mut self, ctx: &egui::Context) {
-        if !self.sinterbox_dialog_open {
+        if !self.sinterbox.open {
             return;
         }
         if self.selected_set.is_empty() {
-            self.sinterbox_dialog_open = false;
+            self.sinterbox.open = false;
             return;
         }
 
-        let mut open = self.sinterbox_dialog_open;
+        let mut open = self.sinterbox.open;
         let mut apply = false;
         let mut cancel = false;
         let mut switch_to_dup = false;
@@ -34,7 +34,7 @@ impl NestCraftApp {
                 row(ui, "Copies", |ui| {
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::DragValue::new(&mut self.sinterbox_single_copies)
+                            egui::DragValue::new(&mut self.sinterbox.single_copies)
                                 .range(1..=200)
                                 .speed(0.2)
                                 .prefix("×"),
@@ -45,23 +45,23 @@ impl NestCraftApp {
                             } else {
                                 format!("×{preset}")
                             };
-                            let tone = if self.sinterbox_single_copies == preset {
+                            let tone = if self.sinterbox.single_copies == preset {
                                 Button::Primary
                             } else {
                                 Button::Small
                             };
                             if button(ui, &lbl, tone).clicked() {
-                                self.sinterbox_single_copies = preset;
+                                self.sinterbox.single_copies = preset;
                             }
                         }
                     });
                 });
-                if self.sinterbox_single_copies > 1 {
-                    let grid = distribute_compact_grid(self.sinterbox_single_copies, [true, true, false]);
+                if self.sinterbox.single_copies > 1 {
+                    let grid = distribute_compact_grid(self.sinterbox.single_copies, [true, true, false]);
                     row(ui, "Part Gap", |ui| {
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::DragValue::new(&mut self.sinterbox_single_gap)
+                                egui::DragValue::new(&mut self.sinterbox.single_gap)
                                     .range(0.0..=50.0)
                                     .speed(0.25)
                                     .suffix(" mm"),
@@ -86,7 +86,7 @@ impl NestCraftApp {
                 ui.push_id("sinterbox_shape_seg", |ui| {
                     segmented(
                         ui,
-                        &mut self.sinterbox_shape_idx,
+                        &mut self.sinterbox.shape_idx,
                         &["Box", "Tight Fit"],
                         Segments {
                             dense: true,
@@ -99,7 +99,7 @@ impl NestCraftApp {
 
             row(ui, "Inner Distance", |ui| {
                 ui.add(
-                    egui::DragValue::new(&mut self.sinterbox_inner_clearance)
+                    egui::DragValue::new(&mut self.sinterbox.inner_clearance)
                         .range(0.2..=50.0)
                         .speed(0.25)
                         .suffix(" mm"),
@@ -107,10 +107,10 @@ impl NestCraftApp {
                 .backing_on_hover_text("Clearance between enclosed parts and inner cage walls");
             });
 
-            let sim_grid = (single_selected && self.sinterbox_single_copies > 1).then(|| {
+            let sim_grid = (single_selected && self.sinterbox.single_copies > 1).then(|| {
                 (
-                    distribute_compact_grid(self.sinterbox_single_copies, [true, true, false]),
-                    self.sinterbox_single_gap,
+                    distribute_compact_grid(self.sinterbox.single_copies, [true, true, false]),
+                    self.sinterbox.single_gap,
                 )
             });
             let cfg_preview = self.current_sinterbox_config();
@@ -126,17 +126,17 @@ impl NestCraftApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::DragValue::new(&mut self.sinterbox_window_mm)
+                            egui::DragValue::new(&mut self.sinterbox.window_mm)
                                 .range(1.0..=100.0)
                                 .speed(0.25)
                                 .suffix(" mm"),
                         )
                         .changed()
                     {
-                        self.sinterbox_window_auto = false;
-                        if self.sinterbox_bar_auto {
-                            self.sinterbox_bar_mm =
-                                sinterbox::recommended_bar_thickness_mm(self.sinterbox_window_mm);
+                        self.sinterbox.window_auto = false;
+                        if self.sinterbox.bar_auto {
+                            self.sinterbox.bar_mm =
+                                sinterbox::recommended_bar_thickness_mm(self.sinterbox.window_mm);
                         }
                     }
                     if let Some(ref m) = metrics
@@ -144,11 +144,11 @@ impl NestCraftApp {
                             .backing_on_hover_text("Set diagonal-safe window size from smallest part XYZ")
                             .clicked()
                     {
-                        self.sinterbox_window_mm = m.recommended_window_mm;
-                        self.sinterbox_window_auto = true;
-                        if self.sinterbox_bar_auto {
-                            self.sinterbox_bar_mm =
-                                sinterbox::recommended_bar_thickness_mm(self.sinterbox_window_mm);
+                        self.sinterbox.window_mm = m.recommended_window_mm;
+                        self.sinterbox.window_auto = true;
+                        if self.sinterbox.bar_auto {
+                            self.sinterbox.bar_mm =
+                                sinterbox::recommended_bar_thickness_mm(self.sinterbox.window_mm);
                         }
                     }
                 });
@@ -160,8 +160,8 @@ impl NestCraftApp {
                         ui,
                         &format!(
                             "Warning: {:.1} mm window diagonal ({:.1} mm) >= smallest part dim ({:.1} mm); part may slip out!",
-                            self.sinterbox_window_mm,
-                            self.sinterbox_window_mm * std::f32::consts::SQRT_2,
+                            self.sinterbox.window_mm,
+                            self.sinterbox.window_mm * std::f32::consts::SQRT_2,
                             m.min_part_dim_mm
                         ),
                         StatusTone::Warning,
@@ -182,39 +182,39 @@ impl NestCraftApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::DragValue::new(&mut self.sinterbox_bar_mm)
+                            egui::DragValue::new(&mut self.sinterbox.bar_mm)
                                 .range(0.5..=5.0)
                                 .speed(0.05)
                                 .suffix(" mm"),
                         )
                         .changed()
                     {
-                        self.sinterbox_bar_auto = false;
+                        self.sinterbox.bar_auto = false;
                     }
                     if button(ui, "Auto (0.8–1.0)", Button::Small)
                         .backing_on_hover_text("0.80 mm for small windows (prevents sintering shut) up to 1.00 mm")
                         .clicked()
                     {
-                        self.sinterbox_bar_mm =
-                            sinterbox::recommended_bar_thickness_mm(self.sinterbox_window_mm);
-                        self.sinterbox_bar_auto = true;
+                        self.sinterbox.bar_mm =
+                            sinterbox::recommended_bar_thickness_mm(self.sinterbox.window_mm);
+                        self.sinterbox.bar_auto = true;
                     }
                 });
             });
 
             ui.separator();
-            if checkbox_row(ui, "sinterbox_label_en", "Add 3D Label", self.sinterbox_label_enabled) {
-                self.sinterbox_label_enabled = !self.sinterbox_label_enabled;
+            if checkbox_row(ui, "sinterbox_label_en", "Add 3D Label", self.sinterbox.label_enabled) {
+                self.sinterbox.label_enabled = !self.sinterbox.label_enabled;
             }
-            if self.sinterbox_label_enabled {
+            if self.sinterbox.label_enabled {
                 row(ui, "Label Text", |ui| {
                     if ui
-                        .add(egui::TextEdit::singleline(&mut self.sinterbox_label_text).desired_width(180.0))
+                        .add(egui::TextEdit::singleline(&mut self.sinterbox.label_text).desired_width(180.0))
                         .changed()
-                        && !self.sinterbox_group_name_edited
+                        && !self.sinterbox.group_name_edited
                     {
-                        let trimmed = self.sinterbox_label_text.trim();
-                        self.sinterbox_group_name = if trimmed.is_empty() {
+                        let trimmed = self.sinterbox.label_text.trim();
+                        self.sinterbox.group_name = if trimmed.is_empty() {
                             format!("Sinterbox #{}", self.job.groups.len() + 1)
                         } else {
                             format!("Sinterbox: {trimmed}")
@@ -231,18 +231,18 @@ impl NestCraftApp {
                         "Left (-X)",
                         "Bottom (-Z)",
                     ];
-                    let selected_lbl = options[self.sinterbox_label_panel_idx.min(options.len() - 1)];
+                    let selected_lbl = options[self.sinterbox.label_panel_idx.min(options.len() - 1)];
                     egui::ComboBox::from_id_salt("sinterbox_panel_combo")
                         .selected_text(selected_lbl)
                         .show_ui(ui, |ui| {
                             for (idx, opt) in options.iter().enumerate() {
-                                ui.selectable_value(&mut self.sinterbox_label_panel_idx, idx, *opt);
+                                ui.selectable_value(&mut self.sinterbox.label_panel_idx, idx, *opt);
                             }
                         });
                 });
                 row(ui, "Emboss Depth", |ui| {
                     ui.add(
-                        egui::DragValue::new(&mut self.sinterbox_label_depth)
+                        egui::DragValue::new(&mut self.sinterbox.label_depth)
                             .range(0.2..=3.0)
                             .speed(0.05)
                             .suffix(" mm"),
@@ -253,14 +253,14 @@ impl NestCraftApp {
             ui.separator();
             row(ui, "Group Name", |ui| {
                 if ui
-                    .add(egui::TextEdit::singleline(&mut self.sinterbox_group_name).desired_width(180.0))
+                    .add(egui::TextEdit::singleline(&mut self.sinterbox.group_name).desired_width(180.0))
                     .changed()
                 {
-                    self.sinterbox_group_name_edited = true;
+                    self.sinterbox.group_name_edited = true;
                 }
             });
-            if checkbox_row(ui, "sinterbox_transp", "50% Transparent Cage", self.sinterbox_transparent) {
-                self.sinterbox_transparent = !self.sinterbox_transparent;
+            if checkbox_row(ui, "sinterbox_transp", "50% Transparent Cage", self.sinterbox.transparent) {
+                self.sinterbox.transparent = !self.sinterbox.transparent;
             }
 
             if let Some(ref m) = metrics {
@@ -297,13 +297,13 @@ impl NestCraftApp {
         }
 
         if switch_to_dup {
-            self.sinterbox_dialog_open = false;
+            self.sinterbox.open = false;
             self.open_duplicate_dialog();
         } else if apply {
             self.apply_create_sinterbox();
-            self.sinterbox_dialog_open = false;
+            self.sinterbox.open = false;
         } else if cancel || !open {
-            self.sinterbox_dialog_open = false;
+            self.sinterbox.open = false;
         }
     }
 }

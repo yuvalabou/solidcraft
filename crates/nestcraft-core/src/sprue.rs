@@ -6,11 +6,12 @@
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
-use crate::boolean::RayBvh;
+use rapier3d::glamx::{Mat3, Quat, Vec3};
+
 use crate::label::GlobalAxisSide;
 use crate::model::{
     Aabb, BuildJob, GroupId, IDENTITY_TRANSFORM, InstanceId, PartId, Transform3x4, TriMesh,
-    clamp_finite, transform_point,
+    clamp_finite, orthonormal_basis, transform_point,
 };
 use crate::text_mesh::{TextAlign, TextMeshOptions, build_text_mesh, measure_text_mm};
 use crate::{NestCraftError, Result};
@@ -302,37 +303,14 @@ pub fn resolve_anchor(
             let dir = if snap_to_global_xyz {
                 GlobalAxisSide::nearest_from_normal(world_normal).basis().2
             } else {
-                normalize3(world_normal)
+                Vec3::from_array(world_normal).normalize_or(Vec3::Z).to_array()
             };
             Ok((world_point, dir))
         }
         SprueAnchor::GlobalSide(side) => {
             let (_, _, n) = side.basis();
             let wb = inst.mesh_world_bounds(&proto.mesh);
-            let center = [
-                0.5 * (wb[0][0] + wb[1][0]),
-                0.5 * (wb[0][1] + wb[1][1]),
-                0.5 * (wb[0][2] + wb[1][2]),
-            ];
-            let face_pt = match side {
-                GlobalAxisSide::PosZ => [center[0], center[1], wb[1][2]],
-                GlobalAxisSide::NegZ => [center[0], center[1], wb[0][2]],
-                GlobalAxisSide::PosY => [center[0], wb[1][1], center[2]],
-                GlobalAxisSide::NegY => [center[0], wb[0][1], center[2]],
-                GlobalAxisSide::PosX => [wb[1][0], center[1], center[2]],
-                GlobalAxisSide::NegX => [wb[0][0], center[1], center[2]],
-            };
-
-            // Raycast from just outside the AABB face inward along -n to land on the actual mesh.
-            let local_origin = inv_rigid_point(&inst.transform, add3(face_pt, scale3(n, 2.0)));
-            let local_dir = normalize3(inv_rigid_vec(&inst.transform, scale3(n, -1.0)));
-            let bvh = RayBvh::build(&proto.mesh);
-            if let Some((hit_t, _)) = bvh.ray_closest_hit(&proto.mesh, local_origin, local_dir) {
-                let local_hit = add3(local_origin, scale3(local_dir, hit_t));
-                let world_hit = transform_point(&inst.transform, local_hit);
-                return Ok((world_hit, n));
-            }
-            Ok((face_pt, n))
+            Ok((side.raycast_surface_point(&proto.mesh, &inst.transform, wb), n))
         }
     }
 }
@@ -358,6 +336,11 @@ pub fn compute_sprue_preview(
     let (anchor_pt, branch_dir) = resolve_anchor(job, instance_id, cfg.anchor)?;
     let (tangent_dir, axis_dir) = build_cluster_axes(branch_dir);
 
+    let anchor_v = Vec3::from_array(anchor_pt);
+    let branch_v = Vec3::from_array(branch_dir);
+    let tangent_v = Vec3::from_array(tangent_dir);
+    let axis_v = Vec3::from_array(axis_dir);
+
     // Measure part extents in the local anchor frame (branch_dir, tangent_dir, axis_dir).
     let mut d_min = f32::INFINITY;
     let mut d_max = f32::NEG_INFINITY;
@@ -366,11 +349,11 @@ pub fn compute_sprue_preview(
     let mut a_min = f32::INFINITY;
     let mut a_max = f32::NEG_INFINITY;
     for &v in &proto.mesh.positions {
-        let vw = transform_point(&inst.transform, v);
-        let rel = sub3(vw, anchor_pt);
-        let d = dot3(rel, branch_dir);
-        let t = dot3(rel, tangent_dir);
-        let a = dot3(rel, axis_dir);
+        let vw = Vec3::from_array(transform_point(&inst.transform, v));
+        let rel = vw - anchor_v;
+        let d = rel.dot(branch_v);
+        let t = rel.dot(tangent_v);
+        let a = rel.dot(axis_v);
         d_min = d_min.min(d);
         d_max = d_max.max(d);
         t_min = t_min.min(t);
@@ -414,9 +397,9 @@ pub fn compute_sprue_preview(
             tf[2][3] += shift[2];
             part_transforms.push(tf);
 
-            let p_slot = add3(anchor_pt, shift);
-            let start = sub3(p_slot, scale3(branch_dir, p.embed));
-            let end = add3(p_slot, scale3(branch_dir, p.branch_len));
+            let p_slot = anchor_v + Vec3::from_array(shift);
+            let start = (p_slot - branch_v * p.embed).to_array();
+            let end = (p_slot + branch_v * p.branch_len).to_array();
             append_tapered_frustum(
                 &mut positions,
                 &mut indices,
@@ -465,7 +448,8 @@ pub fn compute_sprue_preview(
                 };
 
                 // Center of tier 0 so slot 0 stays right at inst.transform!
-                let center0 = add3(anchor_pt, scale3(branch_dir, anchor_radius));
+                let center0_v = anchor_v + branch_v * anchor_radius;
+                let center0 = center0_v.to_array();
 
                 for idx in 0..p.copies {
                     let tier = idx / spokes_per_tier;
@@ -475,29 +459,27 @@ pub fn compute_sprue_preview(
                     } else {
                         0.0
                     };
-                    let tier_shift = scale3(axis_dir, tier as f32 * tier_pitch);
+                    let tier_shift_v = axis_v * (tier as f32 * tier_pitch);
                     let slot_tf = compose_axis_rotate_translate(
                         &inst.transform,
                         center0,
                         axis_dir,
                         theta,
-                        tier_shift,
+                        tier_shift_v.to_array(),
                     );
                     part_transforms.push(slot_tf);
 
-                    let slot_anchor = add3(
-                        add3(center0, rotate_vec_around_axis(sub3(anchor_pt, center0), axis_dir, theta)),
-                        tier_shift,
-                    );
-                    let slot_dir = normalize3(rotate_vec_around_axis(branch_dir, axis_dir, theta));
-                    let tier_center = add3(center0, tier_shift);
+                    let q = Quat::from_axis_angle(axis_v, theta);
+                    let slot_anchor_v = center0_v + q * (anchor_v - center0_v) + tier_shift_v;
+                    let slot_dir_v = (q * branch_v).normalize_or(Vec3::Z);
+                    let tier_center_v = center0_v + tier_shift_v;
 
-                    let branch_start = sub3(slot_anchor, scale3(slot_dir, p.embed));
+                    let branch_start = (slot_anchor_v - slot_dir_v * p.embed).to_array();
                     let branch_end = match hub_style {
-                        WheelHubStyle::SolidPost => tier_center,
+                        WheelHubStyle::SolidPost => tier_center_v.to_array(),
                         WheelHubStyle::OpenRing => {
                             // Extend to the centerline of the open ring so the branch fuses cleanly.
-                            sub3(tier_center, scale3(slot_dir, hub_radius))
+                            (tier_center_v - slot_dir_v * hub_radius).to_array()
                         }
                     };
                     append_tapered_frustum(
@@ -513,12 +495,11 @@ pub fn compute_sprue_preview(
 
                 let tier_top_offset = (eff_tiers.saturating_sub(1)) as f32 * tier_pitch;
                 let hub_cap_pad = p.r_end.max(p.r_spine) + 0.8;
-                let label_top_center: [f32; 3];
-
-                match hub_style {
+                let label_top_center: [f32; 3] = match hub_style {
                     WheelHubStyle::SolidPost => {
-                        let post_start = sub3(center0, scale3(axis_dir, hub_cap_pad));
-                        let post_end = add3(center0, scale3(axis_dir, tier_top_offset + hub_cap_pad));
+                        let post_start = (center0_v - axis_v * hub_cap_pad).to_array();
+                        let post_end =
+                            (center0_v + axis_v * (tier_top_offset + hub_cap_pad)).to_array();
                         append_tapered_frustum(
                             &mut positions,
                             &mut indices,
@@ -528,11 +509,11 @@ pub fn compute_sprue_preview(
                             p.r_spine,
                             SPINE_SEGMENTS,
                         );
-                        label_top_center = post_end;
+                        post_end
                     }
                     WheelHubStyle::OpenRing => {
                         for tier in 0..eff_tiers {
-                            let tc = add3(center0, scale3(axis_dir, tier as f32 * tier_pitch));
+                            let tc = (center0_v + axis_v * (tier as f32 * tier_pitch)).to_array();
                             append_ring(
                                 &mut positions,
                                 &mut indices,
@@ -549,14 +530,14 @@ pub fn compute_sprue_preview(
                             let r_ring = hub_radius.max(p.r_spine * 1.4);
                             for k in 0..3 {
                                 let ang = TAU * (k as f32) / 3.0 + (PI / 3.0);
-                                let radial = rotate_vec_around_axis(branch_dir, axis_dir, ang);
-                                let p0 = add3(center0, scale3(radial, r_ring));
-                                let p1 = add3(p0, scale3(axis_dir, tier_top_offset));
+                                let radial = Quat::from_axis_angle(axis_v, ang) * branch_v;
+                                let p0_v = center0_v + radial * r_ring;
+                                let p1_v = p0_v + axis_v * tier_top_offset;
                                 append_tapered_frustum(
                                     &mut positions,
                                     &mut indices,
-                                    p0,
-                                    p1,
+                                    p0_v.to_array(),
+                                    p1_v.to_array(),
                                     p.r_spine * 0.85,
                                     p.r_spine * 0.85,
                                     12,
@@ -565,13 +546,10 @@ pub fn compute_sprue_preview(
                         }
                         // Place label tag on the +branch_dir side of the top ring.
                         let r_ring = hub_radius.max(p.r_spine * 1.4);
-                        let top_ring_pt = add3(
-                            add3(center0, scale3(axis_dir, tier_top_offset)),
-                            scale3(branch_dir, r_ring),
-                        );
-                        label_top_center = add3(top_ring_pt, scale3(axis_dir, p.r_spine));
+                        let top_ring_pt = center0_v + axis_v * tier_top_offset + branch_v * r_ring;
+                        (top_ring_pt + axis_v * p.r_spine).to_array()
                     }
-                }
+                };
 
                 if p.label_enabled {
                     let tag_text = resolve_label_text(&cfg.label_text, &proto.name, p.copies);
@@ -615,31 +593,30 @@ pub fn compute_sprue_preview(
                 effective_branch_length_mm = eff_branch_len;
 
                 // Spine centerline passes through C0 so slot 0 stays right at inst.transform.
-                let center0 = add3(anchor_pt, scale3(branch_dir, eff_branch_len + p.r_spine));
+                let center0_v = anchor_v + branch_v * (eff_branch_len + p.r_spine);
+                let center0 = center0_v.to_array();
 
                 for idx in 0..p.copies {
                     let row = idx / per_row;
                     let lane = idx % per_row;
                     let theta = angles[lane];
-                    let row_shift = scale3(axis_dir, row as f32 * row_pitch);
+                    let row_shift_v = axis_v * (row as f32 * row_pitch);
 
                     let slot_tf = compose_axis_rotate_translate(
                         &inst.transform,
                         center0,
                         axis_dir,
                         theta,
-                        row_shift,
+                        row_shift_v.to_array(),
                     );
                     part_transforms.push(slot_tf);
 
-                    let slot_anchor = add3(
-                        add3(center0, rotate_vec_around_axis(sub3(anchor_pt, center0), axis_dir, theta)),
-                        row_shift,
-                    );
-                    let slot_dir = normalize3(rotate_vec_around_axis(branch_dir, axis_dir, theta));
-                    let spine_pt = add3(center0, row_shift);
+                    let q = Quat::from_axis_angle(axis_v, theta);
+                    let slot_anchor_v = center0_v + q * (anchor_v - center0_v) + row_shift_v;
+                    let slot_dir_v = (q * branch_v).normalize_or(Vec3::Z);
+                    let spine_pt = (center0_v + row_shift_v).to_array();
 
-                    let branch_start = sub3(slot_anchor, scale3(slot_dir, p.embed));
+                    let branch_start = (slot_anchor_v - slot_dir_v * p.embed).to_array();
                     append_tapered_frustum(
                         &mut positions,
                         &mut indices,
@@ -652,11 +629,10 @@ pub fn compute_sprue_preview(
                 }
 
                 let spine_pad = p.r_end.max(p.r_spine) + 1.0;
-                let spine_start = sub3(center0, scale3(axis_dir, spine_pad));
-                let spine_end = add3(
-                    center0,
-                    scale3(axis_dir, (num_rows.saturating_sub(1)) as f32 * row_pitch + spine_pad),
-                );
+                let spine_start = (center0_v - axis_v * spine_pad).to_array();
+                let spine_end = (center0_v
+                    + axis_v * ((num_rows.saturating_sub(1)) as f32 * row_pitch + spine_pad))
+                    .to_array();
                 append_tapered_frustum(
                     &mut positions,
                     &mut indices,
@@ -835,16 +811,19 @@ fn append_tapered_frustum(
     r_end: f32,
     segments: usize,
 ) {
-    let axis_vec = sub3(end, start);
-    let len = length3(axis_vec);
+    let start_v = Vec3::from_array(start);
+    let end_v = Vec3::from_array(end);
+    let axis_vec = end_v - start_v;
+    let len = axis_vec.length();
     if len < 1e-4 {
         return;
     }
     let segs = segments.max(6);
     let r0 = r_start.max(0.05);
     let r1 = r_end.max(0.05);
-    let dir = scale3(axis_vec, 1.0 / len);
-    let (u, v) = build_perp_basis(dir);
+    let (u_arr, v_arr) = orthonormal_basis((axis_vec / len).to_array());
+    let u = Vec3::from_array(u_arr);
+    let v = Vec3::from_array(v_arr);
 
     let base = positions.len() as u32;
     let c0 = base;
@@ -857,14 +836,14 @@ fn append_tapered_frustum(
     for i in 0..segs {
         let ang = TAU * (i as f32) / (segs as f32);
         let (s, c) = ang.sin_cos();
-        let radial = add3(scale3(u, c), scale3(v, s));
-        positions.push(add3(start, scale3(radial, r0)));
+        let radial = u * c + v * s;
+        positions.push((start_v + radial * r0).to_array());
     }
     for i in 0..segs {
         let ang = TAU * (i as f32) / (segs as f32);
         let (s, c) = ang.sin_cos();
-        let radial = add3(scale3(u, c), scale3(v, s));
-        positions.push(add3(end, scale3(radial, r1)));
+        let radial = u * c + v * s;
+        positions.push((end_v + radial * r1).to_array());
     }
 
     for i in 0..segs {
@@ -900,21 +879,24 @@ fn append_ring(
     let t_segs = tube_segs.max(8);
     let r_maj = major_r.max(tube_r * 1.15);
     let r_tube = tube_r.max(0.1);
-    let a = normalize3(axis);
-    let (u, v) = build_perp_basis(a);
+    let a = Vec3::from_array(axis).normalize_or(Vec3::Z);
+    let (u_arr, v_arr) = orthonormal_basis(a.to_array());
+    let u = Vec3::from_array(u_arr);
+    let v = Vec3::from_array(v_arr);
+    let center_v = Vec3::from_array(center);
 
     let base = positions.len() as u32;
     for i in 0..m_segs {
         let phi = TAU * (i as f32) / (m_segs as f32);
         let (sp, cp) = phi.sin_cos();
-        let radial = add3(scale3(u, cp), scale3(v, sp));
-        let ring_center = add3(center, scale3(radial, r_maj));
+        let radial = u * cp + v * sp;
+        let ring_center = center_v + radial * r_maj;
 
         for j in 0..t_segs {
             let theta = TAU * (j as f32) / (t_segs as f32);
             let (st, ct) = theta.sin_cos();
-            let offset = add3(scale3(radial, ct * r_tube), scale3(a, st * r_tube));
-            positions.push(add3(ring_center, offset));
+            let offset = radial * (ct * r_tube) + a * (st * r_tube);
+            positions.push((ring_center + offset).to_array());
         }
     }
 
@@ -1017,9 +999,12 @@ fn append_label_tag(
     let plate_t = 1.6_f32;
 
     // Ensure right-handed basis (u, v, n) so triangles stay outward-facing.
-    let u = normalize3(u_dir);
-    let v = normalize3(v_dir);
-    let n = normalize3(cross3(u, v));
+    let u_v = Vec3::from_array(u_dir).normalize_or(Vec3::Z);
+    let v_v = Vec3::from_array(v_dir).normalize_or(Vec3::Z);
+    let n_v = u_v.cross(v_v).normalize_or(Vec3::Z);
+    let u = u_v.to_array();
+    let v = v_v.to_array();
+    let n = n_v.to_array();
     let _ = n_dir;
 
     // Overlap slightly into the spine/ring top so the tag fuses cleanly.
@@ -1042,17 +1027,10 @@ fn append_label_tag(
 
     if let Ok(text_mesh) = build_text_mesh(text, font_bytes, &opts) {
         let v_center = 0.5 * (v_start + v_end);
-        let text_origin = add3(
-            add3(anchor_top, scale3(v, v_center)),
-            scale3(n, half_t),
-        );
+        let text_origin = Vec3::from_array(anchor_top) + v_v * v_center + n_v * half_t;
         let base = positions.len() as u32;
         for &pt in &text_mesh.positions {
-            positions.push([
-                text_origin[0] + u[0] * pt[0] + v[0] * pt[1] + n[0] * pt[2],
-                text_origin[1] + u[1] * pt[0] + v[1] * pt[1] + n[1] * pt[2],
-                text_origin[2] + u[2] * pt[0] + v[2] * pt[1] + n[2] * pt[2],
-            ]);
+            positions.push((text_origin + u_v * pt[0] + v_v * pt[1] + n_v * pt[2]).to_array());
         }
         for &[a, b, c] in &text_mesh.indices {
             indices.push([base + a, base + b, base + c]);
@@ -1063,29 +1041,12 @@ fn append_label_tag(
 /// Build `(tangent_dir, axis_dir)` perpendicular to `branch_dir` so `(branch_dir, tangent_dir, axis_dir)`
 /// is right-handed and `axis_dir` prefers global `+Z` when `branch_dir` is mostly horizontal.
 fn build_cluster_axes(branch_dir: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    let d = normalize3(branch_dir);
-    let pref_axis = if d[2].abs() < 0.88 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
-    let proj = dot3(pref_axis, d);
-    let axis = normalize3(sub3(pref_axis, scale3(d, proj)));
-    let tangent = normalize3(cross3(axis, d));
-    let axis_ortho = normalize3(cross3(d, tangent));
-    (tangent, axis_ortho)
-}
-
-fn build_perp_basis(dir: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    let d = normalize3(dir);
-    let ref_v = if d[2].abs() < 0.9 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
-    let u = normalize3(cross3(ref_v, d));
-    let v = normalize3(cross3(d, u));
-    (u, v)
+    let d = Vec3::from_array(branch_dir).normalize_or(Vec3::Z);
+    let pref_axis = if d.z.abs() < 0.88 { Vec3::Z } else { Vec3::X };
+    let axis = (pref_axis - d * pref_axis.dot(d)).normalize_or(Vec3::Z);
+    let tangent = axis.cross(d).normalize_or(Vec3::Z);
+    let axis_ortho = d.cross(tangent).normalize_or(Vec3::Z);
+    (tangent.to_array(), axis_ortho.to_array())
 }
 
 /// Compose a rigid rotation by `theta` around `axis` passing through `pivot`, plus `extra_shift`,
@@ -1097,101 +1058,22 @@ fn compose_axis_rotate_translate(
     theta: f32,
     extra_shift: [f32; 3],
 ) -> Transform3x4 {
-    let r = rotation_matrix_3x3(axis, theta);
-    let mut out = IDENTITY_TRANSFORM;
-    for row in 0..3 {
-        for col in 0..3 {
-            out[row][col] = r[row][0] * base_tf[0][col]
-                + r[row][1] * base_tf[1][col]
-                + r[row][2] * base_tf[2][col];
-        }
-        let t_rel = [
-            base_tf[0][3] - pivot[0],
-            base_tf[1][3] - pivot[1],
-            base_tf[2][3] - pivot[2],
-        ];
-        out[row][3] = pivot[row]
-            + (r[row][0] * t_rel[0] + r[row][1] * t_rel[1] + r[row][2] * t_rel[2])
-            + extra_shift[row];
-    }
-    out
-}
-
-fn rotation_matrix_3x3(axis: [f32; 3], theta: f32) -> [[f32; 3]; 3] {
-    let a = normalize3(axis);
-    let (s, c) = theta.sin_cos();
-    let t = 1.0 - c;
-    let (x, y, z) = (a[0], a[1], a[2]);
+    let q = Quat::from_axis_angle(Vec3::from_array(axis).normalize_or(Vec3::Z), theta);
+    let r = Mat3::from_quat(q);
+    let base_r = Mat3::from_cols(
+        Vec3::new(base_tf[0][0], base_tf[1][0], base_tf[2][0]),
+        Vec3::new(base_tf[0][1], base_tf[1][1], base_tf[2][1]),
+        Vec3::new(base_tf[0][2], base_tf[1][2], base_tf[2][2]),
+    );
+    let rot_r = r * base_r;
+    let pv = Vec3::from_array(pivot);
+    let t_base = Vec3::new(base_tf[0][3], base_tf[1][3], base_tf[2][3]);
+    let t_new = pv + q * (t_base - pv) + Vec3::from_array(extra_shift);
     [
-        [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
-        [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
-        [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+        [rot_r.x_axis.x, rot_r.y_axis.x, rot_r.z_axis.x, t_new.x],
+        [rot_r.x_axis.y, rot_r.y_axis.y, rot_r.z_axis.y, t_new.y],
+        [rot_r.x_axis.z, rot_r.y_axis.z, rot_r.z_axis.z, t_new.z],
     ]
-}
-
-fn rotate_vec_around_axis(v: [f32; 3], axis: [f32; 3], theta: f32) -> [f32; 3] {
-    let r = rotation_matrix_3x3(axis, theta);
-    [
-        r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
-        r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
-        r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
-    ]
-}
-
-fn inv_rigid_point(m: &Transform3x4, p: [f32; 3]) -> [f32; 3] {
-    let dx = p[0] - m[0][3];
-    let dy = p[1] - m[1][3];
-    let dz = p[2] - m[2][3];
-    [
-        m[0][0] * dx + m[1][0] * dy + m[2][0] * dz,
-        m[0][1] * dx + m[1][1] * dy + m[2][1] * dz,
-        m[0][2] * dx + m[1][2] * dy + m[2][2] * dz,
-    ]
-}
-
-fn inv_rigid_vec(m: &Transform3x4, v: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
-        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
-        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
-    ]
-}
-
-fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn length3(a: [f32; 3]) -> f32 {
-    dot3(a, a).sqrt()
-}
-
-fn normalize3(a: [f32; 3]) -> [f32; 3] {
-    let l = length3(a);
-    if l > 1e-6 && l.is_finite() {
-        [a[0] / l, a[1] / l, a[2] / l]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
 }
 
 #[cfg(test)]

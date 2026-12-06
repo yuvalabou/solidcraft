@@ -1,14 +1,197 @@
 use crate::app::*;
 use crate::viewport;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
-use nestcraft_core::io::stl;
+use nestcraft_core::io::{nestc, stl, threemf};
 use nestcraft_core::manifold::{self};
 use nestcraft_core::model::{
     IDENTITY_TRANSFORM, NoBuildZone, TriMesh,
 };
 use solidcraft_viewport::StandardView;
+
+impl NestCraftApp {
+    fn new() -> Self {
+        Self::new_with_capturer(None)
+    }
+
+    fn add_sample_part(&mut self) {
+        self.sample_counter += 1;
+        let idx = self.sample_counter;
+        if let Ok(mesh) = create_sample_bracket_mesh(idx) {
+            self.push_undo();
+            let name = format!("Sample Bracket #{idx}");
+            let pid = self.job.add_part(name.clone(), Arc::new(mesh));
+            if let Ok(iid) = self.job.add_instance_on_floor_next(pid) {
+                self.select_instance(Some(iid));
+                self.status = format!("Added {name}");
+            }
+        }
+    }
+
+    fn save_bed_file(&mut self, path: &Path) {
+        let saved_config = SavedBedConfig::from_job(&self.job);
+        match nestc::write_nestc(&self.job) {
+            Ok(bytes) => {
+                if let Err(e) = std::fs::write(path, bytes) {
+                    self.status = format!("Save bed failed: {e}");
+                } else {
+                    self.current_bed_path = Some(path.to_path_buf());
+                    self.last_saved_config = Some(saved_config);
+                    self.status = format!("Saved bed to {}", path.display());
+                }
+            }
+            Err(e) => {
+                self.status = format!("Save bed error: {e}");
+            }
+        }
+    }
+
+    fn open_bed_file(&mut self, path: &Path) {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = format!("Open bed failed: {e}");
+                return;
+            }
+        };
+        match nestc::read_nestc(&bytes) {
+            Ok(job) => {
+                let display = path.display().to_string();
+                self.apply_loaded_bed(job, &display, Some(path.to_path_buf()));
+            }
+            Err(e) => {
+                self.status = format!("Open bed error: {e}");
+            }
+        }
+    }
+
+    fn import_single_file(&mut self, path: &Path) -> Result<(usize, String), String> {
+        let bytes = std::fs::read(path).map_err(|_| format!("Failed to read {}", path.display()))?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        if ext == "nestc" {
+            self.open_bed_file(path);
+            Ok((self.job.instances.len(), format!("Opened bed {}", path.display())))
+        } else if ext == "3mf" {
+            let items = threemf::read_threemf(&bytes).map_err(|e| format!("3MF import error: {e}"))?;
+            let count = items.len();
+            for item in items {
+                let (pid, _) = self.job.add_or_reuse_part(item.name, item.mesh);
+                if let Ok(iid) = self.job.add_instance(pid, item.transform) {
+                    if let Some(min_z) = self.job.instance_min_z(iid)
+                        && min_z < -1e-4
+                    {
+                        self.below_zero_import_dialog.push((iid, min_z));
+                    }
+                    self.select_instance(Some(iid));
+                }
+            }
+            Ok((count, format!("Imported {count} build item(s) from {}", path.display())))
+        } else if ext == "stl" {
+            let mesh = stl::parse_stl(&bytes).map_err(|e| format!("STL import error: {e}"))?;
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("part")
+                .to_owned();
+            let (pid, _) = self.job.add_or_reuse_part(name.clone(), Arc::new(mesh));
+            if let Ok(iid) = self.job.add_instance(pid, IDENTITY_TRANSFORM) {
+                if let Some(min_z) = self.job.instance_min_z(iid)
+                    && min_z < -1e-4
+                {
+                    self.below_zero_import_dialog.push((iid, min_z));
+                }
+                self.select_instance(Some(iid));
+            }
+            Ok((1, format!("Imported '{name}'")))
+        } else {
+            Err(format!("Unsupported file '{}' (expected .stl or .3mf)", path.display()))
+        }
+    }
+
+    fn import_files<P: AsRef<Path>>(&mut self, paths: &[P]) {
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() == 1 {
+            match self.import_single_file(paths[0].as_ref()) {
+                Ok((count, msg)) => {
+                    self.status = msg;
+                    if count > 0 {
+                        self.mark_dirty();
+                    }
+                }
+                Err(err) => self.status = err,
+            }
+            return;
+        }
+
+        let mut imported_files = 0usize;
+        let mut imported_items = 0usize;
+        let mut errors = Vec::new();
+
+        for path in paths {
+            match self.import_single_file(path.as_ref()) {
+                Ok((count, _)) => {
+                    imported_files += 1;
+                    imported_items += count;
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+
+        if imported_items > 0 {
+            self.mark_dirty();
+        }
+        self.status = if errors.is_empty() {
+            format!("Imported {imported_items} item(s) from {imported_files} file(s)")
+        } else if imported_files > 0 {
+            format!(
+                "Imported {imported_items} item(s) from {imported_files} file(s); {} failed ({})",
+                errors.len(),
+                errors[0]
+            )
+        } else {
+            format!("Import failed for {} file(s): {}", errors.len(), errors[0])
+        };
+    }
+}
+
+fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
+    let scale = 1.0 + 0.15 * f32::from((variant % 3) as u8);
+    let (w, d, h) = (30.0 * scale, 20.0 * scale, 25.0 * scale);
+    let positions = vec![
+        [0.0, 0.0, 0.0],
+        [w, 0.0, 0.0],
+        [w, d, 0.0],
+        [0.0, d, 0.0],
+        [0.0, 0.0, h],
+        [w, 0.0, h],
+        [w, d, h],
+        [0.0, d, h],
+    ];
+    let indices = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+    ];
+    TriMesh::from_indexed(positions, indices)
+}
 
     
 
@@ -128,9 +311,9 @@ use solidcraft_viewport::StandardView;
         app.toggle_selected_locked();
         assert!(app.job.instances[0].locked);
 
-        app.dup_axes = [true, false, false];
-        app.dup_counts = [3, 1, 1];
-        app.dup_exact_total = false;
+        app.dup.axes = [true, false, false];
+        app.dup.counts = [3, 1, 1];
+        app.dup.exact_total = false;
         app.duplicate_selected();
         assert_eq!(app.job.instances.len(), 3);
         app.delete_selected();
@@ -151,10 +334,10 @@ use solidcraft_viewport::StandardView;
         assert_eq!(app.selected_set.len(), 2);
 
         app.open_duplicate_dialog();
-        assert!(app.dup_dialog_open);
-        app.dup_axes = [true, false, false];
-        app.dup_counts = [2, 1, 1];
-        app.dup_exact_total = false;
+        assert!(app.dup.open);
+        app.dup.axes = [true, false, false];
+        app.dup.counts = [2, 1, 1];
+        app.dup.exact_total = false;
         app.duplicate_selected();
 
         assert_eq!(app.job.instances.len(), 4);
@@ -408,9 +591,9 @@ use solidcraft_viewport::StandardView;
         let mut app = NestCraftApp::new();
         app.add_sample_part();
         app.add_sample_part();
-        app.export_stl_prefix = "job_שלום".to_owned();
-        app.export_stl_suffix = "_sls!".to_owned();
-        app.export_stl_include_id = true;
+        app.export_stl.prefix = "job_שלום".to_owned();
+        app.export_stl.suffix = "_sls!".to_owned();
+        app.export_stl.include_id = true;
 
         let exported = app.export_individual_stls(&dir).expect("exported stls");
         assert_eq!(exported, 2);
@@ -569,11 +752,11 @@ use solidcraft_viewport::StandardView;
 
         app.select_instance(Some(i1));
         app.toggle_select_instance(i2);
-        app.merge_selected_parts();
+        app.merge_selected_parts_with_keep(&[i1, i2], false);
         assert_eq!(app.job.instances.len(), 1);
         let merged_id = app.selected.expect("merged");
 
-        app.shells_to_parts_for(vec![merged_id]);
+        app.shells_to_parts_for_with_keep(vec![merged_id], false);
         assert_eq!(app.job.instances.len(), 2);
         assert_eq!(app.selected_set.len(), 2);
 
@@ -924,8 +1107,8 @@ use solidcraft_viewport::StandardView;
         app.toggle_select_instance(i2);
 
         app.open_sinterbox_dialog();
-        assert!(app.sinterbox_dialog_open);
-        assert_eq!(app.sinterbox_label_text, "Sample Bracket #1");
+        assert!(app.sinterbox.open);
+        assert_eq!(app.sinterbox.label_text, "Sample Bracket #1");
 
         app.apply_create_sinterbox();
         assert_eq!(app.job.groups.len(), 1);
@@ -950,8 +1133,8 @@ use solidcraft_viewport::StandardView;
         assert_eq!(app.selected_set.len(), 1);
 
         app.open_sinterbox_dialog();
-        app.sinterbox_single_copies = 4;
-        app.sinterbox_shape_idx = 1; // Tight Fit
+        app.sinterbox.single_copies = 4;
+        app.sinterbox.shape_idx = 1; // Tight Fit
         app.apply_create_sinterbox();
 
         assert_eq!(app.job.groups.len(), 1);
@@ -1013,7 +1196,6 @@ use solidcraft_viewport::StandardView;
     #[test]
     fn projection_toggle_and_default_view_axes() {
         let mut app = NestCraftApp::new();
-        assert!(app.is_orthographic());
         assert_eq!(app.camera.fov, 0.0);
 
         // Default view looks from Front-Left (+X right, +Y far/away).
@@ -1027,12 +1209,10 @@ use solidcraft_viewport::StandardView;
         assert!((reset_cam.yaw - std::f64::consts::FRAC_PI_4).abs() < 1e-9);
 
         app.toggle_projection();
-        assert!(!app.is_orthographic());
         assert!(app.camera.fov > 0.0);
         assert!((app.camera.half_height() - initial_hh).abs() < 1e-6);
 
         app.toggle_projection();
-        assert!(app.is_orthographic());
         assert_eq!(app.camera.fov, 0.0);
         assert!((app.camera.half_height() - initial_hh).abs() < 1e-6);
     }
@@ -1112,7 +1292,7 @@ use solidcraft_viewport::StandardView;
         app.calc_task = None;
         let _ = app.collision_cache.sync(&app.job, COLLISION_VOXEL_PITCH_MM);
         app.job.instances[2].set_translation([15.0, 0.0, 0.0]);
-        app.refresh_collision_check();
+        app.start_collision_check(false);
         assert!(app.calc_task.as_ref().is_some_and(|t| !t.show_progress));
 
         // Initial thermal map shows progress; refreshing existing thermal map does not.
@@ -1121,7 +1301,7 @@ use solidcraft_viewport::StandardView;
         assert!(app.calc_task.as_ref().is_some_and(|t| t.show_progress));
         app.calc_task = None;
         app.thermal_report = Some(nestcraft_core::thermal::ThermalMapReport::compute(&app.job));
-        app.refresh_thermal_map();
+        app.start_thermal_map();
         assert!(app.calc_task.as_ref().is_some_and(|t| !t.show_progress));
 
         // Initial slice distribution shows progress; dirtying & recomputing keeps cache and hides progress.
@@ -1129,14 +1309,14 @@ use solidcraft_viewport::StandardView;
         app.start_slice_distribution();
         assert!(app.calc_task.as_ref().is_some_and(|t| t.show_progress));
         app.calc_task = None;
-        app.slice_dist_cache = Some(nestcraft_core::slice::SliceDistribution::compute(&app.job, 1.0));
-        app.slice_dist_open = true;
+        app.slice_dist.cache = Some(nestcraft_core::slice::SliceDistribution::compute(&app.job, 1.0));
+        app.slice_dist.open = true;
         app.mark_dirty();
-        assert!(app.slice_dist_cache.is_some());
-        assert!(app.slice_dist_dirty);
+        assert!(app.slice_dist.cache.is_some());
+        assert!(app.slice_dist.dirty);
         app.calc_task = None;
         app.start_slice_distribution();
-        assert!(!app.slice_dist_dirty);
+        assert!(!app.slice_dist.dirty);
         assert!(app.calc_task.as_ref().is_some_and(|t| !t.show_progress));
     }
 
@@ -1217,7 +1397,7 @@ use solidcraft_viewport::StandardView;
     }
 
     #[test]
-    fn five_predefined_machines_configure_nbz_materials_and_legacy_migration() {
+    fn five_predefined_machines_configure_nbz_and_materials() {
         let presets = default_machine_presets();
         assert_eq!(presets.len(), MACHINE_SLOT_COUNT);
         assert_eq!(presets[0].name, "EOS Formiga P110");
@@ -1277,54 +1457,6 @@ use solidcraft_viewport::StandardView;
         app.job.no_build_zone = Some(NoBuildZone::new("Temp Zone", mesh));
         app.apply_machine_slot(2);
         assert!(app.job.no_build_zone.is_none());
-
-        // Legacy 3-slot machines.json migrates cleanly to 6 slots preserving custom values.
-        let dir = std::env::temp_dir().join(format!("nestcraft_legacy_machines_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-        let legacy_json = serde_json::json!([
-            {
-                "name": "EOS Formiga P110",
-                "size_mm": [195.0, 245.0, 325.0],
-                "wall_margin_mm": 6.0,
-                "min_z_mm": 1.0,
-                "clearance_mm": 3.0,
-                "bed_origin": "FrontLeft"
-            },
-            {
-                "name": "Farsoon HT403P",
-                "size_mm": [390.0, 390.0, 440.0],
-                "wall_margin_mm": 5.0,
-                "min_z_mm": 0.0,
-                "clearance_mm": 2.5,
-                "bed_origin": "Center"
-            },
-            {
-                "name": "My Custom",
-                "size_mm": [300.0, 300.0, 300.0],
-                "wall_margin_mm": 4.0,
-                "min_z_mm": 0.0,
-                "clearance_mm": 2.0,
-                "bed_origin": "FrontLeft"
-            }
-        ]);
-        assert!(std::fs::write(dir.join("machines.json"), legacy_json.to_string()).is_ok());
-        let migrated = load_machine_presets_from_dir(&dir).expect("migrated 6 slots");
-        assert_eq!(migrated[0].size_mm, [195.0, 245.0, 325.0]);
-        assert_eq!(migrated[1].name, "EOS Formiga P110 Velocis");
-        assert_eq!(migrated[1].size_mm, [195.0, 245.0, 325.0]);
-        assert_eq!(migrated[0].material_id, "pa2200");
-        assert_eq!(migrated[1].material_id, "pa2200");
-        assert_eq!(migrated[2].name, "EOS Formiga P100");
-        assert_eq!(migrated[2].size_mm, [195.0, 245.0, 325.0]);
-        assert_eq!(migrated[2].material_id, "pa3200gb");
-        assert_eq!(migrated[3].size_mm, [390.0, 390.0, 440.0]);
-        assert_eq!(migrated[4].name, "Farsoon SS403P");
-        assert_eq!(migrated[4].size_mm, [390.0, 390.0, 440.0]);
-        assert_eq!(migrated[4].material_id, "fs3300");
-        assert_eq!(migrated[5].name, "My Custom");
-        assert_eq!(migrated[5].size_mm, [300.0, 300.0, 300.0]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1661,7 +1793,6 @@ use solidcraft_viewport::StandardView;
                 best_density_pct: 12.0,
                 best_placed: 2,
                 best_overflow: 0,
-                best_thermal_peak_pct: Some(18.5),
                 generation: 1,
                 elapsed_ms: 15,
                 live_transforms: live,
@@ -1693,7 +1824,6 @@ use solidcraft_viewport::StandardView;
         assert_eq!(app.job.instances[1].transform, tf_new_1);
         let task = app.nest3d_task.as_ref().expect("still active");
         assert!((task.latest.best_max_z_mm - 22.0).abs() < 1e-4);
-        assert_eq!(task.latest.best_thermal_peak_pct, Some(18.5));
         drop(tx);
     }
 
@@ -1732,7 +1862,6 @@ use solidcraft_viewport::StandardView;
             best_density_pct: 5.0,
             best_placed: 1,
             best_overflow: 1,
-            best_thermal_peak_pct: None,
             generation: 0,
             elapsed_ms: 5,
             live_transforms: Some(vec![(id0, in_bed_tf), (id1, overflow_tf)]),
@@ -1792,7 +1921,7 @@ use solidcraft_viewport::StandardView;
         });
         app.zoom_rect = Some((egui::pos2(0.0, 0.0), egui::pos2(50.0, 50.0)));
         app.zoom_rect_mode = true;
-        app.color_picker_undo_pushed = true;
+        app.color_picker.undo_pushed = true;
 
         assert!(app.undo());
         assert!(app.rotate_drag.is_none());
@@ -1800,7 +1929,7 @@ use solidcraft_viewport::StandardView;
         assert!(app.box_select.is_none());
         assert!(app.zoom_rect.is_none());
         assert!(!app.zoom_rect_mode);
-        assert!(!app.color_picker_undo_pushed);
+        assert!(!app.color_picker.undo_pushed);
     }
 
     #[test]
@@ -2010,8 +2139,8 @@ use solidcraft_viewport::StandardView;
 
         // Axis-aligned cube has no shallow stair-stepping faces.
         app.toggle_stair_highlight();
-        assert!(app.stair_highlight_open);
-        let rep = app.stair_report.as_ref().expect("stair report");
+        assert!(app.stair.open);
+        let rep = app.stair.report.as_ref().expect("stair report");
         assert_eq!(rep.total_stair_tris, 0);
         assert!(!app.collision_overlay_nonempty);
 
@@ -2021,15 +2150,15 @@ use solidcraft_viewport::StandardView;
                 nestcraft_core::model::transform_from_translation_euler_deg([0.0, 0.0, 10.0], [12.0, 0.0, 0.0]);
         }
         app.mark_dirty();
-        let rep = app.stair_report.as_ref().expect("updated stair report");
+        let rep = app.stair.report.as_ref().expect("updated stair report");
         assert_eq!(rep.total_stair_tris, 4);
         assert_eq!(rep.affected_part_count, 1);
         assert!(app.collision_overlay_nonempty);
 
         // Toggling off clears the report and overlay.
         app.toggle_stair_highlight();
-        assert!(!app.stair_highlight_open);
-        assert!(app.stair_report.is_none());
+        assert!(!app.stair.open);
+        assert!(app.stair.report.is_none());
         assert!(!app.collision_overlay_nonempty);
         assert_eq!(app.status, "Stair Highlight disabled");
     }
@@ -2215,7 +2344,7 @@ use solidcraft_viewport::StandardView;
         // Selected-only export of a single part should still succeed even if another pair collides.
         let id0 = app.job.instances[0].id;
         app.select_instance(Some(id0));
-        app.export_stl_selected_only = true;
+        app.export_stl.selected_only = true;
         let exported_single = app
             .export_individual_stls(&dir)
             .expect("single selected part does not collide with itself");
@@ -2223,7 +2352,7 @@ use solidcraft_viewport::StandardView;
 
         // Separate the two parts on the bed and export all visible parts.
         let _ = std::fs::remove_dir_all(&dir);
-        app.export_stl_selected_only = false;
+        app.export_stl.selected_only = false;
         app.job.instances[1].transform[0][3] = tf0[0][3] + 80.0;
         let exported_all = app
             .export_individual_stls(&dir)

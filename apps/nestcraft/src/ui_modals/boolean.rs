@@ -7,11 +7,12 @@ use std::sync::atomic::Ordering;
 
 use nestcraft_core::boolean::{BooleanOp, BooleanOptions, mesh_boolean_multi};
 use nestcraft_core::model::{Aabb, InstanceId, TriMesh};
-use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
+use solidcraft_ui_kit::container::BackingTooltipExt as _;
 use solidcraft_ui_kit::{
-    Button, Segments, StatusTone, button, checkbox_row, row, segmented, status_line,
+    Button, Segments, StatusTone, button, checkbox_row, row, status_line,
 };
 
+use super::{floating_tool_window, segmented_enum};
 use crate::app::{CalcOutcome, NestCraftApp};
 
 /// Viewport RGBA highlight for Target (A) while the Boolean dialog is open.
@@ -65,18 +66,7 @@ impl NestCraftApp {
     pub(crate) fn open_boolean_dialog(&mut self) {
         self.boolean_ui.last_error = None;
 
-        // Gather ordered selected instance IDs (primary selection first).
-        let mut ordered_sel: Vec<InstanceId> = Vec::new();
-        if let Some(primary) = self.selected
-            && self.job.instance(primary).is_some()
-        {
-            ordered_sel.push(primary);
-        }
-        for inst in &self.job.instances {
-            if self.selected_set.contains(&inst.id) && !ordered_sel.contains(&inst.id) {
-                ordered_sel.push(inst.id);
-            }
-        }
+        let ordered_sel = self.ordered_selected_ids();
 
         if ordered_sel.len() >= 2 {
             self.boolean_ui.target_id = Some(ordered_sel[0]);
@@ -131,15 +121,6 @@ impl NestCraftApp {
         Some(inst.mesh_world_bounds(&proto.mesh))
     }
 
-    fn instance_display_label(&self, id: InstanceId) -> String {
-        if let Some(inst) = self.job.instance(id)
-            && let Some(proto) = self.job.part(inst.part_id)
-        {
-            return format!("#{} {}", id.0, proto.name);
-        }
-        format!("#{}", id.0)
-    }
-
     /// Keep `scene_cache.boolean_role_colors` synchronized with the Boolean dialog state.
     pub(crate) fn sync_boolean_role_colors(&mut self) {
         let next = if self.boolean_ui.open {
@@ -184,14 +165,7 @@ impl NestCraftApp {
             .job
             .instances
             .iter()
-            .map(|inst| {
-                let name = self
-                    .job
-                    .part(inst.part_id)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or("Part");
-                (inst.id, format!("#{} {name}", inst.id.0))
-            })
+            .map(|inst| (inst.id, self.instance_label(inst.id)))
             .collect();
 
         let mut open = self.boolean_ui.open;
@@ -199,43 +173,26 @@ impl NestCraftApp {
         let mut close_clicked = false;
         let busy = self.calc_task.is_some() || self.is_nest3d_running();
 
-        let default_pos = egui::pos2(
-            (ctx.content_rect().right() - 370.0).max(24.0),
-            ctx.content_rect().top() + 130.0,
-        );
-
-        Container::new(ctx, Surface::Window)
-            .window("Boolean Operations")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .movable(true)
+        floating_tool_window(ctx, "Boolean Operations", &mut open, 130.0)
             .default_width(340.0)
             .max_width(340.0)
-            .default_pos(default_pos)
             .show(ctx, |ui| {
                 // 1. Operation selector
-                let mut op_idx = match self.boolean_ui.op {
-                    BooleanOp::Union => 0,
-                    BooleanOp::Difference => 1,
-                    BooleanOp::Intersection => 2,
-                };
                 row(ui, "Operation", |ui| {
-                    if segmented(
+                    if segmented_enum(
                         ui,
-                        &mut op_idx,
-                        &["Union", "Subtract", "Intersect"],
+                        &mut self.boolean_ui.op,
+                        &[
+                            (BooleanOp::Union, "Union"),
+                            (BooleanOp::Difference, "Subtract"),
+                            (BooleanOp::Intersection, "Intersect"),
+                        ],
                         Segments {
                             dense: true,
                             workspace_accent: true,
                             ..Default::default()
                         },
                     ) {
-                        self.boolean_ui.op = match op_idx {
-                            0 => BooleanOp::Union,
-                            2 => BooleanOp::Intersection,
-                            _ => BooleanOp::Difference,
-                        };
                         self.boolean_ui.last_error = None;
                     }
                 });
@@ -273,7 +230,7 @@ impl NestCraftApp {
                 let target_label = self
                     .boolean_ui
                     .target_id
-                    .map(|id| self.instance_display_label(id))
+                    .map(|id| self.instance_label(id))
                     .unwrap_or_else(|| "Select Target (A)...".to_owned());
                 egui::ComboBox::from_id_salt("boolean_target_combo")
                     .width(ui.available_width())
@@ -351,7 +308,7 @@ impl NestCraftApp {
                             let tool_ids_copy = self.boolean_ui.tool_ids.clone();
                             for tid in tool_ids_copy {
                                 ui.horizontal(|ui| {
-                                    ui.label(self.instance_display_label(tid));
+                                    ui.label(self.instance_label(tid));
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -493,23 +450,20 @@ impl NestCraftApp {
             return;
         }
 
-        let target_mesh = match self.snapshot_world_mesh(target_id) {
-            Ok(m) => m,
-            Err(e) => {
-                self.boolean_ui.last_error = Some(e);
-                return;
-            }
+        let Some(target_mesh) = self.snapshot_world_mesh(target_id) else {
+            self.boolean_ui.last_error =
+                Some(format!("Failed to snapshot mesh for #{}", target_id.0));
+            return;
         };
 
         let mut tool_meshes: Vec<TriMesh> = Vec::with_capacity(self.boolean_ui.tool_ids.len());
         for &tid in &self.boolean_ui.tool_ids {
-            match self.snapshot_world_mesh(tid) {
-                Ok(m) => tool_meshes.push(m),
-                Err(e) => {
-                    self.boolean_ui.last_error = Some(e);
-                    return;
-                }
-            }
+            let Some(m) = self.snapshot_world_mesh(tid) else {
+                self.boolean_ui.last_error =
+                    Some(format!("Failed to snapshot mesh for #{}", tid.0));
+                return;
+            };
+            tool_meshes.push(m);
         }
 
         let op = self.boolean_ui.op;
@@ -549,21 +503,6 @@ impl NestCraftApp {
                 Err(e) => CalcOutcome::BooleanFailed(e.to_string()),
             }
         });
-    }
-
-    fn snapshot_world_mesh(&self, id: InstanceId) -> Result<TriMesh, String> {
-        let inst = self
-            .job
-            .instance(id)
-            .ok_or_else(|| format!("Instance #{} no longer exists", id.0))?;
-        let proto = self
-            .job
-            .part(inst.part_id)
-            .ok_or_else(|| format!("Part prototype missing for #{}", id.0))?;
-        proto
-            .mesh
-            .transformed(&inst.transform)
-            .map_err(|e| format!("Failed to transform #{}: {e}", id.0))
     }
 }
 

@@ -145,7 +145,7 @@ fn part_finishing_and_inserts_flow_to_quote_nestc_and_cleaning_sheet() {
     let reloaded_proto = reloaded.part(pid).expect("proto");
     assert!(reloaded_proto.quoting.amt_blast);
     assert_eq!(reloaded_proto.quoting.dye_color, "Black");
-    assert_eq!(reloaded_proto.quoting.total_inserts_per_part(), 4);
+    assert_eq!(reloaded_proto.quoting.inserts.iter().map(|i| i.qty_per_part).sum::<u32>(), 4);
 
     // Quote report includes finishing + inserts and aggregates procurement across 2 instances.
     let rep = BuildReport::generate(&reloaded);

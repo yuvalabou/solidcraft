@@ -3,12 +3,16 @@
 
 use std::sync::Arc;
 
-use crate::boolean::{BooleanOp, RayBvh, merge_meshes_fast, mesh_boolean_local};
-use crate::manifold::{analyze_mesh, repair_mesh};
+use rapier3d::glamx::Vec3;
+
+use crate::boolean::{BooleanOp, merge_meshes_fast, mesh_boolean_local};
+use crate::manifold::{analyze_mesh, repair_if_needed};
 use crate::model::{
-    BuildJob, InstanceId, PartId, Transform3x4, TriMesh, clamp_finite, transform_point,
+    Aabb, BuildJob, InstanceId, PartId, Transform3x4, TriMesh, clamp_finite, inv_rigid_point,
+    inv_rigid_vec, rot_vec, transform_point,
 };
-use crate::text_mesh::{TextAlign, TextMeshOptions, build_text_mesh, measure_text_mm};
+use crate::text_mesh::{TextAlign, TextMeshOptions, build_text_mesh};
+use crate::voxel::MeshBvh;
 use crate::{NestCraftError, Result};
 
 /// One of the 6 global build-chamber axis directions.
@@ -78,6 +82,36 @@ impl GlobalAxisSide {
         } else {
             Self::NegX
         }
+    }
+
+    /// Center point on the corresponding outer face of `wb`.
+    pub(crate) fn face_center_on_bounds(self, wb: Aabb) -> [f32; 3] {
+        let center = [
+            0.5 * (wb[0][0] + wb[1][0]),
+            0.5 * (wb[0][1] + wb[1][1]),
+            0.5 * (wb[0][2] + wb[1][2]),
+        ];
+        match self {
+            Self::PosZ => [center[0], center[1], wb[1][2]],
+            Self::NegZ => [center[0], center[1], wb[0][2]],
+            Self::PosY => [center[0], wb[1][1], center[2]],
+            Self::NegY => [center[0], wb[0][1], center[2]],
+            Self::PosX => [wb[1][0], center[1], center[2]],
+            Self::NegX => [wb[0][0], center[1], center[2]],
+        }
+    }
+
+    /// Raycast from outside this side's AABB face inward onto `mesh` (under `transform`),
+    /// returning the world-space surface hit point or falling back to the AABB face center.
+    pub(crate) fn raycast_surface_point(
+        &self,
+        mesh: &TriMesh,
+        transform: &Transform3x4,
+        wb: Aabb,
+    ) -> [f32; 3] {
+        let (_, _, n) = self.basis();
+        let face_pt = self.face_center_on_bounds(wb);
+        raycast_inward_to_surface(mesh, transform, wb, face_pt, n).unwrap_or(face_pt)
     }
 }
 
@@ -177,15 +211,6 @@ impl LabelTemplate {
             || lower.contains("{serial:")
             || lower.contains("{n}")
             || lower.contains("{n:")
-    }
-
-    /// Returns `true` if the resolved string can vary across different instances.
-    pub fn varies_per_instance(&self) -> bool {
-        if self.has_serial_token() {
-            return true;
-        }
-        let lower = self.pattern.to_ascii_lowercase();
-        lower.contains("{part}") || lower.contains("{name}") || lower.contains("{id}")
     }
 
     /// Resolve the template for the `index`-th part in a batch.
@@ -334,9 +359,15 @@ impl LabelFrame {
     pub fn to_local(&self, m: &Transform3x4) -> Self {
         Self {
             origin: inv_rigid_point(m, self.origin),
-            u_dir: normalize3(inv_rigid_vec(m, self.u_dir)),
-            v_dir: normalize3(inv_rigid_vec(m, self.v_dir)),
-            n_dir: normalize3(inv_rigid_vec(m, self.n_dir)),
+            u_dir: Vec3::from_array(inv_rigid_vec(m, self.u_dir))
+                .normalize_or(Vec3::X)
+                .to_array(),
+            v_dir: Vec3::from_array(inv_rigid_vec(m, self.v_dir))
+                .normalize_or(Vec3::X)
+                .to_array(),
+            n_dir: Vec3::from_array(inv_rigid_vec(m, self.n_dir))
+                .normalize_or(Vec3::X)
+                .to_array(),
         }
     }
 }
@@ -367,20 +398,7 @@ pub fn compute_world_label_frame(
     let (base_origin, base_u, base_v, base_n) = match cfg.placement {
         LabelPlacement::GlobalSide(side) => {
             let (u, v, n) = side.basis();
-            let center = [
-                0.5 * (wb[0][0] + wb[1][0]),
-                0.5 * (wb[0][1] + wb[1][1]),
-                0.5 * (wb[0][2] + wb[1][2]),
-            ];
-            let face_pt = match side {
-                GlobalAxisSide::PosZ => [center[0], center[1], wb[1][2]],
-                GlobalAxisSide::NegZ => [center[0], center[1], wb[0][2]],
-                GlobalAxisSide::PosY => [center[0], wb[1][1], center[2]],
-                GlobalAxisSide::NegY => [center[0], wb[0][1], center[2]],
-                GlobalAxisSide::PosX => [wb[1][0], center[1], center[2]],
-                GlobalAxisSide::NegX => [wb[0][0], center[1], center[2]],
-            };
-            (face_pt, u, v, n)
+            (side.face_center_on_bounds(wb), u, v, n)
         }
         LabelPlacement::PickedSurface {
             world_point,
@@ -398,7 +416,7 @@ pub fn compute_world_label_frame(
                 let (u, v, n) = side.basis();
                 (pt, u, v, n)
             } else {
-                let n = normalize3(world_normal);
+                let n = Vec3::from_array(world_normal).normalize_or(Vec3::X).to_array();
                 let (u, v) = build_tangent_basis_aligned_to_global(n);
                 (pt, u, v, n)
             }
@@ -408,52 +426,33 @@ pub fn compute_world_label_frame(
     // Apply in-plane rotation around `base_n`.
     let rad = clamp_finite(cfg.rotation_deg, 0.0, -360.0, 360.0).to_radians();
     let (s, c) = rad.sin_cos();
-    let u_dir = normalize3([
-        base_u[0] * c + base_v[0] * s,
-        base_u[1] * c + base_v[1] * s,
-        base_u[2] * c + base_v[2] * s,
-    ]);
-    let v_dir = normalize3(cross3(base_n, u_dir));
+    let u_vec = (Vec3::from_array(base_u) * c + Vec3::from_array(base_v) * s).normalize_or(Vec3::X);
+    let v_vec = Vec3::from_array(base_n).cross(u_vec).normalize_or(Vec3::X);
+    let u_dir = u_vec.to_array();
+    let v_dir = v_vec.to_array();
 
     // Apply in-plane (u, v) offset.
     let off_u = clamp_finite(cfg.offset_uv_mm[0], 0.0, -1000.0, 1000.0);
     let off_v = clamp_finite(cfg.offset_uv_mm[1], 0.0, -1000.0, 1000.0);
-    let target_pt = [
-        base_origin[0] + u_dir[0] * off_u + v_dir[0] * off_v,
-        base_origin[1] + u_dir[1] * off_u + v_dir[1] * off_v,
-        base_origin[2] + u_dir[2] * off_u + v_dir[2] * off_v,
-    ];
+    let has_offset = off_u.abs() > 1e-4 || off_v.abs() > 1e-4;
+    let target_pt = (Vec3::from_array(base_origin) + u_vec * off_u + v_vec * off_v).to_array();
 
     // For GlobalSide placement (or when offset moved off the initial point), raycast inward
     // along `-base_n` to seat the label directly onto the actual part surface.
-    let mut final_origin = target_pt;
-    if matches!(cfg.placement, LabelPlacement::GlobalSide(_))
-        || off_u.abs() > 1e-4
-        || off_v.abs() > 1e-4
-    {
-        let extent = ((wb[1][0] - wb[0][0]).powi(2)
-            + (wb[1][1] - wb[0][1]).powi(2)
-            + (wb[1][2] - wb[0][2]).powi(2))
-        .sqrt()
-        .max(10.0);
-        let ray_origin_w = [
-            target_pt[0] + base_n[0] * (extent + 2.0),
-            target_pt[1] + base_n[1] * (extent + 2.0),
-            target_pt[2] + base_n[2] * (extent + 2.0),
-        ];
-        let ray_dir_w = [-base_n[0], -base_n[1], -base_n[2]];
-        let ray_origin_l = inv_rigid_point(&inst.transform, ray_origin_w);
-        let ray_dir_l = normalize3(inv_rigid_vec(&inst.transform, ray_dir_w));
-        let bvh = RayBvh::build(&proto.mesh);
-        if let Some((t_hit, _)) = bvh.ray_closest_hit(&proto.mesh, ray_origin_l, ray_dir_l) {
-            let local_hit = [
-                ray_origin_l[0] + ray_dir_l[0] * t_hit,
-                ray_origin_l[1] + ray_dir_l[1] * t_hit,
-                ray_origin_l[2] + ray_dir_l[2] * t_hit,
-            ];
-            final_origin = transform_point(&inst.transform, local_hit);
+    let final_origin = match cfg.placement {
+        LabelPlacement::GlobalSide(side) if !has_offset => {
+            side.raycast_surface_point(&proto.mesh, &inst.transform, wb)
         }
-    }
+        LabelPlacement::GlobalSide(_) => {
+            raycast_inward_to_surface(&proto.mesh, &inst.transform, wb, target_pt, base_n)
+                .unwrap_or(target_pt)
+        }
+        LabelPlacement::PickedSurface { .. } if has_offset => {
+            raycast_inward_to_surface(&proto.mesh, &inst.transform, wb, target_pt, base_n)
+                .unwrap_or(target_pt)
+        }
+        LabelPlacement::PickedSurface { .. } => target_pt,
+    };
 
     Some(LabelFrame {
         origin: final_origin,
@@ -501,38 +500,6 @@ pub fn build_label_preview_mesh_world(
         .map(|&p| frame.map_point(p))
         .collect();
     TriMesh::from_indexed(world_positions, raw.indices).ok()
-}
-
-/// Compute the 4 world-space corner points of the label bounding rectangle for viewport preview.
-pub fn preview_label_quad_world(
-    job: &BuildJob,
-    instance_id: InstanceId,
-    text: &str,
-    cfg: &LabelConfig,
-    font_bytes: Option<&[u8]>,
-) -> Option<([f32; 3], [[f32; 3]; 4])> {
-    let frame = compute_world_label_frame(job, instance_id, cfg)?;
-    let opts = TextMeshOptions {
-        height_mm: cfg.height_mm,
-        z_min_mm: 0.0,
-        z_max_mm: cfg.depth_mm.max(0.1),
-        letter_spacing: cfg.letter_spacing,
-        line_spacing: cfg.line_spacing,
-        align: cfg.align,
-        font_weight: cfg.font_weight,
-        font_index: cfg.font_index,
-    };
-    let [w, h] = measure_text_mm(text, font_bytes, &opts);
-    let hw = (0.5 * w).max(0.5);
-    let hh = (0.5 * h).max(0.5);
-    let lift = 0.15_f32;
-    let corners = [
-        frame.map_point([-hw, -hh, lift]),
-        frame.map_point([hw, -hh, lift]),
-        frame.map_point([hw, hh, lift]),
-        frame.map_point([-hw, hh, lift]),
-    ];
-    Some((frame.n_dir, corners))
 }
 
 /// Apply 3D text labels to `instance_ids` inside `job`.
@@ -601,10 +568,14 @@ pub fn apply_labels_to_instances(
         {
             let lp = inv_rigid_point(&ref_tf, world_point);
             let lfc = inv_rigid_point(&ref_tf, face_center);
-            let ln = normalize3(inv_rigid_vec(&ref_tf, world_normal));
+            let ln = Vec3::from_array(inv_rigid_vec(&ref_tf, world_normal))
+                .normalize_or(Vec3::X)
+                .to_array();
             inst_cfg.placement = LabelPlacement::PickedSurface {
                 world_point: transform_point(&inst_transform, lp),
-                world_normal: normalize3(rot_vec(&inst_transform, ln)),
+                world_normal: Vec3::from_array(rot_vec(&inst_transform, ln))
+                    .normalize_or(Vec3::X)
+                    .to_array(),
                 face_center: transform_point(&inst_transform, lfc),
                 snap_to_global_xyz,
                 anchor,
@@ -634,7 +605,7 @@ pub fn apply_labels_to_instances(
             .collect();
         let tool_mesh = TriMesh::from_indexed(positioned_positions, raw_text_mesh.indices)?;
 
-        let mut new_mesh = match cfg.operation {
+        let raw_mesh = match cfg.operation {
             LabelOperation::Extrude { fast_shell_merge } => {
                 if fast_shell_merge {
                     merge_meshes_fast(&orig_proto.mesh, &tool_mesh)?
@@ -661,16 +632,13 @@ pub fn apply_labels_to_instances(
 
         // Automatically repair any non-manifold seam or inconsistent normals after boolean
         // so the labeled part renders cleanly without requiring a manual "Fix" pass.
-        if !matches!(
+        let should_repair = !matches!(
             cfg.operation,
             LabelOperation::Extrude {
                 fast_shell_merge: true
             }
-        ) && !analyze_mesh(&new_mesh).is_watertight_manifold()
-            && let Ok((repaired, _)) = repair_mesh(&new_mesh)
-        {
-            new_mesh = repaired;
-        }
+        );
+        let (new_mesh, _, _) = repair_if_needed(raw_mesh, should_repair);
 
         // Fork a unique PartPrototype if any other instance shares `orig_part_id`.
         let shared_count = job
@@ -705,67 +673,42 @@ pub fn apply_labels_to_instances(
     })
 }
 
+fn raycast_inward_to_surface(
+    mesh: &TriMesh,
+    transform: &Transform3x4,
+    wb: Aabb,
+    target_pt: [f32; 3],
+    outward_n: [f32; 3],
+) -> Option<[f32; 3]> {
+    let extent = (Vec3::from_array(wb[1]) - Vec3::from_array(wb[0]))
+        .length()
+        .max(10.0);
+    let n_v = Vec3::from_array(outward_n);
+    let ray_origin_w = (Vec3::from_array(target_pt) + n_v * (extent + 2.0)).to_array();
+    let ray_dir_w = (-n_v).to_array();
+    let ray_origin_l = inv_rigid_point(transform, ray_origin_w);
+    let ray_dir_l = Vec3::from_array(inv_rigid_vec(transform, ray_dir_w))
+        .normalize_or(Vec3::X)
+        .to_array();
+    let bvh = MeshBvh::build(mesh);
+    let (t_hit, _) = bvh.raycast(mesh, ray_origin_l, ray_dir_l, 1e-6, f32::MAX, None)?;
+    let local_hit = (Vec3::from_array(ray_origin_l) + Vec3::from_array(ray_dir_l) * t_hit).to_array();
+    Some(transform_point(transform, local_hit))
+}
+
 fn build_tangent_basis_aligned_to_global(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     // Prefer global +Z as "up" unless the face is nearly horizontal, in which case use +Y.
-    let ref_up = if n[2].abs() < 0.9 {
-        [0.0, 0.0, 1.0]
-    } else if n[2] >= 0.0 {
-        [0.0, 1.0, 0.0]
+    let nv = Vec3::from_array(n);
+    let ref_up = if nv.z.abs() < 0.9 {
+        Vec3::Z
+    } else if nv.z >= 0.0 {
+        Vec3::Y
     } else {
-        [0.0, -1.0, 0.0]
+        Vec3::NEG_Y
     };
-    let u = normalize3(cross3(ref_up, n));
-    let v = normalize3(cross3(n, u));
-    (u, v)
-}
-
-#[inline]
-fn inv_rigid_point(m: &Transform3x4, p: [f32; 3]) -> [f32; 3] {
-    let dx = p[0] - m[0][3];
-    let dy = p[1] - m[1][3];
-    let dz = p[2] - m[2][3];
-    [
-        m[0][0] * dx + m[1][0] * dy + m[2][0] * dz,
-        m[0][1] * dx + m[1][1] * dy + m[2][1] * dz,
-        m[0][2] * dx + m[1][2] * dy + m[2][2] * dz,
-    ]
-}
-
-#[inline]
-fn rot_vec(m: &Transform3x4, v: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
-}
-
-#[inline]
-fn inv_rigid_vec(m: &Transform3x4, v: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
-        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
-        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
-    ]
-}
-
-#[inline]
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn normalize3(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len < 1e-8 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [v[0] / len, v[1] / len, v[2] / len]
-    }
+    let u = ref_up.cross(nv).normalize_or(Vec3::X);
+    let v = nv.cross(u).normalize_or(Vec3::X);
+    (u.to_array(), v.to_array())
 }
 
 #[cfg(test)]

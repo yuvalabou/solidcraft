@@ -58,7 +58,7 @@ fn all_parametric_primitives_are_watertight_and_match_volume() {
     ];
 
     for (shape, expected_vol, expected_dims, rel_tol) in cases {
-        let mesh = shape.build_mesh().expect("valid parametric primitive");
+        let mesh = generate_primitive_mesh(&shape).expect("valid parametric primitive");
         let report = manifold::analyze_mesh(&mesh);
         assert!(
             report.is_watertight_manifold(),

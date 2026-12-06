@@ -5,12 +5,13 @@ use std::sync::Arc;
 use nestcraft_core::model::{BuildJob, Transform3x4, TriMesh};
 use nestcraft_core::report::{ReportViews, is_bounds_inside_machine};
 use solidcraft_viewport::vec::{Bounds, Vec3Ops};
-use solidcraft_viewport::{
-    Camera, Mesh as TessMesh, Rgb, Scene, SceneLine, SceneMesh, UpAxis, Vec3, png,
-};
+use solidcraft_viewport::{Camera, Mesh as TessMesh, Rgb, Scene, SceneLine, SceneMesh, Vec3};
 use solidcraft_viewport_gpu::capture::Capturer;
 
-use crate::cleaning_sheet::{ISO_PITCH_RAD, ISO_YAW_RAD};
+use crate::cleaning_sheet::{
+    ISO_PITCH_RAD, ISO_YAW_RAD, fit_ortho_camera_with_aspect, linear_det3, render_scene_png,
+    transform_world_point,
+};
 
 const ISO_W: u32 = 960;
 const ISO_H: u32 = 720;
@@ -29,36 +30,6 @@ const PART_PALETTE: &[Rgb] = &[
     Rgb(120, 126, 140), // slate
     Rgb(176, 152, 68),  // ochre
 ];
-
-fn transform_world_point(m: &Transform3x4, p: [f32; 3]) -> Vec3 {
-    Vec3::new(
-        f64::from(m[0][0]) * f64::from(p[0])
-            + f64::from(m[0][1]) * f64::from(p[1])
-            + f64::from(m[0][2]) * f64::from(p[2])
-            + f64::from(m[0][3]),
-        f64::from(m[1][0]) * f64::from(p[0])
-            + f64::from(m[1][1]) * f64::from(p[1])
-            + f64::from(m[1][2]) * f64::from(p[2])
-            + f64::from(m[1][3]),
-        f64::from(m[2][0]) * f64::from(p[0])
-            + f64::from(m[2][1]) * f64::from(p[1])
-            + f64::from(m[2][2]) * f64::from(p[2])
-            + f64::from(m[2][3]),
-    )
-}
-
-fn linear_det3(m: &Transform3x4) -> f64 {
-    let a = f64::from(m[0][0]);
-    let b = f64::from(m[0][1]);
-    let c = f64::from(m[0][2]);
-    let d = f64::from(m[1][0]);
-    let e = f64::from(m[1][1]);
-    let f = f64::from(m[1][2]);
-    let g = f64::from(m[2][0]);
-    let h = f64::from(m[2][1]);
-    let i = f64::from(m[2][2]);
-    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
-}
 
 fn instance_to_tess(mesh: &TriMesh, transform: &Transform3x4, out_bounds: &mut Bounds) -> TessMesh {
     let flip = linear_det3(transform) < 0.0;
@@ -174,56 +145,10 @@ fn build_bed_grid_lines(
 }
 
 fn fit_ortho_camera_aspect(bounds: &Bounds, yaw: f64, pitch: f64, width: u32, height: u32) -> Camera {
-    let mut cam = Camera {
-        target: Vec3::ZERO,
-        yaw,
-        pitch,
-        roll: 0.0,
-        distance: 100.0,
-        fov: 0.0,
-        up: UpAxis::Z,
-        frame: None,
-    };
-    if bounds.is_empty() {
-        return cam;
-    }
-
-    let (right, up, _) = cam.basis();
-    let mut min_u = f64::INFINITY;
-    let mut max_u = f64::NEG_INFINITY;
-    let mut min_v = f64::INFINITY;
-    let mut max_v = f64::NEG_INFINITY;
-
-    for x in [bounds.min.x, bounds.max.x] {
-        for y in [bounds.min.y, bounds.max.y] {
-            for z in [bounds.min.z, bounds.max.z] {
-                let p = Vec3::new(x, y, z);
-                let u = p.dot(right);
-                let v = p.dot(up);
-                min_u = min_u.min(u);
-                max_u = max_u.max(u);
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
-            }
-        }
-    }
-
-    if min_u.is_finite() && max_u.is_finite() && min_v.is_finite() && max_v.is_finite() {
-        let cu = (min_u + max_u) * 0.5;
-        let cv = (min_v + max_v) * 0.5;
-        cam.target = right * cu + up * cv;
-        let aspect = (f64::from(width.max(1))) / (f64::from(height.max(1)));
-        let half_w = (max_u - min_u) * 0.5;
-        let half_h = (max_v - min_v) * 0.5;
-        let half_v = half_h.max(half_w / aspect).max(1.0) * 1.12;
-        cam.distance = (half_v / 0.4).max(1.0);
-    } else {
-        cam.fit(bounds);
-    }
-    cam
+    fit_ortho_camera_with_aspect(&[], bounds, yaw, pitch, width, height, 1.0)
 }
 
-fn render_scene_png(
+fn render_view_png(
     capturer: Option<&Capturer>,
     scene: &Scene,
     cam: &Camera,
@@ -231,12 +156,7 @@ fn render_scene_png(
     height: u32,
 ) -> Vec<u8> {
     let ao_radius = (scene.radius as f32 * 0.06).clamp(0.5, 35.0);
-    let rgba = capturer
-        .and_then(|c| c.rgba_occluded(scene, cam, width, height, ao_radius).ok())
-        .unwrap_or_else(|| {
-            solidcraft_viewport::render(scene, cam, width as usize, height as usize).rgba
-        });
-    png(width as usize, height as usize, rgba).unwrap_or_default()
+    render_scene_png(capturer, scene, cam, width, height, ao_radius)
 }
 
 /// Render all 4 platform views (Isometric, Front, Top, Side) for visible inside-machine parts.
@@ -295,7 +215,7 @@ pub(crate) fn render_platform_views(job: &BuildJob, capturer: Option<&Capturer>)
         ISO_W,
         ISO_H,
     );
-    let iso_png = render_scene_png(capturer, &scene, &iso_cam, ISO_W, ISO_H);
+    let iso_png = render_view_png(capturer, &scene, &iso_cam, ISO_W, ISO_H);
 
     // Top view: bed grid without Z guides.
     scene.lines = build_bed_grid_lines(bx0, bx1, by0, by1, 0.0, false);
@@ -306,7 +226,7 @@ pub(crate) fn render_platform_views(job: &BuildJob, capturer: Option<&Capturer>)
         TOP_SIZE,
         TOP_SIZE,
     );
-    let top_png = render_scene_png(capturer, &scene, &top_cam, TOP_SIZE, TOP_SIZE);
+    let top_png = render_view_png(capturer, &scene, &top_cam, TOP_SIZE, TOP_SIZE);
 
     // Clean orthographic elevation views (parts only, pure white background).
     scene.lines.clear();
@@ -318,10 +238,10 @@ pub(crate) fn render_platform_views(job: &BuildJob, capturer: Option<&Capturer>)
         ORTHO_ELEV_W,
         ORTHO_ELEV_H,
     );
-    let front_png = render_scene_png(capturer, &scene, &front_cam, ORTHO_ELEV_W, ORTHO_ELEV_H);
+    let front_png = render_view_png(capturer, &scene, &front_cam, ORTHO_ELEV_W, ORTHO_ELEV_H);
 
     let side_cam = fit_ortho_camera_aspect(&parts_bounds, 0.0, 0.0, ORTHO_ELEV_W, ORTHO_ELEV_H);
-    let side_png = render_scene_png(capturer, &scene, &side_cam, ORTHO_ELEV_W, ORTHO_ELEV_H);
+    let side_png = render_view_png(capturer, &scene, &side_cam, ORTHO_ELEV_W, ORTHO_ELEV_H);
 
     ReportViews {
         iso_png,

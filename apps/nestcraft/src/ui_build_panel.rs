@@ -1,24 +1,81 @@
 //! Right sidebar: Build Summary, Build Chamber, and No-Build Zone.
 
 use crate::app::*;
+use crate::ui_bars::show_edge_panel;
+use crate::ui_modals::segmented_enum;
 
 use nestcraft_core::model::BedOrigin;
 use solidcraft_theme::Tokens;
-use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Edge, Surface};
+use solidcraft_ui_kit::container::{BackingTooltipExt as _, Edge, Surface};
 use solidcraft_ui_kit::{
-    Button, Segments, StatusTone, button, checkbox_row, row, scope, section, segmented, status_line, value_row,
+    Button, Segments, StatusTone, button, checkbox_row, row, section, segmented, status_line, value_row,
 };
 
+fn color_swatch(ui: &mut egui::Ui, color: egui::Color32) {
+    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter().rect_filled(dot, 2.0, color);
+}
+
+fn draw_analysis_sidebar(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    id: &str,
+    title: &str,
+    widths: [f32; 3],
+    header_extra: impl FnOnce(&mut egui::Ui),
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut close_now = false;
+    show_edge_panel(
+        ui,
+        Surface::Panel,
+        id,
+        Edge::Right,
+        t.panel,
+        |p, f| {
+            (
+                p.default_size(widths[0])
+                    .min_size(widths[1])
+                    .max_size(widths[2])
+                    .resizable(true),
+                f.inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_10 as i8)),
+            )
+        },
+        |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(title).strong().color(t.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if button(ui, "×", Button::Small)
+                        .backing_on_hover_text(format!("Close {title}"))
+                        .clicked()
+                    {
+                        close_now = true;
+                    }
+                    header_extra(ui);
+                });
+            });
+            body(ui);
+        },
+    );
+    close_now
+}
 
 impl NestCraftApp {
-    pub(crate) fn draw_inspector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
-        let side_c = Container::new(ctx, Surface::Panel);
-        let right_panel = side_c.edge("sls_inspector", Edge::Right).default_size(310.0);
-        let right_frame = side_c
-            .edge_frame(t.panel)
-            .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_10 as i8));
-        side_c.show_edge(ui, right_panel, right_frame, |ui| {
-            scope(ui, |ui| {
+    pub(crate) fn draw_inspector(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {
+        show_edge_panel(
+            ui,
+            Surface::Panel,
+            "sls_inspector",
+            Edge::Right,
+            t.panel,
+            |p, f| {
+                (
+                    p.default_size(310.0),
+                    f.inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_10 as i8)),
+                )
+            },
+            |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let [wx, wy, wz] = self.job.machine.size_mm();
@@ -96,16 +153,15 @@ impl NestCraftApp {
                                 "Reference platform W × D × H ({full_chamber_vol_cm3:.0} cm³ total chamber volume)"
                             ));
                         row(ui, "Origin (0,0,0)", |ui| {
-                            let mut orig_idx = match self.job.bed_origin {
-                                BedOrigin::FrontLeft => 0,
-                                BedOrigin::Center => 1,
-                            };
                             if ui
                                 .push_id("insp_origin_seg", |ui| {
-                                    segmented(
+                                    segmented_enum(
                                         ui,
-                                        &mut orig_idx,
-                                        &["Front-Left", "Center"],
+                                        &mut self.job.bed_origin,
+                                        &[
+                                            (BedOrigin::FrontLeft, "Front-Left"),
+                                            (BedOrigin::Center, "Center"),
+                                        ],
                                         Segments {
                                             dense: true,
                                             ..Default::default()
@@ -114,11 +170,6 @@ impl NestCraftApp {
                                 })
                                 .inner
                             {
-                                self.job.bed_origin = if orig_idx == 1 {
-                                    BedOrigin::Center
-                                } else {
-                                    BedOrigin::FrontLeft
-                                };
                                 self.camera = self.default_camera_for_job();
                                 self.mark_dirty();
                             }
@@ -163,7 +214,7 @@ impl NestCraftApp {
                                 .changed()
                                 && self.collision_check_active
                             {
-                                self.refresh_collision_check();
+                                self.start_collision_check(false);
                             }
                         });
                         if let Some(fixed_id) = slot_fixed_material_id(self.active_machine_slot) {
@@ -329,62 +380,42 @@ impl NestCraftApp {
                         }
                     });
                 });
-            });
-        });
+            },
+        );
     }
 
-    pub(crate) fn draw_slice_distribution_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
-        if !self.slice_dist_open {
+    pub(crate) fn draw_slice_distribution_panel(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {
+        if !self.slice_dist.open {
             return;
         }
-        if (self.slice_dist_cache.is_none() || self.slice_dist_dirty) && self.calc_task.is_none() {
+        if (self.slice_dist.cache.is_none() || self.slice_dist.dirty) && self.calc_task.is_none() {
             self.start_slice_distribution();
         }
 
-        let side_c = Container::new(ctx, Surface::Panel);
-        let panel = side_c
-            .edge("sls_slice_dist_panel", Edge::Right)
-            .default_size(220.0)
-            .min_size(180.0)
-            .max_size(560.0)
-            .resizable(true);
-        let frame = side_c
-            .edge_frame(t.panel)
-            .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_10 as i8));
-
-        let mut close_now = false;
         let mut recompute = false;
-        side_c.show_edge(ui, panel, frame, |ui| {
-            scope(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
-
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Slice Distribution").strong().color(t.text));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if button(ui, "×", Button::Small)
-                            .backing_on_hover_text("Collapse Slice Distribution sidebar")
-                            .clicked()
-                        {
-                            close_now = true;
-                        }
-                    });
-                });
-
+        let close_now = draw_analysis_sidebar(
+            ui,
+            t,
+            "sls_slice_dist_panel",
+            "Slice Distribution",
+            [220.0, 180.0, 560.0],
+            |_| {},
+            |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Step").small().color(t.text_dim));
                     egui::ComboBox::from_id_salt("sls_slice_step_combo")
-                        .selected_text(format!("{:.1} mm", self.slice_dist_step_mm))
+                        .selected_text(format!("{:.1} mm", self.slice_dist.step_mm))
                         .width(72.0)
                         .show_ui(ui, |ui| {
                             for step in [0.1_f32, 0.5, 1.0, 2.0, 5.0] {
                                 if ui
                                     .selectable_label(
-                                        (self.slice_dist_step_mm - step).abs() < 0.01,
+                                        (self.slice_dist.step_mm - step).abs() < 0.01,
                                         format!("{step:.1} mm"),
                                     )
                                     .clicked()
                                 {
-                                    self.slice_dist_step_mm = step;
+                                    self.slice_dist.step_mm = step;
                                     recompute = true;
                                 }
                             }
@@ -396,26 +427,20 @@ impl NestCraftApp {
 
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Scale").small().color(t.text_dim));
-                    let mut scale_idx = usize::from(self.slice_dist_bed_scale);
-                    if ui
-                        .push_id("sls_slice_scale_seg", |ui| {
-                            segmented(
-                                ui,
-                                &mut scale_idx,
-                                &["Peak", "Bed %"],
-                                Segments {
-                                    dense: true,
-                                    ..Default::default()
-                                },
-                            )
-                        })
-                        .inner
-                    {
-                        self.slice_dist_bed_scale = scale_idx == 1;
-                    }
+                    ui.push_id("sls_slice_scale_seg", |ui| {
+                        segmented_enum(
+                            ui,
+                            &mut self.slice_dist.bed_scale,
+                            &[(false, "Peak"), (true, "Bed %")],
+                            Segments {
+                                dense: true,
+                                ..Default::default()
+                            },
+                        )
+                    });
                 });
 
-                if let Some(dist) = &self.slice_dist_cache {
+                if let Some(dist) = &self.slice_dist.cache {
                     if dist.excluded_oob_count > 0 {
                         status_line(
                             ui,
@@ -466,7 +491,7 @@ impl NestCraftApp {
                         }
                         let n = dist.layers.len().max(1);
                         let row_h = (inner.height() / n as f32).max(1.0);
-                        let max_ref = if self.slice_dist_bed_scale {
+                        let max_ref = if self.slice_dist.bed_scale {
                             dist.bed_area_mm2.max(1e-6)
                         } else {
                             dist.peak_area_mm2.max(1e-6)
@@ -514,17 +539,17 @@ impl NestCraftApp {
                         }
                     }
                 }
-            });
-        });
+            },
+        );
 
         if close_now {
-            self.slice_dist_open = false;
+            self.slice_dist.open = false;
         } else if recompute {
             self.start_slice_distribution();
         }
     }
 
-    pub(crate) fn draw_thermal_map_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
+    pub(crate) fn draw_thermal_map_panel(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {
         if !self.thermal_map_open {
             return;
         }
@@ -532,40 +557,21 @@ impl NestCraftApp {
             self.start_thermal_map();
         }
 
-        let side_c = Container::new(ctx, Surface::Panel);
-        let panel = side_c
-            .edge("sls_thermal_map_panel", Edge::Right)
-            .default_size(230.0)
-            .min_size(190.0)
-            .max_size(520.0)
-            .resizable(true);
-        let frame = side_c
-            .edge_frame(t.panel)
-            .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_10 as i8));
-
-        let mut close_now = false;
         let mut recompute = false;
         let mut select_part: Option<nestcraft_core::model::InstanceId> = None;
 
-        side_c.show_edge(ui, panel, frame, |ui| {
-            scope(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
-
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Thermal Map").strong().color(t.text));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if button(ui, "×", Button::Small)
-                            .backing_on_hover_text("Close Thermal Map")
-                            .clicked()
-                        {
-                            close_now = true;
-                        }
-                        if button(ui, "Refresh", Button::Small).clicked() {
-                            recompute = true;
-                        }
-                    });
-                });
-
+        let close_now = draw_analysis_sidebar(
+            ui,
+            t,
+            "sls_thermal_map_panel",
+            "Thermal Map",
+            [230.0, 190.0, 520.0],
+            |ui| {
+                if button(ui, "Refresh", Button::Small).clicked() {
+                    recompute = true;
+                }
+            },
+            |ui| {
                 if let Some(rep) = &self.thermal_report {
                     if rep.excluded_oob_count > 0 {
                         status_line(
@@ -596,8 +602,7 @@ impl NestCraftApp {
                     ui.horizontal(|ui| {
                         for (label, pct) in [("Cool", 5.0_f32), ("15%", 15.0), ("25%", 25.0), ("35%+", 35.0)] {
                             let [r, g, b, _] = nestcraft_core::thermal::thermal_rgba(pct);
-                            let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                            ui.painter().rect_filled(dot, 2.0, egui::Color32::from_rgb(r, g, b));
+                            color_swatch(ui, egui::Color32::from_rgb(r, g, b));
                             ui.label(egui::RichText::new(label).small().color(t.text_dim));
                         }
                     });
@@ -612,9 +617,7 @@ impl NestCraftApp {
                                 for p in &rep.parts {
                                     let [r, g, b, _] = nestcraft_core::thermal::thermal_rgba(p.peak_density_pct);
                                     let resp = ui.horizontal(|ui| {
-                                        let (dot, _) =
-                                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                                        ui.painter().rect_filled(dot, 2.0, egui::Color32::from_rgb(r, g, b));
+                                        color_swatch(ui, egui::Color32::from_rgb(r, g, b));
                                         let is_sel = self.selected_set.contains(&p.instance_id);
                                         let lbl = format!("{} — {:.1}% (avg {:.1}%)", p.name, p.peak_density_pct, p.mean_density_pct);
                                         ui.selectable_label(is_sel, lbl)
@@ -626,66 +629,42 @@ impl NestCraftApp {
                             });
                     }
                 }
-            });
-        });
+            },
+        );
 
         if close_now {
             self.toggle_thermal_map();
         } else if recompute {
-            self.refresh_thermal_map();
+            self.start_thermal_map();
             self.scene_dirty = true;
         } else if let Some(iid) = select_part {
-            self.selected_set.clear();
-            self.selected_set.insert(iid);
-            self.selected = Some(iid);
-            self.selection_anchor = Some(iid);
-            self.scene_dirty = true;
+            self.select_instance(Some(iid));
         }
     }
 
-    pub(crate) fn draw_stair_highlight_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
-        if !self.stair_highlight_open {
+    pub(crate) fn draw_stair_highlight_panel(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {
+        if !self.stair.open {
             return;
         }
-        if self.stair_report.is_none() {
+        if self.stair.report.is_none() {
             self.refresh_stair_highlight();
         }
 
-        let side_c = Container::new(ctx, Surface::Panel);
-        let panel = side_c
-            .edge("sls_stair_highlight_panel", Edge::Right)
-            .default_size(250.0)
-            .min_size(210.0)
-            .max_size(520.0)
-            .resizable(true);
-        let frame = side_c
-            .edge_frame(t.panel)
-            .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_10 as i8));
-
-        let mut close_now = false;
         let mut config_changed = false;
         let mut select_part: Option<nestcraft_core::model::InstanceId> = None;
 
-        side_c.show_edge(ui, panel, frame, |ui| {
-            scope(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
-
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Stair Highlight").strong().color(t.text));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if button(ui, "×", Button::Small)
-                            .backing_on_hover_text("Close Stair Highlight")
-                            .clicked()
-                        {
-                            close_now = true;
-                        }
-                    });
-                });
-
+        let close_now = draw_analysis_sidebar(
+            ui,
+            t,
+            "sls_stair_highlight_panel",
+            "Stair Highlight",
+            [250.0, 210.0, 520.0],
+            |_| {},
+            |ui| {
                 row(ui, "Max Angle", |ui| {
-                    let min_allowed = (self.stair_config.min_angle_deg + 0.5).max(5.0);
+                    let min_allowed = (self.stair.config.min_angle_deg + 0.5).max(5.0);
                     let resp = ui.add(
-                        egui::Slider::new(&mut self.stair_config.max_angle_deg, min_allowed..=45.0)
+                        egui::Slider::new(&mut self.stair.config.max_angle_deg, min_allowed..=45.0)
                             .step_by(0.5)
                             .suffix("°"),
                     );
@@ -695,9 +674,9 @@ impl NestCraftApp {
                 });
 
                 row(ui, "Flat Cutoff", |ui| {
-                    let max_allowed = (self.stair_config.max_angle_deg - 0.5).clamp(0.5, 5.0);
+                    let max_allowed = (self.stair.config.max_angle_deg - 0.5).clamp(0.5, 5.0);
                     let resp = ui.add(
-                        egui::Slider::new(&mut self.stair_config.min_angle_deg, 0.2..=max_allowed)
+                        egui::Slider::new(&mut self.stair.config.min_angle_deg, 0.2..=max_allowed)
                             .step_by(0.1)
                             .suffix("°"),
                     );
@@ -712,9 +691,9 @@ impl NestCraftApp {
                     .iter()
                     .enumerate()
                     .min_by(|(_, a), (_, b)| {
-                        (*a - self.stair_config.layer_thickness_mm)
+                        (*a - self.stair.config.layer_thickness_mm)
                             .abs()
-                            .total_cmp(&(*b - self.stair_config.layer_thickness_mm).abs())
+                            .total_cmp(&(*b - self.stair.config.layer_thickness_mm).abs())
                     })
                     .map_or(1, |(i, _)| i);
                 ui.horizontal(|ui| {
@@ -733,24 +712,23 @@ impl NestCraftApp {
                         })
                         .inner
                     {
-                        self.stair_config.layer_thickness_mm = LAYER_PRESETS[layer_idx];
+                        self.stair.config.layer_thickness_mm = LAYER_PRESETS[layer_idx];
                         config_changed = true;
                     }
                 });
 
-                let mut dir_idx = match self.stair_config.direction {
-                    nestcraft_core::stair::StairDirection::Both => 0,
-                    nestcraft_core::stair::StairDirection::Upskin => 1,
-                    nestcraft_core::stair::StairDirection::Downskin => 2,
-                };
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Surfaces").small().color(t.text_dim));
                     if ui
                         .push_id("sls_stair_dir_seg", |ui| {
-                            segmented(
+                            segmented_enum(
                                 ui,
-                                &mut dir_idx,
-                                &["Both", "Upskin", "Downskin"],
+                                &mut self.stair.config.direction,
+                                &[
+                                    (nestcraft_core::stair::StairDirection::Both, "Both"),
+                                    (nestcraft_core::stair::StairDirection::Upskin, "Upskin"),
+                                    (nestcraft_core::stair::StairDirection::Downskin, "Downskin"),
+                                ],
                                 Segments {
                                     dense: true,
                                     ..Default::default()
@@ -759,11 +737,6 @@ impl NestCraftApp {
                         })
                         .inner
                     {
-                        self.stair_config.direction = match dir_idx {
-                            1 => nestcraft_core::stair::StairDirection::Upskin,
-                            2 => nestcraft_core::stair::StairDirection::Downskin,
-                            _ => nestcraft_core::stair::StairDirection::Both,
-                        };
                         config_changed = true;
                     }
                 });
@@ -772,15 +745,15 @@ impl NestCraftApp {
                     ui,
                     "sls_stair_selected_only",
                     "Selected parts only",
-                    self.stair_selected_only,
+                    self.stair.selected_only,
                 ) {
-                    self.stair_selected_only = !self.stair_selected_only;
+                    self.stair.selected_only = !self.stair.selected_only;
                     config_changed = true;
                 }
 
                 ui.separator();
 
-                if let Some(rep) = &self.stair_report {
+                if let Some(rep) = &self.stair.report {
                     value_row(
                         ui,
                         "Affected Area",
@@ -809,8 +782,7 @@ impl NestCraftApp {
                     ui.horizontal(|ui| {
                         for (label, sev) in [("Mild", 0.0_f32), ("Moderate", 0.5), ("Severe", 1.0)] {
                             let [r, g, b, _] = nestcraft_core::stair::stair_rgba(sev);
-                            let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                            ui.painter().rect_filled(dot, 2.0, egui::Color32::from_rgb(r, g, b));
+                            color_swatch(ui, egui::Color32::from_rgb(r, g, b));
                             ui.label(egui::RichText::new(label).small().color(t.text_dim));
                         }
                     });
@@ -834,9 +806,7 @@ impl NestCraftApp {
                                         egui::Color32::from_rgb(r, g, b)
                                     };
                                     let resp = ui.horizontal(|ui| {
-                                        let (dot, _) =
-                                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                                        ui.painter().rect_filled(dot, 2.0, swatch);
+                                        color_swatch(ui, swatch);
                                         let is_sel = self.selected_set.contains(&p.instance_id);
                                         let lbl = if let Some(wa) = p.worst_angle_deg {
                                             format!("{} — {:.1}% (min {:.1}°)", p.name, p.stair_area_pct, wa)
@@ -852,21 +822,17 @@ impl NestCraftApp {
                             });
                     }
                 }
-            });
-        });
+            },
+        );
 
         if close_now {
             self.toggle_stair_highlight();
         } else if config_changed {
-            self.stair_config = self.stair_config.sanitized();
+            self.stair.config = self.stair.config.sanitized();
             self.refresh_stair_highlight();
         } else if let Some(iid) = select_part {
-            self.selected_set.clear();
-            self.selected_set.insert(iid);
-            self.selected = Some(iid);
-            self.selection_anchor = Some(iid);
-            self.scene_dirty = true;
-            if self.stair_selected_only {
+            self.select_instance(Some(iid));
+            if self.stair.selected_only {
                 self.refresh_stair_highlight();
             }
         }

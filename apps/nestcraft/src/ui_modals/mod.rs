@@ -17,7 +17,9 @@ pub(crate) mod split;
 pub(crate) mod sprue;
 mod transform;
 
+use nestcraft_core::label::GlobalAxisSide;
 use solidcraft_ui_kit::container::{Container, Surface};
+use solidcraft_ui_kit::{Button, Segments, button, row, segmented};
 
 pub(super) fn centered_modal_window<'a>(
     ctx: &egui::Context,
@@ -32,6 +34,136 @@ pub(super) fn centered_modal_window<'a>(
         .movable(true)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
+}
+
+pub(crate) fn floating_tool_window<'a>(
+    ctx: &egui::Context,
+    title: impl Into<egui::WidgetText>,
+    open: &'a mut bool,
+    top_offset: f32,
+) -> egui::Window<'a> {
+    let content = ctx.content_rect();
+    Container::new(ctx, Surface::Window)
+        .window(title)
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .movable(true)
+        .pivot(egui::Align2::RIGHT_TOP)
+        .default_pos(egui::pos2(content.right() - 16.0, content.top() + top_offset))
+}
+
+pub(crate) fn dense_segmented_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    idx: &mut usize,
+    labels: &[&str],
+) -> bool {
+    let prev = *idx;
+    row(ui, label, |ui| {
+        ui.push_id(id_salt, |ui| {
+            segmented(
+                ui,
+                idx,
+                labels,
+                Segments {
+                    dense: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .inner
+    });
+    *idx != prev
+}
+
+pub(crate) fn segmented_enum<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+    style: Segments,
+) -> bool {
+    let mut idx = options
+        .iter()
+        .position(|(v, _)| *v == *value)
+        .unwrap_or(0);
+    let labels: Vec<&str> = options.iter().map(|(_, lbl)| *lbl).collect();
+    if segmented(ui, &mut idx, &labels, style)
+        && let Some((chosen, _)) = options.get(idx)
+    {
+        *value = *chosen;
+        return true;
+    }
+    false
+}
+
+pub(crate) fn global_side_picker(
+    ui: &mut egui::Ui,
+    current: &mut GlobalAxisSide,
+    rows: &[[GlobalAxisSide; 3]; 2],
+) -> bool {
+    let mut changed = false;
+    row(ui, "Global Side", |ui| {
+        ui.vertical(|ui| {
+            for side_row in rows {
+                ui.horizontal(|ui| {
+                    for &side in side_row {
+                        let tone = if *current == side {
+                            Button::Primary
+                        } else {
+                            Button::Small
+                        };
+                        if button(ui, side.label(), tone).clicked() {
+                            *current = side;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+        });
+    });
+    changed
+}
+
+pub(crate) fn copies_preset_row(
+    ui: &mut egui::Ui,
+    copies: &mut usize,
+    presets: &[usize],
+) -> bool {
+    let mut changed = false;
+    row(ui, "Copies", |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::DragValue::new(copies)
+                        .range(1..=200)
+                        .speed(0.2)
+                        .prefix("×"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            for &preset in presets {
+                let lbl = if preset == 1 {
+                    "1".to_owned()
+                } else {
+                    format!("×{preset}")
+                };
+                let tone = if *copies == preset {
+                    Button::Primary
+                } else {
+                    Button::Small
+                };
+                if button(ui, &lbl, tone).clicked() {
+                    *copies = preset;
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
 }
 
 pub(super) fn centered_progress_window(

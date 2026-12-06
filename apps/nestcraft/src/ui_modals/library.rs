@@ -121,7 +121,7 @@ impl NestCraftApp {
                                         } else {
                                             Button::Small
                                         };
-                                        if button(ui, &sides.to_string(), tone).clicked() {
+                                        if button(ui, sides.to_string(), tone).clicked() {
                                             self.library.poly_sides = sides;
                                         }
                                     }

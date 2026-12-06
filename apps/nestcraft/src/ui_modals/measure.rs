@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use super::{floating_tool_window, segmented_enum};
 use crate::app::NestCraftApp;
 use crate::viewport;
 use nestcraft_core::measure::{
@@ -16,11 +17,8 @@ use nestcraft_core::measure::{
 };
 use nestcraft_core::model::{InstanceId, PartId};
 use nestcraft_core::voxel::MeshBvh;
-use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
-use solidcraft_ui_kit::{
-    Button, Segments, StatusTone, button, row, segmented, status_line,
-};
-use solidcraft_viewport::Camera;
+use solidcraft_ui_kit::container::BackingTooltipExt as _;
+use solidcraft_ui_kit::{Button, Segments, StatusTone, button, row, status_line};
 
 /// Active interactive tool inside Measure Studio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -224,8 +222,6 @@ pub(crate) struct MeasurementEntry {
 pub(crate) struct MeasureUiState {
     pub(crate) open: bool,
     pub(crate) target_instance_ids: Vec<InstanceId>,
-    pub(crate) prev_camera: Option<Camera>,
-    pub(crate) hud_rect: Option<egui::Rect>,
     pub(crate) mode: MeasureToolMode,
     pub(crate) snaps: SnapSettings,
     pub(crate) crease_angle_deg: f32,
@@ -250,8 +246,6 @@ impl Default for MeasureUiState {
         Self {
             open: false,
             target_instance_ids: Vec::new(),
-            prev_camera: None,
-            hud_rect: None,
             mode: MeasureToolMode::PointToPoint,
             snaps: SnapSettings::default(),
             crease_angle_deg: 28.0,
@@ -284,51 +278,17 @@ fn mid3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 impl NestCraftApp {
     /// Open Measure Studio isolating the currently selected part(s).
     pub(crate) fn open_measure_studio(&mut self, initial_mode: Option<MeasureToolMode>) {
-        let mut targets: Vec<InstanceId> = self
-            .job
-            .instances
-            .iter()
-            .filter(|i| self.selected_set.contains(&i.id))
-            .map(|i| i.id)
-            .collect();
-        if targets.is_empty()
-            && let Some(sel) = self.selected
-            && self.job.instances.iter().any(|i| i.id == sel)
-        {
-            targets.push(sel);
-        }
+        let targets = self.ordered_selected_ids();
         if targets.is_empty() {
             self.status = "Select one or more parts to open Measure Studio.".to_owned();
             return;
         }
 
-        if self.error_inspect.is_some() {
-            self.close_error_inspection();
-        }
-        if self.label_ui.open {
-            self.close_labels_studio();
-        }
-        if self.sprue_ui.open {
-            self.close_sprue_studio();
-        }
-        self.rotate_gizmo_open = false;
-        self.drag_state = None;
-        self.rotate_drag = None;
-        self.clear_align_face_mode();
-        self.zoom_rect_mode = false;
-        self.zoom_rect = None;
-
-        if !self.measure_ui.open {
-            self.measure_ui.prev_camera = Some(self.camera);
-        }
+        self.enter_isolated_studio();
 
         self.measure_ui.target_instance_ids = targets;
-        self.measure_ui.pending_picks.clear();
-        self.measure_ui.hovered_snap = None;
         self.measure_ui.measurements.clear();
         self.measure_ui.selected_measurement = None;
-        self.measure_ui.heatmap_report = None;
-        self.measure_ui.heatmap_visible = false;
 
         if let Some(mode) = initial_mode {
             self.measure_ui.mode = mode;
@@ -356,18 +316,7 @@ impl NestCraftApp {
         if !self.measure_ui.open {
             return;
         }
-        if let Some(prev_cam) = self.measure_ui.prev_camera.take() {
-            self.camera = prev_cam;
-        }
-        self.measure_ui.open = false;
-        self.measure_ui.hud_rect = None;
-        self.measure_ui.pending_picks.clear();
-        self.measure_ui.hovered_snap = None;
-        self.measure_ui.feature_index = None;
-        self.measure_ui.bvh_cache.clear();
-        self.measure_ui.heatmap_report = None;
-        self.measure_ui.heatmap_visible = false;
-        self.mark_dirty();
+        self.close_active_studio();
         self.status = "Exited Measure Studio.".to_owned();
     }
 
@@ -653,17 +602,8 @@ impl NestCraftApp {
         let mut run_heatmap = false;
         let mut copy_summary = false;
 
-        let win = Container::new(ctx, Surface::Window)
-            .window("Measure Studio")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .movable(true)
-            .default_width(340.0)
-            .default_pos(egui::pos2(
-                (ctx.content_rect().right() - 360.0).max(16.0),
-                ctx.content_rect().top() + 86.0,
-            ));
+        let win = floating_tool_window(ctx, "Measure Studio", &mut open, 86.0)
+            .default_width(340.0);
 
         win.show(ctx, |ui| {
             // --- 1. Measurement Tools ---
@@ -694,16 +634,16 @@ impl NestCraftApp {
                         let btn = egui::Button::new(*lbl)
                             .selected(active)
                             .min_size(egui::vec2(150.0, 26.0));
-                        if ui.add(btn).backing_on_hover_text(*tip).clicked() {
-                            if self.measure_ui.mode != *mode {
-                                self.measure_ui.mode = *mode;
-                                self.measure_ui.pending_picks.clear();
-                                dirty = true;
-                                if *mode == MeasureToolMode::ThicknessHeatmap
-                                    && self.measure_ui.heatmap_report.is_none()
-                                {
-                                    run_heatmap = true;
-                                }
+                        if ui.add(btn).backing_on_hover_text(*tip).clicked()
+                            && self.measure_ui.mode != *mode
+                        {
+                            self.measure_ui.mode = *mode;
+                            self.measure_ui.pending_picks.clear();
+                            dirty = true;
+                            if *mode == MeasureToolMode::ThicknessHeatmap
+                                && self.measure_ui.heatmap_report.is_none()
+                            {
+                                run_heatmap = true;
                             }
                         }
                         if idx % 2 == 1 {
@@ -718,19 +658,15 @@ impl NestCraftApp {
                 MeasureToolMode::CircularAuto | MeasureToolMode::Circular3Pt
             ) {
                 ui.add_space(4.0);
-                let mut sub_idx = usize::from(self.measure_ui.mode == MeasureToolMode::Circular3Pt);
-                let changed = segmented(
+                if segmented_enum(
                     ui,
-                    &mut sub_idx,
-                    &["Auto Edge Loop", "3-Point Fit"],
+                    &mut self.measure_ui.mode,
+                    &[
+                        (MeasureToolMode::CircularAuto, "Auto Edge Loop"),
+                        (MeasureToolMode::Circular3Pt, "3-Point Fit"),
+                    ],
                     Segments::default(),
-                );
-                if changed {
-                    self.measure_ui.mode = if sub_idx == 1 {
-                        MeasureToolMode::Circular3Pt
-                    } else {
-                        MeasureToolMode::CircularAuto
-                    };
+                ) {
                     self.measure_ui.pending_picks.clear();
                     dirty = true;
                 }

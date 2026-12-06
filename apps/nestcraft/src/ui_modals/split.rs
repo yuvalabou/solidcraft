@@ -12,11 +12,12 @@ use nestcraft_core::cut::{
     preview_cut_pins, split_mesh_by_plane,
 };
 use nestcraft_core::model::{Aabb, InstanceId, TriMesh};
-use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
+use solidcraft_ui_kit::container::BackingTooltipExt as _;
 use solidcraft_ui_kit::{
-    Button, Segments, StatusTone, button, checkbox_row, row, segmented, status_line,
+    Button, Segments, StatusTone, button, checkbox_row, row, status_line,
 };
 
+use super::{floating_tool_window, segmented_enum};
 use crate::app::{CalcOutcome, NestCraftApp};
 use crate::viewport::{FacePick, SplitOverlayPreview};
 
@@ -134,16 +135,11 @@ impl NestCraftApp {
 
     /// Handle a viewport face click while `Part Plane` picking is active.
     pub(crate) fn on_split_face_picked(&mut self, pick: &FacePick) {
-        let part_name = self
-            .job
-            .instance(pick.instance_id)
-            .and_then(|inst| self.job.part(inst.part_id))
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Part".to_owned());
+        let label = self.instance_label(pick.instance_id);
         self.split_ui.mode = SplitPlaneMode::PartPlane;
         self.split_ui.picked_origin = Some(pick.face_center);
         self.split_ui.picked_normal = Some(pick.world_normal);
-        self.split_ui.picked_source_label = Some(format!("#{} {part_name}", pick.instance_id.0));
+        self.split_ui.picked_source_label = Some(label.clone());
         self.split_ui.plane_offset_mm = 0.0;
         self.split_ui.flip_normal = false;
         self.split_ui.picking_face = false;
@@ -155,25 +151,9 @@ impl NestCraftApp {
         self.collision_overlay_nonempty = true;
         self.rebuild_analysis_overlay();
         self.status = format!(
-            "Picked split plane from #{} {part_name} (normal [{:.2}, {:.2}, {:.2}])",
-            pick.instance_id.0, pick.world_normal[0], pick.world_normal[1], pick.world_normal[2]
+            "Picked split plane from {label} (normal [{:.2}, {:.2}, {:.2}])",
+            pick.world_normal[0], pick.world_normal[1], pick.world_normal[2]
         );
-    }
-
-    /// Ordered list of currently targeted instance IDs (primary selection first).
-    pub(crate) fn split_target_ids(&self) -> Vec<InstanceId> {
-        let mut out = Vec::new();
-        if let Some(primary) = self.selected
-            && self.job.instance(primary).is_some()
-        {
-            out.push(primary);
-        }
-        for inst in &self.job.instances {
-            if self.selected_set.contains(&inst.id) && !out.contains(&inst.id) {
-                out.push(inst.id);
-            }
-        }
-        out
     }
 
     /// Combined world AABB across `ids`, or `None` if empty.
@@ -217,7 +197,7 @@ impl NestCraftApp {
     }
 
     fn center_split_position_for_current_mode(&mut self) {
-        let ids = self.split_target_ids();
+        let ids = self.ordered_selected_ids();
         if let Some((lo, hi)) = self.split_axis_range(&ids) {
             self.split_ui.position_mm = 0.5 * (lo + hi);
         }
@@ -225,7 +205,7 @@ impl NestCraftApp {
 
     /// Compute the active world-space [`CutPlane`] from the current modal state.
     pub(crate) fn active_split_plane(&self) -> Option<CutPlane> {
-        let ids = self.split_target_ids();
+        let ids = self.ordered_selected_ids();
         let base = match self.split_ui.mode {
             SplitPlaneMode::WorldAxis => {
                 if ids.is_empty() {
@@ -262,7 +242,7 @@ impl NestCraftApp {
         if !self.split_ui.open {
             return None;
         }
-        let ids = self.split_target_ids();
+        let ids = self.ordered_selected_ids();
         let bounds = self.split_combined_world_bounds(&ids)?;
         let plane = self.active_split_plane()?;
         Some(SplitOverlayPreview {
@@ -305,7 +285,7 @@ impl NestCraftApp {
         if !self.split_ui.open {
             return;
         }
-        let ids = self.split_target_ids();
+        let ids = self.ordered_selected_ids();
         let plane = self.active_split_plane();
         let key = self.compute_split_preview_key(&ids, plane.as_ref());
         if key == self.split_ui.preview_cache_key {
@@ -328,13 +308,7 @@ impl NestCraftApp {
             self.split_ui.preview_pin_note = None;
             return;
         };
-        let Some(inst) = self.job.instance(primary_id) else {
-            return;
-        };
-        let Some(proto) = self.job.part(inst.part_id) else {
-            return;
-        };
-        if let Ok(world_mesh) = proto.mesh.transformed(&inst.transform) {
+        if let Some(world_mesh) = self.snapshot_world_mesh(primary_id) {
             let (pins, note) = preview_cut_pins(&world_mesh, &plane, &self.split_ui.pins);
             self.split_ui.preview_pins = pins;
             self.split_ui.preview_pin_note = note;
@@ -350,18 +324,11 @@ impl NestCraftApp {
             return;
         }
 
-        let target_ids = self.split_target_ids();
+        let target_ids = self.ordered_selected_ids();
         let target_label = if target_ids.is_empty() {
             "No part selected".to_owned()
         } else if target_ids.len() == 1 {
-            let id = target_ids[0];
-            let name = self
-                .job
-                .instance(id)
-                .and_then(|i| self.job.part(i.part_id))
-                .map(|p| p.name.as_str())
-                .unwrap_or("Part");
-            format!("#{id} {name}", id = id.0)
+            self.instance_label(target_ids[0])
         } else {
             format!("{} selected parts", target_ids.len())
         };
@@ -383,20 +350,9 @@ impl NestCraftApp {
         let mut recenter_needed = false;
         let busy = self.calc_task.is_some() || self.is_nest3d_running();
 
-        let default_pos = egui::pos2(
-            (ctx.content_rect().right() - 372.0).max(24.0),
-            ctx.content_rect().top() + 130.0,
-        );
-
-        Container::new(ctx, Surface::Window)
-            .window("Cut / Split Part")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .movable(true)
+        floating_tool_window(ctx, "Cut / Split Part", &mut open, 130.0)
             .default_width(344.0)
             .max_width(344.0)
-            .default_pos(default_pos)
             .show(ctx, |ui| {
                 // 1. Target summary
                 row(ui, "Target", |ui| {
@@ -404,27 +360,21 @@ impl NestCraftApp {
                 });
 
                 // 2. Plane definition mode
-                let mut mode_idx = match self.split_ui.mode {
-                    SplitPlaneMode::WorldAxis => 0,
-                    SplitPlaneMode::LocalAxis => 1,
-                    SplitPlaneMode::PartPlane => 2,
-                };
                 row(ui, "Plane", |ui| {
-                    if segmented(
+                    if segmented_enum(
                         ui,
-                        &mut mode_idx,
-                        &["World", "Part Local", "Part Plane"],
+                        &mut self.split_ui.mode,
+                        &[
+                            (SplitPlaneMode::WorldAxis, "World"),
+                            (SplitPlaneMode::LocalAxis, "Part Local"),
+                            (SplitPlaneMode::PartPlane, "Part Plane"),
+                        ],
                         Segments {
                             dense: true,
                             workspace_accent: true,
                             ..Default::default()
                         },
                     ) {
-                        self.split_ui.mode = match mode_idx {
-                            0 => SplitPlaneMode::WorldAxis,
-                            1 => SplitPlaneMode::LocalAxis,
-                            _ => SplitPlaneMode::PartPlane,
-                        };
                         self.split_ui.last_error = None;
                         if self.split_ui.mode == SplitPlaneMode::PartPlane {
                             if self.split_ui.picked_origin.is_none() {
@@ -442,23 +392,21 @@ impl NestCraftApp {
                 // 3. Plane-specific controls
                 match self.split_ui.mode {
                     SplitPlaneMode::WorldAxis | SplitPlaneMode::LocalAxis => {
-                        let mut ax_idx = self.split_ui.axis.index();
                         row(ui, "Axis", |ui| {
-                            if segmented(
+                            if segmented_enum(
                                 ui,
-                                &mut ax_idx,
-                                &["X", "Y", "Z"],
+                                &mut self.split_ui.axis,
+                                &[
+                                    (CutAxis::X, "X"),
+                                    (CutAxis::Y, "Y"),
+                                    (CutAxis::Z, "Z"),
+                                ],
                                 Segments {
                                     dense: true,
                                     workspace_accent: true,
                                     ..Default::default()
                                 },
                             ) {
-                                self.split_ui.axis = match ax_idx {
-                                    0 => CutAxis::X,
-                                    1 => CutAxis::Y,
-                                    _ => CutAxis::Z,
-                                };
                                 recenter_needed = true;
                             }
                         });
@@ -561,28 +509,21 @@ impl NestCraftApp {
                 ui.separator();
 
                 // 4. Output keep mode & checkboxes
-                let mut keep_idx = match self.split_ui.keep {
-                    CutKeep::Both => 0,
-                    CutKeep::Positive => 1,
-                    CutKeep::Negative => 2,
-                };
                 row(ui, "Keep", |ui| {
-                    if segmented(
+                    segmented_enum(
                         ui,
-                        &mut keep_idx,
-                        &["Both", "+ Side", "- Side"],
+                        &mut self.split_ui.keep,
+                        &[
+                            (CutKeep::Both, "Both"),
+                            (CutKeep::Positive, "+ Side"),
+                            (CutKeep::Negative, "- Side"),
+                        ],
                         Segments {
                             dense: true,
                             workspace_accent: true,
                             ..Default::default()
                         },
-                    ) {
-                        self.split_ui.keep = match keep_idx {
-                            0 => CutKeep::Both,
-                            1 => CutKeep::Positive,
-                            _ => CutKeep::Negative,
-                        };
-                    }
+                    );
                 });
 
                 if checkbox_row(
@@ -654,27 +595,20 @@ impl NestCraftApp {
                             "Radial and depth clearance added to female sockets (0.20–0.30 mm typical for SLS PA12)",
                         );
                     });
-                    let mut side_idx = match self.split_ui.pins.pin_side {
-                        PinSide::Negative => 0,
-                        PinSide::Positive => 1,
-                    };
                     row(ui, "Pins on", |ui| {
-                        if segmented(
+                        segmented_enum(
                             ui,
-                            &mut side_idx,
-                            &["- Side", "+ Side"],
+                            &mut self.split_ui.pins.pin_side,
+                            &[
+                                (PinSide::Negative, "- Side"),
+                                (PinSide::Positive, "+ Side"),
+                            ],
                             Segments {
                                 dense: true,
                                 workspace_accent: true,
                                 ..Default::default()
                             },
-                        ) {
-                            self.split_ui.pins.pin_side = if side_idx == 0 {
-                                PinSide::Negative
-                            } else {
-                                PinSide::Positive
-                            };
-                        }
+                        );
                     });
 
                     if let Some(note) = &self.split_ui.preview_pin_note {
@@ -722,6 +656,11 @@ impl NestCraftApp {
                 });
             });
 
+        if self.split_ui.picking_face && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.split_ui.picking_face = false;
+            self.status = "Cancelled split face picking".to_owned();
+        }
+
         if recenter_needed {
             self.center_split_position_for_current_mode();
         }
@@ -747,7 +686,7 @@ impl NestCraftApp {
 
     /// Snapshot target world meshes and execute [`split_mesh_by_plane`] on a background worker.
     pub(crate) fn start_split_operation(&mut self) {
-        let target_ids = self.split_target_ids();
+        let target_ids = self.ordered_selected_ids();
         if target_ids.is_empty() {
             self.split_ui.last_error = Some("Select at least one part to split.".to_owned());
             return;
@@ -760,18 +699,8 @@ impl NestCraftApp {
 
         let mut snapshots: Vec<(InstanceId, TriMesh)> = Vec::with_capacity(target_ids.len());
         for id in target_ids {
-            let Some(inst) = self.job.instance(id) else {
-                continue;
-            };
-            let Some(proto) = self.job.part(inst.part_id) else {
-                continue;
-            };
-            match proto.mesh.transformed(&inst.transform) {
-                Ok(m) => snapshots.push((id, m)),
-                Err(e) => {
-                    self.split_ui.last_error = Some(format!("Failed to transform #{}: {e}", id.0));
-                    return;
-                }
+            if let Some(m) = self.snapshot_world_mesh(id) {
+                snapshots.push((id, m));
             }
         }
         if snapshots.is_empty() {

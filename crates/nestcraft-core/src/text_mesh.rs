@@ -99,25 +99,6 @@ impl Default for TextMeshOptions {
     }
 }
 
-/// Lay out single-line or multiline `text` into 2D triangulated glyph polygons in normalized font units.
-pub fn layout_text_2d(
-    text: &str,
-    font_bytes: Option<&[u8]>,
-    font_index: u32,
-    font_weight: f32,
-    letter_spacing: f32,
-) -> TextLayout2D {
-    layout_text_2d_multiline(
-        text,
-        font_bytes,
-        font_index,
-        font_weight,
-        letter_spacing,
-        1.25,
-        TextAlign::Center,
-    )
-}
-
 /// Lay out single-line or multiline (`\n`-separated) `text` with configurable line spacing & alignment.
 pub fn layout_text_2d_multiline(
     text: &str,
@@ -592,7 +573,7 @@ fn clean_ring(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
     out
 }
 
-fn signed_area_2d(pts: &[[f32; 2]]) -> f32 {
+pub(crate) fn signed_area_2d(pts: &[[f32; 2]]) -> f32 {
     let n = pts.len();
     if n < 3 {
         return 0.0;
@@ -606,7 +587,7 @@ fn signed_area_2d(pts: &[[f32; 2]]) -> f32 {
     0.5 * sum
 }
 
-fn point_in_ring(p: [f32; 2], ring: &[[f32; 2]]) -> bool {
+pub(crate) fn point_in_ring(p: [f32; 2], ring: &[[f32; 2]]) -> bool {
     let n = ring.len();
     let mut inside = false;
     let mut j = n.saturating_sub(1);
@@ -848,7 +829,7 @@ fn bridge_hole_into_outer(
     Some(out)
 }
 
-fn ear_clip_indices(verts: &[[f32; 2]], ring: &[u32]) -> Option<Vec<[u32; 3]>> {
+pub(crate) fn ear_clip_indices(verts: &[[f32; 2]], ring: &[u32]) -> Option<Vec<[u32; 3]>> {
     if ring.len() < 3 {
         return None;
     }

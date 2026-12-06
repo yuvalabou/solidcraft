@@ -1,7 +1,7 @@
-use super::centered_modal_window;
+use super::{centered_modal_window, segmented_enum};
 use crate::app::*;
 use solidcraft_ui_kit::{
-    Button, Segments, StatusTone, button, checkbox_row, row, segmented, status_line,
+    Button, Segments, StatusTone, button, checkbox_row, row, status_line,
 };
 
 impl NestCraftApp {
@@ -30,34 +30,24 @@ impl NestCraftApp {
         let sel_count = self.selected_set.len();
 
         centered_modal_window(ctx, "Printable A4 Cleaning Sheet", &mut open).show(ctx, |ui| {
+            let dense = || Segments {
+                dense: true,
+                ..Default::default()
+            };
             row(ui, "Scope", |ui| {
-                let mut scope_idx = match self.cleaning_sheet_config.scope {
-                    CleaningSheetScope::Selected => 0,
-                    CleaningSheetScope::AllVisible => 1,
-                    CleaningSheetScope::InsideMachine => 2,
-                };
                 let sel_label = format!("Selected ({sel_count})");
-                let labels = [sel_label.as_str(), "All Visible", "Inside Machine"];
-                if ui
-                    .push_id("cs_scope_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut scope_idx,
-                            &labels,
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                {
-                    self.cleaning_sheet_config.scope = match scope_idx {
-                        0 => CleaningSheetScope::Selected,
-                        1 => CleaningSheetScope::AllVisible,
-                        _ => CleaningSheetScope::InsideMachine,
-                    };
-                }
+                ui.push_id("cs_scope_seg", |ui| {
+                    segmented_enum(
+                        ui,
+                        &mut self.cleaning_sheet_config.scope,
+                        &[
+                            (CleaningSheetScope::Selected, sel_label.as_str()),
+                            (CleaningSheetScope::AllVisible, "All Visible"),
+                            (CleaningSheetScope::InsideMachine, "Inside Machine"),
+                        ],
+                        dense(),
+                    )
+                });
             });
 
             if checkbox_row(
@@ -71,135 +61,76 @@ impl NestCraftApp {
             }
 
             row(ui, "Sort By", |ui| {
-                let mut sort_idx = match self.cleaning_sheet_config.sort {
-                    CleaningSheetSort::SizeDesc => 0,
-                    CleaningSheetSort::NameAsc => 1,
-                    CleaningSheetSort::QtyDesc => 2,
-                    CleaningSheetSort::GroupThenName => 3,
-                };
-                if ui
-                    .push_id("cs_sort_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut sort_idx,
-                            &["Size", "Name", "Qty", "Group"],
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                {
-                    self.cleaning_sheet_config.sort = match sort_idx {
-                        0 => CleaningSheetSort::SizeDesc,
-                        1 => CleaningSheetSort::NameAsc,
-                        2 => CleaningSheetSort::QtyDesc,
-                        _ => CleaningSheetSort::GroupThenName,
-                    };
-                }
+                ui.push_id("cs_sort_seg", |ui| {
+                    segmented_enum(
+                        ui,
+                        &mut self.cleaning_sheet_config.sort,
+                        &[
+                            (CleaningSheetSort::SizeDesc, "Size"),
+                            (CleaningSheetSort::NameAsc, "Name"),
+                            (CleaningSheetSort::QtyDesc, "Qty"),
+                            (CleaningSheetSort::GroupThenName, "Group"),
+                        ],
+                        dense(),
+                    )
+                });
             });
 
             row(ui, "Default Layout", |ui| {
-                let mut layout_idx = match self.cleaning_sheet_config.default_layout {
-                    CleaningSheetLayout::Table => 0,
-                    CleaningSheetLayout::Grid3 => 1,
-                };
-                if ui
-                    .push_id("cs_layout_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut layout_idx,
-                            &["Table View", "Card Grid (3-col)"],
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                {
-                    self.cleaning_sheet_config.default_layout = if layout_idx == 1 {
-                        CleaningSheetLayout::Grid3
-                    } else {
-                        CleaningSheetLayout::Table
-                    };
-                }
+                ui.push_id("cs_layout_seg", |ui| {
+                    segmented_enum(
+                        ui,
+                        &mut self.cleaning_sheet_config.default_layout,
+                        &[
+                            (CleaningSheetLayout::Table, "Table View"),
+                            (CleaningSheetLayout::Grid3, "Card Grid (3-col)"),
+                        ],
+                        dense(),
+                    )
+                });
             });
 
             row(ui, "Page", |ui| {
-                let mut orient_idx = match self.cleaning_sheet_config.page_orientation {
-                    CleaningSheetOrientation::Portrait => 0,
-                    CleaningSheetOrientation::Landscape => 1,
-                };
-                if ui
-                    .push_id("cs_orient_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut orient_idx,
-                            &["A4 Portrait", "A4 Landscape"],
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                {
-                    self.cleaning_sheet_config.page_orientation = if orient_idx == 1 {
-                        CleaningSheetOrientation::Landscape
-                    } else {
-                        CleaningSheetOrientation::Portrait
-                    };
-                }
+                ui.push_id("cs_orient_seg", |ui| {
+                    segmented_enum(
+                        ui,
+                        &mut self.cleaning_sheet_config.page_orientation,
+                        &[
+                            (CleaningSheetOrientation::Portrait, "A4 Portrait"),
+                            (CleaningSheetOrientation::Landscape, "A4 Landscape"),
+                        ],
+                        dense(),
+                    )
+                });
             });
 
             row(ui, "View Angle", |ui| {
-                let mut view_idx = match self.cleaning_sheet_config.view_mode {
-                    CleaningSheetViewMode::Isometric => 0,
-                    CleaningSheetViewMode::DualIsoAndOpposite => 1,
-                    CleaningSheetViewMode::CurrentCamera => 2,
-                };
-                if ui
-                    .push_id("cs_view_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut view_idx,
-                            &["Isometric", "Dual (Front + Back)", "Current View"],
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                {
-                    self.cleaning_sheet_config.view_mode = match view_idx {
-                        1 => CleaningSheetViewMode::DualIsoAndOpposite,
-                        2 => CleaningSheetViewMode::CurrentCamera,
-                        _ => CleaningSheetViewMode::Isometric,
-                    };
-                }
+                ui.push_id("cs_view_seg", |ui| {
+                    segmented_enum(
+                        ui,
+                        &mut self.cleaning_sheet_config.view_mode,
+                        &[
+                            (CleaningSheetViewMode::Isometric, "Isometric"),
+                            (
+                                CleaningSheetViewMode::DualIsoAndOpposite,
+                                "Dual (Front + Back)",
+                            ),
+                            (CleaningSheetViewMode::CurrentCamera, "Current View"),
+                        ],
+                        dense(),
+                    )
+                });
             });
 
             row(ui, "Shading", |ui| {
-                let mut shade_idx = usize::from(self.cleaning_sheet_config.keep_part_colors);
-                if ui
-                    .push_id("cs_shade_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut shade_idx,
-                            &["Print Grey", "Part Colors"],
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                {
-                    self.cleaning_sheet_config.keep_part_colors = shade_idx == 1;
-                }
+                ui.push_id("cs_shade_seg", |ui| {
+                    segmented_enum(
+                        ui,
+                        &mut self.cleaning_sheet_config.keep_part_colors,
+                        &[(false, "Print Grey"), (true, "Part Colors")],
+                        dense(),
+                    )
+                });
             });
 
             if checkbox_row(

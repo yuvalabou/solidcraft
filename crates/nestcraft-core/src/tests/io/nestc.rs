@@ -2,18 +2,8 @@ use super::*;
 use crate::model::{meshes_bit_equal, transform_from_translation_euler_deg};
 
 fn write_legacy_v1_nestc(job: &BuildJob) -> Vec<u8> {
-    let machine = match &job.machine {
-        MachineProfile::FormigaP110 => NestcMachine::FormigaP110,
-        MachineProfile::FarsoonHT403P => NestcMachine::FarsoonHT403P,
-        MachineProfile::Custom { name, size_mm } => NestcMachine::Custom {
-            name: name.clone(),
-            size_mm: *size_mm,
-        },
-    };
-    let bed_origin = match job.bed_origin {
-        BedOrigin::FrontLeft => NestcBedOrigin::FrontLeft,
-        BedOrigin::Center => NestcBedOrigin::Center,
-    };
+    let machine = job.machine.clone();
+    let bed_origin = job.bed_origin;
     let parts = job
         .parts
         .iter()
@@ -23,8 +13,7 @@ fn write_legacy_v1_nestc(job: &BuildJob) -> Vec<u8> {
             positions: p.mesh.positions.clone(),
             indices: p.mesh.indices.clone(),
             mesh_ref: None,
-            mesh_meta: None,
-            default_constraint: to_nestc_constraint(p.default_constraint),
+            default_constraint: p.default_constraint,
             quoting: p.quoting.clone(),
         })
         .collect();
@@ -44,7 +33,7 @@ fn write_legacy_v1_nestc(job: &BuildJob) -> Vec<u8> {
             id: i.id.0,
             part_id: i.part_id.0,
             transform: i.transform,
-            constraint: to_nestc_constraint(i.constraint),
+            constraint: i.constraint,
             locked: i.locked,
             hidden: i.hidden,
             transparent: i.transparent,
@@ -57,7 +46,6 @@ fn write_legacy_v1_nestc(job: &BuildJob) -> Vec<u8> {
         positions: z.mesh.positions.clone(),
         indices: z.mesh.indices.clone(),
         mesh_ref: None,
-        mesh_meta: None,
         position: z.position,
         rotation_deg: z.rotation_deg,
         clearance_mm: z.clearance_mm,
@@ -89,67 +77,6 @@ fn write_legacy_v1_nestc(job: &BuildJob) -> Vec<u8> {
         zip.write_all(&json).expect("write json");
         zip.finish().expect("finish zip");
     }
-    out.into_inner()
-}
-
-fn write_v2_with_nmesh_flags(job: &BuildJob, flags: u16) -> Vec<u8> {
-    let mut out = Cursor::new(Vec::new());
-    let mut blobs = BTreeMap::new();
-    let mut parts = Vec::new();
-    for p in &job.parts {
-        let blob = encode_nmesh_with_flags(&p.mesh, flags).expect("encode nmesh");
-        let mesh_ref = format!("meshes/{}.nmesh", sha256_hex(&blob));
-        blobs.entry(mesh_ref.clone()).or_insert(blob);
-        parts.push(NestcPart {
-            id: p.id.0,
-            name: p.name.clone(),
-            positions: Vec::new(),
-            indices: Vec::new(),
-            mesh_ref: Some(mesh_ref),
-            mesh_meta: Some(NestcMeshMeta::from_mesh(&p.mesh).expect("meta")),
-            default_constraint: to_nestc_constraint(p.default_constraint),
-            quoting: p.quoting.clone(),
-        });
-    }
-    let project = NestcProject {
-        version: NESTC_FORMAT_VERSION,
-        machine: NestcMachine::FormigaP110,
-        clearance_mm: job.clearance_mm,
-        wall_margin_mm: job.wall_margin_mm,
-        min_z_mm: job.min_z_mm,
-        bed_origin: NestcBedOrigin::FrontLeft,
-        material_id: job.material_id.clone(),
-        parts,
-        groups: Vec::new(),
-        instances: job
-            .instances
-            .iter()
-            .map(|i| NestcInstance {
-                id: i.id.0,
-                part_id: i.part_id.0,
-                transform: i.transform,
-                constraint: to_nestc_constraint(i.constraint),
-                locked: i.locked,
-                hidden: i.hidden,
-                transparent: i.transparent,
-                color: i.color,
-                group_id: i.group_id.map(|g| g.0),
-            })
-            .collect(),
-        no_build_zone: None,
-    };
-    let json = serde_json::to_vec(&project).expect("serialize");
-    let mut zip = ZipWriter::new(&mut out);
-    let opts = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(3));
-    zip.start_file(PROJECT_ENTRY, opts).expect("start project");
-    zip.write_all(&json).expect("write project");
-    for (name, blob) in blobs {
-        zip.start_file(&name, opts).expect("start nmesh");
-        zip.write_all(&blob).expect("write nmesh");
-    }
-    zip.finish().expect("finish zip");
     out.into_inner()
 }
 
@@ -205,7 +132,7 @@ fn roundtrips_build_job_through_nestc() {
 
     let bytes = write_nestc(&job).expect("write nestc");
 
-    // Verify v2 ZIP layout: project.json has version == 2, mesh_meta, no inline geometry, and meshes/*.nmesh entry.
+    // Verify v2 ZIP layout: project.json has version == 2, no inline geometry, and meshes/*.nmesh entry.
     {
         let mut archive = ZipArchive::new(Cursor::new(&bytes)).expect("zip");
         let mut entry = archive.by_name(PROJECT_ENTRY).expect("project.json");
@@ -216,7 +143,6 @@ fn roundtrips_build_job_through_nestc() {
         assert_eq!(parsed.version, 2);
         assert!(parsed.parts[0].positions.is_empty());
         assert!(parsed.parts[0].indices.is_empty());
-        assert!(parsed.parts[0].mesh_meta.is_some());
         assert!(parsed.parts[0].mesh_ref.as_deref().is_some_and(|r| r.starts_with("meshes/")));
         let nmesh_count = (0..archive.len())
             .filter(|&idx| {
@@ -365,14 +291,16 @@ fn hostile_nmesh_payloads_never_panic() {
     overlong.extend(std::iter::repeat_n(0x80_u8, 11));
     assert!(decode_nmesh(&overlong).is_err());
 
-    // Raw flags with NaN coordinate
-    let mut raw = encode_nmesh_with_flags(&valid_mesh, 0).expect("raw encode");
-    raw[NMESH_HEADER_BYTES..NMESH_HEADER_BYTES + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-    assert!(decode_nmesh(&raw).is_err());
-    // Raw flags with out-of-range index
-    let mut bad_idx = encode_nmesh_with_flags(&valid_mesh, 0).expect("raw encode");
-    let idx_off = NMESH_HEADER_BYTES + 36;
-    bad_idx[idx_off..idx_off + 4].copy_from_slice(&99_u32.to_le_bytes());
+    // Shuffled positions with NaN coordinate on vertex 0 (v_count == 3, x byte planes at stride 3)
+    let mut nan_pos = valid.clone();
+    let nan_bytes = f32::NAN.to_le_bytes();
+    for (plane, &b) in nan_bytes.iter().enumerate() {
+        nan_pos[NMESH_HEADER_BYTES + plane * 3] = b;
+    }
+    assert!(decode_nmesh(&nan_pos).is_err());
+    // Varint index stream with out-of-range index (99 -> zigzag 198 -> varint [0xc6, 0x01])
+    let mut bad_idx = valid[..NMESH_HEADER_BYTES + 36].to_vec();
+    bad_idx.extend_from_slice(&[0xc6, 0x01, 0x00, 0x00]);
     assert!(decode_nmesh(&bad_idx).is_err());
 }
 
@@ -406,25 +334,16 @@ fn nestc_v2_vs_v1_size_and_speed_benchmark() {
     let v1_read_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let t2 = std::time::Instant::now();
-    let v2_raw_bytes = write_v2_with_nmesh_flags(&job, 0);
-    let v2_raw_write_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    let v2_bytes = write_nestc(&job).expect("write v2");
+    let v2_write_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
     let t3 = std::time::Instant::now();
-    let v2_raw_loaded = read_nestc(&v2_raw_bytes).expect("read v2 raw");
-    let v2_raw_read_ms = t3.elapsed().as_secs_f64() * 1000.0;
-
-    let t4 = std::time::Instant::now();
-    let v2_bytes = write_nestc(&job).expect("write v2");
-    let v2_write_ms = t4.elapsed().as_secs_f64() * 1000.0;
-
-    let t5 = std::time::Instant::now();
     let v2_loaded = read_nestc(&v2_bytes).expect("read v2");
-    let v2_read_ms = t5.elapsed().as_secs_f64() * 1000.0;
+    let v2_read_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
     println!(
         "[nestc benchmark: {} parts, {} instances, {} tris]\n\
          v1 zipped JSON        : {:>9} bytes | write {:>7.2} ms | read {:>7.2} ms\n\
-         v2 raw binary .nmesh  : {:>9} bytes ({:.1}% of v1) | write {:>7.2} ms | read {:>7.2} ms\n\
          v2 shuffled+varint    : {:>9} bytes ({:.1}% of v1) | write {:>7.2} ms | read {:>7.2} ms",
         job.parts.len(),
         job.instances.len(),
@@ -432,10 +351,6 @@ fn nestc_v2_vs_v1_size_and_speed_benchmark() {
         v1_bytes.len(),
         v1_write_ms,
         v1_read_ms,
-        v2_raw_bytes.len(),
-        (v2_raw_bytes.len() as f64 * 100.0) / (v1_bytes.len() as f64),
-        v2_raw_write_ms,
-        v2_raw_read_ms,
         v2_bytes.len(),
         (v2_bytes.len() as f64 * 100.0) / (v1_bytes.len() as f64),
         v2_write_ms,
@@ -448,15 +363,13 @@ fn nestc_v2_vs_v1_size_and_speed_benchmark() {
         v2_bytes.len(),
         v1_bytes.len()
     );
-    for (orig, (a, (b, c))) in job.parts.iter().zip(
-        v1_loaded
-            .parts
-            .iter()
-            .zip(v2_raw_loaded.parts.iter().zip(v2_loaded.parts.iter())),
-    ) {
+    for (orig, (a, b)) in job
+        .parts
+        .iter()
+        .zip(v1_loaded.parts.iter().zip(v2_loaded.parts.iter()))
+    {
         assert!(meshes_bit_equal(&orig.mesh, &a.mesh));
         assert!(meshes_bit_equal(&orig.mesh, &b.mesh));
-        assert!(meshes_bit_equal(&orig.mesh, &c.mesh));
     }
 }
 

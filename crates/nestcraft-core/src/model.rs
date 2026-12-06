@@ -49,7 +49,7 @@ pub struct PartGroup {
 }
 
 /// Per-part orientation constraint for nesting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RotationConstraint {
     /// Any 3D orientation is allowed.
     #[default]
@@ -61,7 +61,7 @@ pub enum RotationConstraint {
 }
 
 /// Where world `(0, 0, 0)` sits on the machine bed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BedOrigin {
     /// `(0, 0, 0)` is at the front-left corner (`X in [0, W]`, `Y in [0, D]`).
     #[default]
@@ -71,7 +71,7 @@ pub enum BedOrigin {
 }
 
 /// Target machine build-volume profile.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MachineProfile {
     /// EOS Formiga P110 (`200 x 250 x 330 mm`).
     FormigaP110,
@@ -468,18 +468,6 @@ impl PartQuotingParams {
             && self.shop_notes.trim().is_empty()
     }
 
-    /// Total number of threaded inserts per part across all thread sizes.
-    pub fn total_inserts_per_part(&self) -> u32 {
-        self.inserts
-            .iter()
-            .fold(0u32, |acc, ins| acc.saturating_add(ins.qty_per_part))
-    }
-
-    /// Total threaded insert hardware + labor cost per single part.
-    pub fn inserts_cost_per_part(&self) -> f64 {
-        self.inserts.iter().map(ThreadedInsertSpec::cost_per_part).sum()
-    }
-
     /// Human-readable summary badges for quote tables and A4 cleaning sheets.
     pub fn badges(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -579,21 +567,7 @@ impl PartInstance {
 
     /// Compute the transformed world-space AABB for a local bounding box.
     pub fn world_bounds(&self, local: Aabb) -> Aabb {
-        let mut min = [f32::INFINITY; 3];
-        let mut max = [f32::NEG_INFINITY; 3];
-        for ix in 0..2 {
-            for iy in 0..2 {
-                for iz in 0..2 {
-                    let p = [local[ix][0], local[iy][1], local[iz][2]];
-                    let w = transform_point(&self.transform, p);
-                    for k in 0..3 {
-                        min[k] = min[k].min(w[k]);
-                        max[k] = max[k].max(w[k]);
-                    }
-                }
-            }
-        }
-        [min, max]
+        transform_aabb(local, &self.transform)
     }
 
     /// Compute the exact tight world-space AABB of `mesh` under this instance's transform.
@@ -609,6 +583,60 @@ pub fn transform_point(m: &Transform3x4, p: [f32; 3]) -> [f32; 3] {
         m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
         m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
     ]
+}
+
+/// Rotate a 3D vector by the linear 3x3 part of a rigid 3x4 transform.
+#[inline]
+pub(crate) fn rot_vec(m: &Transform3x4, v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Apply the inverse of a rigid 3x4 transform (`R^T * (p - t)`) to a 3D point.
+#[inline]
+pub(crate) fn inv_rigid_point(m: &Transform3x4, p: [f32; 3]) -> [f32; 3] {
+    inv_rigid_vec(m, [p[0] - m[0][3], p[1] - m[1][3], p[2] - m[2][3]])
+}
+
+/// Apply the inverse rotation (`R^T * v`) of a rigid 3x4 transform to a 3D vector.
+#[inline]
+pub(crate) fn inv_rigid_vec(m: &Transform3x4, v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Build an arbitrary right-handed orthonormal basis `(u, v)` perpendicular to unit normal `n`.
+#[inline]
+pub(crate) fn orthonormal_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let nv = rapier3d::glamx::Vec3::from_array(n).normalize_or(rapier3d::glamx::Vec3::Z);
+    let helper = if nv.z.abs() < 0.9 {
+        rapier3d::glamx::Vec3::Z
+    } else {
+        rapier3d::glamx::Vec3::X
+    };
+    let u = helper.cross(nv).normalize_or(rapier3d::glamx::Vec3::X);
+    let v = nv.cross(u);
+    (u.to_array(), v.to_array())
+}
+
+/// Build a right-handed `f64` orthonormal basis `(u, v)` perpendicular to unit normal `n`.
+#[inline]
+pub(crate) fn orthonormal_basis_f64(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let nv = rapier3d::glamx::DVec3::from_array(n).normalize_or(rapier3d::glamx::DVec3::Z);
+    let helper = if nv.z.abs() < 0.9 {
+        rapier3d::glamx::DVec3::Z
+    } else {
+        rapier3d::glamx::DVec3::X
+    };
+    let u = helper.cross(nv).normalize_or(rapier3d::glamx::DVec3::X);
+    let v = nv.cross(u);
+    (u.to_array(), v.to_array())
 }
 
 /// Build a rigid 3x4 transform from translation (mm) and XYZ Euler angles (degrees).
@@ -873,16 +901,6 @@ impl BuildJob {
     /// Look up a prototype by [`PartId`].
     pub fn part(&self, id: PartId) -> Option<&PartPrototype> {
         self.parts.iter().find(|p| p.id == id)
-    }
-
-    /// Compute the exact tight world-space AABB for `inst` using its prototype mesh.
-    pub fn instance_world_bounds(&self, inst: &PartInstance) -> Option<Aabb> {
-        self.part(inst.part_id).map(|p| inst.mesh_world_bounds(&p.mesh))
-    }
-
-    /// Count placed instances referencing `part_id`.
-    pub fn instance_count_for_part(&self, part_id: PartId) -> usize {
-        self.instances.iter().filter(|i| i.part_id == part_id).count()
     }
 
     /// Remove an instance by [`InstanceId`], returning `true` if found and removed.
@@ -1211,27 +1229,35 @@ impl BuildJob {
         wb[0][2] >= self.min_z_mm.max(0.0) - EPS
     }
 
+    fn with_instance_bounds_mut(
+        &mut self,
+        id: InstanceId,
+        f: impl FnOnce(&mut PartInstance, Aabb) -> bool,
+    ) -> bool {
+        let Some(idx) = self.instances.iter().position(|i| i.id == id) else {
+            return false;
+        };
+        let Some(mesh) = self.part(self.instances[idx].part_id).map(|p| Arc::clone(&p.mesh)) else {
+            return false;
+        };
+        let inst = &mut self.instances[idx];
+        let wb = inst.mesh_world_bounds(&mesh);
+        f(inst, wb)
+    }
+
     /// Lift an instance vertically if its lowest world Z is below `self.min_z_mm`.
     ///
     /// Returns `true` when the instance was adjusted.
     pub fn clamp_instance_above_floor(&mut self, id: InstanceId) -> bool {
-        let Some(part_id) = self.instances.iter().find(|i| i.id == id).map(|i| i.part_id) else {
-            return false;
-        };
-        let Some(mesh) = self.part(part_id).map(|p| Arc::clone(&p.mesh)) else {
-            return false;
-        };
         let floor_z = self.min_z_mm.max(0.0);
-        let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) else {
-            return false;
-        };
-        let wb = inst.mesh_world_bounds(&mesh);
-        if wb[0][2] < floor_z {
-            inst.transform[2][3] += floor_z - wb[0][2];
-            true
-        } else {
-            false
-        }
+        self.with_instance_bounds_mut(id, |inst, wb| {
+            if wb[0][2] < floor_z {
+                inst.transform[2][3] += floor_z - wb[0][2];
+                true
+            } else {
+                false
+            }
+        })
     }
 
     /// Return the lowest world-space Z coordinate of `id`, if found.
@@ -1245,22 +1271,15 @@ impl BuildJob {
     ///
     /// Returns `true` when the instance was found and adjusted.
     pub fn reset_instance_z_to_zero(&mut self, id: InstanceId) -> bool {
-        let Some(part_id) = self.instances.iter().find(|i| i.id == id).map(|i| i.part_id) else {
-            return false;
-        };
-        let Some(mesh) = self.part(part_id).map(|p| Arc::clone(&p.mesh)) else {
-            return false;
-        };
-        let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) else {
-            return false;
-        };
-        let min_z = inst.mesh_world_bounds(&mesh)[0][2];
-        if min_z.abs() > 1e-6 {
-            inst.transform[2][3] -= min_z;
-            true
-        } else {
-            false
-        }
+        self.with_instance_bounds_mut(id, |inst, wb| {
+            let min_z = wb[0][2];
+            if min_z.abs() > 1e-6 {
+                inst.transform[2][3] -= min_z;
+                true
+            } else {
+                false
+            }
+        })
     }
 
     /// Return `true` when `id` intersects the active [`NoBuildZone`] (including its `clearance_mm`).
@@ -1348,51 +1367,13 @@ impl BuildJob {
         false
     }
 
-    /// Return `true` when `wb` intersects the active [`NoBuildZone`] (including its `clearance_mm`).
-    pub fn world_bounds_in_no_build_zone(&self, wb: Aabb) -> bool {
-        let Some(zone) = &self.no_build_zone else {
-            return false;
-        };
-        if !zone.enabled {
-            return false;
-        }
-        let pad = zone.clearance_mm.max(0.0);
-        let zb = zone.world_bounds();
-        let wb_pad = [
-            [wb[0][0] - pad, wb[0][1] - pad, wb[0][2] - pad],
-            [wb[1][0] + pad, wb[1][1] + pad, wb[1][2] + pad],
-        ];
-        if !aabbs_overlap(wb_pad, zb) {
-            return false;
-        }
-        let z_tf = zone.transform();
-        for tri in &zone.mesh.indices {
-            let p0 = transform_point(&z_tf, zone.mesh.positions[tri[0] as usize]);
-            let p1 = transform_point(&z_tf, zone.mesh.positions[tri[1] as usize]);
-            let p2 = transform_point(&z_tf, zone.mesh.positions[tri[2] as usize]);
-            let tri_box = tri_aabb(p0, p1, p2);
-            if aabbs_overlap(wb_pad, tri_box) {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Drop an instance vertically so its lowest world Z rests at `self.min_z_mm`.
     pub fn drop_instance_to_floor(&mut self, id: InstanceId) -> bool {
-        let Some(part_id) = self.instances.iter().find(|i| i.id == id).map(|i| i.part_id) else {
-            return false;
-        };
-        let Some(mesh) = self.part(part_id).map(|p| Arc::clone(&p.mesh)) else {
-            return false;
-        };
         let floor_z = self.min_z_mm.max(0.0);
-        let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) else {
-            return false;
-        };
-        let wb = inst.mesh_world_bounds(&mesh);
-        inst.transform[2][3] += floor_z - wb[0][2];
-        true
+        self.with_instance_bounds_mut(id, |inst, wb| {
+            inst.transform[2][3] += floor_z - wb[0][2];
+            true
+        })
     }
 
     /// Drop a group of instances together as a rigid unit so the lowest world Z across the
@@ -1426,22 +1407,14 @@ impl BuildJob {
 
     /// Center an instance horizontally at the bed center without changing Z or rotation.
     pub fn center_instance_xy(&mut self, id: InstanceId) -> bool {
-        let Some(part_id) = self.instances.iter().find(|i| i.id == id).map(|i| i.part_id) else {
-            return false;
-        };
-        let Some(mesh) = self.part(part_id).map(|p| Arc::clone(&p.mesh)) else {
-            return false;
-        };
         let [tx_center, ty_center] = self.bed_center_xy();
-        let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) else {
-            return false;
-        };
-        let wb = inst.mesh_world_bounds(&mesh);
-        let cx = (wb[0][0] + wb[1][0]) * 0.5;
-        let cy = (wb[0][1] + wb[1][1]) * 0.5;
-        inst.transform[0][3] += tx_center - cx;
-        inst.transform[1][3] += ty_center - cy;
-        true
+        self.with_instance_bounds_mut(id, |inst, wb| {
+            let cx = (wb[0][0] + wb[1][0]) * 0.5;
+            let cy = (wb[0][1] + wb[1][1]) * 0.5;
+            inst.transform[0][3] += tx_center - cx;
+            inst.transform[1][3] += ty_center - cy;
+            true
+        })
     }
 
     /// Create a new project-tree group and return its [`GroupId`].
@@ -1679,13 +1652,6 @@ impl BuildJob {
         Ok(target_part_id)
     }
 
-    /// Split a multi-shell instance into separate parts/instances at the same transform.
-    ///
-    /// Returns the newly created instance IDs, or an empty `Vec` if the mesh has <= 1 shell.
-    pub fn split_instance_shells(&mut self, inst_id: InstanceId) -> Result<Vec<InstanceId>> {
-        self.split_instance_shells_with_options(inst_id, false)
-    }
-
     /// Split disconnected shells of `inst_id` into separate parts/instances, optionally keeping the source.
     pub fn split_instance_shells_with_options(
         &mut self,
@@ -1725,13 +1691,6 @@ impl BuildJob {
             created.push(new_id);
         }
         Ok(created)
-    }
-
-    /// Merge 2 or more instances into a single combined part/instance in world coordinates.
-    ///
-    /// Removes the source instances and returns the newly created merged instance ID.
-    pub fn merge_instances(&mut self, ids: &[InstanceId]) -> Result<InstanceId> {
-        self.merge_instances_with_options(ids, false)
     }
 
     /// Merge 2 or more instances into a single combined part/instance in world coordinates,
@@ -1928,20 +1887,14 @@ pub(crate) fn tri_aabb(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Aabb {
     ]
 }
 
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+#[inline]
+fn parry_tri(tri: [[f32; 3]; 3]) -> rapier3d::parry::shape::Triangle {
+    use rapier3d::glamx::Vec3;
+    rapier3d::parry::shape::Triangle::new(
+        Vec3::from_array(tri[0]),
+        Vec3::from_array(tri[1]),
+        Vec3::from_array(tri[2]),
+    )
 }
 
 pub(crate) fn point_tri_dist_sq(p: [f32; 3], tri: [[f32; 3]; 3]) -> f32 {
@@ -1949,220 +1902,72 @@ pub(crate) fn point_tri_dist_sq(p: [f32; 3], tri: [[f32; 3]; 3]) -> f32 {
 }
 
 pub(crate) fn point_tri_closest(p: [f32; 3], tri: [[f32; 3]; 3]) -> ([f32; 3], f32) {
-    let [a, b, c] = tri;
-    let ab = sub3(b, a);
-    let ac = sub3(c, a);
-    let ap = sub3(p, a);
-    let d1 = dot3(ab, ap);
-    let d2 = dot3(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return (a, dot3(ap, ap));
-    }
-    let bp = sub3(p, b);
-    let d3 = dot3(ab, bp);
-    let d4 = dot3(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return (b, dot3(bp, bp));
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        let proj = [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]];
-        let d = sub3(p, proj);
-        return (proj, dot3(d, d));
-    }
-    let cp = sub3(p, c);
-    let d5 = dot3(ab, cp);
-    let d6 = dot3(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return (c, dot3(cp, cp));
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        let proj = [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]];
-        let d = sub3(p, proj);
-        return (proj, dot3(d, d));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        let bc = sub3(c, b);
-        let proj = [b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2]];
-        let d = sub3(p, proj);
-        return (proj, dot3(d, d));
-    }
-    let denom = 1.0 / (va + vb + vc);
-    let v = vb * denom;
-    let w = vc * denom;
-    let proj = [
-        a[0] + ab[0] * v + ac[0] * w,
-        a[1] + ab[1] * v + ac[1] * w,
-        a[2] + ab[2] * v + ac[2] * w,
-    ];
-    let d = sub3(p, proj);
-    (proj, dot3(d, d))
-}
-
-fn seg_seg_closest(p1: [f32; 3], q1: [f32; 3], p2: [f32; 3], q2: [f32; 3]) -> ([f32; 3], [f32; 3], f32) {
-    let d1 = sub3(q1, p1);
-    let d2 = sub3(q2, p2);
-    let r = sub3(p1, p2);
-    let a = dot3(d1, d1);
-    let e = dot3(d2, d2);
-    let f = dot3(d2, r);
-    let (s, t) = if a <= 1e-12 && e <= 1e-12 {
-        (0.0, 0.0)
-    } else if a <= 1e-12 {
-        (0.0, (f / e).clamp(0.0, 1.0))
-    } else {
-        let c = dot3(d1, r);
-        if e <= 1e-12 {
-            ((-c / a).clamp(0.0, 1.0), 0.0)
-        } else {
-            let b = dot3(d1, d2);
-            let denom = a * e - b * b;
-            let mut s = if denom != 0.0 {
-                ((b * f - c * e) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let tnom = b * s + f;
-            let mut t = tnom / e;
-            if t < 0.0 {
-                t = 0.0;
-                s = (-c / a).clamp(0.0, 1.0);
-            } else if t > 1.0 {
-                t = 1.0;
-                s = ((b - c) / a).clamp(0.0, 1.0);
-            }
-            (s, t)
-        }
-    };
-    let c1 = [p1[0] + d1[0] * s, p1[1] + d1[1] * s, p1[2] + d1[2] * s];
-    let c2 = [p2[0] + d2[0] * t, p2[1] + d2[1] * t, p2[2] + d2[2] * t];
-    let diff = sub3(c1, c2);
-    (c1, c2, dot3(diff, diff))
+    use rapier3d::glamx::Vec3;
+    use rapier3d::parry::query::PointQuery;
+    let pv = Vec3::from_array(p);
+    let proj = parry_tri(tri).project_local_point(pv, true).point;
+    (proj.to_array(), pv.distance_squared(proj))
 }
 
 pub(crate) fn seg_intersects_tri_point(p0: [f32; 3], p1: [f32; 3], tri: [[f32; 3]; 3]) -> Option<[f32; 3]> {
-    const EPS: f64 = 1e-6;
-    let to_f64 = |v: [f32; 3]| [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])];
-    let sub64 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    let dot64 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let cross64 = |a: [f64; 3], b: [f64; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
-
-    let p0 = to_f64(p0);
-    let p1 = to_f64(p1);
-    let t0 = to_f64(tri[0]);
-    let t1 = to_f64(tri[1]);
-    let t2 = to_f64(tri[2]);
-
-    let dir = sub64(p1, p0);
-    let e1 = sub64(t1, t0);
-    let e2 = sub64(t2, t0);
-    let n = cross64(e1, e2);
-    let scale = (dot64(n, n) * dot64(dir, dir)).sqrt();
-    let h = cross64(dir, e2);
-    let a = dot64(e1, h);
-    if scale <= 1e-18 || a.abs() <= 1e-9 * scale {
+    use rapier3d::glamx::Vec3;
+    use rapier3d::parry::query::{Ray, RayCast};
+    let a = Vec3::from_array(p0);
+    let dir = Vec3::from_array(p1) - a;
+    if dir.length_squared() <= 1e-18 {
         return None;
     }
-
-    let f = 1.0 / a;
-    let s = sub64(p0, t0);
-    let u = f * dot64(s, h);
-    if !(-EPS..=1.0 + EPS).contains(&u) {
+    let ray = Ray::new(a, dir);
+    let t = parry_tri(tri).cast_local_ray(&ray, 1.0 + 1e-6, false)?;
+    if t < -1e-6 {
         return None;
     }
-    let q = cross64(s, e1);
-    let v = f * dot64(dir, q);
-    if v < -EPS || u + v > 1.0 + EPS {
-        return None;
-    }
-    let t = f * dot64(e2, q);
-    if !(-EPS..=1.0 + EPS).contains(&t) {
-        return None;
-    }
-
-    let tc = t.clamp(0.0, 1.0);
-    let uc = u.clamp(0.0, 1.0);
-    let vc = v.clamp(0.0, (1.0 - uc).max(0.0));
-    let p_seg = [p0[0] + tc * dir[0], p0[1] + tc * dir[1], p0[2] + tc * dir[2]];
-    let p_tri = [
-        t0[0] + uc * e1[0] + vc * e2[0],
-        t0[1] + uc * e1[1] + vc * e2[1],
-        t0[2] + uc * e1[2] + vc * e2[2],
-    ];
-    let diff = sub64(p_seg, p_tri);
-    if dot64(diff, diff) <= 1e-6 {
-        Some([p_seg[0] as f32, p_seg[1] as f32, p_seg[2] as f32])
-    } else {
-        None
-    }
+    Some((a + dir * t.clamp(0.0, 1.0)).to_array())
 }
 
 pub(crate) fn tri_tri_closest_points(t1: [[f32; 3]; 3], t2: [[f32; 3]; 3]) -> ([f32; 3], [f32; 3], f32) {
-    for i in 0..3 {
-        if let Some(p) = seg_intersects_tri_point(t1[i], t1[(i + 1) % 3], t2) {
-            return (p, p, 0.0);
-        }
-        if let Some(p) = seg_intersects_tri_point(t2[i], t2[(i + 1) % 3], t1) {
-            return (p, p, 0.0);
-        }
-    }
-    let mut best_p1 = t1[0];
-    let mut best_p2 = t2[0];
-    let mut best_d2 = f32::INFINITY;
-    for &p in &t1 {
-        let (q, d2) = point_tri_closest(p, t2);
-        if d2 < best_d2 {
-            best_d2 = d2;
-            best_p1 = p;
-            best_p2 = q;
-        }
-    }
-    for &q in &t2 {
-        let (p, d2) = point_tri_closest(q, t1);
-        if d2 < best_d2 {
-            best_d2 = d2;
-            best_p1 = p;
-            best_p2 = q;
-        }
-    }
-    for i in 0..3 {
-        for j in 0..3 {
-            let (c1, c2, d2) = seg_seg_closest(t1[i], t1[(i + 1) % 3], t2[j], t2[(j + 1) % 3]);
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_p1 = c1;
-                best_p2 = c2;
+    use rapier3d::parry::query::{ClosestPoints, closest_points};
+    use rapier3d::prelude::Pose;
+    let shape1 = parry_tri(t1);
+    let shape2 = parry_tri(t2);
+    match closest_points(&Pose::IDENTITY, &shape1, &Pose::IDENTITY, &shape2, f32::MAX) {
+        Ok(ClosestPoints::Intersecting) => {
+            for i in 0..3 {
+                if let Some(p) = seg_intersects_tri_point(t1[i], t1[(i + 1) % 3], t2) {
+                    return (p, p, 0.0);
+                }
+                if let Some(p) = seg_intersects_tri_point(t2[i], t2[(i + 1) % 3], t1) {
+                    return (p, p, 0.0);
+                }
             }
+            let c = [
+                (t1[0][0] + t1[1][0] + t1[2][0]) / 3.0,
+                (t1[0][1] + t1[1][1] + t1[2][1]) / 3.0,
+                (t1[0][2] + t1[1][2] + t1[2][2]) / 3.0,
+            ];
+            (c, c, 0.0)
+        }
+        Ok(ClosestPoints::WithinMargin(p1, p2)) => (p1.to_array(), p2.to_array(), p1.distance_squared(p2)),
+        Ok(ClosestPoints::Disjoint) | Err(_) => {
+            let p1 = t1[0];
+            let (p2, d2) = point_tri_closest(p1, t2);
+            (p1, p2, d2)
         }
     }
-    (best_p1, best_p2, best_d2)
 }
 
 pub(crate) fn tri_tri_intersect_segment(t1: [[f32; 3]; 3], t2: [[f32; 3]; 3]) -> Option<([f32; 3], [f32; 3])> {
+    use rapier3d::glamx::Vec3;
     let mut pts = [[0.0_f32; 3]; 2];
     let mut count = 0usize;
     let mut push_pt = |p: [f32; 3]| -> Option<([f32; 3], [f32; 3])> {
         if count == 0 {
             pts[0] = p;
             count = 1;
-        } else if count == 1 {
-            let d = sub3(p, pts[0]);
-            if dot3(d, d) > 1e-6 {
-                pts[1] = p;
-                count = 2;
-                return Some((pts[0], pts[1]));
-            }
+        } else if count == 1 && Vec3::from_array(p).distance_squared(Vec3::from_array(pts[0])) > 1e-6 {
+            pts[1] = p;
+            count = 2;
+            return Some((pts[0], pts[1]));
         }
         None
     };
@@ -2188,31 +1993,17 @@ pub(crate) fn tri_tri_dist_sq(t1: [[f32; 3]; 3], t2: [[f32; 3]; 3]) -> f32 {
 }
 
 pub(crate) fn point_inside_mesh_x_ray(p: [f32; 3], mesh: &TriMesh, tf: &Transform3x4) -> bool {
+    use rapier3d::glamx::Vec3;
+    use rapier3d::parry::query::{Ray, RayCast};
+    let ray = Ray::new(Vec3::from_array(p), Vec3::X);
     let mut hits = 0usize;
     for tri in &mesh.indices {
         let a = transform_point(tf, mesh.positions[tri[0] as usize]);
         let b = transform_point(tf, mesh.positions[tri[1] as usize]);
         let c = transform_point(tf, mesh.positions[tri[2] as usize]);
-        let e1 = sub3(b, a);
-        let e2 = sub3(c, a);
-        let h = [0.0, e2[2], -e2[1]]; // cross([1,0,0], e2)
-        let det = dot3(e1, h);
-        if det.abs() < 1e-8 {
-            continue;
-        }
-        let inv = 1.0 / det;
-        let s = sub3(p, a);
-        let u = inv * dot3(s, h);
-        if !(0.0..=1.0).contains(&u) {
-            continue;
-        }
-        let q = cross3(s, e1);
-        let v = inv * q[0];
-        if v < 0.0 || u + v > 1.0 {
-            continue;
-        }
-        let t = inv * dot3(e2, q);
-        if t > 1e-6 {
+        if let Some(t) = parry_tri([a, b, c]).cast_local_ray(&ray, f32::MAX, false)
+            && t > 1e-6
+        {
             hits += 1;
         }
     }

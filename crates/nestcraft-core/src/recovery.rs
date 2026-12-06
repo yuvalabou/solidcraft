@@ -140,11 +140,7 @@ impl FailedPrintReport {
                 FailedPrintStatus::NotStarted => (0.0, "Not Started (Reprint)"),
                 FailedPrintStatus::Completed => (100.0, "Completed"),
             };
-            let name = if r.name.contains([',', '"', '\n']) {
-                format!("\"{}\"", r.name.replace('"', "\"\""))
-            } else {
-                r.name.clone()
-            };
+            let name = crate::report::csv_cell(&r.name);
             out.push_str(&format!(
                 "{},{},{:.2},{:.2},{:.1},{}\n",
                 r.instance_id.0, name, r.min_z_mm, r.max_z_mm, pct, reason

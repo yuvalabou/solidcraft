@@ -8,10 +8,15 @@
 
 use std::collections::HashSet;
 
-use crate::model::{BuildJob, InstanceId, Transform3x4, clamp_finite, transform_point};
+use rapier3d::glamx::Mat3;
+
+use crate::model::{BuildJob, InstanceId, clamp_finite, transform_point};
+
+/// Number of discrete severity color bands shared by heatmap / overlay analyses.
+pub(crate) const SEVERITY_BANDS: usize = 8;
 
 /// Number of discrete severity color bands emitted for viewport highlighting.
-pub const STAIR_BANDS: usize = 8;
+pub const STAIR_BANDS: usize = SEVERITY_BANDS;
 
 /// Which surface orientations to include in stair-stepping analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,13 +129,20 @@ pub struct StairReport {
     pub faces: Vec<StairFace>,
 }
 
-/// Map normalized stair-stepping severity `t` in `[0.0, 1.0]` to an RGBA color.
-///
-/// - `0.0` (mild, near `max_angle_deg`): warm amber `[255, 215, 50, 215]`
-/// - `0.5` (moderate): vivid orange `[255, 125, 20, 225]`
-/// - `1.0` (severe, near `min_angle_deg`): deep crimson `[235, 35, 35, 235]`
+/// Quantize normalized severity `t` in `[0.0, 1.0]` to a discrete band index `0..SEVERITY_BANDS`.
 #[must_use]
-pub fn stair_rgba(severity: f32) -> [u8; 4] {
+pub(crate) fn severity_band(t: f32) -> usize {
+    let clamped = clamp_finite(t, 0.0, 0.0, 1.0);
+    ((clamped * (SEVERITY_BANDS - 1) as f32).round() as usize).min(SEVERITY_BANDS - 1)
+}
+
+/// Map normalized severity `t` in `[0.0, 1.0]` to a 2-stop amber -> orange -> crimson RGBA color.
+///
+/// - `0.0` (mild): warm amber `[255, 215, 50, 215]`
+/// - `0.5` (moderate): vivid orange `[255, 125, 20, 225]`
+/// - `1.0` (severe): deep crimson `[235, 35, 35, 235]`
+#[must_use]
+pub(crate) fn severity_rgba(severity: f32) -> [u8; 4] {
     let t = clamp_finite(severity, 0.0, 0.0, 1.0);
     let (c0, c1, u) = if t < 0.5 {
         ([255.0_f32, 215.0, 50.0, 215.0], [255.0_f32, 125.0, 20.0, 225.0], t * 2.0)
@@ -150,21 +162,20 @@ pub fn stair_rgba(severity: f32) -> [u8; 4] {
     ]
 }
 
+/// Map normalized stair-stepping severity `t` in `[0.0, 1.0]` to an RGBA color.
+#[must_use]
+pub fn stair_rgba(severity: f32) -> [u8; 4] {
+    severity_rgba(severity)
+}
+
 /// Representative normalized severity in `[0.0, 1.0]` for a discrete band index `0..STAIR_BANDS`.
 #[must_use]
 pub fn band_severity(band: usize) -> f32 {
-    if STAIR_BANDS <= 1 {
+    if SEVERITY_BANDS <= 1 {
         return 1.0;
     }
-    let idx = band.min(STAIR_BANDS - 1);
-    idx as f32 / (STAIR_BANDS - 1) as f32
-}
-
-/// Determinant of the upper-left 3x3 linear part of a [`Transform3x4`].
-fn linear_det(m: &Transform3x4) -> f32 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    let idx = band.min(SEVERITY_BANDS - 1);
+    idx as f32 / (SEVERITY_BANDS - 1) as f32
 }
 
 /// Analyze shallow-angle stair-stepping faces across visible parts in `job`.
@@ -202,7 +213,14 @@ pub fn analyze_stair_stepping(
             continue;
         };
 
-        let mirrored = linear_det(&inst.transform) < 0.0;
+        let m = &inst.transform;
+        let mirrored = Mat3::from_cols_array_2d(&[
+            [m[0][0], m[0][1], m[0][2]],
+            [m[1][0], m[1][1], m[1][2]],
+            [m[2][0], m[2][1], m[2][2]],
+        ])
+        .determinant()
+            < 0.0;
         let mut part_stair_tris = 0_usize;
         let mut part_total_tris = 0_usize;
         let mut part_stair_area = 0.0_f64;
@@ -264,7 +282,7 @@ pub fn analyze_stair_stepping(
             };
 
             let severity = ((cfg.max_angle_deg - alpha_deg) / angle_span).clamp(0.0, 1.0);
-            let band = ((severity * (STAIR_BANDS - 1) as f32).round() as usize).min(STAIR_BANDS - 1) as u8;
+            let band = severity_band(severity) as u8;
 
             part_stair_tris += 1;
             part_stair_area += area;

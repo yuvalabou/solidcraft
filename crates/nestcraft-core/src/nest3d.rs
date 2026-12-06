@@ -102,9 +102,6 @@ pub struct Nest3dConfig {
     pub xy_rotation_step: XyRotationStep,
     pub z_rotation_step: ZRotationStep,
     pub use_pca_prealign: bool,
-    pub thermal_weight: f32,
-    pub target_density_pct: f32,
-    pub slice_smoothness_weight: f32,
     pub gravity_settle_after: bool,
     pub allow_micro_rotations: bool,
     pub max_tilt_deg: f32,
@@ -137,9 +134,6 @@ impl Default for Nest3dConfig {
             xy_rotation_step: XyRotationStep::Deg90,
             z_rotation_step: ZRotationStep::Deg45,
             use_pca_prealign: true,
-            thermal_weight: 0.0,
-            target_density_pct: 25.0,
-            slice_smoothness_weight: 0.0,
             gravity_settle_after: true,
             allow_micro_rotations: false,
             max_tilt_deg: 10.0,
@@ -173,8 +167,6 @@ impl Nest3dConfig {
                 self.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
                 self.xy_rotation_step = XyRotationStep::Deg90;
                 self.z_rotation_step = ZRotationStep::Deg90;
-                self.thermal_weight = 0.0;
-                self.slice_smoothness_weight = 0.0;
                 self.gravity_settle_after = false;
                 self.allow_micro_rotations = false;
                 self.time_limit_secs = 8.0;
@@ -184,8 +176,6 @@ impl Nest3dConfig {
                 self.optimizer_mode = Nest3dOptimizerMode::HybridGaRuin;
                 self.xy_rotation_step = XyRotationStep::Deg90;
                 self.z_rotation_step = ZRotationStep::Deg45;
-                self.thermal_weight = 0.0;
-                self.slice_smoothness_weight = 0.0;
                 self.gravity_settle_after = true;
                 self.allow_micro_rotations = false;
                 self.time_limit_secs = 20.0;
@@ -195,9 +185,6 @@ impl Nest3dConfig {
                 self.optimizer_mode = Nest3dOptimizerMode::HybridGaRuin;
                 self.xy_rotation_step = XyRotationStep::Deg45;
                 self.z_rotation_step = ZRotationStep::Deg30;
-                self.thermal_weight = 0.25;
-                self.target_density_pct = 25.0;
-                self.slice_smoothness_weight = 0.20;
                 self.gravity_settle_after = true;
                 self.allow_micro_rotations = true;
                 self.max_tilt_deg = 10.0;
@@ -214,14 +201,7 @@ impl Nest3dConfig {
 
     /// Effective Z ceiling inside the machine envelope, clamped to `[min_z + 1.0, machine_z - wall_margin]`.
     pub fn effective_max_z(&self, job: &BuildJob) -> f32 {
-        let [_, _, wz] = job.machine.size_mm();
-        let wm = clamp_finite(self.wall_margin_mm, 0.0, 0.0, 500.0);
-        let min_z = clamp_finite(self.min_z_mm, 0.0, 0.0, 2000.0);
-        let ceiling = (wz - wm).max(min_z + 1.0);
-        match self.max_z_limit_mm {
-            Some(cap) => clamp_finite(cap, ceiling, min_z + 1.0, ceiling),
-            None => ceiling,
-        }
+        compute_effective_max_z(job, self.wall_margin_mm, self.min_z_mm, self.max_z_limit_mm)
     }
 
     /// Resolve effective rotation constraint for an instance, capped by the XY/Z rotation sliders.
@@ -253,28 +233,64 @@ impl Nest3dConfig {
 
     /// Half-clearance `(r_xy_mm, r_z_mm)` for a prototype with solid volume `volume_mm3`.
     pub fn part_half_clearance_xy_z(&self, volume_mm3: f64) -> (f32, f32) {
-        let min_xy = self.min_distance_mm.max(0.0);
-        let min_z = if self.separate_z_distance {
-            self.min_z_distance_mm.max(0.0)
-        } else {
-            min_xy
-        };
-        match self.clearance_mode {
-            ClearanceMode::Fixed => (0.5 * min_xy, 0.5 * min_z),
-            ClearanceMode::AdaptiveByPartMass => {
-                let max_xy = self.adaptive_max_distance_mm.max(min_xy);
-                let r_xy = adaptive_part_half_clearance_mm(volume_mm3, min_xy, max_xy);
-                let r_z = if self.separate_z_distance {
-                    if min_xy > 1e-4 {
-                        r_xy * (min_z / min_xy)
-                    } else {
-                        0.5 * min_z
-                    }
+        compute_part_half_clearance_xy_z(
+            self.min_distance_mm,
+            self.clearance_mode,
+            self.adaptive_max_distance_mm,
+            self.separate_z_distance,
+            self.min_z_distance_mm,
+            volume_mm3,
+        )
+    }
+}
+
+/// Shared effective Z ceiling helper used by [`Nest3dConfig`] and [`crate::compact::GravitySettleConfig`].
+pub(crate) fn compute_effective_max_z(
+    job: &BuildJob,
+    wall_margin_mm: f32,
+    min_z_mm: f32,
+    max_z_limit_mm: Option<f32>,
+) -> f32 {
+    let [_, _, wz] = job.machine.size_mm();
+    let wm = clamp_finite(wall_margin_mm, 0.0, 0.0, 500.0);
+    let min_z = clamp_finite(min_z_mm, 0.0, 0.0, 2000.0);
+    let ceiling = (wz - wm).max(min_z + 1.0);
+    match max_z_limit_mm {
+        Some(cap) => clamp_finite(cap, ceiling, min_z + 1.0, ceiling),
+        None => ceiling,
+    }
+}
+
+/// Shared half-clearance `(r_xy_mm, r_z_mm)` helper used by [`Nest3dConfig`] and [`crate::compact::GravitySettleConfig`].
+pub(crate) fn compute_part_half_clearance_xy_z(
+    min_distance_mm: f32,
+    clearance_mode: ClearanceMode,
+    adaptive_max_distance_mm: f32,
+    separate_z_distance: bool,
+    min_z_distance_mm: f32,
+    volume_mm3: f64,
+) -> (f32, f32) {
+    let min_xy = min_distance_mm.max(0.0);
+    let min_z = if separate_z_distance {
+        min_z_distance_mm.max(0.0)
+    } else {
+        min_xy
+    };
+    match clearance_mode {
+        ClearanceMode::Fixed => (0.5 * min_xy, 0.5 * min_z),
+        ClearanceMode::AdaptiveByPartMass => {
+            let max_xy = adaptive_max_distance_mm.max(min_xy);
+            let r_xy = adaptive_part_half_clearance_mm(volume_mm3, min_xy, max_xy);
+            let r_z = if separate_z_distance {
+                if min_xy > 1e-4 {
+                    r_xy * (min_z / min_xy)
                 } else {
-                    r_xy
-                };
-                (r_xy, r_z)
-            }
+                    0.5 * min_z
+                }
+            } else {
+                r_xy
+            };
+            (r_xy, r_z)
         }
     }
 }
@@ -331,7 +347,6 @@ pub struct Nest3dProgress {
     pub best_density_pct: f64,
     pub best_placed: usize,
     pub best_overflow: usize,
-    pub best_thermal_peak_pct: Option<f32>,
     pub generation: usize,
     pub elapsed_ms: u64,
     pub live_transforms: Option<Vec<(InstanceId, Transform3x4)>>,
@@ -350,8 +365,6 @@ pub struct Nest3dResult {
     pub interlock_rejected_attempts: usize,
     pub exact_gate_repairs: usize,
     pub stage2_iterations: usize,
-    pub peak_thermal_pct: Option<f32>,
-    pub slice_fill_std_pct: Option<f32>,
     pub stopped_early: bool,
     pub elapsed_ms: u64,
     pub estimated_peak_bytes: usize,
@@ -1515,7 +1528,6 @@ pub fn nest_3d_with_callbacks(
                      best_density_pct: f64,
                      best_placed: usize,
                      best_overflow: usize,
-                     best_thermal_peak_pct: Option<f32>,
                      generation: usize,
                      live_transforms: Option<Vec<(InstanceId, Transform3x4)>>,
                      catalog_snapshot: Option<Vec<Nest3dCatalogProfile>>,
@@ -1530,7 +1542,6 @@ pub fn nest_3d_with_callbacks(
                 best_density_pct,
                 best_placed,
                 best_overflow,
-                best_thermal_peak_pct,
                 generation,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 live_transforms,
@@ -1549,7 +1560,6 @@ pub fn nest_3d_with_callbacks(
                 best_density_pct: f64,
                 best_placed: usize,
                 best_overflow: usize,
-                best_thermal_peak_pct: Option<f32>,
                 generation: usize,
                 live_transforms: Option<Vec<(InstanceId, Transform3x4)>>| {
         emit_full(
@@ -1561,7 +1571,6 @@ pub fn nest_3d_with_callbacks(
             best_density_pct,
             best_placed,
             best_overflow,
-            best_thermal_peak_pct,
             generation,
             live_transforms,
             None,
@@ -1581,7 +1590,6 @@ pub fn nest_3d_with_callbacks(
             density,
             0,
             0,
-            None,
             0,
             None,
         );
@@ -1595,8 +1603,6 @@ pub fn nest_3d_with_callbacks(
             interlock_rejected_attempts: 0,
             exact_gate_repairs: 0,
             stage2_iterations: 0,
-            peak_thermal_pct: None,
-            slice_fill_std_pct: None,
             stopped_early: false,
             elapsed_ms: t0.elapsed().as_millis() as u64,
             estimated_peak_bytes: 0,
@@ -1690,7 +1696,6 @@ pub fn nest_3d_with_callbacks(
         job.packing_density_pct(),
         0,
         0,
-        None,
         0,
         None,
     );
@@ -1785,7 +1790,6 @@ pub fn nest_3d_with_callbacks(
             0.0,
             0,
             0,
-            None,
             0,
             None,
         );
@@ -1833,7 +1837,6 @@ pub fn nest_3d_with_callbacks(
         job.packing_density_pct(),
         0,
         0,
-        None,
         0,
         None,
         Some(catalog_parts.clone()),
@@ -2192,7 +2195,6 @@ pub fn nest_3d_with_callbacks(
         job.packing_density_pct(),
         0,
         base_items.len(),
-        None,
         0,
         None,
     );
@@ -2324,7 +2326,6 @@ pub fn nest_3d_with_callbacks(
                     density_so_far,
                     placed.len(),
                     base_items.len().saturating_sub(placed.len()),
-                    None,
                     0,
                     live,
                     None,
@@ -2406,7 +2407,6 @@ pub fn nest_3d_with_callbacks(
             inc_snapshot.1,
             inc_snapshot.2,
             inc_snapshot.3,
-            None,
             0,
             live_payload,
         );
@@ -2504,7 +2504,6 @@ pub fn nest_3d_with_callbacks(
             job.packing_density_pct(),
             placed_before,
             overflow_before,
-            None,
             0,
             None,
         );
@@ -2525,7 +2524,6 @@ pub fn nest_3d_with_callbacks(
                 approx_density,
                 placed_before,
                 overflow_before,
-                None,
                 0,
                 sp.preview_transforms,
             );
@@ -2561,7 +2559,6 @@ pub fn nest_3d_with_callbacks(
         job.packing_density_pct(),
         best_placed_count,
         best_overflow_count,
-        None,
         0,
         None,
     );
@@ -2713,7 +2710,6 @@ pub fn nest_3d_with_callbacks(
         final_density,
         final_placed,
         final_overflow,
-        None,
         0,
         None,
     );
@@ -2740,8 +2736,6 @@ pub fn nest_3d_with_callbacks(
         interlock_rejected_attempts: total_interlock_rejections,
         exact_gate_repairs,
         stage2_iterations: 0,
-        peak_thermal_pct: None,
-        slice_fill_std_pct: None,
         stopped_early,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         estimated_peak_bytes: est.total_bytes,

@@ -1,4 +1,4 @@
-use super::centered_modal_window;
+use super::{centered_modal_window, segmented_enum};
 use crate::app::*;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::{Button, Segments, button, checkbox_row, row, segmented};
@@ -35,30 +35,23 @@ impl NestCraftApp {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         row(ui, "Direction", |ui| {
-                            let mut dir_idx = match self.gravity_settle_config.direction {
-                                SettleDirection::DownZ => 0,
-                                SettleDirection::DownZPlusInwardXY => 1,
-                            };
-                            if ui
-                                .push_id("gravity_settle_dir_seg", |ui| {
-                                    segmented(
-                                        ui,
-                                        &mut dir_idx,
-                                        &["Down -Z", "Down -Z + Inward XY"],
-                                        Segments {
-                                            dense: true,
-                                            ..Default::default()
-                                        },
-                                    )
-                                })
-                                .inner
-                            {
-                                self.gravity_settle_config.direction = if dir_idx == 1 {
-                                    SettleDirection::DownZPlusInwardXY
-                                } else {
-                                    SettleDirection::DownZ
-                                };
-                            }
+                            ui.push_id("gravity_settle_dir_seg", |ui| {
+                                segmented_enum(
+                                    ui,
+                                    &mut self.gravity_settle_config.direction,
+                                    &[
+                                        (SettleDirection::DownZ, "Down -Z"),
+                                        (
+                                            SettleDirection::DownZPlusInwardXY,
+                                            "Down -Z + Inward XY",
+                                        ),
+                                    ],
+                                    Segments {
+                                        dense: true,
+                                        ..Default::default()
+                                    },
+                                )
+                            });
                         });
 
                         row(ui, "Scope", |ui| {
@@ -105,30 +98,23 @@ impl NestCraftApp {
                         }
 
                         row(ui, "Clearance Mode", |ui| {
-                            let mut cm_idx = match self.gravity_settle_config.clearance_mode {
-                                ClearanceMode::Fixed => 0,
-                                ClearanceMode::AdaptiveByPartMass => 1,
-                            };
-                            if ui
-                                .push_id("gravity_settle_cm_seg", |ui| {
-                                    segmented(
-                                        ui,
-                                        &mut cm_idx,
-                                        &["Fixed", "Adaptive by Part Mass"],
-                                        Segments {
-                                            dense: true,
-                                            ..Default::default()
-                                        },
-                                    )
-                                })
-                                .inner
-                            {
-                                self.gravity_settle_config.clearance_mode = if cm_idx == 1 {
-                                    ClearanceMode::AdaptiveByPartMass
-                                } else {
-                                    ClearanceMode::Fixed
-                                };
-                            }
+                            ui.push_id("gravity_settle_cm_seg", |ui| {
+                                segmented_enum(
+                                    ui,
+                                    &mut self.gravity_settle_config.clearance_mode,
+                                    &[
+                                        (ClearanceMode::Fixed, "Fixed"),
+                                        (
+                                            ClearanceMode::AdaptiveByPartMass,
+                                            "Adaptive by Part Mass",
+                                        ),
+                                    ],
+                                    Segments {
+                                        dense: true,
+                                        ..Default::default()
+                                    },
+                                )
+                            });
                         });
 
                         row(ui, "Min Distance", |ui| {

@@ -1,10 +1,10 @@
-use super::{centered_modal_window, centered_progress_window};
+use super::{centered_modal_window, centered_progress_window, segmented_enum};
 use crate::app::*;
 use nestcraft_core::model::{BedOrigin, MachineProfile};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
 use solidcraft_ui_kit::{
-    Button, Segments, StatusTone, button, checkbox_row, row, segmented, status_line, value_row,
+    Button, Segments, StatusTone, button, checkbox_row, row, status_line, value_row,
 };
 
 impl NestCraftApp {
@@ -40,21 +40,21 @@ impl NestCraftApp {
     }
 
     pub(crate) fn draw_custom_platform_modal(&mut self, ctx: &egui::Context) {
-        if !self.custom_platform_open {
+        if !self.custom_machine.open {
             return;
         }
-        let mut open = self.custom_platform_open;
+        let mut open = self.custom_machine.open;
         let mut apply = false;
         let mut reset_default = false;
         let mut cancel = false;
         let slot = self.active_machine_slot.min(MACHINE_SLOT_COUNT - 1);
         centered_modal_window(ctx, "Configure Machine Platform", &mut open).show(ctx, |ui| {
             row(ui, "Profile Name", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.custom_name).desired_width(180.0));
+                ui.add(egui::TextEdit::singleline(&mut self.custom_machine.name).desired_width(180.0));
             });
             row(ui, "Width X", |ui| {
                 ui.add(
-                    egui::DragValue::new(&mut self.custom_size_mm[0])
+                    egui::DragValue::new(&mut self.custom_machine.size_mm[0])
                         .range(10.0..=2000.0)
                         .speed(1.0)
                         .suffix(" mm"),
@@ -62,7 +62,7 @@ impl NestCraftApp {
             });
             row(ui, "Depth Y", |ui| {
                 ui.add(
-                    egui::DragValue::new(&mut self.custom_size_mm[1])
+                    egui::DragValue::new(&mut self.custom_machine.size_mm[1])
                         .range(10.0..=2000.0)
                         .speed(1.0)
                         .suffix(" mm"),
@@ -70,7 +70,7 @@ impl NestCraftApp {
             });
             row(ui, "Height Z", |ui| {
                 ui.add(
-                    egui::DragValue::new(&mut self.custom_size_mm[2])
+                    egui::DragValue::new(&mut self.custom_machine.size_mm[2])
                         .range(10.0..=2000.0)
                         .speed(1.0)
                         .suffix(" mm"),
@@ -78,7 +78,7 @@ impl NestCraftApp {
             });
             row(ui, "Wall Distance", |ui| {
                 ui.add(
-                    egui::DragValue::new(&mut self.custom_wall_margin)
+                    egui::DragValue::new(&mut self.custom_machine.wall_margin)
                         .range(0.0..=50.0)
                         .speed(0.5)
                         .suffix(" mm"),
@@ -86,7 +86,7 @@ impl NestCraftApp {
             });
             row(ui, "Min Z Floor", |ui| {
                 ui.add(
-                    egui::DragValue::new(&mut self.custom_min_z)
+                    egui::DragValue::new(&mut self.custom_machine.min_z)
                         .range(0.0..=100.0)
                         .speed(0.5)
                         .suffix(" mm"),
@@ -94,37 +94,27 @@ impl NestCraftApp {
             });
             row(ui, "Clearance", |ui| {
                 ui.add(
-                    egui::DragValue::new(&mut self.custom_clearance)
+                    egui::DragValue::new(&mut self.custom_machine.clearance)
                         .range(0.5..=50.0)
                         .speed(0.25)
                         .suffix(" mm"),
                 );
             });
             row(ui, "Origin (0,0,0)", |ui| {
-                let mut orig_idx = match self.custom_bed_origin {
-                    BedOrigin::FrontLeft => 0,
-                    BedOrigin::Center => 1,
-                };
-                if ui
-                    .push_id("cfg_origin_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut orig_idx,
-                            &["Front-Left", "Center"],
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                {
-                    self.custom_bed_origin = if orig_idx == 1 {
-                        BedOrigin::Center
-                    } else {
-                        BedOrigin::FrontLeft
-                    };
-                }
+                ui.push_id("cfg_origin_seg", |ui| {
+                    segmented_enum(
+                        ui,
+                        &mut self.custom_machine.bed_origin,
+                        &[
+                            (BedOrigin::FrontLeft, "Front-Left"),
+                            (BedOrigin::Center, "Center"),
+                        ],
+                        Segments {
+                            dense: true,
+                            ..Default::default()
+                        },
+                    )
+                });
             });
             if let Some(fixed_id) = slot_fixed_material_id(slot) {
                 let cur = nestcraft_core::report::material_by_id(fixed_id);
@@ -132,17 +122,17 @@ impl NestCraftApp {
                     .backing_on_hover_text("Fixed material for this machine");
             } else {
                 row(ui, "Default Material", |ui| {
-                    let cur = nestcraft_core::report::material_by_id(&self.custom_material_id);
+                    let cur = nestcraft_core::report::material_by_id(&self.custom_machine.material_id);
                     egui::ComboBox::from_id_salt("cfg_material_combo")
                         .selected_text(cur.name)
                         .width(180.0)
                         .show_ui(ui, |ui| {
                             for mat in nestcraft_core::report::SLS_MATERIALS {
                                 if ui
-                                    .selectable_label(self.custom_material_id == mat.id, mat.name)
+                                    .selectable_label(self.custom_machine.material_id == mat.id, mat.name)
                                     .clicked()
                                 {
-                                    self.custom_material_id = mat.id.to_owned();
+                                    self.custom_machine.material_id = mat.id.to_owned();
                                 }
                             }
                         });
@@ -164,25 +154,25 @@ impl NestCraftApp {
         if reset_default {
             let defaults = default_machine_presets();
             let d = &defaults[slot];
-            self.custom_name = d.name.clone();
-            self.custom_size_mm = d.size_mm;
-            self.custom_wall_margin = d.wall_margin_mm;
-            self.custom_min_z = d.min_z_mm;
-            self.custom_clearance = d.clearance_mm;
-            self.custom_bed_origin = d.bed_origin.into();
-            self.custom_material_id = d.material_id.clone();
+            self.custom_machine.name = d.name.clone();
+            self.custom_machine.size_mm = d.size_mm;
+            self.custom_machine.wall_margin = d.wall_margin_mm;
+            self.custom_machine.min_z = d.min_z_mm;
+            self.custom_machine.clearance = d.clearance_mm;
+            self.custom_machine.bed_origin = d.bed_origin.into();
+            self.custom_machine.material_id = d.material_id.clone();
         } else if apply {
-            let clean_machine = MachineProfile::custom(&self.custom_name, self.custom_size_mm);
+            let clean_machine = MachineProfile::custom(&self.custom_machine.name, self.custom_machine.size_mm);
             self.machine_presets[slot] = MachinePresetConfig {
                 name: clean_machine.name().to_owned(),
                 size_mm: clean_machine.size_mm(),
-                wall_margin_mm: self.custom_wall_margin,
-                min_z_mm: self.custom_min_z,
-                clearance_mm: self.custom_clearance,
-                bed_origin: self.custom_bed_origin.into(),
+                wall_margin_mm: self.custom_machine.wall_margin,
+                min_z_mm: self.custom_machine.min_z,
+                clearance_mm: self.custom_machine.clearance,
+                bed_origin: self.custom_machine.bed_origin.into(),
                 material_id: slot_fixed_material_id(slot)
                     .map(str::to_owned)
-                    .unwrap_or_else(|| self.custom_material_id.clone()),
+                    .unwrap_or_else(|| self.custom_machine.material_id.clone()),
             };
             if let Some(dir) = nestcraft_data_dir()
                 && let Err(e) = save_machine_presets_to_dir(&dir, &self.machine_presets)
@@ -190,76 +180,75 @@ impl NestCraftApp {
                 self.status = e;
             }
             self.apply_machine_slot(slot);
-            self.custom_platform_open = false;
+            self.custom_machine.open = false;
         } else if cancel || !open {
-            self.custom_platform_open = false;
+            self.custom_machine.open = false;
         }
     }
 
     pub(crate) fn draw_export_stl_modal(&mut self, ctx: &egui::Context) {
-        if !self.export_stl_dialog_open {
+        if !self.export_stl.open {
             return;
         }
-        let mut open = self.export_stl_dialog_open;
+        let mut open = self.export_stl.open;
         let mut do_export = false;
         let mut cancel = false;
 
         centered_modal_window(ctx, "Export Individual STLs", &mut open).show(ctx, |ui| {
-            let mut scope_idx = usize::from(self.export_stl_selected_only);
+            let mut scope_changed = false;
             row(ui, "Scope", |ui| {
-                ui.push_id("export_stl_scope", |ui| {
-                    segmented(
-                        ui,
-                        &mut scope_idx,
-                        &["All Visible", "Selected Only"],
-                        Segments {
-                            dense: true,
-                            ..Default::default()
-                        },
-                    )
-                })
-                .inner
+                scope_changed = ui
+                    .push_id("export_stl_scope", |ui| {
+                        segmented_enum(
+                            ui,
+                            &mut self.export_stl.selected_only,
+                            &[(false, "All Visible"), (true, "Selected Only")],
+                            Segments {
+                                dense: true,
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .inner;
             });
-            let new_selected_only = scope_idx == 1;
-            if new_selected_only != self.export_stl_selected_only {
-                self.export_stl_selected_only = new_selected_only;
-                self.export_stl_collision_error = None;
+            if scope_changed {
+                self.export_stl.collision_error = None;
             }
 
             row(ui, "Prefix (ASCII)", |ui| {
                 if ui
                     .add(
-                        egui::TextEdit::singleline(&mut self.export_stl_prefix)
+                        egui::TextEdit::singleline(&mut self.export_stl.prefix)
                             .desired_width(180.0)
                             .hint_text("e.g. batch1_"),
                     )
                     .changed()
                 {
-                    self.export_stl_prefix = sanitize_ascii_filename_part(&self.export_stl_prefix);
+                    self.export_stl.prefix = sanitize_ascii_filename_part(&self.export_stl.prefix);
                 }
             });
             row(ui, "Suffix (ASCII)", |ui| {
                 if ui
                     .add(
-                        egui::TextEdit::singleline(&mut self.export_stl_suffix)
+                        egui::TextEdit::singleline(&mut self.export_stl.suffix)
                             .desired_width(180.0)
                             .hint_text("e.g. _placed"),
                     )
                     .changed()
                 {
-                    self.export_stl_suffix = sanitize_ascii_filename_part(&self.export_stl_suffix);
+                    self.export_stl.suffix = sanitize_ascii_filename_part(&self.export_stl.suffix);
                 }
             });
-            if checkbox_row(ui, "exp_stl_id", "Include Instance #ID", self.export_stl_include_id) {
-                self.export_stl_include_id = !self.export_stl_include_id;
+            if checkbox_row(ui, "exp_stl_id", "Include Instance #ID", self.export_stl.include_id) {
+                self.export_stl.include_id = !self.export_stl.include_id;
             }
             if checkbox_row(
                 ui,
                 "exp_stl_tf",
                 "Apply Bed Transform",
-                self.export_stl_apply_transform,
+                self.export_stl.apply_transform,
             ) {
-                self.export_stl_apply_transform = !self.export_stl_apply_transform;
+                self.export_stl.apply_transform = !self.export_stl.apply_transform;
             }
 
             let sample_name = self
@@ -270,14 +259,14 @@ impl NestCraftApp {
                 .unwrap_or("part");
             let sample_id = self.job.instances.first().map(|i| i.id.0).unwrap_or(1);
             let preview_stem = format_export_stl_stem(
-                &self.export_stl_prefix,
+                &self.export_stl.prefix,
                 sample_name,
                 sample_id,
-                self.export_stl_include_id,
-                &self.export_stl_suffix,
+                self.export_stl.include_id,
+                &self.export_stl.suffix,
             );
             status_line(ui, &format!("Preview: {preview_stem}.stl"), StatusTone::Dim);
-            if let Some(err) = &self.export_stl_collision_error {
+            if let Some(err) = &self.export_stl.collision_error {
                 ui.add_space(4.0);
                 status_line(ui, err, StatusTone::Error);
             }
@@ -300,7 +289,7 @@ impl NestCraftApp {
         if do_export {
             match self.check_export_stl_bed_collisions() {
                 Err((msg, colliding_ids)) => {
-                    self.export_stl_collision_error = Some(msg.clone());
+                    self.export_stl.collision_error = Some(msg.clone());
                     self.status = msg;
                     if self.scene_cache.collision_ids != colliding_ids {
                         self.scene_cache.collision_ids = colliding_ids;
@@ -308,15 +297,15 @@ impl NestCraftApp {
                     }
                 }
                 Ok(()) => {
-                    self.export_stl_collision_error = None;
+                    self.export_stl.collision_error = None;
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         match self.export_individual_stls(&dir) {
                             Ok(n) => {
                                 self.status = format!("Exported {n} STL file(s) to {}", dir.display());
-                                self.export_stl_dialog_open = false;
+                                self.export_stl.open = false;
                             }
                             Err(e) => {
-                                self.export_stl_collision_error = Some(e.clone());
+                                self.export_stl.collision_error = Some(e.clone());
                                 self.status = e;
                             }
                         }
@@ -324,8 +313,8 @@ impl NestCraftApp {
                 }
             }
         } else if cancel || !open {
-            self.export_stl_dialog_open = false;
-            self.export_stl_collision_error = None;
+            self.export_stl.open = false;
+            self.export_stl.collision_error = None;
         }
     }
 

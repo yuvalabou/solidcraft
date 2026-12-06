@@ -10,7 +10,7 @@ use nestcraft_core::model::{
 use nestcraft_core::report::{compute_part_addons_cost, format_money_1dp};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::BackingTooltipExt as _;
-use solidcraft_ui_kit::{Button, Segments, StatusTone, button, checkbox_row, row, section, segmented, status_line, value_row};
+use solidcraft_ui_kit::{Button, Segments, StatusTone, button, checkbox_row, row, section, status_line, value_row};
 
 #[derive(Clone, Default)]
 struct CachedInspectorMetrics {
@@ -95,21 +95,7 @@ fn compute_inspector_fingerprint(
             p.mesh.surface_area_mm2.to_bits().hash(&mut hasher);
         }
     }
-    if let Some(zone) = &job.no_build_zone {
-        true.hash(&mut hasher);
-        zone.enabled.hash(&mut hasher);
-        zone.clearance_mm.to_bits().hash(&mut hasher);
-        for v in zone.position {
-            v.to_bits().hash(&mut hasher);
-        }
-        for v in zone.rotation_deg {
-            v.to_bits().hash(&mut hasher);
-        }
-        zone.mesh.indices.len().hash(&mut hasher);
-        zone.mesh.volume_mm3.to_bits().hash(&mut hasher);
-    } else {
-        false.hash(&mut hasher);
-    }
+    super::hash_no_build_zone(job, &mut hasher);
     hasher.finish()
 }
 
@@ -273,17 +259,16 @@ impl NestCraftApp {
                     inst.set_translation(pos);
                 }
 
-                let mut orient_idx = match inst.constraint {
-                    RotationConstraint::Free => 0,
-                    RotationConstraint::ZOnly => 1,
-                    RotationConstraint::Fixed => 2,
-                };
-                let orient_changed = row(ui, "Orientation", |ui| {
+                row(ui, "Orientation", |ui| {
                     ui.push_id("orient_seg", |ui| {
-                        segmented(
+                        crate::ui_modals::segmented_enum(
                             ui,
-                            &mut orient_idx,
-                            &["Free", "Z-Only", "Fixed"],
+                            &mut inst.constraint,
+                            &[
+                                (RotationConstraint::Free, "Free"),
+                                (RotationConstraint::ZOnly, "Z-Only"),
+                                (RotationConstraint::Fixed, "Fixed"),
+                            ],
                             Segments {
                                 dense: true,
                                 ..Default::default()
@@ -292,13 +277,6 @@ impl NestCraftApp {
                     })
                     .inner
                 });
-                if orient_changed {
-                    inst.constraint = match orient_idx {
-                        1 => RotationConstraint::ZOnly,
-                        2 => RotationConstraint::Fixed,
-                        _ => RotationConstraint::Free,
-                    };
-                }
 
                 if checkbox_row(ui, "lock_inst", "Lock Placement", inst.locked) {
                     inst.locked = !inst.locked;

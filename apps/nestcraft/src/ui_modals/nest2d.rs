@@ -1,4 +1,4 @@
-use super::centered_modal_window;
+use super::{centered_modal_window, segmented_enum};
 use crate::app::*;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::BackingTooltipExt as _;
@@ -16,30 +16,23 @@ impl NestCraftApp {
 
         centered_modal_window(ctx, "2D Auto-Nest Configuration", &mut open).show(ctx, |ui| {
             row(ui, "Target", |ui| {
-                let mut tgt_idx = match self.nest2d_config.target {
-                    nestcraft_core::nest2d::Nest2dTarget::ToPlatform => 0,
-                    nestcraft_core::nest2d::Nest2dTarget::InPlaceOutsidePlatform => 1,
-                };
-                if ui
-                    .push_id("nest2d_target_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut tgt_idx,
-                            &["To Platform", "In Place (Outside)"],
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                {
-                    self.nest2d_config.target = if tgt_idx == 1 {
-                        nestcraft_core::nest2d::Nest2dTarget::InPlaceOutsidePlatform
-                    } else {
-                        nestcraft_core::nest2d::Nest2dTarget::ToPlatform
-                    };
-                }
+                ui.push_id("nest2d_target_seg", |ui| {
+                    segmented_enum(
+                        ui,
+                        &mut self.nest2d_config.target,
+                        &[
+                            (nestcraft_core::nest2d::Nest2dTarget::ToPlatform, "To Platform"),
+                            (
+                                nestcraft_core::nest2d::Nest2dTarget::InPlaceOutsidePlatform,
+                                "In Place (Outside)",
+                            ),
+                        ],
+                        Segments {
+                            dense: true,
+                            ..Default::default()
+                        },
+                    )
+                });
             });
 
             row(ui, "Scope", |ui| {
@@ -105,33 +98,17 @@ impl NestCraftApp {
             }
 
             row(ui, "Z Rotation", |ui| {
-                let mut rot_idx = match self.nest2d_config.rotation_step_deg {
-                    0 => 0,
-                    90 => 1,
-                    45 => 2,
-                    _ => 3,
-                };
-                if ui
-                    .push_id("nest2d_rot_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut rot_idx,
-                            &["0°", "90°", "45°", "15°"],
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                {
-                    self.nest2d_config.rotation_step_deg = match rot_idx {
-                        0 => 0,
-                        1 => 90,
-                        2 => 45,
-                        _ => 15,
-                    };
-                }
+                ui.push_id("nest2d_rot_seg", |ui| {
+                    segmented_enum(
+                        ui,
+                        &mut self.nest2d_config.rotation_step_deg,
+                        &[(0, "0°"), (90, "90°"), (45, "45°"), (15, "15°")],
+                        Segments {
+                            dense: true,
+                            ..Default::default()
+                        },
+                    )
+                });
             });
 
             if checkbox_row(

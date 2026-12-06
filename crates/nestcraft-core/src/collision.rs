@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
+use crate::manifold::UnionFind;
 use crate::model::{
-    Aabb, BuildJob, GroupId, InstanceId, PartId, Transform3x4, TriMesh, aabbs_overlap,
-    point_tri_dist_sq, transform_point, tri_aabb,
+    Aabb, BuildJob, GroupId, InstanceId, PartId, PartInstance, Transform3x4, TriMesh,
+    aabbs_overlap, point_tri_dist_sq, transform_point, tri_aabb,
 };
 use crate::voxel::MeshBvh;
 
@@ -149,22 +150,9 @@ impl CollisionCache {
             return CollisionDiff::FullRebuild;
         }
 
-        let part_map: HashMap<PartId, &Arc<TriMesh>> = job.parts.iter().map(|p| (p.id, &p.mesh)).collect();
-        let hidden_groups: HashSet<GroupId> = job.groups.iter().filter(|g| g.hidden).map(|g| g.id).collect();
-
         let mut seen = HashSet::with_capacity(job.instances.len());
         let mut dirty_ids = HashSet::new();
-        for inst in &job.instances {
-            if inst.hidden || inst.group_id.is_some_and(|g| hidden_groups.contains(&g)) {
-                continue;
-            }
-            let Some(&mesh) = part_map.get(&inst.part_id) else {
-                continue;
-            };
-            let wb = inst.mesh_world_bounds(mesh);
-            if !job.bounds_overlap_machine(wb) {
-                continue;
-            }
+        for (inst, mesh, _) in active_in_machine_instances(job) {
             seen.insert(inst.id);
             let tf_bits = transform_bits(&inst.transform);
             let changed = match self.snapshots.get(&inst.id) {
@@ -319,22 +307,15 @@ pub fn detect_collisions(
     active_ids: Option<&HashSet<InstanceId>>,
     voxel_pitch_mm: f32,
 ) -> CollisionReport {
-    detect_collisions_with_progress(job, active_ids, voxel_pitch_mm, None)
-}
-
-/// Detect part-to-part collisions with optional `(done, total)` progress callback.
-pub fn detect_collisions_with_progress(
-    job: &BuildJob,
-    active_ids: Option<&HashSet<InstanceId>>,
-    voxel_pitch_mm: f32,
-    progress: Option<&dyn Fn(usize, usize)>,
-) -> CollisionReport {
+    if active_ids.is_none() {
+        return CollisionCache::default().sync(job, voxel_pitch_mm);
+    }
     let clearance = job.clearance_mm.max(0.0);
     let pitch = voxel_pitch_mm.clamp(1.0, 10.0);
     let mut part_accel = HashMap::new();
     let entries = build_entries(job, clearance, &mut part_accel);
     let mut pair_results = HashMap::new();
-    test_pairs_into(&entries, active_ids, clearance, pitch, progress, &mut pair_results);
+    test_pairs_into(&entries, active_ids, clearance, pitch, None, &mut pair_results);
     assemble_report(clearance, pitch, &pair_results)
 }
 
@@ -427,40 +408,30 @@ struct CollisionScratch {
     occupied: Vec<bool>,
 }
 
-fn find_root(parent: &mut [u32], mut x: u32) -> u32 {
-    while parent[x as usize] != x {
-        let p = parent[x as usize];
-        parent[x as usize] = parent[p as usize];
-        x = p;
-    }
-    x
-}
-
 fn build_component_samples(mesh: &TriMesh) -> Vec<[f32; 3]> {
     let n_verts = mesh.positions.len();
     if n_verts == 0 || mesh.indices.is_empty() {
         return Vec::new();
     }
-    let mut parent: Vec<u32> = (0..n_verts as u32).collect();
+    let mut uf = UnionFind::new(n_verts);
     for &[i0, i1, i2] in &mesh.indices {
-        if (i0 as usize) < n_verts && (i1 as usize) < n_verts && (i2 as usize) < n_verts {
-            let r0 = find_root(&mut parent, i0);
-            let r1 = find_root(&mut parent, i1);
-            let r2 = find_root(&mut parent, i2);
-            parent[r1 as usize] = r0;
-            parent[r2 as usize] = r0;
+        let (v0, v1, v2) = (i0 as usize, i1 as usize, i2 as usize);
+        if v0 < n_verts && v1 < n_verts && v2 < n_verts {
+            uf.union(v0, v1);
+            uf.union(v0, v2);
         }
     }
 
-    let mut comp_tris: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut comp_tris: HashMap<usize, Vec<usize>> = HashMap::new();
     for (ti, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
-        if (i0 as usize) < n_verts && (i1 as usize) < n_verts && (i2 as usize) < n_verts {
-            let root = find_root(&mut parent, i0);
+        let (v0, v1, v2) = (i0 as usize, i1 as usize, i2 as usize);
+        if v0 < n_verts && v1 < n_verts && v2 < n_verts {
+            let root = uf.find(v0);
             comp_tris.entry(root).or_default().push(ti);
         }
     }
 
-    let mut roots: Vec<u32> = comp_tris.keys().copied().collect();
+    let mut roots: Vec<usize> = comp_tris.keys().copied().collect();
     roots.sort_unstable();
 
     let mut samples = Vec::with_capacity(roots.len() * 6);
@@ -483,29 +454,34 @@ fn build_component_samples(mesh: &TriMesh) -> Vec<[f32; 3]> {
     samples
 }
 
-fn build_broadphase_bounds(job: &BuildJob, clearance: f32) -> Vec<(InstanceId, Aabb)> {
-    let part_map: HashMap<PartId, &Arc<TriMesh>> = job.parts.iter().map(|p| (p.id, &p.mesh)).collect();
-    let hidden_groups: HashSet<GroupId> = job.groups.iter().filter(|g| g.hidden).map(|g| g.id).collect();
-    let pad = clearance * 0.5;
-
-    let mut bounds = Vec::with_capacity(job.instances.len());
-    for inst in &job.instances {
+fn active_in_machine_instances(
+    job: &BuildJob,
+) -> impl Iterator<Item = (&PartInstance, &Arc<TriMesh>, Aabb)> {
+    let part_map: HashMap<PartId, &Arc<TriMesh>> =
+        job.parts.iter().map(|p| (p.id, &p.mesh)).collect();
+    let hidden_groups: HashSet<GroupId> =
+        job.groups.iter().filter(|g| g.hidden).map(|g| g.id).collect();
+    job.instances.iter().filter_map(move |inst| {
         if inst.hidden || inst.group_id.is_some_and(|g| hidden_groups.contains(&g)) {
-            continue;
+            return None;
         }
-        let Some(&mesh_arc) = part_map.get(&inst.part_id) else {
-            continue;
-        };
+        let &mesh_arc = part_map.get(&inst.part_id)?;
         let wb = inst.mesh_world_bounds(mesh_arc);
-        if !job.bounds_overlap_machine(wb) {
-            continue;
-        }
-        let wb_pad = [
-            [wb[0][0] - pad, wb[0][1] - pad, wb[0][2] - pad],
-            [wb[1][0] + pad, wb[1][1] + pad, wb[1][2] + pad],
-        ];
-        bounds.push((inst.id, wb_pad));
-    }
+        job.bounds_overlap_machine(wb).then_some((inst, mesh_arc, wb))
+    })
+}
+
+fn build_broadphase_bounds(job: &BuildJob, clearance: f32) -> Vec<(InstanceId, Aabb)> {
+    let pad = clearance * 0.5;
+    let mut bounds: Vec<(InstanceId, Aabb)> = active_in_machine_instances(job)
+        .map(|(inst, _, wb)| {
+            let wb_pad = [
+                [wb[0][0] - pad, wb[0][1] - pad, wb[0][2] - pad],
+                [wb[1][0] + pad, wb[1][1] + pad, wb[1][2] + pad],
+            ];
+            (inst.id, wb_pad)
+        })
+        .collect();
     bounds.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
     bounds
 }
@@ -515,22 +491,9 @@ fn build_entries<'a>(
     clearance: f32,
     part_accel: &mut HashMap<PartId, PartAccel>,
 ) -> Vec<Entry<'a>> {
-    let part_map: HashMap<PartId, &'a Arc<TriMesh>> = job.parts.iter().map(|p| (p.id, &p.mesh)).collect();
-    let hidden_groups: HashSet<GroupId> = job.groups.iter().filter(|g| g.hidden).map(|g| g.id).collect();
     let pad = clearance * 0.5;
-
     let mut entries = Vec::with_capacity(job.instances.len());
-    for inst in &job.instances {
-        if inst.hidden || inst.group_id.is_some_and(|g| hidden_groups.contains(&g)) {
-            continue;
-        }
-        let Some(&mesh_arc) = part_map.get(&inst.part_id) else {
-            continue;
-        };
-        let wb = inst.mesh_world_bounds(mesh_arc);
-        if !job.bounds_overlap_machine(wb) {
-            continue;
-        }
+    for (inst, mesh_arc, wb) in active_in_machine_instances(job) {
         let needs_rebuild = match part_accel.get(&inst.part_id) {
             Some(existing) => !Arc::ptr_eq(&existing.mesh, mesh_arc),
             None => true,

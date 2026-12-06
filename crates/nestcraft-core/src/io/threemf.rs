@@ -10,7 +10,7 @@ use quick_xml::events::Event;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
-use crate::model::{BuildJob, IDENTITY_TRANSFORM, MachineProfile, Transform3x4, TriMesh};
+use crate::model::{BuildJob, IDENTITY_TRANSFORM, Transform3x4, TriMesh};
 use crate::{NestCraftError, Result};
 
 const MAX_3MF_XML_BYTES: u64 = 128 * 1024 * 1024;
@@ -46,9 +46,7 @@ pub fn read_threemf(bytes: &[u8]) -> Result<Vec<ThreeMfLoadedItem>> {
             .as_deref()
             .map(normalize_part_path)
             .unwrap_or_else(|| normalize_part_path(&root_path));
-        if !cache_contains_and_load(&model_key, &mut archive, &mut model_cache)? {
-            // loaded into cache
-        }
+        ensure_model_cached(&model_key, &mut archive, &mut model_cache)?;
         if let Some(model) = model_cache.get(&model_key).cloned() {
             collect_object_meshes(
                 &model,
@@ -111,56 +109,37 @@ pub fn write_threemf(job: &BuildJob) -> Result<Vec<u8>> {
     Ok(buf.into_inner())
 }
 
-/// Convenience helper: load a 3MF buffer directly into a [`BuildJob`].
-pub fn read_threemf_into_job(bytes: &[u8], machine: MachineProfile) -> Result<BuildJob> {
-    let loaded = read_threemf(bytes)?;
-    let mut job = BuildJob::new(machine);
-    for item in loaded {
-        let (pid, _) = job.add_or_reuse_part(item.name, item.mesh);
-        let _ = job.add_instance(pid, item.transform)?;
-    }
-    Ok(job)
-}
-
 #[derive(Clone)]
 struct ParsedModel {
     objects: HashMap<u32, ParsedObject>,
-    build_items: Vec<BuildItem>,
+    build_items: Vec<ObjectRef>,
 }
 
 #[derive(Clone)]
 struct ParsedObject {
     name: String,
     mesh: Option<Arc<TriMesh>>,
-    components: Vec<ComponentRef>,
+    components: Vec<ObjectRef>,
 }
 
 #[derive(Clone)]
-struct ComponentRef {
+struct ObjectRef {
     object_id: u32,
     path: Option<String>,
     transform: Transform3x4,
 }
 
-#[derive(Clone)]
-struct BuildItem {
-    object_id: u32,
-    path: Option<String>,
-    transform: Transform3x4,
-}
-
-fn cache_contains_and_load(
+fn ensure_model_cached(
     path: &str,
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     cache: &mut HashMap<String, ParsedModel>,
-) -> Result<bool> {
-    if cache.contains_key(path) {
-        return Ok(true);
+) -> Result<()> {
+    if !cache.contains_key(path) {
+        let xml = read_zip_text(archive, path)?;
+        let parsed = parse_model_xml(&xml)?;
+        cache.insert(path.to_owned(), parsed);
     }
-    let xml = read_zip_text(archive, path)?;
-    let parsed = parse_model_xml(&xml)?;
-    cache.insert(path.to_owned(), parsed);
-    Ok(false)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -204,7 +183,7 @@ fn collect_object_meshes(
                 .as_deref()
                 .map(normalize_part_path)
                 .unwrap_or_else(|| current_path.to_owned());
-            let _ = cache_contains_and_load(&target_path, archive, cache)?;
+            ensure_model_cached(&target_path, archive, cache)?;
             let child_xform = mul_3x4(&parent_xform, &comp.transform);
             if let Some(target_model) = cache.get(&target_path).cloned() {
                 collect_object_meshes(
@@ -278,7 +257,7 @@ fn parse_model_xml(xml: &str) -> Result<ParsedModel> {
     let mut cur_obj_name = String::new();
     let mut cur_positions: Vec<[f32; 3]> = Vec::new();
     let mut cur_indices: Vec<[u32; 3]> = Vec::new();
-    let mut cur_components: Vec<ComponentRef> = Vec::new();
+    let mut cur_components: Vec<ObjectRef> = Vec::new();
     let mut in_mesh = false;
 
     loop {
@@ -338,45 +317,13 @@ fn parse_model_xml(xml: &str) -> Result<ParsedModel> {
                         cur_indices.push([v1, v2, v3]);
                     }
                     b"component" if cur_obj_id.is_some() => {
-                        let mut oid: Option<u32> = None;
-                        let mut path: Option<String> = None;
-                        let mut transform = IDENTITY_TRANSFORM;
-                        for attr in e.attributes().flatten() {
-                            match attr.key.local_name().as_ref() {
-                                b"objectid" => oid = std::str::from_utf8(&attr.value).ok().and_then(|s| s.parse().ok()),
-                                b"path" => path = std::str::from_utf8(&attr.value).ok().map(str::to_owned),
-                                b"transform" => {
-                                    let s = std::str::from_utf8(&attr.value).map_err(|_| {
-                                        NestCraftError::InvalidInput("3MF transform attribute is not valid UTF-8".to_owned())
-                                    })?;
-                                    transform = parse_threemf_transform(s)?;
-                                }
-                                _ => {}
-                            }
-                        }
-                        if let Some(object_id) = oid {
-                            cur_components.push(ComponentRef { object_id, path, transform });
+                        if let Some(obj_ref) = parse_object_ref(e)? {
+                            cur_components.push(obj_ref);
                         }
                     }
                     b"item" => {
-                        let mut oid: Option<u32> = None;
-                        let mut path: Option<String> = None;
-                        let mut transform = IDENTITY_TRANSFORM;
-                        for attr in e.attributes().flatten() {
-                            match attr.key.local_name().as_ref() {
-                                b"objectid" => oid = std::str::from_utf8(&attr.value).ok().and_then(|s| s.parse().ok()),
-                                b"path" => path = std::str::from_utf8(&attr.value).ok().map(str::to_owned),
-                                b"transform" => {
-                                    let s = std::str::from_utf8(&attr.value).map_err(|_| {
-                                        NestCraftError::InvalidInput("3MF transform attribute is not valid UTF-8".to_owned())
-                                    })?;
-                                    transform = parse_threemf_transform(s)?;
-                                }
-                                _ => {}
-                            }
-                        }
-                        if let Some(object_id) = oid {
-                            build_items.push(BuildItem { object_id, path, transform });
+                        if let Some(obj_ref) = parse_object_ref(e)? {
+                            build_items.push(obj_ref);
                         }
                     }
                     _ => {}
@@ -413,6 +360,26 @@ fn parse_model_xml(xml: &str) -> Result<ParsedModel> {
     }
 
     Ok(ParsedModel { objects, build_items })
+}
+
+fn parse_object_ref(e: &quick_xml::events::BytesStart<'_>) -> Result<Option<ObjectRef>> {
+    let mut oid: Option<u32> = None;
+    let mut path: Option<String> = None;
+    let mut transform = IDENTITY_TRANSFORM;
+    for attr in e.attributes().flatten() {
+        match attr.key.local_name().as_ref() {
+            b"objectid" => oid = std::str::from_utf8(&attr.value).ok().and_then(|s| s.parse().ok()),
+            b"path" => path = std::str::from_utf8(&attr.value).ok().map(str::to_owned),
+            b"transform" => {
+                let s = std::str::from_utf8(&attr.value).map_err(|_| {
+                    NestCraftError::InvalidInput("3MF transform attribute is not valid UTF-8".to_owned())
+                })?;
+                transform = parse_threemf_transform(s)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(oid.map(|object_id| ObjectRef { object_id, path, transform }))
 }
 
 /// 3MF `transform` attribute has 12 floats in column-major 4x3 order:
@@ -471,7 +438,7 @@ fn build_model_xml(job: &BuildJob) -> String {
          <resources>\n",
     );
     for part in &job.parts {
-        let _ = writeln!(xml, "  <object id=\"{}\" name=\"{}\" type=\"model\">", part.id.0, escape_xml(&part.name));
+        let _ = writeln!(xml, "  <object id=\"{}\" name=\"{}\" type=\"model\">", part.id.0, crate::report::escape_xml(&part.name));
         xml.push_str("    <mesh>\n      <vertices>\n");
         for v in &part.mesh.positions {
             let _ = writeln!(xml, "        <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", v[0], v[1], v[2]);
@@ -489,13 +456,6 @@ fn build_model_xml(job: &BuildJob) -> String {
     }
     xml.push_str("</build>\n</model>\n");
     xml
-}
-
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 const CONTENT_TYPES_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\

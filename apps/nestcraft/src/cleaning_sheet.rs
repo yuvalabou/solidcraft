@@ -24,7 +24,7 @@ const SMOOTH_NORMAL_COS_THRESHOLD: f64 = 0.866_025_4; // cos(30 deg)
 const MAX_SMOOTH_TRIS: usize = 150_000;
 const MAX_CREASE_TRIS: usize = 250_000;
 
-fn transform_linear_point(m: &Transform3x4, p: [f32; 3]) -> Vec3 {
+pub(crate) fn transform_linear_point(m: &Transform3x4, p: [f32; 3]) -> Vec3 {
     Vec3::new(
         f64::from(m[0][0]) * f64::from(p[0])
             + f64::from(m[0][1]) * f64::from(p[1])
@@ -38,7 +38,12 @@ fn transform_linear_point(m: &Transform3x4, p: [f32; 3]) -> Vec3 {
     )
 }
 
-fn linear_det3(m: &Transform3x4) -> f64 {
+pub(crate) fn transform_world_point(m: &Transform3x4, p: [f32; 3]) -> Vec3 {
+    transform_linear_point(m, p)
+        + Vec3::new(f64::from(m[0][3]), f64::from(m[1][3]), f64::from(m[2][3]))
+}
+
+pub(crate) fn linear_det3(m: &Transform3x4) -> f64 {
     let a = f64::from(m[0][0]);
     let b = f64::from(m[0][1]);
     let c = f64::from(m[0][2]);
@@ -118,12 +123,6 @@ pub(crate) fn trimesh_to_scene(mesh: &TriMesh, transform: &Transform3x4, color: 
     let mut out_triangles: Vec<[u32; 3]> = Vec::with_capacity(valid_tris);
     let mut tri_face: Vec<u32> = Vec::with_capacity(valid_tris);
 
-    let q_verts: Vec<[i64; 3]> = if valid_tris <= MAX_CREASE_TRIS {
-        world_verts.iter().map(|v| quantize_pos(*v)).collect()
-    } else {
-        Vec::new()
-    };
-
     if valid_tris <= MAX_SMOOTH_TRIS {
         let mut incident: HashMap<[i64; 3], Vec<usize>> = HashMap::with_capacity(world_verts.len());
         for (ti, verts) in tri_verts.iter().enumerate() {
@@ -162,7 +161,7 @@ pub(crate) fn trimesh_to_scene(mesh: &TriMesh, transform: &Transform3x4, color: 
     }
 
     let mut lines = Vec::new();
-    if valid_tris <= MAX_CREASE_TRIS && !q_verts.is_empty() {
+    if valid_tris <= MAX_CREASE_TRIS && !world_verts.is_empty() {
         #[derive(Clone, Copy)]
         struct EdgeInfo {
             a: Vec3,
@@ -242,8 +241,17 @@ pub(crate) fn trimesh_to_scene(mesh: &TriMesh, transform: &Transform3x4, color: 
     (scene, centered_bounds)
 }
 
-/// Fit an orthographic camera tightly around the projected 2D silhouette of `positions`.
-pub(crate) fn fit_ortho_camera(positions: &[Vec3], bounds: &Bounds, yaw: f64, pitch: f64) -> Camera {
+/// Fit an orthographic camera tightly around the projected 2D silhouette of `positions`
+/// (or `bounds` when `positions` is empty) for a `width × height` viewport.
+pub(crate) fn fit_ortho_camera_with_aspect(
+    positions: &[Vec3],
+    bounds: &Bounds,
+    yaw: f64,
+    pitch: f64,
+    width: u32,
+    height: u32,
+    min_half_span: f64,
+) -> Camera {
     let mut cam = Camera {
         target: Vec3::ZERO,
         yaw,
@@ -254,8 +262,11 @@ pub(crate) fn fit_ortho_camera(positions: &[Vec3], bounds: &Bounds, yaw: f64, pi
         up: UpAxis::Z,
         frame: None,
     };
-    let (right, up, _) = cam.basis();
+    if positions.is_empty() && bounds.is_empty() {
+        return cam;
+    }
 
+    let (right, up, _) = cam.basis();
     let mut min_u = f64::INFINITY;
     let mut max_u = f64::NEG_INFINITY;
     let mut min_v = f64::INFINITY;
@@ -271,7 +282,7 @@ pub(crate) fn fit_ortho_camera(positions: &[Vec3], bounds: &Bounds, yaw: f64, pi
             min_v = min_v.min(v);
             max_v = max_v.max(v);
         }
-    } else if !bounds.is_empty() {
+    } else {
         for x in [bounds.min.x, bounds.max.x] {
             for y in [bounds.min.y, bounds.max.y] {
                 for z in [bounds.min.z, bounds.max.z] {
@@ -291,14 +302,37 @@ pub(crate) fn fit_ortho_camera(positions: &[Vec3], bounds: &Bounds, yaw: f64, pi
         let cu = (min_u + max_u) * 0.5;
         let cv = (min_v + max_v) * 0.5;
         cam.target = right * cu + up * cv;
+        let aspect = f64::from(width.max(1)) / f64::from(height.max(1));
         let half_w = (max_u - min_u) * 0.5;
         let half_h = (max_v - min_v) * 0.5;
-        let half_span = half_w.max(half_h).max(0.5) * 1.12;
+        let half_span = half_h.max(half_w / aspect).max(min_half_span) * 1.12;
         cam.distance = (half_span / 0.4).max(1.0);
     } else {
         cam.fit(bounds);
     }
     cam
+}
+
+/// Fit a square orthographic camera tightly around the projected 2D silhouette of `positions`.
+pub(crate) fn fit_ortho_camera(positions: &[Vec3], bounds: &Bounds, yaw: f64, pitch: f64) -> Camera {
+    fit_ortho_camera_with_aspect(positions, bounds, yaw, pitch, 1, 1, 0.5)
+}
+
+/// Render `scene` from `cam` at `width × height` into PNG bytes, using GPU AO capture when available.
+pub(crate) fn render_scene_png(
+    capturer: Option<&Capturer>,
+    scene: &Scene,
+    cam: &Camera,
+    width: u32,
+    height: u32,
+    ao_radius: f32,
+) -> Vec<u8> {
+    let rgba = capturer
+        .and_then(|c| c.rgba_occluded(scene, cam, width, height, ao_radius).ok())
+        .unwrap_or_else(|| {
+            solidcraft_viewport::render(scene, cam, width as usize, height as usize).rgba
+        });
+    png(width as usize, height as usize, rgba).unwrap_or_default()
 }
 
 /// Render a crisp white-background PNG thumbnail of `mesh` in `transform`'s printing orientation.
@@ -319,12 +353,7 @@ pub(crate) fn render_part_png(
         .unwrap_or(&[]);
     let cam = fit_ortho_camera(positions, &bounds, yaw, pitch);
     let ao_radius = (scene.radius as f32 * 0.08).clamp(0.5, 40.0);
-
-    let rgba = capturer
-        .and_then(|c| c.rgba_occluded(&scene, &cam, size_px, size_px, ao_radius).ok())
-        .unwrap_or_else(|| solidcraft_viewport::render(&scene, &cam, size_px as usize, size_px as usize).rgba);
-
-    png(size_px as usize, size_px as usize, rgba).unwrap_or_default()
+    render_scene_png(capturer, &scene, &cam, size_px, size_px, ao_radius)
 }
 
 /// Populate all primary (and optional opposite-angle secondary) PNG thumbnails on `sheet`.

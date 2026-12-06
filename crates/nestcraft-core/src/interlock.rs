@@ -9,6 +9,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use crate::manifold::UnionFind;
 use crate::model::{Aabb, BuildJob, InstanceId, aabbs_overlap};
 use crate::voxel::{BitGrid3D, is_cancelled, rotation_from_transform, voxelize_mesh_flood_fill};
 use crate::{NestCraftError, Result};
@@ -904,14 +905,7 @@ pub fn detect_interlocking_with_progress(
     let mut checked_components = 0_usize;
 
     // Sweep-and-prune over X + union-find: AABB-overlap components in O(N log N + pairs).
-    let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
+    let mut uf = UnionFind::new(n);
     let mut by_x: Vec<usize> = (0..n).collect();
     by_x.sort_by(|&a, &b| active[a].world_bounds[0][0].total_cmp(&active[b].world_bounds[0][0]));
     for (pos, &i) in by_x.iter().enumerate() {
@@ -922,17 +916,14 @@ pub fn detect_interlocking_with_progress(
                 break;
             }
             if aabbs_overlap(active[i].world_bounds, active[j].world_bounds) {
-                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
-                if ri != rj {
-                    parent[rj.max(ri)] = rj.min(ri);
-                }
+                uf.union(i, j);
             }
         }
     }
     let mut components: Vec<Vec<usize>> = Vec::new();
     let mut comp_of_root: HashMap<usize, usize> = HashMap::new();
     for i in 0..n {
-        let r = find(&mut parent, i);
+        let r = uf.find(i);
         let ci = *comp_of_root.entry(r).or_insert_with(|| {
             components.push(Vec::new());
             components.len() - 1

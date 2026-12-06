@@ -291,6 +291,223 @@ pub(crate) fn load_single_file_outcome(path: &Path) -> BackgroundLoadOutcome {
     }
 }
 
+pub(crate) struct DupDialogState {
+    pub(crate) open: bool,
+    pub(crate) axes: [bool; 3],
+    pub(crate) counts: [usize; 3],
+    pub(crate) total: usize,
+    pub(crate) exact_total: bool,
+    pub(crate) gap_mm: [f32; 3],
+}
+
+impl Default for DupDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            axes: [true, true, false],
+            counts: [2, 1, 1],
+            total: 2,
+            exact_total: false,
+            gap_mm: [2.5; 3],
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MoveDialogState {
+    pub(crate) open: bool,
+    pub(crate) mode_idx: usize,
+    pub(crate) xyz: [f32; 3],
+}
+
+pub(crate) struct ScaleDialogState {
+    pub(crate) open: bool,
+    pub(crate) uniform: bool,
+    pub(crate) keep_open: bool,
+    pub(crate) mode_idx: usize,
+    pub(crate) pct: [f32; 3],
+    pub(crate) abs_mm: [f32; 3],
+    pub(crate) factor: [f32; 3],
+    pub(crate) base_dims: [f32; 3],
+    pub(crate) initial_dims: [f32; 3],
+    pub(crate) initial_snapshot: Option<UndoSnapshot>,
+    pub(crate) applied_in_session: usize,
+}
+
+impl Default for ScaleDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            uniform: true,
+            keep_open: false,
+            mode_idx: 0,
+            pct: [100.0; 3],
+            abs_mm: [10.0; 3],
+            factor: [1.0; 3],
+            base_dims: [10.0; 3],
+            initial_dims: [10.0; 3],
+            initial_snapshot: None,
+            applied_in_session: 0,
+        }
+    }
+}
+
+pub(crate) struct SinterboxDialogState {
+    pub(crate) open: bool,
+    pub(crate) shape_idx: usize,
+    pub(crate) inner_clearance: f32,
+    pub(crate) window_mm: f32,
+    pub(crate) window_auto: bool,
+    pub(crate) bar_mm: f32,
+    pub(crate) bar_auto: bool,
+    pub(crate) label_enabled: bool,
+    pub(crate) label_text: String,
+    pub(crate) label_panel_idx: usize,
+    pub(crate) label_depth: f32,
+    pub(crate) group_name: String,
+    pub(crate) group_name_edited: bool,
+    pub(crate) transparent: bool,
+    pub(crate) single_copies: usize,
+    pub(crate) single_gap: f32,
+}
+
+impl Default for SinterboxDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            shape_idx: 0,
+            inner_clearance: 2.5,
+            window_mm: 4.0,
+            window_auto: true,
+            bar_mm: 0.80,
+            bar_auto: true,
+            label_enabled: true,
+            label_text: String::new(),
+            label_panel_idx: 0,
+            label_depth: 0.8,
+            group_name: String::new(),
+            group_name_edited: false,
+            transparent: true,
+            single_copies: 1,
+            single_gap: 2.5,
+        }
+    }
+}
+
+pub(crate) struct ColorPickerState {
+    pub(crate) open: bool,
+    pub(crate) rgb: [u8; 3],
+    pub(crate) undo_pushed: bool,
+}
+
+impl Default for ColorPickerState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            rgb: [220, 220, 220],
+            undo_pushed: false,
+        }
+    }
+}
+
+pub(crate) struct FailedPrintDialogState {
+    pub(crate) open: bool,
+    pub(crate) z_mm: f32,
+    pub(crate) filter: usize,
+    pub(crate) source_label: String,
+    pub(crate) external_job: Option<BuildJob>,
+}
+
+impl Default for FailedPrintDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            z_mm: 0.0,
+            filter: 0,
+            source_label: "Current Bed".to_owned(),
+            external_job: None,
+        }
+    }
+}
+
+pub(crate) struct SliceDistPanelState {
+    pub(crate) open: bool,
+    pub(crate) step_mm: f32,
+    pub(crate) bed_scale: bool,
+    pub(crate) cache: Option<nestcraft_core::slice::SliceDistribution>,
+    pub(crate) dirty: bool,
+}
+
+impl Default for SliceDistPanelState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            step_mm: 1.0,
+            bed_scale: false,
+            cache: None,
+            dirty: false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct StairPanelState {
+    pub(crate) open: bool,
+    pub(crate) config: nestcraft_core::stair::StairConfig,
+    pub(crate) selected_only: bool,
+    pub(crate) report: Option<nestcraft_core::stair::StairReport>,
+}
+
+pub(crate) struct ExportStlDialogState {
+    pub(crate) open: bool,
+    pub(crate) selected_only: bool,
+    pub(crate) prefix: String,
+    pub(crate) suffix: String,
+    pub(crate) include_id: bool,
+    pub(crate) apply_transform: bool,
+    pub(crate) collision_error: Option<String>,
+}
+
+impl Default for ExportStlDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            selected_only: false,
+            prefix: String::new(),
+            suffix: String::new(),
+            include_id: true,
+            apply_transform: true,
+            collision_error: None,
+        }
+    }
+}
+
+pub(crate) struct CustomMachineDialogState {
+    pub(crate) open: bool,
+    pub(crate) name: String,
+    pub(crate) size_mm: [f32; 3],
+    pub(crate) wall_margin: f32,
+    pub(crate) min_z: f32,
+    pub(crate) clearance: f32,
+    pub(crate) bed_origin: BedOrigin,
+    pub(crate) material_id: String,
+}
+
+impl Default for CustomMachineDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            name: String::new(),
+            size_mm: [250.0, 250.0, 300.0],
+            wall_margin: 5.0,
+            min_z: 0.0,
+            clearance: 2.5,
+            bed_origin: BedOrigin::FrontLeft,
+            material_id: "pa2200".to_owned(),
+        }
+    }
+}
+
 pub(crate) struct NestCraftApp {
     pub(crate) job: BuildJob,
     pub(crate) selected: Option<InstanceId>,
@@ -311,63 +528,25 @@ pub(crate) struct NestCraftApp {
     pub(crate) scene_dirty: bool,
     pub(crate) status: String,
     pub(crate) euler_edit: HashMap<InstanceId, [f32; 3]>,
-    pub(crate) dup_dialog_open: bool,
-    pub(crate) dup_axes: [bool; 3],
-    pub(crate) dup_counts: [usize; 3],
-    pub(crate) dup_total: usize,
-    pub(crate) dup_exact_total: bool,
-    pub(crate) dup_gap_mm: [f32; 3],
-    pub(crate) move_dialog_open: bool,
-    pub(crate) move_mode_idx: usize,
-    pub(crate) move_xyz: [f32; 3],
-    pub(crate) scale_dialog_open: bool,
-    pub(crate) scale_uniform: bool,
-    pub(crate) scale_keep_open: bool,
-    pub(crate) scale_mode_idx: usize,
-    pub(crate) scale_pct: [f32; 3],
-    pub(crate) scale_abs_mm: [f32; 3],
-    pub(crate) scale_factor: [f32; 3],
-    pub(crate) scale_base_dims: [f32; 3],
-    pub(crate) scale_initial_dims: [f32; 3],
-    pub(crate) scale_initial_snapshot: Option<UndoSnapshot>,
-    pub(crate) scale_applied_in_session: usize,
-    pub(crate) sinterbox_dialog_open: bool,
-    pub(crate) sinterbox_shape_idx: usize,
-    pub(crate) sinterbox_inner_clearance: f32,
-    pub(crate) sinterbox_window_mm: f32,
-    pub(crate) sinterbox_window_auto: bool,
-    pub(crate) sinterbox_bar_mm: f32,
-    pub(crate) sinterbox_bar_auto: bool,
-    pub(crate) sinterbox_label_enabled: bool,
-    pub(crate) sinterbox_label_text: String,
-    pub(crate) sinterbox_label_panel_idx: usize,
-    pub(crate) sinterbox_label_depth: f32,
-    pub(crate) sinterbox_group_name: String,
-    pub(crate) sinterbox_group_name_edited: bool,
-    pub(crate) sinterbox_transparent: bool,
-    pub(crate) sinterbox_single_copies: usize,
-    pub(crate) sinterbox_single_gap: f32,
+    pub(crate) dup: DupDialogState,
+    pub(crate) move_dlg: MoveDialogState,
+    pub(crate) scale_dlg: ScaleDialogState,
+    pub(crate) sinterbox: SinterboxDialogState,
     pub(crate) label_ui: crate::ui_modals::labels::LabelUiState,
     pub(crate) sprue_ui: crate::ui_modals::sprue::SprueUiState,
     pub(crate) measure_ui: crate::ui_modals::measure::MeasureUiState,
     pub(crate) boolean_ui: crate::ui_modals::boolean::BooleanUiState,
     pub(crate) split_ui: crate::ui_modals::split::SplitUiState,
-    pub(crate) color_picker_open: bool,
-    pub(crate) color_picker_rgb: [u8; 3],
-    pub(crate) color_picker_undo_pushed: bool,
+    pub(crate) color_picker: ColorPickerState,
     pub(crate) pending_keep_delete: Option<KeepOrDeleteAction>,
-    pub(crate) export_stl_dialog_open: bool,
+    pub(crate) export_stl: ExportStlDialogState,
     pub(crate) report_dialog_open: bool,
     pub(crate) report_preview: Option<nestcraft_core::report::BuildReport>,
     pub(crate) quoting_config: nestcraft_core::report::QuotingConfig,
     pub(crate) cleaning_sheet_dialog_open: bool,
     pub(crate) cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig,
     pub(crate) capturer: Option<Arc<solidcraft_viewport_gpu::capture::Capturer>>,
-    pub(crate) failed_print_dialog_open: bool,
-    pub(crate) failed_print_z_mm: f32,
-    pub(crate) failed_print_filter: usize,
-    pub(crate) failed_print_source_label: String,
-    pub(crate) failed_print_external_job: Option<BuildJob>,
+    pub(crate) failed_print: FailedPrintDialogState,
     pub(crate) nest2d_dialog_open: bool,
     pub(crate) nest2d_config: nestcraft_core::nest2d::Nest2dConfig,
     pub(crate) nest2d_last_result: Option<nestcraft_core::nest2d::Nest2dResult>,
@@ -383,11 +562,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) gravity_settle_dialog_open: bool,
     pub(crate) gravity_settle_config: nestcraft_core::compact::GravitySettleConfig,
     pub(crate) gravity_settle_last_result: Option<nestcraft_core::compact::GravitySettleResult>,
-    pub(crate) slice_dist_open: bool,
-    pub(crate) slice_dist_step_mm: f32,
-    pub(crate) slice_dist_bed_scale: bool,
-    pub(crate) slice_dist_cache: Option<nestcraft_core::slice::SliceDistribution>,
-    pub(crate) slice_dist_dirty: bool,
+    pub(crate) slice_dist: SliceDistPanelState,
     pub(crate) thermal_map_open: bool,
     pub(crate) thermal_report: Option<nestcraft_core::thermal::ThermalMapReport>,
     pub(crate) collision_check_active: bool,
@@ -397,16 +572,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) interlock_check_active: bool,
     pub(crate) interlock_report: Option<nestcraft_core::interlock::InterlockReport>,
     pub(crate) interlock_dirty: bool,
-    pub(crate) stair_highlight_open: bool,
-    pub(crate) stair_config: nestcraft_core::stair::StairConfig,
-    pub(crate) stair_selected_only: bool,
-    pub(crate) stair_report: Option<nestcraft_core::stair::StairReport>,
-    pub(crate) export_stl_selected_only: bool,
-    pub(crate) export_stl_prefix: String,
-    pub(crate) export_stl_suffix: String,
-    pub(crate) export_stl_include_id: bool,
-    pub(crate) export_stl_apply_transform: bool,
-    pub(crate) export_stl_collision_error: Option<String>,
+    pub(crate) stair: StairPanelState,
     pub(crate) drag_state: Option<DragState>,
     pub(crate) rotate_gizmo_open: bool,
     pub(crate) rotate_drag: Option<RotateDragState>,
@@ -434,20 +600,14 @@ pub(crate) struct NestCraftApp {
     pub(crate) expanded_parts: HashSet<PartId>,
     pub(crate) active_machine_slot: usize,
     pub(crate) machine_presets: [MachinePresetConfig; MACHINE_SLOT_COUNT],
-    pub(crate) custom_platform_open: bool,
-    pub(crate) custom_name: String,
-    pub(crate) custom_size_mm: [f32; 3],
-    pub(crate) custom_wall_margin: f32,
-    pub(crate) custom_min_z: f32,
-    pub(crate) custom_clearance: f32,
-    pub(crate) custom_bed_origin: BedOrigin,
-    pub(crate) custom_material_id: String,
+    pub(crate) custom_machine: CustomMachineDialogState,
     pub(crate) orthographic_view: bool,
     pub(crate) new_group_name: String,
     pub(crate) view_bar_rect: Option<egui::Rect>,
     pub(crate) repair_badge_rect: Option<egui::Rect>,
     pub(crate) error_inspect: Option<MeshErrorInspection>,
-    pub(crate) error_hud_rect: Option<egui::Rect>,
+    pub(crate) studio_prev_camera: Option<Camera>,
+    pub(crate) studio_hud_rect: Option<egui::Rect>,
 }
 
 /// Active isolated mesh-error inspection state in the 3D viewport.
@@ -456,7 +616,6 @@ pub(crate) struct MeshErrorInspection {
     pub(crate) part_id: PartId,
     pub(crate) transform: nestcraft_core::model::Transform3x4,
     pub(crate) errors: manifold::MeshErrors,
-    pub(crate) prev_camera: Camera,
     pub(crate) xray_edges: bool,
 }
 
@@ -659,41 +818,10 @@ pub(crate) fn load_machine_presets_from_dir(
     dir: &Path,
 ) -> Option<[MachinePresetConfig; MACHINE_SLOT_COUNT]> {
     let bytes = std::fs::read(dir.join("machines.json")).ok()?;
-    if let Ok(mut presets) = serde_json::from_slice::<[MachinePresetConfig; MACHINE_SLOT_COUNT]>(&bytes) {
-        normalize_fixed_slot_materials(&mut presets);
-        return Some(presets);
-    }
-    let legacy = serde_json::from_slice::<[MachinePresetConfig; 3]>(&bytes).ok()?;
-    let mut migrated = default_machine_presets();
-    let [old_p110, old_ht403, old_custom] = legacy;
-
-    migrated[0] = old_p110.clone();
-
-    migrated[1].size_mm = old_p110.size_mm;
-    migrated[1].wall_margin_mm = old_p110.wall_margin_mm;
-    migrated[1].min_z_mm = old_p110.min_z_mm;
-    migrated[1].clearance_mm = old_p110.clearance_mm;
-    migrated[1].bed_origin = old_p110.bed_origin;
-    migrated[1].material_id = old_p110.material_id.clone();
-
-    migrated[2].size_mm = old_p110.size_mm;
-    migrated[2].wall_margin_mm = old_p110.wall_margin_mm;
-    migrated[2].min_z_mm = old_p110.min_z_mm;
-    migrated[2].clearance_mm = old_p110.clearance_mm;
-    migrated[2].bed_origin = old_p110.bed_origin;
-    migrated[2].material_id = old_p110.material_id;
-
-    migrated[3] = old_ht403.clone();
-
-    migrated[4].size_mm = old_ht403.size_mm;
-    migrated[4].wall_margin_mm = old_ht403.wall_margin_mm;
-    migrated[4].min_z_mm = old_ht403.min_z_mm;
-    migrated[4].clearance_mm = old_ht403.clearance_mm;
-    migrated[4].bed_origin = old_ht403.bed_origin;
-
-    migrated[5] = old_custom;
-    normalize_fixed_slot_materials(&mut migrated);
-    Some(migrated)
+    let mut presets =
+        serde_json::from_slice::<[MachinePresetConfig; MACHINE_SLOT_COUNT]>(&bytes).ok()?;
+    normalize_fixed_slot_materials(&mut presets);
+    Some(presets)
 }
 
 pub(crate) fn no_build_zone_dir_for_slot(slot: usize) -> Option<PathBuf> {
@@ -711,20 +839,8 @@ pub(crate) fn load_no_build_zone_for_slot(slot: usize) -> Option<NoBuildZone> {
     if !slot_supports_no_build_zone(slot) {
         return None;
     }
-    if let Some(dir) = no_build_zone_dir_for_slot(slot)
-        && let Some(zone) = load_no_build_zone_from_dir(&dir)
-    {
-        return Some(zone);
-    }
-    let legacy = match slot {
-        0 | 1 => Some("slot_0"),
-        3 => Some("slot_1"),
-        5 => Some("slot_2"),
-        _ => None,
-    };
-    legacy
-        .and_then(|name| nestcraft_data_dir().map(|d| d.join("no_build_zone").join(name)))
-        .and_then(|dir| load_no_build_zone_from_dir(&dir))
+    let dir = no_build_zone_dir_for_slot(slot)?;
+    load_no_build_zone_from_dir(&dir)
 }
 
 pub(crate) fn sanitize_ascii_filename_part(s: &str) -> String {
@@ -996,11 +1112,6 @@ pub(crate) fn distribute_compact_grid(total: usize, enabled: [bool; 3]) -> [usiz
 
 
 impl NestCraftApp {
-    #[cfg(test)]
-    pub(crate) fn new() -> Self {
-        Self::new_with_capturer(None)
-    }
-
     pub(crate) fn new_with_capturer(
         capturer: Option<Arc<solidcraft_viewport_gpu::capture::Capturer>>,
     ) -> Self {
@@ -1019,13 +1130,6 @@ impl NestCraftApp {
         let mut camera = viewport::default_camera_with_origin(&job.machine, job.bed_origin);
         camera.distance *= (camera.fov * 0.5).tan() / 0.4;
         camera.fov = 0.0;
-        let custom_name = p0.name.clone();
-        let custom_size_mm = job.machine.size_mm();
-        let custom_wall_margin = job.wall_margin_mm;
-        let custom_min_z = job.min_z_mm;
-        let custom_clearance = job.clearance_mm;
-        let custom_bed_origin = job.bed_origin;
-        let custom_material_id = job.material_id.clone();
         let gravity_settle_config = nestcraft_core::compact::GravitySettleConfig::from_job(&job);
         let quoting_config = nestcraft_data_dir()
             .and_then(|d| load_quoting_config_from_dir(&d))
@@ -1050,63 +1154,25 @@ impl NestCraftApp {
             scene_dirty: true,
             status: "Ready — import an STL/3MF or add a part from the Library.".to_owned(),
             euler_edit: HashMap::new(),
-            dup_dialog_open: false,
-            dup_axes: [true, true, false],
-            dup_counts: [2, 1, 1],
-            dup_total: 2,
-            dup_exact_total: false,
-            dup_gap_mm: [custom_clearance; 3],
-            move_dialog_open: false,
-            move_mode_idx: 0,
-            move_xyz: [0.0, 0.0, 0.0],
-            scale_dialog_open: false,
-            scale_uniform: true,
-            scale_keep_open: false,
-            scale_mode_idx: 0,
-            scale_pct: [100.0, 100.0, 100.0],
-            scale_abs_mm: [10.0, 10.0, 10.0],
-            scale_factor: [1.0, 1.0, 1.0],
-            scale_base_dims: [10.0, 10.0, 10.0],
-            scale_initial_dims: [10.0, 10.0, 10.0],
-            scale_initial_snapshot: None,
-            scale_applied_in_session: 0,
-            sinterbox_dialog_open: false,
-            sinterbox_shape_idx: 0,
-            sinterbox_inner_clearance: custom_clearance,
-            sinterbox_window_mm: 4.0,
-            sinterbox_window_auto: true,
-            sinterbox_bar_mm: 0.80,
-            sinterbox_bar_auto: true,
-            sinterbox_label_enabled: true,
-            sinterbox_label_text: String::new(),
-            sinterbox_label_panel_idx: 0,
-            sinterbox_label_depth: 0.8,
-            sinterbox_group_name: String::new(),
-            sinterbox_group_name_edited: false,
-            sinterbox_transparent: true,
-            sinterbox_single_copies: 1,
-            sinterbox_single_gap: custom_clearance,
+            dup: DupDialogState::default(),
+            move_dlg: MoveDialogState::default(),
+            scale_dlg: ScaleDialogState::default(),
+            sinterbox: SinterboxDialogState::default(),
             label_ui: crate::ui_modals::labels::LabelUiState::default(),
             sprue_ui: crate::ui_modals::sprue::SprueUiState::default(),
             measure_ui: crate::ui_modals::measure::MeasureUiState::default(),
             boolean_ui: crate::ui_modals::boolean::BooleanUiState::default(),
             split_ui: crate::ui_modals::split::SplitUiState::default(),
-            color_picker_open: false,
-            color_picker_rgb: [220, 220, 220],
-            color_picker_undo_pushed: false,
+            color_picker: ColorPickerState::default(),
             pending_keep_delete: None,
-            export_stl_dialog_open: false,
+            export_stl: ExportStlDialogState::default(),
             report_dialog_open: false,
             report_preview: None,
             quoting_config,
             cleaning_sheet_dialog_open: false,
             cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig::default(),
             capturer,
-            failed_print_dialog_open: false,
-            failed_print_z_mm: 0.0,
-            failed_print_filter: 0,
-            failed_print_source_label: "Current Bed".to_owned(),
-            failed_print_external_job: None,
+            failed_print: FailedPrintDialogState::default(),
             nest2d_dialog_open: false,
             nest2d_config: nestcraft_core::nest2d::Nest2dConfig::default(),
             nest2d_last_result: None,
@@ -1122,11 +1188,7 @@ impl NestCraftApp {
             gravity_settle_dialog_open: false,
             gravity_settle_config,
             gravity_settle_last_result: None,
-            slice_dist_open: false,
-            slice_dist_step_mm: 1.0,
-            slice_dist_bed_scale: false,
-            slice_dist_cache: None,
-            slice_dist_dirty: false,
+            slice_dist: SliceDistPanelState::default(),
             thermal_map_open: false,
             thermal_report: None,
             collision_check_active: false,
@@ -1136,16 +1198,7 @@ impl NestCraftApp {
             interlock_check_active: false,
             interlock_report: None,
             interlock_dirty: false,
-            stair_highlight_open: false,
-            stair_config: nestcraft_core::stair::StairConfig::default(),
-            stair_selected_only: false,
-            stair_report: None,
-            export_stl_selected_only: false,
-            export_stl_prefix: String::new(),
-            export_stl_suffix: String::new(),
-            export_stl_include_id: true,
-            export_stl_apply_transform: true,
-            export_stl_collision_error: None,
+            stair: StairPanelState::default(),
             drag_state: None,
             rotate_gizmo_open: false,
             rotate_drag: None,
@@ -1173,20 +1226,14 @@ impl NestCraftApp {
             expanded_parts: HashSet::new(),
             active_machine_slot: 0,
             machine_presets,
-            custom_platform_open: false,
-            custom_name,
-            custom_size_mm,
-            custom_wall_margin,
-            custom_min_z,
-            custom_clearance,
-            custom_bed_origin,
-            custom_material_id,
+            custom_machine: CustomMachineDialogState::default(),
             orthographic_view: true,
             new_group_name: String::new(),
             view_bar_rect: None,
             repair_badge_rect: None,
             error_inspect: None,
-            error_hud_rect: None,
+            studio_prev_camera: None,
+            studio_hud_rect: None,
         }
     }
 
@@ -1327,12 +1374,12 @@ impl NestCraftApp {
     }
 
     pub(crate) fn open_failed_print_dialog(&mut self) {
-        self.failed_print_external_job = None;
-        self.failed_print_source_label = "Current Bed".to_owned();
-        if self.failed_print_z_mm <= 0.0 {
-            self.failed_print_z_mm = (self.job.max_z_mm() * 0.5).max(0.0);
+        self.failed_print.external_job = None;
+        self.failed_print.source_label = "Current Bed".to_owned();
+        if self.failed_print.z_mm <= 0.0 {
+            self.failed_print.z_mm = (self.job.max_z_mm() * 0.5).max(0.0);
         }
-        self.failed_print_dialog_open = true;
+        self.failed_print.open = true;
     }
 
     pub(crate) fn is_nest3d_running(&self) -> bool {
@@ -1401,14 +1448,14 @@ impl NestCraftApp {
 
     pub(crate) fn open_custom_platform_dialog(&mut self) {
         let p = &self.machine_presets[self.active_machine_slot.min(MACHINE_SLOT_COUNT - 1)];
-        self.custom_name = p.name.clone();
-        self.custom_size_mm = self.job.machine.size_mm();
-        self.custom_wall_margin = self.job.wall_margin_mm;
-        self.custom_min_z = self.job.min_z_mm;
-        self.custom_clearance = self.job.clearance_mm;
-        self.custom_bed_origin = self.job.bed_origin;
-        self.custom_material_id = p.material_id.clone();
-        self.custom_platform_open = true;
+        self.custom_machine.name = p.name.clone();
+        self.custom_machine.size_mm = self.job.machine.size_mm();
+        self.custom_machine.wall_margin = self.job.wall_margin_mm;
+        self.custom_machine.min_z = self.job.min_z_mm;
+        self.custom_machine.clearance = self.job.clearance_mm;
+        self.custom_machine.bed_origin = self.job.bed_origin;
+        self.custom_machine.material_id = p.material_id.clone();
+        self.custom_machine.open = true;
     }
 
     pub(crate) fn split_part_shells(&mut self, part_id: PartId) {
@@ -1530,6 +1577,54 @@ impl NestCraftApp {
         }
     }
 
+    /// Save the build-chamber camera (if not already in an isolated studio),
+    /// close any active isolated studio without restoring the camera, and clear
+    /// transient viewport interaction modes.
+    pub(crate) fn enter_isolated_studio(&mut self) {
+        if self.studio_prev_camera.is_none() {
+            self.studio_prev_camera = Some(self.camera);
+        }
+        self.clear_active_studio_state();
+        self.rotate_gizmo_open = false;
+        self.drag_state = None;
+        self.rotate_drag = None;
+        self.clear_align_face_mode();
+        self.zoom_rect_mode = false;
+        self.zoom_rect = None;
+    }
+
+    fn clear_active_studio_state(&mut self) {
+        self.error_inspect = None;
+        self.label_ui.open = false;
+        self.sprue_ui.open = false;
+        self.sprue_ui.cached_preview = None;
+        self.measure_ui.open = false;
+        self.measure_ui.pending_picks.clear();
+        self.measure_ui.hovered_snap = None;
+        self.measure_ui.feature_index = None;
+        self.measure_ui.bvh_cache.clear();
+        self.measure_ui.heatmap_report = None;
+        self.measure_ui.heatmap_visible = false;
+        self.studio_hud_rect = None;
+    }
+
+    /// Exit whichever isolated studio is currently active, restoring the saved camera.
+    pub(crate) fn close_active_studio(&mut self) {
+        let was_open = self.error_inspect.is_some()
+            || self.label_ui.open
+            || self.sprue_ui.open
+            || self.measure_ui.open;
+        if !was_open {
+            return;
+        }
+        self.clear_active_studio_state();
+        if let Some(prev_cam) = self.studio_prev_camera.take() {
+            self.camera = prev_cam;
+        }
+        self.clear_align_face_mode();
+        self.mark_dirty();
+    }
+
     pub(crate) fn open_error_inspection(&mut self, part_id: PartId, instance_id: Option<InstanceId>) {
         let Some(proto) = self.job.part(part_id).cloned() else {
             return;
@@ -1540,28 +1635,9 @@ impl NestCraftApp {
             .map(|inst| inst.transform)
             .unwrap_or(viewport::INSPECT_DEFAULT_TRANSFORM);
         let errors = manifold::collect_mesh_errors(&proto.mesh);
-        let prev_camera = self
-            .error_inspect
-            .as_ref()
-            .map(|prev| prev.prev_camera.clone())
-            .unwrap_or_else(|| self.camera.clone());
         let xray_edges = self.error_inspect.as_ref().is_none_or(|prev| prev.xray_edges);
 
-        self.rotate_gizmo_open = false;
-        self.drag_state = None;
-        self.rotate_drag = None;
-        self.clear_align_face_mode();
-        if self.label_ui.open {
-            self.close_labels_studio();
-        }
-        if self.sprue_ui.open {
-            self.close_sprue_studio();
-        }
-        if self.measure_ui.open {
-            self.close_measure_studio();
-        }
-        self.zoom_rect_mode = false;
-        self.zoom_rect = None;
+        self.enter_isolated_studio();
 
         let wb = proto.mesh.world_bounds(&transform);
         viewport::frame_camera_on_bounds(&mut self.camera, wb, 1.35);
@@ -1570,7 +1646,6 @@ impl NestCraftApp {
             part_id,
             transform,
             errors,
-            prev_camera,
             xray_edges,
         });
         self.mark_dirty();
@@ -1578,10 +1653,8 @@ impl NestCraftApp {
     }
 
     pub(crate) fn close_error_inspection(&mut self) {
-        if let Some(insp) = self.error_inspect.take() {
-            self.camera = insp.prev_camera;
-            self.error_hud_rect = None;
-            self.mark_dirty();
+        if self.error_inspect.is_some() {
+            self.close_active_studio();
             self.status = "Exited mesh error inspection.".to_owned();
         }
     }
@@ -1631,10 +1704,6 @@ impl NestCraftApp {
         self.pending_keep_delete = Some(KeepOrDeleteAction::SplitShells(ids));
     }
 
-    pub(crate) fn shells_to_parts_for(&mut self, ids: Vec<InstanceId>) {
-        self.shells_to_parts_for_with_keep(ids, false);
-    }
-
     pub(crate) fn shells_to_parts_for_with_keep(&mut self, ids: Vec<InstanceId>, keep_source: bool) {
         if ids.is_empty() {
             return;
@@ -1659,13 +1728,7 @@ impl NestCraftApp {
             self.status = "Selected part(s) have only 1 shell.".to_owned();
             return;
         }
-        self.selected_set.clear();
-        for &id in &created_all {
-            self.selected_set.insert(id);
-        }
-        self.selected = created_all.last().copied();
-        self.selection_anchor = self.selected;
-        self.mark_dirty();
+        self.select_instances(&created_all);
         self.status = format!(
             "Split {split_sources} part(s) into {} shell parts{}.",
             created_all.len(),
@@ -1680,15 +1743,6 @@ impl NestCraftApp {
         }
         let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
         self.pending_keep_delete = Some(KeepOrDeleteAction::MergeSelected(ids));
-    }
-
-    pub(crate) fn merge_selected_parts(&mut self) {
-        if self.selected_set.len() < 2 {
-            self.status = "Select at least 2 parts to merge.".to_owned();
-            return;
-        }
-        let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
-        self.merge_selected_parts_with_keep(&ids, false);
     }
 
     pub(crate) fn merge_selected_parts_with_keep(&mut self, ids: &[InstanceId], keep_sources: bool) {
@@ -1761,37 +1815,85 @@ impl NestCraftApp {
         }
     }
 
-    pub(crate) fn select_instance(&mut self, id: Option<InstanceId>) {
-        self.selected_set.clear();
-        if let Some(iid) = id {
-            self.selected_set.insert(iid);
-            if let Some(inst) = self.job.instances.iter().find(|i| i.id == iid) {
-                self.euler_edit.insert(iid, inst.euler_deg());
+    /// Ordered selected instance IDs (primary selection first, then remaining in job order).
+    pub(crate) fn ordered_selected_ids(&self) -> Vec<InstanceId> {
+        let mut out = Vec::with_capacity(self.selected_set.len().max(1));
+        if let Some(primary) = self.selected
+            && self.job.instance(primary).is_some()
+        {
+            out.push(primary);
+        }
+        for inst in &self.job.instances {
+            if self.selected_set.contains(&inst.id) && Some(inst.id) != self.selected {
+                out.push(inst.id);
             }
         }
-        self.selected = id;
-        self.selection_anchor = id;
-        self.mark_dirty();
+        out
     }
 
-    pub(crate) fn select_all_visible(&mut self) {
-        self.selected_set.clear();
-        let mut last: Option<InstanceId> = None;
-        for inst in &self.job.instances {
-            if self.job.is_instance_visible(inst) {
-                self.selected_set.insert(inst.id);
-                last = Some(inst.id);
-            }
+    /// Human-readable `"#<id> <name>"` label for an instance, or `"#<id>"` if missing.
+    pub(crate) fn instance_label(&self, id: InstanceId) -> String {
+        if let Some(inst) = self.job.instance(id)
+            && let Some(proto) = self.job.part(inst.part_id)
+        {
+            return format!("#{} {}", id.0, proto.name);
         }
-        self.selected = last;
-        self.selection_anchor = last;
-        if let Some(iid) = last
-            && let Some(inst) = self.job.instances.iter().find(|i| i.id == iid)
+        format!("#{}", id.0)
+    }
+
+    /// Build a world-space transformed copy of an instance's mesh.
+    pub(crate) fn snapshot_world_mesh(&self, id: InstanceId) -> Option<TriMesh> {
+        let inst = self.job.instance(id)?;
+        let proto = self.job.part(inst.part_id)?;
+        proto.mesh.transformed(&inst.transform).ok()
+    }
+
+    /// Replace the active selection with `ids`, setting primary & anchor to `ids.last()`.
+    pub(crate) fn select_instances(&mut self, ids: &[InstanceId]) {
+        self.selected_set.clear();
+        for &id in ids {
+            self.selected_set.insert(id);
+        }
+        let primary = ids.last().copied();
+        self.selected = primary;
+        self.selection_anchor = primary;
+        if let Some(iid) = primary
+            && let Some(inst) = self.job.instance(iid)
         {
             self.euler_edit.insert(iid, inst.euler_deg());
         }
         self.mark_dirty();
-        let count = self.selected_set.len();
+    }
+
+    /// Visit every currently selected instance mutably in job order.
+    pub(crate) fn for_each_selected_mut(
+        &mut self,
+        mut f: impl FnMut(&mut nestcraft_core::model::PartInstance),
+    ) {
+        for inst in &mut self.job.instances {
+            if self.selected_set.contains(&inst.id) {
+                f(inst);
+            }
+        }
+    }
+
+    pub(crate) fn select_instance(&mut self, id: Option<InstanceId>) {
+        match id {
+            Some(iid) => self.select_instances(&[iid]),
+            None => self.select_instances(&[]),
+        }
+    }
+
+    pub(crate) fn select_all_visible(&mut self) {
+        let visible_ids: Vec<InstanceId> = self
+            .job
+            .instances
+            .iter()
+            .filter(|inst| self.job.is_instance_visible(inst))
+            .map(|inst| inst.id)
+            .collect();
+        self.select_instances(&visible_ids);
+        let count = visible_ids.len();
         self.status = if count == 0 {
             "No visible parts to select".to_owned()
         } else {
@@ -1838,21 +1940,6 @@ impl NestCraftApp {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn add_sample_part(&mut self) {
-        self.sample_counter += 1;
-        let idx = self.sample_counter;
-        if let Ok(mesh) = create_sample_bracket_mesh(idx) {
-            self.push_undo();
-            let name = format!("Sample Bracket #{idx}");
-            let pid = self.job.add_part(name.clone(), Arc::new(mesh));
-            if let Ok(iid) = self.job.add_instance_on_floor_next(pid) {
-                self.select_instance(Some(iid));
-                self.status = format!("Added {name}");
-            }
-        }
-    }
-
     pub(crate) fn rotate_selected_90(&mut self, axis: usize) {
         self.rotate_selected_by(axis, 90.0);
     }
@@ -1883,13 +1970,13 @@ impl NestCraftApp {
         if self.selected_set.is_empty() {
             return;
         }
-        if self.move_mode_idx == 1
+        if self.move_dlg.mode_idx == 1
             && let Some(primary) = self.selected
             && let Some(inst) = self.job.instances.iter().find(|i| i.id == primary)
         {
-            self.move_xyz = inst.translation();
+            self.move_dlg.xyz = inst.translation();
         }
-        self.move_dialog_open = true;
+        self.move_dlg.open = true;
     }
 
     pub(crate) fn selected_primary_dims(&self) -> [f32; 3] {
@@ -1915,29 +2002,29 @@ impl NestCraftApp {
             return;
         }
         let dims = self.selected_primary_dims();
-        self.scale_pct = [100.0, 100.0, 100.0];
-        self.scale_factor = [1.0, 1.0, 1.0];
-        self.scale_abs_mm = dims;
-        self.scale_base_dims = dims;
-        self.scale_initial_dims = dims;
-        self.scale_initial_snapshot = Some(self.snapshot());
-        self.scale_applied_in_session = 0;
-        self.scale_dialog_open = true;
+        self.scale_dlg.pct = [100.0, 100.0, 100.0];
+        self.scale_dlg.factor = [1.0, 1.0, 1.0];
+        self.scale_dlg.abs_mm = dims;
+        self.scale_dlg.base_dims = dims;
+        self.scale_dlg.initial_dims = dims;
+        self.scale_dlg.initial_snapshot = Some(self.snapshot());
+        self.scale_dlg.applied_in_session = 0;
+        self.scale_dlg.open = true;
     }
 
     pub(crate) fn reset_scale_in_dialog(&mut self) {
-        if self.scale_applied_in_session > 0
-            && let Some(initial) = self.scale_initial_snapshot.clone()
+        if self.scale_dlg.applied_in_session > 0
+            && let Some(initial) = self.scale_dlg.initial_snapshot.clone()
         {
             self.push_undo();
             self.restore_snapshot(initial);
-            self.scale_applied_in_session = 0;
+            self.scale_dlg.applied_in_session = 0;
             self.status = "Reset scale to original dimensions".to_owned();
         }
-        self.scale_pct = [100.0, 100.0, 100.0];
-        self.scale_factor = [1.0, 1.0, 1.0];
-        self.scale_abs_mm = self.scale_initial_dims;
-        self.scale_base_dims = self.scale_initial_dims;
+        self.scale_dlg.pct = [100.0, 100.0, 100.0];
+        self.scale_dlg.factor = [1.0, 1.0, 1.0];
+        self.scale_dlg.abs_mm = self.scale_dlg.initial_dims;
+        self.scale_dlg.base_dims = self.scale_dlg.initial_dims;
     }
 
     pub(crate) fn apply_scale_selection(&mut self, factors: [f32; 3]) {
@@ -2016,8 +2103,8 @@ impl NestCraftApp {
         if self.selected_set.is_empty() && self.selected.is_none() {
             return;
         }
-        self.dup_gap_mm = [self.job.clearance_mm; 3];
-        self.dup_dialog_open = true;
+        self.dup.gap_mm = [self.job.clearance_mm; 3];
+        self.dup.open = true;
     }
 
     pub(crate) fn select_group_instances(&mut self, gid: GroupId) {
@@ -2052,21 +2139,21 @@ impl NestCraftApp {
             Ok((_bounds, min_dim, default_name)) => {
                 let rec_win = sinterbox::recommended_window_size_mm(min_dim);
                 let rec_bar = sinterbox::recommended_bar_thickness_mm(rec_win);
-                self.sinterbox_inner_clearance = self.job.clearance_mm.max(0.5);
-                self.sinterbox_window_mm = rec_win;
-                self.sinterbox_window_auto = true;
-                self.sinterbox_bar_mm = rec_bar;
-                self.sinterbox_bar_auto = true;
-                self.sinterbox_label_enabled = true;
-                self.sinterbox_label_text = default_name.clone();
-                self.sinterbox_label_panel_idx = 0;
-                self.sinterbox_label_depth = 0.8;
-                self.sinterbox_group_name = format!("Sinterbox: {default_name}");
-                self.sinterbox_group_name_edited = false;
-                self.sinterbox_transparent = true;
-                self.sinterbox_single_copies = 1;
-                self.sinterbox_single_gap = self.job.clearance_mm.max(0.0);
-                self.sinterbox_dialog_open = true;
+                self.sinterbox.inner_clearance = self.job.clearance_mm.max(0.5);
+                self.sinterbox.window_mm = rec_win;
+                self.sinterbox.window_auto = true;
+                self.sinterbox.bar_mm = rec_bar;
+                self.sinterbox.bar_auto = true;
+                self.sinterbox.label_enabled = true;
+                self.sinterbox.label_text = default_name.clone();
+                self.sinterbox.label_panel_idx = 0;
+                self.sinterbox.label_depth = 0.8;
+                self.sinterbox.group_name = format!("Sinterbox: {default_name}");
+                self.sinterbox.group_name_edited = false;
+                self.sinterbox.transparent = true;
+                self.sinterbox.single_copies = 1;
+                self.sinterbox.single_gap = self.job.clearance_mm.max(0.0);
+                self.sinterbox.open = true;
             }
             Err(e) => {
                 self.status = format!("Sinterbox unavailable: {e}");
@@ -2075,12 +2162,12 @@ impl NestCraftApp {
     }
 
     pub(crate) fn current_sinterbox_config(&self) -> SinterboxConfig {
-        let shape = if self.sinterbox_shape_idx == 1 {
+        let shape = if self.sinterbox.shape_idx == 1 {
             CageShape::TightFit
         } else {
             CageShape::Box
         };
-        let label_panel = match self.sinterbox_label_panel_idx {
+        let label_panel = match self.sinterbox.label_panel_idx {
             1 => LabelPanel::TopPosZ,
             2 => LabelPanel::FrontNegY,
             3 => LabelPanel::RightPosX,
@@ -2091,15 +2178,15 @@ impl NestCraftApp {
         };
         SinterboxConfig {
             shape,
-            inner_clearance_mm: self.sinterbox_inner_clearance,
-            window_size_mm: self.sinterbox_window_mm,
-            bar_thickness_mm: self.sinterbox_bar_mm,
-            label_enabled: self.sinterbox_label_enabled,
-            label_text: self.sinterbox_label_text.clone(),
+            inner_clearance_mm: self.sinterbox.inner_clearance,
+            window_size_mm: self.sinterbox.window_mm,
+            bar_thickness_mm: self.sinterbox.bar_mm,
+            label_enabled: self.sinterbox.label_enabled,
+            label_text: self.sinterbox.label_text.clone(),
             label_panel,
-            label_depth_mm: self.sinterbox_label_depth,
-            group_name: self.sinterbox_group_name.clone(),
-            cage_transparent: self.sinterbox_transparent,
+            label_depth_mm: self.sinterbox.label_depth,
+            group_name: self.sinterbox.group_name.clone(),
+            cage_transparent: self.sinterbox.transparent,
         }
     }
 
@@ -2110,15 +2197,15 @@ impl NestCraftApp {
         }
         self.push_undo();
 
-        if target_ids.len() == 1 && self.sinterbox_single_copies > 1 {
+        if target_ids.len() == 1 && self.sinterbox.single_copies > 1 {
             let primary = target_ids[0];
-            let grid_counts = distribute_compact_grid(self.sinterbox_single_copies, [true, true, false]);
-            let gap = [self.sinterbox_single_gap.max(0.0); 3];
+            let grid_counts = distribute_compact_grid(self.sinterbox.single_copies, [true, true, false]);
+            let gap = [self.sinterbox.single_gap.max(0.0); 3];
             match self.job.duplicate_instance_grid(
                 primary,
                 grid_counts,
                 gap,
-                Some(self.sinterbox_single_copies.saturating_sub(1)),
+                Some(self.sinterbox.single_copies.saturating_sub(1)),
             ) {
                 Ok(extra) => target_ids.extend(extra),
                 Err(e) => {
@@ -2137,14 +2224,8 @@ impl NestCraftApp {
             Some(solidcraft_look::fonts::PLEX_SANS),
         ) {
             Ok(res) => {
-                self.selected_set.clear();
-                for &id in &target_ids {
-                    self.selected_set.insert(id);
-                }
-                self.selected_set.insert(res.cage_instance_id);
-                self.selected = Some(res.cage_instance_id);
-                self.selection_anchor = Some(res.cage_instance_id);
-                self.mark_dirty();
+                target_ids.push(res.cage_instance_id);
+                self.select_instances(&target_ids);
                 let shape_str = match cfg.shape {
                     CageShape::Box => "Box",
                     CageShape::TightFit => "Tight Fit",
@@ -2195,7 +2276,7 @@ impl NestCraftApp {
         self.zoom_rect = None;
         self.zoom_rect_mode = false;
         self.moving_target = None;
-        self.color_picker_undo_pushed = false;
+        self.color_picker.undo_pushed = false;
         self.clear_align_face_mode();
         self.below_zero_import_dialog.clear();
         self.scene_cache.parts.clear();
@@ -2242,26 +2323,19 @@ impl NestCraftApp {
         sel_ids.sort_by_key(|id| id.0);
         self.push_undo();
         let counts = [
-            if self.dup_axes[0] { self.dup_counts[0].max(1) } else { 1 },
-            if self.dup_axes[1] { self.dup_counts[1].max(1) } else { 1 },
-            if self.dup_axes[2] { self.dup_counts[2].max(1) } else { 1 },
+            if self.dup.axes[0] { self.dup.counts[0].max(1) } else { 1 },
+            if self.dup.axes[1] { self.dup.counts[1].max(1) } else { 1 },
+            if self.dup.axes[2] { self.dup.counts[2].max(1) } else { 1 },
         ];
-        let max_new = self.dup_exact_total.then(|| self.dup_total.saturating_sub(1));
-        if let Ok(ids) = self.job.duplicate_instances_grid(&sel_ids, counts, self.dup_gap_mm, max_new) {
+        let max_new = self.dup.exact_total.then(|| self.dup.total.saturating_sub(1));
+        if let Ok(ids) = self.job.duplicate_instances_grid(&sel_ids, counts, self.dup.gap_mm, max_new) {
             if !ids.is_empty() {
                 let tail = &ids[ids.len().saturating_sub(sel_ids.len())..];
-                if tail.len() == 1 {
-                    self.select_instance(Some(tail[0]));
-                } else {
-                    self.selected_set = tail.iter().copied().collect();
-                    self.selected = tail.last().copied();
-                    self.selection_anchor = self.selected;
-                    for &id in tail {
-                        if let Some(inst) = self.job.instances.iter().find(|i| i.id == id) {
-                            self.euler_edit.insert(id, inst.euler_deg());
-                        }
+                self.select_instances(tail);
+                for &id in tail {
+                    if let Some(inst) = self.job.instance(id) {
+                        self.euler_edit.insert(id, inst.euler_deg());
                     }
-                    self.mark_dirty();
                 }
             } else {
                 self.mark_dirty();
@@ -2409,9 +2483,7 @@ impl NestCraftApp {
                 removed += 1;
             }
         }
-        self.selected_set.clear();
-        self.selected = None;
-        self.selection_anchor = None;
+        self.select_instances(&[]);
         if removed > 0 {
             self.purge_unused_part_caches();
             self.mark_dirty();
@@ -2528,9 +2600,9 @@ impl NestCraftApp {
             .and_then(|id| self.job.instances.iter().find(|i| i.id == id))
             .and_then(|i| i.color)
             .unwrap_or(fallback);
-        self.color_picker_rgb = current;
-        self.color_picker_undo_pushed = false;
-        self.color_picker_open = true;
+        self.color_picker.rgb = current;
+        self.color_picker.undo_pushed = false;
+        self.color_picker.open = true;
     }
 
 
@@ -2547,12 +2619,10 @@ impl NestCraftApp {
             .find(|i| i.id == primary)
             .is_some_and(|i| i.locked);
         let mut changed = 0usize;
-        for inst in &mut self.job.instances {
-            if self.selected_set.contains(&inst.id) {
-                inst.locked = target_locked;
-                changed += 1;
-            }
-        }
+        self.for_each_selected_mut(|inst| {
+            inst.locked = target_locked;
+            changed += 1;
+        });
         if changed > 0 {
             self.status = if target_locked {
                 format!("Locked {changed} instance(s)")
@@ -2579,10 +2649,6 @@ impl NestCraftApp {
         } else {
             None
         }
-    }
-
-    pub(crate) fn is_orthographic(&self) -> bool {
-        self.camera.fov <= 0.0
     }
 
     pub(crate) fn default_camera_for_job(&self) -> Camera {
@@ -2640,22 +2706,23 @@ impl NestCraftApp {
         }
     }
 
-    pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.text_edit_focused()
-            || ctx.any_popup_open()
-            || self.custom_platform_open
-            || self.dup_dialog_open
-            || self.move_dialog_open
-            || self.scale_dialog_open
-            || self.sinterbox_dialog_open
+    pub(crate) fn any_blocking_modal_open(&self) -> bool {
+        self.custom_machine.open
+            || self.dup.open
+            || self.move_dlg.open
+            || self.scale_dlg.open
+            || self.sinterbox.open
             || self.label_ui.open
             || self.sprue_ui.open
             || self.measure_ui.open
-            || self.color_picker_open
-            || self.export_stl_dialog_open
+            || self.boolean_ui.open
+            || self.split_ui.open
+            || self.library.open
+            || self.color_picker.open
+            || self.export_stl.open
             || self.report_dialog_open
             || self.cleaning_sheet_dialog_open
-            || self.failed_print_dialog_open
+            || self.failed_print.open
             || self.nest2d_dialog_open
             || self.nest3d_dialog_open
             || self.gravity_settle_dialog_open
@@ -2664,35 +2731,49 @@ impl NestCraftApp {
             || self.load_task.is_some()
             || self.save_task.is_some()
             || self.calc_task.is_some()
-        {
+    }
+
+    fn handle_camera_shortcuts(&mut self, i: &egui::InputState) -> bool {
+        let cmd = i.modifiers.command;
+        let alt = i.modifiers.alt;
+        let shift = i.modifiers.shift;
+        if cmd || alt {
+            return false;
+        }
+        if !shift && i.key_pressed(egui::Key::Space) {
+            self.cycle_standard_view();
+            return true;
+        }
+        if i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::Num0) {
+            self.camera = self.default_camera_for_job();
+            return true;
+        }
+        if i.key_pressed(egui::Key::Num1) {
+            self.camera = self.camera.looking_from([0.0, -1.0, 0.0].into());
+            return true;
+        }
+        if i.key_pressed(egui::Key::Num3) {
+            self.camera = self.camera.looking_from([1.0, 0.0, 0.0].into());
+            return true;
+        }
+        if i.key_pressed(egui::Key::Num7) {
+            self.camera = self.camera.looking_from([0.0, 0.0, 1.0].into());
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.text_edit_focused() || ctx.any_popup_open() || self.any_blocking_modal_open() {
             return;
         }
         if self.is_nest3d_running() {
             ctx.input(|i| {
-                let cmd = i.modifiers.command;
-                let alt = i.modifiers.alt;
-                let shift = i.modifiers.shift;
-                if !cmd && !alt && i.key_pressed(egui::Key::Escape) {
+                if !i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::Escape) {
                     self.request_nest3d_cancel();
                     return;
                 }
-                if !cmd && !alt && !shift && i.key_pressed(egui::Key::Space) {
-                    self.cycle_standard_view();
-                }
-                if !cmd && !alt && i.key_pressed(egui::Key::F) {
-                    self.camera = self.default_camera_for_job();
-                }
-                if !cmd && !alt {
-                    if i.key_pressed(egui::Key::Num1) {
-                        self.camera = self.camera.looking_from([0.0, -1.0, 0.0].into());
-                    } else if i.key_pressed(egui::Key::Num3) {
-                        self.camera = self.camera.looking_from([1.0, 0.0, 0.0].into());
-                    } else if i.key_pressed(egui::Key::Num7) {
-                        self.camera = self.camera.looking_from([0.0, 0.0, 1.0].into());
-                    } else if i.key_pressed(egui::Key::Num0) {
-                        self.camera = self.default_camera_for_job();
-                    }
-                }
+                let _ = self.handle_camera_shortcuts(i);
             });
             return;
         }
@@ -2741,11 +2822,6 @@ impl NestCraftApp {
                 if self.align_face_target.is_some() {
                     self.clear_align_face_mode();
                     self.status = "Cancelled face alignment".to_owned();
-                    return;
-                }
-                if self.split_ui.open && self.split_ui.picking_face {
-                    self.split_ui.picking_face = false;
-                    self.status = "Cancelled split face picking".to_owned();
                     return;
                 }
                 if self.zoom_rect_mode || self.zoom_rect.is_some() {
@@ -2808,12 +2884,6 @@ impl NestCraftApp {
             if !cmd && !alt && i.key_pressed(egui::Key::L) {
                 self.toggle_selected_locked();
             }
-            if !cmd && !alt && !shift && i.key_pressed(egui::Key::Space) {
-                self.cycle_standard_view();
-            }
-            if !cmd && !alt && i.key_pressed(egui::Key::F) {
-                self.camera = self.default_camera_for_job();
-            }
 
             let step = if shift {
                 10.0
@@ -2842,35 +2912,25 @@ impl NestCraftApp {
                 self.nudge_selected([0.0, 0.0, -step]);
             }
 
-            if !cmd && !alt {
-                if i.key_pressed(egui::Key::Num1) {
-                    self.camera = self.camera.looking_from([0.0, -1.0, 0.0].into());
-                } else if i.key_pressed(egui::Key::Num3) {
-                    self.camera = self.camera.looking_from([1.0, 0.0, 0.0].into());
-                } else if i.key_pressed(egui::Key::Num7) {
-                    self.camera = self.camera.looking_from([0.0, 0.0, 1.0].into());
-                } else if i.key_pressed(egui::Key::Num0) {
-                    self.camera = self.default_camera_for_job();
-                }
-            }
+            let _ = self.handle_camera_shortcuts(i);
         });
     }
 
     pub(crate) fn mark_dirty(&mut self) {
         self.scene_dirty = true;
-        if self.slice_dist_open {
-            self.slice_dist_dirty = true;
+        if self.slice_dist.open {
+            self.slice_dist.dirty = true;
         }
         if self.thermal_map_open {
-            self.refresh_thermal_map();
+            self.start_thermal_map();
         }
         if self.collision_check_active {
-            self.refresh_collision_check();
+            self.start_collision_check(false);
         }
         if self.interlock_check_active {
-            self.refresh_interlock_check();
+            self.start_interlock_check(false);
         }
-        if self.stair_highlight_open {
+        if self.stair.open {
             self.refresh_stair_highlight();
         }
     }
@@ -2885,8 +2945,8 @@ impl NestCraftApp {
             .then_some(self.interlock_report.as_ref())
             .flatten();
         let st = self
-            .stair_highlight_open
-            .then_some(self.stair_report.as_ref())
+            .stair.open
+            .then_some(self.stair.report.as_ref())
             .flatten();
         let split_preview = self.current_split_overlay_preview();
         let col_empty = col.is_none_or(|rep| {
@@ -2974,10 +3034,6 @@ impl NestCraftApp {
         self.rebuild_analysis_overlay();
     }
 
-    pub(crate) fn refresh_collision_check(&mut self) {
-        self.start_collision_check(false);
-    }
-
     pub(crate) fn toggle_collision_check(&mut self) {
         if let Some(task) = &self.calc_task
             && task.title == "Collision Check"
@@ -2996,10 +3052,6 @@ impl NestCraftApp {
             self.status = "Collision Check disabled".to_owned();
             self.scene_dirty = true;
         }
-    }
-
-    pub(crate) fn refresh_interlock_check(&mut self) {
-        self.start_interlock_check(false);
     }
 
     pub(crate) fn toggle_interlock_check(&mut self) {
@@ -3189,7 +3241,6 @@ impl NestCraftApp {
             best_density_pct: self.job.packing_density_pct(),
             best_placed: 0,
             best_overflow: self.job.instances.len(),
-            best_thermal_peak_pct: None,
             generation: 0,
             elapsed_ms: 0,
             live_transforms: None,
@@ -3288,7 +3339,6 @@ impl NestCraftApp {
             best_density_pct: self.job.packing_density_pct(),
             best_placed: initial_placed,
             best_overflow: 0,
-            best_thermal_peak_pct: None,
             generation: 0,
             elapsed_ms: 0,
             live_transforms: None,
@@ -3319,7 +3369,6 @@ impl NestCraftApp {
                     best_density_pct: density,
                     best_placed: initial_placed,
                     best_overflow: 0,
-                    best_thermal_peak_pct: None,
                     generation: 0,
                     elapsed_ms: started_bg.elapsed().as_millis() as u64,
                     live_transforms: sp.preview_transforms,
@@ -3449,21 +3498,12 @@ impl NestCraftApp {
             && let Some(live) = latest_live
         {
             let mut updated_ids: Vec<InstanceId> = Vec::with_capacity(live.len());
-            if live.len() > 8 {
-                let by_id: HashMap<InstanceId, nestcraft_core::model::Transform3x4> =
-                    live.into_iter().collect();
-                for inst in &mut self.job.instances {
-                    if let Some(&tf) = by_id.get(&inst.id) {
-                        inst.transform = tf;
-                        updated_ids.push(inst.id);
-                    }
-                }
-            } else {
-                for (iid, tf) in live {
-                    if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == iid) {
-                        inst.transform = tf;
-                        updated_ids.push(iid);
-                    }
+            let by_id: HashMap<InstanceId, nestcraft_core::model::Transform3x4> =
+                live.into_iter().collect();
+            for inst in &mut self.job.instances {
+                if let Some(&tf) = by_id.get(&inst.id) {
+                    inst.transform = tf;
+                    updated_ids.push(inst.id);
                 }
             }
             if matches!(
@@ -3498,11 +3538,8 @@ impl NestCraftApp {
                     } else {
                         String::new()
                     };
-                    let thermal_note = result
-                        .peak_thermal_pct
-                        .map_or_else(String::new, |tp| format!(" | Thermal {tp:.1}%"));
                     self.status = format!(
-                        "3D Nest{stopped_note}: {} placed, {} overflow | Max Z {:.1} mm | Density {:.2}%{iter_note}{thermal_note} ({} ms)",
+                        "3D Nest{stopped_note}: {} placed, {} overflow | Max Z {:.1} mm | Density {:.2}%{iter_note} ({} ms)",
                         result.placed_count,
                         result.overflow_count,
                         result.max_z_mm,
@@ -3593,10 +3630,10 @@ impl NestCraftApp {
     }
 
     pub(crate) fn start_slice_distribution(&mut self) {
-        let show_progress = self.slice_dist_cache.is_none();
-        self.slice_dist_dirty = false;
+        let show_progress = self.slice_dist.cache.is_none();
+        self.slice_dist.dirty = false;
         let job = self.job.clone();
-        let step = self.slice_dist_step_mm;
+        let step = self.slice_dist.step_mm;
         self.spawn_calc_task("Slice Distribution", show_progress, move |c, t| {
             let dist = nestcraft_core::slice::SliceDistribution::compute_with_progress(
                 &job,
@@ -3673,8 +3710,8 @@ impl NestCraftApp {
                         self.status = "Thermal Map updated (20×20×20 mm local sintered density)".to_owned();
                     }
                     CalcOutcome::Slice(dist) => {
-                        self.slice_dist_cache = Some(dist);
-                        self.slice_dist_dirty = false;
+                        self.slice_dist.cache = Some(dist);
+                        self.slice_dist.dirty = false;
                         self.status = "Slice Distribution updated".to_owned();
                     }
                     CalcOutcome::CleaningSheetReady {
@@ -3779,12 +3816,7 @@ impl NestCraftApp {
                                     }
                                 }
                                 self.close_split_dialog();
-                                self.selected = created_ids.first().copied();
-                                self.selected_set.clear();
-                                for &cid in &created_ids {
-                                    self.selected_set.insert(cid);
-                                }
-                                self.mark_dirty();
+                                self.select_instances(&created_ids);
                                 let quality = if all_watertight {
                                     if repaired_any {
                                         "watertight, auto-repaired"
@@ -3871,10 +3903,6 @@ impl NestCraftApp {
         }
     }
 
-    pub(crate) fn refresh_thermal_map(&mut self) {
-        self.start_thermal_map();
-    }
-
     pub(crate) fn toggle_thermal_map(&mut self) {
         self.thermal_map_open = !self.thermal_map_open;
         if self.thermal_map_open {
@@ -3888,8 +3916,8 @@ impl NestCraftApp {
     }
 
     pub(crate) fn refresh_stair_highlight(&mut self) {
-        let filter = self.stair_selected_only.then_some(&self.selected_set);
-        let rep = nestcraft_core::stair::analyze_stair_stepping(&self.job, self.stair_config, filter);
+        let filter = self.stair.selected_only.then_some(&self.selected_set);
+        let rep = nestcraft_core::stair::analyze_stair_stepping(&self.job, self.stair.config, filter);
         self.status = if rep.total_stair_tris == 0 {
             format!(
                 "Stair Highlight: No shallow faces ({:.1}°–{:.0}°)",
@@ -3901,16 +3929,16 @@ impl NestCraftApp {
                 rep.stair_area_pct, rep.affected_part_count, rep.max_step_width_mm
             )
         };
-        self.stair_report = Some(rep);
+        self.stair.report = Some(rep);
         self.rebuild_analysis_overlay();
     }
 
     pub(crate) fn toggle_stair_highlight(&mut self) {
-        self.stair_highlight_open = !self.stair_highlight_open;
-        if self.stair_highlight_open {
+        self.stair.open = !self.stair.open;
+        if self.stair.open {
             self.refresh_stair_highlight();
         } else {
-            self.stair_report = None;
+            self.stair.report = None;
             self.rebuild_analysis_overlay();
             self.status = "Stair Highlight disabled".to_owned();
         }
@@ -3965,25 +3993,6 @@ impl NestCraftApp {
             && let Err(e) = save_no_build_zone_config_to_dir(&dir, zone)
         {
             self.status = e;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn save_bed_file(&mut self, path: &Path) {
-        let saved_config = SavedBedConfig::from_job(&self.job);
-        match nestc::write_nestc(&self.job) {
-            Ok(bytes) => {
-                if let Err(e) = std::fs::write(path, bytes) {
-                    self.status = format!("Save bed failed: {e}");
-                } else {
-                    self.current_bed_path = Some(path.to_path_buf());
-                    self.last_saved_config = Some(saved_config);
-                    self.status = format!("Saved bed to {}", path.display());
-                }
-            }
-            Err(e) => {
-                self.status = format!("Save bed error: {e}");
-            }
         }
     }
 
@@ -4141,9 +4150,7 @@ impl NestCraftApp {
                 self.last_saved_config = None;
             }
         }
-        self.selected = None;
-        self.selected_set.clear();
-        self.selection_anchor = None;
+        self.select_instances(&[]);
         self.euler_edit.clear();
         self.scene_cache = viewport::SceneCache::default();
         self.drag_state = None;
@@ -4159,33 +4166,13 @@ impl NestCraftApp {
         self.collision_report = None;
         self.interlock_report = None;
         self.interlock_dirty = false;
-        self.slice_dist_cache = None;
-        self.slice_dist_dirty = false;
+        self.slice_dist.cache = None;
+        self.slice_dist.dirty = false;
         self.thermal_report = None;
-        self.stair_report = None;
+        self.stair.report = None;
         self.camera = self.default_camera_for_job();
         self.mark_dirty();
         self.status = format!("Opened bed {path_display}");
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_bed_file(&mut self, path: &Path) {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.status = format!("Open bed failed: {e}");
-                return;
-            }
-        };
-        match nestc::read_nestc(&bytes) {
-            Ok(job) => {
-                let display = path.display().to_string();
-                self.apply_loaded_bed(job, &display, Some(path.to_path_buf()));
-            }
-            Err(e) => {
-                self.status = format!("Open bed error: {e}");
-            }
-        }
     }
 
     pub(crate) fn start_import_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
@@ -4242,10 +4229,6 @@ impl NestCraftApp {
                 }
             });
         }
-    }
-
-    pub(crate) fn start_open_bed(&mut self, path: PathBuf, ctx: &egui::Context) {
-        self.start_import_files(vec![path], ctx);
     }
 
     pub(crate) fn poll_load_task(&mut self, ctx: &egui::Context) {
@@ -4369,7 +4352,7 @@ impl NestCraftApp {
     pub(crate) fn check_export_stl_bed_collisions(
         &self,
     ) -> Result<(), (String, HashSet<InstanceId>)> {
-        let subset = self.export_stl_selected_only.then_some(&self.selected_set);
+        let subset = self.export_stl.selected_only.then_some(&self.selected_set);
         let pairs = nestcraft_core::collision::detect_exact_bvh_bed_collisions(&self.job, subset);
         if pairs.is_empty() {
             return Ok(());
@@ -4414,7 +4397,7 @@ impl NestCraftApp {
             .instances
             .iter()
             .filter(|inst| {
-                if self.export_stl_selected_only {
+                if self.export_stl.selected_only {
                     self.selected_set.contains(&inst.id)
                 } else {
                     self.job.is_instance_visible(inst)
@@ -4434,11 +4417,11 @@ impl NestCraftApp {
                 continue;
             };
             let mut stem = format_export_stl_stem(
-                &self.export_stl_prefix,
+                &self.export_stl.prefix,
                 &proto.name,
                 inst.id.0,
-                self.export_stl_include_id,
-                &self.export_stl_suffix,
+                self.export_stl.include_id,
+                &self.export_stl.suffix,
             );
             if !used_names.insert(stem.to_ascii_lowercase()) {
                 let mut n = 2usize;
@@ -4451,7 +4434,7 @@ impl NestCraftApp {
                     n += 1;
                 }
             }
-            let tf = self.export_stl_apply_transform.then_some(&inst.transform);
+            let tf = self.export_stl.apply_transform.then_some(&inst.transform);
             let bytes = stl::write_binary_stl(&proto.mesh, tf).map_err(|e| format!("STL write error: {e}"))?;
             let out_path = dir.join(format!("{stem}.stl"));
             std::fs::write(&out_path, bytes)
@@ -4469,103 +4452,6 @@ impl NestCraftApp {
         }
         self.mark_dirty();
         self.status = "Cleared No-Build Zone".to_owned();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn import_single_file(&mut self, path: &Path) -> Result<(usize, String), String> {
-        let bytes = std::fs::read(path).map_err(|_| format!("Failed to read {}", path.display()))?;
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-
-        if ext == "nestc" {
-            self.open_bed_file(path);
-            Ok((self.job.instances.len(), format!("Opened bed {}", path.display())))
-        } else if ext == "3mf" {
-            let items = threemf::read_threemf(&bytes).map_err(|e| format!("3MF import error: {e}"))?;
-            let count = items.len();
-            for item in items {
-                let (pid, _) = self.job.add_or_reuse_part(item.name, item.mesh);
-                if let Ok(iid) = self.job.add_instance(pid, item.transform) {
-                    if let Some(min_z) = self.job.instance_min_z(iid)
-                        && min_z < -1e-4
-                    {
-                        self.below_zero_import_dialog.push((iid, min_z));
-                    }
-                    self.select_instance(Some(iid));
-                }
-            }
-            Ok((count, format!("Imported {count} build item(s) from {}", path.display())))
-        } else if ext == "stl" {
-            let mesh = stl::parse_stl(&bytes).map_err(|e| format!("STL import error: {e}"))?;
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("part")
-                .to_owned();
-            let (pid, _) = self.job.add_or_reuse_part(name.clone(), Arc::new(mesh));
-            if let Ok(iid) = self.job.add_instance(pid, IDENTITY_TRANSFORM) {
-                if let Some(min_z) = self.job.instance_min_z(iid)
-                    && min_z < -1e-4
-                {
-                    self.below_zero_import_dialog.push((iid, min_z));
-                }
-                self.select_instance(Some(iid));
-            }
-            Ok((1, format!("Imported '{name}'")))
-        } else {
-            Err(format!("Unsupported file '{}' (expected .stl or .3mf)", path.display()))
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn import_files<P: AsRef<Path>>(&mut self, paths: &[P]) {
-        if paths.is_empty() {
-            return;
-        }
-        if paths.len() == 1 {
-            match self.import_single_file(paths[0].as_ref()) {
-                Ok((count, msg)) => {
-                    self.status = msg;
-                    if count > 0 {
-                        self.mark_dirty();
-                    }
-                }
-                Err(err) => self.status = err,
-            }
-            return;
-        }
-
-        let mut imported_files = 0usize;
-        let mut imported_items = 0usize;
-        let mut errors = Vec::new();
-
-        for path in paths {
-            match self.import_single_file(path.as_ref()) {
-                Ok((count, _)) => {
-                    imported_files += 1;
-                    imported_items += count;
-                }
-                Err(err) => errors.push(err),
-            }
-        }
-
-        if imported_items > 0 {
-            self.mark_dirty();
-        }
-        self.status = if errors.is_empty() {
-            format!("Imported {imported_items} item(s) from {imported_files} file(s)")
-        } else if imported_files > 0 {
-            format!(
-                "Imported {imported_items} item(s) from {imported_files} file(s); {} failed ({})",
-                errors.len(),
-                errors[0]
-            )
-        } else {
-            format!("Import failed for {} file(s): {}", errors.len(), errors[0])
-        };
     }
 
     pub(crate) fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -4709,12 +4595,10 @@ impl NestCraftApp {
             && let Some(proto) = self.job.part(inst.part_id).cloned()
         {
             let show_full_cluster = self.sprue_ui.view_mode_idx == 1;
-            let preview = if self.sprue_ui.show_preview {
+            let single_preview = if self.sprue_ui.show_preview && !show_full_cluster {
                 let mut cfg = self.sprue_ui.build_config();
-                if !show_full_cluster {
-                    cfg.copies = 1;
-                    cfg.connect_spine = false;
-                }
+                cfg.copies = 1;
+                cfg.connect_spine = false;
                 nestcraft_core::sprue::compute_sprue_preview(
                     &self.job,
                     target_id,
@@ -4725,11 +4609,21 @@ impl NestCraftApp {
             } else {
                 None
             };
+            if self.sprue_ui.show_preview && show_full_cluster {
+                self.ensure_sprue_preview();
+            }
+            let preview_ref = if !self.sprue_ui.show_preview {
+                None
+            } else if show_full_cluster {
+                self.sprue_ui.cached_preview.as_ref()
+            } else {
+                single_preview.as_ref()
+            };
             viewport::build_sprue_studio_scene(
                 &proto,
                 inst.transform,
                 inst.color,
-                preview.as_ref(),
+                preview_ref,
                 show_full_cluster,
                 &tokens,
                 &mut self.scene_cache,
@@ -4871,24 +4765,30 @@ pub(crate) fn world_axis(axis: usize) -> [f32; 3] {
     }
 }
 
-pub(crate) fn rotation_matrix_4x4_col_major(pivot: [f32; 3], axis: [f32; 3], angle_rad: f32) -> [[f32; 4]; 4] {
+fn rodrigues_3x3(axis: [f32; 3], angle_rad: f32) -> Option<[[f32; 3]; 3]> {
     let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
     if len < 1e-6 || angle_rad.abs() < 1e-6 {
+        return None;
+    }
+    let (ux, uy, uz) = (axis[0] / len, axis[1] / len, axis[2] / len);
+    let (s, c) = angle_rad.sin_cos();
+    let t = 1.0 - c;
+    Some([
+        [t * ux * ux + c, t * ux * uy - s * uz, t * ux * uz + s * uy],
+        [t * ux * uy + s * uz, t * uy * uy + c, t * uy * uz - s * ux],
+        [t * ux * uz - s * uy, t * uy * uz + s * ux, t * uz * uz + c],
+    ])
+}
+
+pub(crate) fn rotation_matrix_4x4_col_major(pivot: [f32; 3], axis: [f32; 3], angle_rad: f32) -> [[f32; 4]; 4] {
+    let Some(r) = rodrigues_3x3(axis, angle_rad) else {
         return [
             [1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 1.0],
         ];
-    }
-    let (ux, uy, uz) = (axis[0] / len, axis[1] / len, axis[2] / len);
-    let (s, c) = angle_rad.sin_cos();
-    let t = 1.0 - c;
-    let r = [
-        [t * ux * ux + c, t * ux * uy - s * uz, t * ux * uz + s * uy],
-        [t * ux * uy + s * uz, t * uy * uy + c, t * uy * uz - s * ux],
-        [t * ux * uz - s * uy, t * uy * uz + s * ux, t * uz * uz + c],
-    ];
+    };
     let tx = pivot[0] - (r[0][0] * pivot[0] + r[0][1] * pivot[1] + r[0][2] * pivot[2]);
     let ty = pivot[1] - (r[1][0] * pivot[0] + r[1][1] * pivot[1] + r[1][2] * pivot[2]);
     let tz = pivot[2] - (r[2][0] * pivot[0] + r[2][1] * pivot[1] + r[2][2] * pivot[2]);
@@ -4906,18 +4806,9 @@ pub(crate) fn rotate_transform_around_pivot(
     axis: [f32; 3],
     angle_rad: f32,
 ) -> [[f32; 4]; 3] {
-    let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-    if len < 1e-6 || angle_rad.abs() < 1e-6 {
+    let Some(r) = rodrigues_3x3(axis, angle_rad) else {
         return orig;
-    }
-    let (ux, uy, uz) = (axis[0] / len, axis[1] / len, axis[2] / len);
-    let (s, c) = angle_rad.sin_cos();
-    let t = 1.0 - c;
-    let r = [
-        [t * ux * ux + c, t * ux * uy - s * uz, t * ux * uz + s * uy],
-        [t * ux * uy + s * uz, t * uy * uy + c, t * uy * uz - s * ux],
-        [t * ux * uz - s * uy, t * uy * uz + s * ux, t * uz * uz + c],
-    ];
+    };
     let mut out = [[0.0; 4]; 3];
     for row in 0..3 {
         for col in 0..3 {
@@ -4929,36 +4820,5 @@ pub(crate) fn rotate_transform_around_pivot(
         out[row][3] = pivot[row] + r[row][0] * dx + r[row][1] * dy + r[row][2] * dz;
     }
     out
-}
-
-#[cfg(test)]
-pub(crate) fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
-    let scale = 1.0 + 0.15 * f32::from((variant % 3) as u8);
-    let (w, d, h) = (30.0 * scale, 20.0 * scale, 25.0 * scale);
-    let positions = vec![
-        [0.0, 0.0, 0.0],
-        [w, 0.0, 0.0],
-        [w, d, 0.0],
-        [0.0, d, 0.0],
-        [0.0, 0.0, h],
-        [w, 0.0, h],
-        [w, d, h],
-        [0.0, d, h],
-    ];
-    let indices = vec![
-        [0, 2, 1],
-        [0, 3, 2],
-        [4, 5, 6],
-        [4, 6, 7],
-        [0, 1, 5],
-        [0, 5, 4],
-        [1, 2, 6],
-        [1, 6, 5],
-        [2, 3, 7],
-        [2, 7, 6],
-        [3, 0, 4],
-        [3, 4, 7],
-    ];
-    TriMesh::from_indexed(positions, indices)
 }
 

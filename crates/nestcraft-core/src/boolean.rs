@@ -9,10 +9,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rapier3d::glamx::{DVec3, Vec3};
 use rayon::prelude::*;
 
-use crate::manifold::{ManifoldReport, analyze_mesh, repair_mesh};
+use crate::manifold::{ManifoldReport, repair_if_needed, weld_vertices};
 use crate::model::{Aabb, TriMesh, aabbs_overlap, tri_aabb};
+use crate::text_mesh::ear_clip_indices;
+use crate::voxel::MeshBvh;
 use crate::{NestCraftError, Result};
 
 /// Supported 3D mesh boolean operations.
@@ -49,7 +52,7 @@ impl BooleanOp {
 /// Configuration options for [`mesh_boolean_multi`].
 #[derive(Debug, Clone, Copy)]
 pub struct BooleanOptions {
-    /// Automatically run [`repair_mesh`] if the raw boolean output is not watertight manifold.
+    /// Automatically run [`crate::manifold::repair_mesh`] if the raw boolean output is not watertight manifold.
     pub auto_repair: bool,
 }
 
@@ -85,14 +88,6 @@ pub fn merge_meshes_fast(part: &TriMesh, tool: &TriMesh) -> Result<TriMesh> {
     TriMesh::from_indexed(positions, indices)
 }
 
-/// Perform a 3D mesh boolean operation between `part` and `tool`.
-///
-/// Alias of [`mesh_boolean_local`]; triangles outside the overlapping AABB are
-/// preserved verbatim (for `Union` / `Difference`) or discarded (for `Intersection`).
-pub fn mesh_boolean(part: &TriMesh, tool: &TriMesh, op: BooleanOp) -> Result<TriMesh> {
-    mesh_boolean_local(part, tool, op)
-}
-
 /// Fold a boolean operation across a `target` mesh and one or more `tools` sequentially.
 ///
 /// For `Union` this computes `target ∪ tool_0 ∪ tool_1 ...`;
@@ -124,24 +119,10 @@ pub fn mesh_boolean_multi(
         }
     }
 
-    let mut report = analyze_mesh(&acc);
-    let mut repaired = false;
-    if options.auto_repair && !report.is_watertight_manifold()
-        && let Ok((fixed, _summary)) = repair_mesh(&acc)
-    {
-        let fixed_report = analyze_mesh(&fixed);
-        // Keep the repaired mesh if it is watertight or has fewer defects.
-        if fixed_report.is_watertight_manifold()
-            || fixed_report.boundary_edge_count <= report.boundary_edge_count
-        {
-            acc = fixed;
-            report = fixed_report;
-            repaired = true;
-        }
-    }
+    let (mesh, report, repaired) = repair_if_needed(acc, options.auto_repair);
 
     Ok(BooleanResult {
-        mesh: acc,
+        mesh,
         report,
         repaired,
     })
@@ -205,8 +186,8 @@ pub fn mesh_boolean_local(part: &TriMesh, tool: &TriMesh, op: BooleanOp) -> Resu
         };
     }
 
-    let part_bvh = RayBvh::build(part);
-    let tool_bvh = RayBvh::build(tool);
+    let part_bvh = MeshBvh::build(part);
+    let tool_bvh = MeshBvh::build(tool);
 
     // Collect intersection segments for each local part triangle and each overlapping tool triangle
     // using BVH AABB culling (parallelized on larger meshes).
@@ -224,13 +205,15 @@ pub fn mesh_boolean_local(part: &TriMesh, tool: &TriMesh, op: BooleanOp) -> Resu
             part.positions[pt[2] as usize],
         ];
 
+        let mut stack = Vec::new();
         let mut candidates = Vec::new();
-        tool_bvh.query_aabb(padded_pa, &mut candidates);
+        tool_bvh.query_aabb(padded_pa, &mut stack, &mut candidates);
 
         let mut p_segs = Vec::new();
         let mut t_segs = Vec::new();
 
-        for ti in candidates {
+        for ti_u32 in candidates {
+            let ti = ti_u32 as usize;
             let tt = tool.indices[ti];
             let tri_q = [
                 tool.positions[tt[0] as usize],
@@ -248,7 +231,7 @@ pub fn mesh_boolean_local(part: &TriMesh, tool: &TriMesh, op: BooleanOp) -> Resu
                     t_segs.push((ti, seg));
                 }
             } else if let Some((s0, s1)) = tri_tri_intersect_segment_f64(tri_p, tri_q)
-                && dist_sq_3d(s0, s1) > 1e-12
+                && Vec3::from_array(s0).distance_squared(Vec3::from_array(s1)) > 1e-12
             {
                 p_segs.push((s0, s1));
                 t_segs.push((ti, (s0, s1)));
@@ -316,14 +299,14 @@ pub fn mesh_boolean_local(part: &TriMesh, tool: &TriMesh, op: BooleanOp) -> Resu
         for sub in subs {
             let c = tri_centroid(sub);
             let keep = if let Some(same_orient) =
-                n_p.and_then(|n| tool_bvh.find_coplanar_hit(tool, c, n, 1e-4))
+                n_p.and_then(|n| find_coplanar_hit(&tool_bvh, tool, c, n, 1e-4))
             {
                 match op {
                     BooleanOp::Union | BooleanOp::Intersection => same_orient,
                     BooleanOp::Difference => !same_orient,
                 }
             } else {
-                let inside_tool = tool_bvh.point_inside(tool, c);
+                let inside_tool = tool_bvh.point_inside_3ray(tool, c);
                 match op {
                     BooleanOp::Union | BooleanOp::Difference => !inside_tool,
                     BooleanOp::Intersection => inside_tool,
@@ -365,12 +348,12 @@ pub fn mesh_boolean_local(part: &TriMesh, tool: &TriMesh, op: BooleanOp) -> Resu
             let c = tri_centroid(sub);
             // Coplanar overlaps are already resolved deterministically on `part`'s pass.
             if n_t
-                .and_then(|n| part_bvh.find_coplanar_hit(part, c, n, 1e-4))
+                .and_then(|n| find_coplanar_hit(&part_bvh, part, c, n, 1e-4))
                 .is_some()
             {
                 continue;
             }
-            let inside_part = part_bvh.point_inside(part, c);
+            let inside_part = part_bvh.point_inside_3ray(part, c);
             match op {
                 BooleanOp::Difference => {
                     // Keep tool surface INSIDE part with flipped winding (cavity walls).
@@ -416,372 +399,68 @@ pub fn mesh_boolean_local(part: &TriMesh, tool: &TriMesh, op: BooleanOp) -> Resu
         ));
     }
 
-    weld_triangles_to_mesh(&out_tris, 1e-4)
+    let mut raw_positions = Vec::with_capacity(out_tris.len() * 3);
+    let mut raw_indices = Vec::with_capacity(out_tris.len());
+    for &[p0, p1, p2] in &out_tris {
+        let base = raw_positions.len() as u32;
+        raw_positions.push(p0);
+        raw_positions.push(p1);
+        raw_positions.push(p2);
+        raw_indices.push([base, base + 1, base + 2]);
+    }
+    let (positions, welded_indices, _) = weld_vertices(&raw_positions, &raw_indices);
+    let indices: Vec<[u32; 3]> = welded_indices
+        .into_iter()
+        .filter(|&[a, b, c]| a != b && b != c && c != a)
+        .collect();
+    TriMesh::from_indexed(positions, indices)
 }
 
-/// Ray-casting BVH over a [`TriMesh`] for fast `O(log N)` surface hit & point-in-mesh queries.
-pub(crate) struct RayBvh {
-    nodes: Vec<BvhNode>,
-    tri_order: Vec<usize>,
-}
-
-struct BvhNode {
-    bounds: Aabb,
-    left_or_first: usize,
-    right: usize,
-    count: usize, // 0 = internal node (left = left_or_first, right = right)
-}
-
-impl RayBvh {
-    pub(crate) fn build(mesh: &TriMesh) -> Self {
-        let n = mesh.indices.len();
-        let mut tri_order: Vec<usize> = (0..n).collect();
-        let tri_aabbs: Vec<Aabb> = mesh
-            .indices
-            .iter()
-            .map(|&[a, b, c]| {
-                tri_aabb(
-                    mesh.positions[a as usize],
-                    mesh.positions[b as usize],
-                    mesh.positions[c as usize],
-                )
-            })
-            .collect();
-        let tri_centers: Vec<[f32; 3]> = tri_aabbs
-            .iter()
-            .map(|b| {
-                [
-                    0.5 * (b[0][0] + b[1][0]),
-                    0.5 * (b[0][1] + b[1][1]),
-                    0.5 * (b[0][2] + b[1][2]),
-                ]
-            })
-            .collect();
-
-        let mut nodes = Vec::with_capacity((n / 4).max(1));
-        if n > 0 {
-            build_bvh_node(&mut nodes, &mut tri_order, &tri_aabbs, &tri_centers, 0, n);
-        }
-        Self { nodes, tri_order }
-    }
-
-    /// Closest forward ray hit `t > 0` along `(origin, dir)` returning `(t, tri_index)`.
-    pub(crate) fn ray_closest_hit(
-        &self,
-        mesh: &TriMesh,
-        origin: [f32; 3],
-        dir: [f32; 3],
-    ) -> Option<(f32, usize)> {
-        if self.nodes.is_empty() {
-            return None;
-        }
-        let inv_dir = [safe_inv(dir[0]), safe_inv(dir[1]), safe_inv(dir[2])];
-        let mut best_t = f32::INFINITY;
-        let mut best_tri = None;
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-
-        while sp > 0 {
-            sp -= 1;
-            let ni = stack[sp];
-            let node = &self.nodes[ni];
-            if !ray_aabb_hit(origin, inv_dir, node.bounds, best_t) {
-                continue;
-            }
-            if node.count > 0 {
-                let end = node.left_or_first + node.count;
-                for &ti in &self.tri_order[node.left_or_first..end] {
-                    let [a, b, c] = mesh.indices[ti];
-                    if let Some(t) = ray_tri_hit(
-                        origin,
-                        dir,
-                        mesh.positions[a as usize],
-                        mesh.positions[b as usize],
-                        mesh.positions[c as usize],
-                    ) && t < best_t
-                    {
-                        best_t = t;
-                        best_tri = Some(ti);
-                    }
-                }
-            } else if sp + 2 <= stack.len() {
-                stack[sp] = node.left_or_first;
-                stack[sp + 1] = node.right;
-                sp += 2;
-            }
-        }
-        best_tri.map(|ti| (best_t, ti))
-    }
-
-    /// Robust point-in-mesh test using majority vote across 3 non-axis-aligned rays.
-    pub(crate) fn point_inside(&self, mesh: &TriMesh, point: [f32; 3]) -> bool {
-        if self.nodes.is_empty() {
-            return false;
-        }
-        let b = mesh.bounds;
-        if point[0] < b[0][0] - 1e-4
-            || point[0] > b[1][0] + 1e-4
-            || point[1] < b[0][1] - 1e-4
-            || point[1] > b[1][1] + 1e-4
-            || point[2] < b[0][2] - 1e-4
-            || point[2] > b[1][2] + 1e-4
-        {
-            return false;
-        }
-        // Three irrational-like unit ray directions to avoid edge/vertex grazing degeneracies.
-        const DIRS: [[f32; 3]; 3] = [
-            [0.731_055_3, 0.517_262_8, 0.444_972_5],
-            [-0.389_012_4, 0.812_401_5, 0.434_364_7],
-            [0.412_310_6, -0.319_438_3, 0.853_199_4],
-        ];
-        let mut inside_votes = 0u32;
-        for &dir in &DIRS {
-            if self.ray_hit_count(mesh, point, dir) % 2 == 1 {
-                inside_votes += 1;
-            }
-        }
-        inside_votes >= 2
-    }
-
-    fn ray_hit_count(&self, mesh: &TriMesh, origin: [f32; 3], dir: [f32; 3]) -> usize {
-        let inv_dir = [safe_inv(dir[0]), safe_inv(dir[1]), safe_inv(dir[2])];
-        let mut hits = 0usize;
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-
-        while sp > 0 {
-            sp -= 1;
-            let ni = stack[sp];
-            let node = &self.nodes[ni];
-            if !ray_aabb_hit(origin, inv_dir, node.bounds, f32::INFINITY) {
-                continue;
-            }
-            if node.count > 0 {
-                let end = node.left_or_first + node.count;
-                for &ti in &self.tri_order[node.left_or_first..end] {
-                    let [a, b, c] = mesh.indices[ti];
-                    if ray_tri_hit(
-                        origin,
-                        dir,
-                        mesh.positions[a as usize],
-                        mesh.positions[b as usize],
-                        mesh.positions[c as usize],
-                    )
-                    .is_some()
-                    {
-                        hits += 1;
-                    }
-                }
-            } else if sp + 2 <= stack.len() {
-                stack[sp] = node.left_or_first;
-                stack[sp + 1] = node.right;
-                sp += 2;
-            }
-        }
-        hits
-    }
-
-    /// Collect all triangle indices whose BVH leaf bounds overlap `query`.
-    pub(crate) fn query_aabb(&self, query: Aabb, out: &mut Vec<usize>) {
-        if self.nodes.is_empty() {
-            return;
-        }
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-
-        while sp > 0 {
-            sp -= 1;
-            let ni = stack[sp];
-            let node = &self.nodes[ni];
-            if !aabbs_overlap(node.bounds, query) {
-                continue;
-            }
-            if node.count > 0 {
-                let end = node.left_or_first + node.count;
-                out.extend_from_slice(&self.tri_order[node.left_or_first..end]);
-            } else if sp + 2 <= stack.len() {
-                stack[sp] = node.left_or_first;
-                stack[sp + 1] = node.right;
-                sp += 2;
-            }
-        }
-    }
-
-    /// Check if `point` lies on a triangle of `mesh` whose plane is coplanar with `(point, normal)`.
-    ///
-    /// Returns `Some(true)` if the matching triangle has the same normal orientation (`dot > 0`),
-    /// `Some(false)` if opposite orientation (`dot < 0`), or `None` if no coplanar triangle covers `point`.
-    pub(crate) fn find_coplanar_hit(
-        &self,
-        mesh: &TriMesh,
-        point: [f32; 3],
-        normal: [f32; 3],
-        eps: f32,
-    ) -> Option<bool> {
-        if self.nodes.is_empty() {
-            return None;
-        }
-        let query: Aabb = [
-            [point[0] - eps, point[1] - eps, point[2] - eps],
-            [point[0] + eps, point[1] + eps, point[2] + eps],
-        ];
-        let mut stack = [0usize; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-
-        while sp > 0 {
-            sp -= 1;
-            let ni = stack[sp];
-            let node = &self.nodes[ni];
-            if !aabbs_overlap(node.bounds, query) {
-                continue;
-            }
-            if node.count > 0 {
-                let end = node.left_or_first + node.count;
-                for &ti in &self.tri_order[node.left_or_first..end] {
-                    let [a, b, c] = mesh.indices[ti];
-                    let p0 = mesh.positions[a as usize];
-                    let p1 = mesh.positions[b as usize];
-                    let p2 = mesh.positions[c as usize];
-                    let e1 = sub3(p1, p0);
-                    let e2 = sub3(p2, p0);
-                    let n = cross3(e1, e2);
-                    let n_len = len3(n);
-                    if n_len < 1e-10 {
-                        continue;
-                    }
-                    let n_unit = scale3(n, 1.0 / n_len);
-                    let dn = dot3(normal, n_unit);
-                    if dn.abs() < 0.9995 {
-                        continue;
-                    }
-                    let plane_dist = dot3(sub3(point, p0), n_unit).abs();
-                    if plane_dist > eps {
-                        continue;
-                    }
-                    if point_in_tri_3d_coplanar(point, p0, p1, p2) {
-                        return Some(dn > 0.0);
-                    }
-                }
-            } else if sp + 2 <= stack.len() {
-                stack[sp] = node.left_or_first;
-                stack[sp + 1] = node.right;
-                sp += 2;
-            }
-        }
-        None
-    }
-}
-
-fn build_bvh_node(
-    nodes: &mut Vec<BvhNode>,
-    tri_order: &mut [usize],
-    tri_aabbs: &[Aabb],
-    tri_centers: &[[f32; 3]],
-    start: usize,
-    end: usize,
-) -> usize {
-    let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
-    for &ti in &tri_order[start..end] {
-        let b = tri_aabbs[ti];
-        for k in 0..3 {
-            bounds[0][k] = bounds[0][k].min(b[0][k]);
-            bounds[1][k] = bounds[1][k].max(b[1][k]);
-        }
-    }
-    let count = end - start;
-    let idx = nodes.len();
-    nodes.push(BvhNode {
-        bounds,
-        left_or_first: start,
-        right: 0,
-        count,
-    });
-    if count <= 8 {
-        return idx;
-    }
-    let ext = [
-        bounds[1][0] - bounds[0][0],
-        bounds[1][1] - bounds[0][1],
-        bounds[1][2] - bounds[0][2],
+/// Check if `point` lies on a triangle of `mesh` whose plane is coplanar with `(point, normal)`.
+///
+/// Returns `Some(true)` if the matching triangle has the same normal orientation (`dot > 0`),
+/// `Some(false)` if opposite orientation (`dot < 0`), or `None` if no coplanar triangle covers `point`.
+fn find_coplanar_hit(
+    bvh: &MeshBvh,
+    mesh: &TriMesh,
+    point: [f32; 3],
+    normal: [f32; 3],
+    eps: f32,
+) -> Option<bool> {
+    let query: Aabb = [
+        [point[0] - eps, point[1] - eps, point[2] - eps],
+        [point[0] + eps, point[1] + eps, point[2] + eps],
     ];
-    let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
-        0
-    } else if ext[1] >= ext[2] {
-        1
-    } else {
-        2
-    };
-    let mid = start + count / 2;
-    tri_order[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
-        tri_centers[a][axis].total_cmp(&tri_centers[b][axis])
-    });
+    let mut stack = Vec::new();
+    let mut candidates = Vec::new();
+    bvh.query_aabb(query, &mut stack, &mut candidates);
 
-    let left_idx = build_bvh_node(nodes, tri_order, tri_aabbs, tri_centers, start, mid);
-    let right_idx = build_bvh_node(nodes, tri_order, tri_aabbs, tri_centers, mid, end);
-    nodes[idx].left_or_first = left_idx;
-    nodes[idx].right = right_idx;
-    nodes[idx].count = 0;
-    idx
-}
-
-#[inline]
-fn safe_inv(v: f32) -> f32 {
-    if v.abs() < 1e-12 {
-        if v.is_sign_negative() { -1e12 } else { 1e12 }
-    } else {
-        1.0 / v
-    }
-}
-
-#[inline]
-fn ray_aabb_hit(origin: [f32; 3], inv_dir: [f32; 3], bounds: Aabb, max_t: f32) -> bool {
-    let mut tmin = 0.0_f32;
-    let mut tmax = max_t;
-    for k in 0..3 {
-        let t1 = (bounds[0][k] - origin[k]) * inv_dir[k];
-        let t2 = (bounds[1][k] - origin[k]) * inv_dir[k];
-        tmin = tmin.max(t1.min(t2));
-        tmax = tmax.min(t1.max(t2));
-        if tmax < tmin {
-            return false;
+    let nv = Vec3::from_array(normal);
+    let pv = Vec3::from_array(point);
+    for ti in candidates {
+        let [a, b, c] = mesh.indices[ti as usize];
+        let p0 = mesh.positions[a as usize];
+        let p1 = mesh.positions[b as usize];
+        let p2 = mesh.positions[c as usize];
+        let v0 = Vec3::from_array(p0);
+        let n = (Vec3::from_array(p1) - v0).cross(Vec3::from_array(p2) - v0);
+        let n_len = n.length();
+        if n_len < 1e-10 {
+            continue;
+        }
+        let n_unit = n / n_len;
+        let dn = nv.dot(n_unit);
+        if dn.abs() < 0.9995 {
+            continue;
+        }
+        if (pv - v0).dot(n_unit).abs() > eps {
+            continue;
+        }
+        if point_in_tri_3d_coplanar(point, p0, p1, p2) {
+            return Some(dn > 0.0);
         }
     }
-    tmax >= 0.0
-}
-
-/// Möller–Trumbore ray-triangle intersection (forward `t > 1e-6`).
-#[inline]
-fn ray_tri_hit(
-    origin: [f32; 3],
-    dir: [f32; 3],
-    a: [f32; 3],
-    b: [f32; 3],
-    c: [f32; 3],
-) -> Option<f32> {
-    let e1 = sub3(b, a);
-    let e2 = sub3(c, a);
-    let h = cross3(dir, e2);
-    let det = dot3(e1, h);
-    if det.abs() < 1e-10 {
-        return None;
-    }
-    let inv_det = 1.0 / det;
-    let s = sub3(origin, a);
-    let u = inv_det * dot3(s, h);
-    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
-        return None;
-    }
-    let q = cross3(s, e1);
-    let v = inv_det * dot3(dir, q);
-    if v < -1e-6 || u + v > 1.0 + 1e-6 {
-        return None;
-    }
-    let t = inv_det * dot3(e2, q);
-    (t > 1e-6).then_some(t)
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -798,25 +477,25 @@ fn split_triangle_by_segments(
         return vec![tri];
     }
 
-    let origin = tri[0];
-    let e1 = sub3(tri[1], tri[0]);
-    let e2 = sub3(tri[2], tri[0]);
-    let normal = cross3(e1, e2);
-    let n_len = len3(normal);
+    let origin = Vec3::from_array(tri[0]);
+    let e1 = Vec3::from_array(tri[1]) - origin;
+    let e2 = Vec3::from_array(tri[2]) - origin;
+    let normal = e1.cross(e2);
+    let n_len = normal.length();
     if n_len < 1e-10 {
         return vec![tri];
     }
-    let u_len = len3(e1);
+    let u_len = e1.length();
     if u_len < 1e-10 {
         return vec![tri];
     }
-    let u_dir = scale3(e1, 1.0 / u_len);
-    let n_dir = scale3(normal, 1.0 / n_len);
-    let v_dir = cross3(n_dir, u_dir);
+    let u_dir = e1 / u_len;
+    let n_dir = normal / n_len;
+    let v_dir = n_dir.cross(u_dir);
 
     let to_2d = |p: [f32; 3]| -> [f64; 2] {
-        let d = sub3(p, origin);
-        [f64::from(dot3(d, u_dir)), f64::from(dot3(d, v_dir))]
+        let d = Vec3::from_array(p) - origin;
+        [f64::from(d.dot(u_dir)), f64::from(d.dot(v_dir))]
     };
 
     // Build 2D segments and pre-split at pairwise 2D intersections so no segments cross.
@@ -834,10 +513,13 @@ fn split_triangle_by_segments(
     let atomic_segs = split_crossing_segments_2d(&segs_2d);
 
     let mut mesh2d = LocalTri2D::new(to_2d(tri[0]), to_2d(tri[1]), to_2d(tri[2]), tri);
+    let origin_arr = origin.to_array();
+    let u_arr = u_dir.to_array();
+    let v_arr = v_dir.to_array();
 
     for (a, b) in atomic_segs {
-        let ia = mesh2d.insert_point(a, origin, u_dir, v_dir);
-        let ib = mesh2d.insert_point(b, origin, u_dir, v_dir);
+        let ia = mesh2d.insert_point(a, origin_arr, u_arr, v_arr);
+        let ib = mesh2d.insert_point(b, origin_arr, u_arr, v_arr);
         if let (Some(va), Some(vb)) = (ia, ib)
             && va != vb
         {
@@ -1056,10 +738,13 @@ impl LocalTri2D {
             return;
         }
 
-        let Some(right_tris) = ear_clip_cavity(&self.pts_2d, &right_chain) else {
+        let pts_f32: Vec<[f32; 2]> = self.pts_2d.iter().map(|&[x, y]| [x as f32, y as f32]).collect();
+        let right_u32: Vec<u32> = right_chain.iter().map(|&i| i as u32).collect();
+        let left_u32: Vec<u32> = left_chain.iter().map(|&i| i as u32).collect();
+        let Some(right_tris) = ear_clip_indices(&pts_f32, &right_u32) else {
             return;
         };
-        let Some(left_tris) = ear_clip_cavity(&self.pts_2d, &left_chain) else {
+        let Some(left_tris) = ear_clip_indices(&pts_f32, &left_u32) else {
             return;
         };
 
@@ -1068,8 +753,10 @@ impl LocalTri2D {
         for ti in crossed_indices {
             self.tris.swap_remove(ti);
         }
-        self.tris.extend(right_tris);
-        self.tris.extend(left_tris);
+        self.tris
+            .extend(right_tris.into_iter().map(|[a, b, c]| [a as usize, b as usize, c as usize]));
+        self.tris
+            .extend(left_tris.into_iter().map(|[a, b, c]| [a as usize, b as usize, c as usize]));
     }
 
     fn extract_3d_tris(&self) -> Vec<[[f32; 3]; 3]> {
@@ -1078,7 +765,8 @@ impl LocalTri2D {
             let p0 = self.pts_3d[a];
             let p1 = self.pts_3d[b];
             let p2 = self.pts_3d[c];
-            if len3(cross3(sub3(p1, p0), sub3(p2, p0))) > 1e-10 {
+            let v0 = Vec3::from_array(p0);
+            if (Vec3::from_array(p1) - v0).cross(Vec3::from_array(p2) - v0).length() > 1e-10 {
                 out.push([p0, p1, p2]);
             }
         }
@@ -1185,53 +873,50 @@ fn tri_tri_intersect_coplanar_f64(
     t1: [[f32; 3]; 3],
     t2: [[f32; 3]; 3],
 ) -> Option<(Vec<([f32; 3], [f32; 3])>, Vec<([f32; 3], [f32; 3])>)> {
-    let to64 = |p: [f32; 3]| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+    let to64 = |p: [f32; 3]| DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
     let a = [to64(t1[0]), to64(t1[1]), to64(t1[2])];
     let b = [to64(t2[0]), to64(t2[1]), to64(t2[2])];
 
-    let e1 = sub3_f64(a[1], a[0]);
-    let e2 = sub3_f64(a[2], a[0]);
-    let n1 = cross3_f64(e1, e2);
-    let n1_len = len3_f64(n1);
+    let e1 = a[1] - a[0];
+    let e2 = a[2] - a[0];
+    let n1 = e1.cross(e2);
+    let n1_len = n1.length();
     if n1_len < 1e-12 {
         return None;
     }
-    let n1_u = scale3_f64(n1, 1.0 / n1_len);
+    let n1_u = n1 / n1_len;
 
-    let n2 = cross3_f64(sub3_f64(b[1], b[0]), sub3_f64(b[2], b[0]));
-    let n2_len = len3_f64(n2);
+    let n2 = (b[1] - b[0]).cross(b[2] - b[0]);
+    let n2_len = n2.length();
     if n2_len < 1e-12 {
         return None;
     }
-    let n2_u = scale3_f64(n2, 1.0 / n2_len);
+    let n2_u = n2 / n2_len;
 
-    if dot3_f64(n1_u, n2_u).abs() < 0.9995 {
+    if n1_u.dot(n2_u).abs() < 0.9995 {
         return None;
     }
     for &bk in &b {
-        if dot3_f64(sub3_f64(bk, a[0]), n1_u).abs() > 1e-4 {
+        if (bk - a[0]).dot(n1_u).abs() > 1e-4 {
             return None;
         }
     }
 
-    let u_len = len3_f64(e1);
+    let u_len = e1.length();
     if u_len < 1e-12 {
         return Some((Vec::new(), Vec::new()));
     }
-    let u_dir = scale3_f64(e1, 1.0 / u_len);
-    let v_dir = cross3_f64(n1_u, u_dir);
+    let u_dir = e1 / u_len;
+    let v_dir = n1_u.cross(u_dir);
     let origin = a[0];
 
-    let proj = |p: [f64; 3]| -> [f64; 2] {
-        let d = sub3_f64(p, origin);
-        [dot3_f64(d, u_dir), dot3_f64(d, v_dir)]
+    let proj = |p: DVec3| -> [f64; 2] {
+        let d = p - origin;
+        [d.dot(u_dir), d.dot(v_dir)]
     };
     let lift = |p: [f64; 2]| -> [f32; 3] {
-        [
-            (origin[0] + u_dir[0] * p[0] + v_dir[0] * p[1]) as f32,
-            (origin[1] + u_dir[1] * p[0] + v_dir[1] * p[1]) as f32,
-            (origin[2] + u_dir[2] * p[0] + v_dir[2] * p[1]) as f32,
-        ]
+        let q = origin + u_dir * p[0] + v_dir * p[1];
+        [q.x as f32, q.y as f32, q.z as f32]
     };
 
     let mut a2 = [proj(a[0]), proj(a[1]), proj(a[2])];
@@ -1401,110 +1086,6 @@ fn seg_tri_hit_f64(p0: [f64; 3], p1: [f64; 3], tri: [[f64; 3]; 3]) -> Option<[f6
     }
 }
 
-fn ear_clip_cavity(pts: &[[f64; 2]], ring: &[usize]) -> Option<Vec<[usize; 3]>> {
-    if ring.len() < 3 {
-        return None;
-    }
-    let mut rem = ring.to_vec();
-    let mut tris = Vec::with_capacity(rem.len().saturating_sub(2));
-    let mut guard = rem.len() * rem.len() + 16;
-
-    while rem.len() > 3 {
-        if guard == 0 {
-            return None;
-        }
-        guard -= 1;
-        let n = rem.len();
-        let mut clipped = false;
-        for i in 0..n {
-            let prev = rem[(i + n - 1) % n];
-            let curr = rem[i];
-            let next = rem[(i + 1) % n];
-            if prev == curr || curr == next || prev == next {
-                rem.remove(i);
-                clipped = true;
-                break;
-            }
-            let a = pts[prev];
-            let b = pts[curr];
-            let c = pts[next];
-            if cross2d(a, b, c) <= 1e-12 {
-                continue;
-            }
-            let mut contains = false;
-            for (k, &vk) in rem.iter().enumerate() {
-                if k == (i + n - 1) % n || k == i || k == (i + 1) % n {
-                    continue;
-                }
-                if vk == prev || vk == curr || vk == next {
-                    continue;
-                }
-                if point_in_tri_2d_f64(pts[vk], a, b, c) {
-                    contains = true;
-                    break;
-                }
-            }
-            if !contains {
-                tris.push([prev, curr, next]);
-                rem.remove(i);
-                clipped = true;
-                break;
-            }
-        }
-        if !clipped {
-            return None;
-        }
-    }
-    if rem.len() == 3 {
-        let [a, b, c] = [rem[0], rem[1], rem[2]];
-        if a != b && b != c && c != a && cross2d(pts[a], pts[b], pts[c]).abs() > 1e-12 {
-            tris.push([a, b, c]);
-        }
-    }
-    Some(tris)
-}
-
-fn weld_triangles_to_mesh(tris: &[[[f32; 3]; 3]], eps: f32) -> Result<TriMesh> {
-    let inv = 1.0 / eps.max(1e-6);
-    let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(tris.len());
-    let mut indices: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
-    let eps2 = eps * eps;
-
-    let mut intern = |p: [f32; 3]| -> u32 {
-        let cx = (p[0] * inv).round() as i64;
-        let cy = (p[1] * inv).round() as i64;
-        let cz = (p[2] * inv).round() as i64;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                        for &vi in bucket {
-                            if dist_sq_3d(positions[vi as usize], p) <= eps2 {
-                                return vi;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let vi = positions.len() as u32;
-        positions.push(p);
-        grid.entry((cx, cy, cz)).or_default().push(vi);
-        vi
-    };
-
-    for &[p0, p1, p2] in tris {
-        let a = intern(p0);
-        let b = intern(p1);
-        let c = intern(p2);
-        if a != b && b != c && c != a {
-            indices.push([a, b, c]);
-        }
-    }
-    TriMesh::from_indexed(positions, indices)
-}
-
 #[inline]
 fn cross2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
@@ -1518,70 +1099,33 @@ fn dist_sq_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 #[inline]
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn len3(v: [f32; 3]) -> f32 {
-    dot3(v, v).sqrt()
-}
-
-#[inline]
-fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
-    [v[0] * s, v[1] * s, v[2] * s]
-}
-
-#[inline]
-fn dist_sq_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let d = sub3(a, b);
-    dot3(d, d)
-}
-
-#[inline]
 fn tri_centroid(tri: [[f32; 3]; 3]) -> [f32; 3] {
-    [
-        (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0,
-        (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0,
-        (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0,
-    ]
+    ((Vec3::from_array(tri[0]) + Vec3::from_array(tri[1]) + Vec3::from_array(tri[2])) / 3.0)
+        .to_array()
 }
 
 #[inline]
 fn tri_unit_normal(tri: [[f32; 3]; 3]) -> Option<[f32; 3]> {
-    let n = cross3(sub3(tri[1], tri[0]), sub3(tri[2], tri[0]));
-    let l = len3(n);
-    (l > 1e-10).then(|| scale3(n, 1.0 / l))
+    let v0 = Vec3::from_array(tri[0]);
+    let n = (Vec3::from_array(tri[1]) - v0).cross(Vec3::from_array(tri[2]) - v0);
+    let l = n.length();
+    (l > 1e-10).then(|| (n / l).to_array())
 }
 
 fn point_in_tri_3d_coplanar(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> bool {
-    let to64 = |q: [f32; 3]| [f64::from(q[0]), f64::from(q[1]), f64::from(q[2])];
+    let to64 = |q: [f32; 3]| DVec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]));
     let p = to64(p);
     let a = to64(a);
     let b = to64(b);
     let c = to64(c);
-    let v0 = sub3_f64(b, a);
-    let v1 = sub3_f64(c, a);
-    let v2 = sub3_f64(p, a);
-    let d00 = dot3_f64(v0, v0);
-    let d01 = dot3_f64(v0, v1);
-    let d11 = dot3_f64(v1, v1);
-    let d20 = dot3_f64(v2, v0);
-    let d21 = dot3_f64(v2, v1);
+    let v0 = b - a;
+    let v1 = c - a;
+    let v2 = p - a;
+    let d00 = v0.dot(v0);
+    let d01 = v0.dot(v1);
+    let d11 = v1.dot(v1);
+    let d20 = v2.dot(v0);
+    let d21 = v2.dot(v1);
     let denom = d00 * d11 - d01 * d01;
     if denom.abs() < 1e-18 {
         return false;
@@ -1590,35 +1134,6 @@ fn point_in_tri_3d_coplanar(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) 
     let w = (d00 * d21 - d01 * d20) / denom;
     let u = 1.0 - v - w;
     u >= -1e-4 && v >= -1e-4 && w >= -1e-4
-}
-
-#[inline]
-fn sub3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn dot3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn len3_f64(v: [f64; 3]) -> f64 {
-    dot3_f64(v, v).sqrt()
-}
-
-#[inline]
-fn scale3_f64(v: [f64; 3], s: f64) -> [f64; 3] {
-    [v[0] * s, v[1] * s, v[2] * s]
 }
 
 #[cfg(test)]

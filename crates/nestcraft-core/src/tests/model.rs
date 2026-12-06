@@ -47,7 +47,7 @@ fn computes_cube_volume_and_job_metrics() {
     assert!((job.max_z_mm() - 10.0).abs() < 1e-4);
     assert!((job.total_part_volume_mm3() - 1000.0).abs() < 1e-3);
     assert!(job.packing_density_pct() > 0.0);
-    assert_eq!(job.instance_count_for_part(pid), 1);
+    assert_eq!(job.instances.iter().filter(|i| i.part_id == pid).count(), 1);
 
     // Moving inside wall margin triggers out-of-bounds.
     if let Some(inst) = job.instances.iter_mut().find(|i| i.id == iid) {
@@ -55,7 +55,7 @@ fn computes_cube_volume_and_job_metrics() {
     }
     assert!(!job.is_instance_in_bounds(iid));
     assert!(job.remove_instance(iid));
-    assert_eq!(job.instance_count_for_part(pid), 0);
+    assert_eq!(job.instances.iter().filter(|i| i.part_id == pid).count(), 0);
 }
 
 #[test]

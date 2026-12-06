@@ -110,7 +110,7 @@ fn bitgrid3d_shift_overlap_stamp_and_unstamp_exact() {
 
     tray.unstamp_at(&mask, 61, 3, 2);
     assert_eq!(tray.count_ones(), 0);
-    hmap.rebuild_from_grid(&tray);
+    hmap.rebuild_rect_from_grid(&tray, 0, 0, hmap.nx, hmap.ny);
     assert_eq!(hmap.max_height_in_rect(0, 0, 140, 20), 0);
 
     // Localized rect rebuild matches full rebuild after stamp + partial unstamp.
@@ -118,12 +118,12 @@ fn bitgrid3d_shift_overlap_stamp_and_unstamp_exact() {
     mask_b.set(2, 1, 3);
     tray.stamp_at(&mask, 61, 3, 2);
     tray.stamp_at(&mask_b, 10, 2, 5);
-    hmap.rebuild_from_grid(&tray);
+    hmap.rebuild_rect_from_grid(&tray, 0, 0, hmap.nx, hmap.ny);
 
     tray.unstamp_at(&mask, 61, 3, 2);
     let mut hmap_rect = hmap.clone();
     hmap_rect.rebuild_rect_from_grid(&tray, 61, 3, 61 + mask.nx, 3 + mask.ny);
-    hmap.rebuild_from_grid(&tray);
+    hmap.rebuild_rect_from_grid(&tray, 0, 0, hmap.nx, hmap.ny);
     assert_eq!(hmap_rect, hmap);
     assert_eq!(hmap_rect.max_height_in_rect(0, 0, 140, 20), 9);
 }
@@ -273,22 +273,6 @@ fn symmetry_pruning_collapses_cube_and_keeps_asymmetric_bracket() {
         false,
     );
     assert!(tilted_45.len() > 24);
-}
-
-#[test]
-fn contact_score_at_counts_y_neighbors_across_64bit_word_boundary() {
-    let mut tray = BitGrid3D::new(130, 4, 2, None).unwrap();
-    for x in 63..=66 {
-        tray.set(x, 2, 1);
-    }
-    let mut mask = BitGrid3D::new(4, 1, 1, None).unwrap();
-    for x in 0..4 {
-        mask.set(x, 0, 0);
-    }
-    // Mask covers x = 61..=64 at y = 1; wall (y + 1) at x = 63 (low word) and 64 (high word).
-    assert_eq!(tray.contact_score_at(&mask, 61, 1, 1), 2);
-    // Mask covers x = 63..=66: all four wall voxels, three of them in the high word.
-    assert_eq!(tray.contact_score_at(&mask, 63, 1, 1), 4);
 }
 
 #[test]

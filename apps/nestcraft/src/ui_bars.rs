@@ -12,21 +12,57 @@ use solidcraft_ui_kit::{
 use solidcraft_viewport::vec::Bounds;
 
 
+pub(crate) fn show_edge_panel(
+    ui: &mut egui::Ui,
+    surface: Surface,
+    id: &str,
+    edge: Edge,
+    fill: egui::Color32,
+    configure: impl FnOnce(egui::Panel, egui::Frame) -> (egui::Panel, egui::Frame),
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let container = Container::new(ui.ctx(), surface);
+    let (panel, frame) = configure(container.edge(id, edge), container.edge_frame(fill));
+    container.show_edge(ui, panel, frame, |ui| {
+        scope(ui, body);
+    });
+}
+
+fn draw_toolbar_strip(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    panel_id: &str,
+    scroll_id: &str,
+    height: f32,
+    title: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    show_edge_panel(
+        ui,
+        Surface::Chrome,
+        panel_id,
+        Edge::Top,
+        t.toolbar,
+        |p, f| (p.exact_size(height).resizable(false), f),
+        |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt(scroll_id)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.label(egui::RichText::new(title).strong().color(t.text));
+                        StageBar::separator(ui);
+                        body(ui);
+                    });
+                });
+        },
+    );
+}
+
 impl NestCraftApp {
     pub(crate) fn draw_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
-        let chrome = Container::new(ctx, Surface::Chrome);
-        let top_panel = chrome.edge("sls_top_bar", Edge::Top).exact_size(44.0).resizable(false);
-        chrome.show_edge(ui, top_panel, chrome.edge_frame(t.toolbar), |ui| {
-            scope(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("sls_top_scroll")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                    .show(ui, |ui| {
-                        let running_3d = self.is_nest3d_running();
-                        ui.horizontal_centered(|ui| {
-                            ui.label(egui::RichText::new("NestCraft").strong().color(t.text));
-                            StageBar::separator(ui);
-
+        let running_3d = self.is_nest3d_running();
+        draw_toolbar_strip(ui, t, "sls_top_bar", "sls_top_scroll", 44.0, "NestCraft", |ui| {
                             let mut machine_idx = self.active_machine_slot.min(MACHINE_SLOT_COUNT - 1);
                             let machine_changed = ui
                                 .add_enabled_ui(!running_3d, |ui| {
@@ -72,7 +108,7 @@ impl NestCraftApp {
                                     .add_filter("NestCraft Bed", &["nestc"])
                                     .pick_file()
                             {
-                                self.start_open_bed(path, ctx);
+                                self.start_import_files(vec![path], ctx);
                             }
                             if icon_label_button(ui, "Save Bed", "save", self.save_task.is_none() && !running_3d, false)
                                 .backing_on_hover_text(
@@ -118,7 +154,7 @@ impl NestCraftApp {
                                 "Failed Print?",
                                 "sls_slice_z",
                                 !running_3d,
-                                self.failed_print_dialog_open,
+                                self.failed_print.open,
                             )
                             .backing_on_hover_text(
                                 "Inspect a failed/aborted build by Z height to see completed vs reprint parts",
@@ -157,7 +193,7 @@ impl NestCraftApp {
                                 )
                                 .clicked()
                             {
-                                self.export_stl_dialog_open = true;
+                                self.export_stl.open = true;
                             }
 
                             StageBar::separator(ui);
@@ -190,9 +226,6 @@ impl NestCraftApp {
                                  Arrows / PgUp/PgDn: Nudge 1 mm (Shift: 10 mm, Ctrl: 0.1 mm)\n\
                                  1 / 3 / 7 / 0 / F: Front / Right / Top / Iso / Fit View",
                             );
-                        });
-                    });
-            });
         });
     }
 
@@ -289,19 +322,8 @@ impl NestCraftApp {
         self.status = "Zoomed to selection rectangle".to_owned();
     }
 
-    pub(crate) fn draw_view_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
-        let chrome = Container::new(ctx, Surface::Chrome);
-        let view_panel = chrome.edge("sls_view_bar", Edge::Top).exact_size(36.0).resizable(false);
-        chrome.show_edge(ui, view_panel, chrome.edge_frame(t.toolbar), |ui| {
-            scope(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("sls_view_scroll")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                    .show(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            ui.label(egui::RichText::new("View").strong().color(t.text));
-                            StageBar::separator(ui);
-
+    pub(crate) fn draw_view_bar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {
+        draw_toolbar_strip(ui, t, "sls_view_bar", "sls_view_scroll", 36.0, "View", |ui| {
                             let has_visible_parts = self.job.instances.iter().any(|i| self.job.is_instance_visible(i));
                             if icon_label_button(ui, "Zoom to All Parts", "sls_zoom_parts", has_visible_parts, false)
                                 .backing_on_hover_text("Frame all visible parts in the viewport")
@@ -354,7 +376,7 @@ impl NestCraftApp {
                                 };
                             }
                             StageBar::separator(ui);
-                            let is_ortho = self.is_orthographic();
+                            let is_ortho = self.camera.fov <= 0.0;
                             if icon_label_button(
                                 ui,
                                 if is_ortho { "Isometric" } else { "Perspective" },
@@ -369,27 +391,13 @@ impl NestCraftApp {
                             {
                                 self.toggle_projection();
                             }
-                        });
-                    });
-            });
         });
     }
 
-    pub(crate) fn draw_edit_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
-        let chrome = Container::new(ctx, Surface::Chrome);
-        let edit_panel = chrome.edge("sls_edit_bar", Edge::Top).exact_size(36.0).resizable(false);
+    pub(crate) fn draw_edit_bar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {
         let running_3d = self.is_nest3d_running();
-        chrome.show_edge(ui, edit_panel, chrome.edge_frame(t.toolbar), |ui| {
-            scope(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("sls_edit_scroll")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(!running_3d, |ui| {
-                            ui.horizontal_centered(|ui| {
-                                ui.label(egui::RichText::new("Edit").strong().color(t.text));
-                                StageBar::separator(ui);
-
+        draw_toolbar_strip(ui, t, "sls_edit_bar", "sls_edit_scroll", 36.0, "Edit", |ui| {
+            ui.add_enabled_ui(!running_3d, |ui| {
                                 if icon_label_button(ui, "Move", "move", !self.selected_set.is_empty(), false)
                                     .backing_on_hover_text("Move selected part(s) by relative offset or absolute position (M)")
                                     .clicked()
@@ -528,40 +536,26 @@ impl NestCraftApp {
                                 for (label, icon, tip) in PLACEHOLDERS {
                                     icon_label_button(ui, label, icon, false, false).backing_on_hover_text(tip);
                                 }
-                            });
-                        });
-                    });
             });
         });
     }
 
-    pub(crate) fn draw_analyze_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
-        let chrome = Container::new(ctx, Surface::Chrome);
-        let analyze_panel = chrome.edge("sls_analyze_bar", Edge::Top).exact_size(36.0).resizable(false);
-        chrome.show_edge(ui, analyze_panel, chrome.edge_frame(t.toolbar), |ui| {
-            scope(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("sls_analyze_scroll")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                    .show(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            ui.label(egui::RichText::new("Analyze").strong().color(t.text));
-                            StageBar::separator(ui);
-
+    pub(crate) fn draw_analyze_bar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {
+        draw_toolbar_strip(ui, t, "sls_analyze_bar", "sls_analyze_scroll", 36.0, "Analyze", |ui| {
                             if icon_label_button(
                                 ui,
                                 "Slice Distribution",
                                 "sls_slice_z",
                                 true,
-                                self.slice_dist_open,
+                                self.slice_dist.open,
                             )
                             .backing_on_hover_text(
                                 "Toggle collapsible Slice Layer Distribution sidebar (sintered XY area vs Z height)",
                             )
                             .clicked()
                             {
-                                self.slice_dist_open = !self.slice_dist_open;
-                                if self.slice_dist_open {
+                                self.slice_dist.open = !self.slice_dist.open;
+                                if self.slice_dist.open {
                                     self.start_slice_distribution();
                                 }
                             }
@@ -616,7 +610,7 @@ impl NestCraftApp {
                                 "Stair Highlight",
                                 "sls_stair_highlight",
                                 true,
-                                self.stair_highlight_open,
+                                self.stair.open,
                             )
                             .backing_on_hover_text(
                                 "Highlight shallow-angle faces prone to SLS layer stair-stepping",
@@ -689,27 +683,13 @@ impl NestCraftApp {
                             for (label, icon, tip) in PLACEHOLDERS {
                                 icon_label_button(ui, label, icon, false, false).backing_on_hover_text(tip);
                             }
-                        });
-                    });
-            });
         });
     }
 
-    pub(crate) fn draw_nest_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
-        let chrome = Container::new(ctx, Surface::Chrome);
-        let nest_panel = chrome.edge("sls_nest_bar", Edge::Top).exact_size(36.0).resizable(false);
+    pub(crate) fn draw_nest_bar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {
         let running_3d = self.is_nest3d_running();
         let can_run = !self.job.instances.is_empty() && !running_3d && self.calc_task.is_none();
-        chrome.show_edge(ui, nest_panel, chrome.edge_frame(t.toolbar), |ui| {
-            scope(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("sls_nest_scroll")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                    .show(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            ui.label(egui::RichText::new("Nest").strong().color(t.text));
-                            StageBar::separator(ui);
-
+        draw_toolbar_strip(ui, t, "sls_nest_bar", "sls_nest_scroll", 36.0, "Nest", |ui| {
                             if icon_label_button(
                                 ui,
                                 "2D Nesting",
@@ -752,13 +732,10 @@ impl NestCraftApp {
                             {
                                 self.open_gravity_settle_dialog();
                             }
-                        });
-                    });
-            });
         });
     }
 
-    pub(crate) fn draw_nest3d_progress_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
+    pub(crate) fn draw_nest3d_progress_bar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {
         let Some(task) = &self.nest3d_task else {
             return;
         };
@@ -771,10 +748,6 @@ impl NestCraftApp {
         let best_density = task.latest.best_density_pct;
         let best_placed = task.latest.best_placed;
         let best_overflow = task.latest.best_overflow;
-        let thermal_note = task
-            .latest
-            .best_thermal_peak_pct
-            .map_or_else(String::new, |tp| format!("   |   Thermal: {tp:.1}%"));
         let stopping = task.stop_and_apply.load(std::sync::atomic::Ordering::Relaxed)
             || task.cancel.load(std::sync::atomic::Ordering::Relaxed);
 
@@ -782,10 +755,14 @@ impl NestCraftApp {
         let mut cancel_clicked = false;
         let mut toggle_profiler_clicked = false;
         let profiler_open = self.nest3d_profiler_open;
-        let chrome = Container::new(ctx, Surface::Chrome);
-        let bar_panel = chrome.edge("sls_nest3d_progress", Edge::Bottom).exact_size(36.0).resizable(false);
-        chrome.show_edge(ui, bar_panel, chrome.edge_frame(t.toolbar), |ui| {
-            scope(ui, |ui| {
+        show_edge_panel(
+            ui,
+            Surface::Chrome,
+            "sls_nest3d_progress",
+            Edge::Bottom,
+            t.toolbar,
+            |p, f| (p.exact_size(36.0).resizable(false), f),
+            |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.add(
                         egui::ProgressBar::new(frac)
@@ -796,7 +773,7 @@ impl NestCraftApp {
                     StageBar::separator(ui);
                     ui.label(
                         egui::RichText::new(format!(
-                            "Max Z: {best_max_z:.1} mm   |   Density: {best_density:.2}%   |   Placed: {best_placed}   |   Overflow: {best_overflow}{thermal_note}   |   {elapsed_s:.1}s"
+                            "Max Z: {best_max_z:.1} mm   |   Density: {best_density:.2}%   |   Placed: {best_placed}   |   Overflow: {best_overflow}   |   {elapsed_s:.1}s"
                         ))
                         .size(t.font_small)
                         .color(t.text),
@@ -829,8 +806,8 @@ impl NestCraftApp {
                         }
                     });
                 });
-            });
-        });
+            },
+        );
 
         if toggle_profiler_clicked {
             self.nest3d_profiler_open = !self.nest3d_profiler_open;
@@ -842,11 +819,15 @@ impl NestCraftApp {
         }
     }
 
-    pub(crate) fn draw_bottom_bar(&self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
-        let chrome = Container::new(ctx, Surface::Chrome);
-        let bottom_panel = chrome.edge("sls_status_bar", Edge::Bottom).exact_size(30.0).resizable(false);
-        chrome.show_edge(ui, bottom_panel, chrome.edge_frame(t.dialog_footer), |ui| {
-            scope(ui, |ui| {
+    pub(crate) fn draw_bottom_bar(&self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {
+        show_edge_panel(
+            ui,
+            Surface::Chrome,
+            "sls_status_bar",
+            Edge::Bottom,
+            t.dialog_footer,
+            |p, f| (p.exact_size(30.0).resizable(false), f),
+            |ui| {
                 ui.horizontal_centered(|ui| {
                     if let Some(task) = &self.load_task {
                         let frac = if task.total > 0 {
@@ -888,8 +869,8 @@ impl NestCraftApp {
                             .backing_on_hover_text(tooltip);
                     });
                 });
-            });
-        });
+            },
+        );
     }
 
 }

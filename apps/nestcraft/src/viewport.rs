@@ -104,32 +104,128 @@ pub enum DragExclude {
     NoBuildZone,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn instance_palette_color(
-    scene: &mut GpuScene,
-    custom_rgb: Option<[u8; 3]>,
-    valid: bool,
-    is_selected: bool,
-    transparent: bool,
-    part_color: PaletteIndex,
+fn new_instanced_mesh(
+    key: u64,
+    tris: Arc<SharedTris>,
+    look: InstanceLook,
+    closed: bool,
+) -> InstancedMesh {
+    InstancedMesh {
+        key,
+        tris,
+        instances: Vec::new(),
+        look,
+        levels: Vec::new(),
+        closed,
+        edges: None,
+    }
+}
+
+fn single_instance_mesh(
+    key: u64,
+    tris: Arc<SharedTris>,
+    look: InstanceLook,
+    closed: bool,
+    transform: Transform3x4,
+    color: PaletteIndex,
+) -> InstancedMesh {
+    let mut mesh = new_instanced_mesh(key, tris, look, closed);
+    mesh.place(transform, color);
+    mesh
+}
+
+struct ScenePalette {
+    part: PaletteIndex,
     part_faded: PaletteIndex,
-    selected_color: PaletteIndex,
+    selected: PaletteIndex,
     selected_faded: PaletteIndex,
-    oob_color: PaletteIndex,
+    oob: PaletteIndex,
     oob_faded: PaletteIndex,
-) -> PaletteIndex {
-    if !valid {
-        return if transparent { oob_faded } else { oob_color };
+}
+
+impl ScenePalette {
+    fn new(scene: &mut GpuScene, tokens: &Tokens) -> Self {
+        Self {
+            part: scene.color([
+                DEFAULT_PART_RGB[0],
+                DEFAULT_PART_RGB[1],
+                DEFAULT_PART_RGB[2],
+                255,
+            ]),
+            part_faded: scene.color([
+                DEFAULT_PART_RGB[0],
+                DEFAULT_PART_RGB[1],
+                DEFAULT_PART_RGB[2],
+                128,
+            ]),
+            selected: scene.color(tokens.accent.to_array()),
+            selected_faded: scene.color([
+                tokens.accent.r(),
+                tokens.accent.g(),
+                tokens.accent.b(),
+                128,
+            ]),
+            oob: scene.color(tokens.form_error.to_array()),
+            oob_faded: scene.color([
+                tokens.form_error.r(),
+                tokens.form_error.g(),
+                tokens.form_error.b(),
+                128,
+            ]),
+        }
     }
-    if let Some([r, g, b]) = custom_rgb {
-        let alpha = if transparent { 128 } else { 255 };
-        return scene.color([r, g, b, alpha]);
+
+    fn instance_color(
+        &self,
+        scene: &mut GpuScene,
+        custom_rgb: Option<[u8; 3]>,
+        valid: bool,
+        is_selected: bool,
+        transparent: bool,
+    ) -> PaletteIndex {
+        if !valid {
+            return if transparent { self.oob_faded } else { self.oob };
+        }
+        if let Some([r, g, b]) = custom_rgb {
+            let alpha = if transparent { 128 } else { 255 };
+            return scene.color([r, g, b, alpha]);
+        }
+        match (is_selected, transparent) {
+            (true, true) => self.selected_faded,
+            (true, false) => self.selected,
+            (false, true) => self.part_faded,
+            (false, false) => self.part,
+        }
     }
-    match (is_selected, transparent) {
-        (true, true) => selected_faded,
-        (true, false) => selected_color,
-        (false, true) => part_faded,
-        (false, false) => part_color,
+}
+
+fn append_no_build_zone(
+    scene: &mut GpuScene,
+    job: &BuildJob,
+    tokens: &Tokens,
+    cache: &mut SceneCache,
+    oob_color: PaletteIndex,
+) {
+    if let Some(zone) = &job.no_build_zone
+        && zone.visible
+    {
+        let zone_color = scene.color([
+            tokens.form_error.r(),
+            tokens.form_error.g(),
+            tokens.form_error.b(),
+            110,
+        ]);
+        let tris = cache.no_build_zone_tris(&zone.mesh);
+        scene.instanced.push(single_instance_mesh(
+            u64::MAX,
+            tris,
+            InstanceLook::Faded,
+            true,
+            zone.transform(),
+            zone_color,
+        ));
+        let [lo, hi] = zone.world_bounds();
+        draw_box_wireframe(scene, lo, hi, oob_color, 1.2);
     }
 }
 
@@ -153,23 +249,7 @@ pub fn build_gpu_scene_with_exclude(
     exclude: Option<&DragExclude>,
 ) -> GpuScene {
     let mut scene = GpuScene::with_palette(Palette::default());
-
-    let part_color = scene.color([
-        DEFAULT_PART_RGB[0],
-        DEFAULT_PART_RGB[1],
-        DEFAULT_PART_RGB[2],
-        255,
-    ]);
-    let selected_color = scene.color(tokens.accent.to_array());
-    let oob_color = scene.color(tokens.form_error.to_array());
-    let part_faded = scene.color([
-        DEFAULT_PART_RGB[0],
-        DEFAULT_PART_RGB[1],
-        DEFAULT_PART_RGB[2],
-        128,
-    ]);
-    let selected_faded = scene.color([tokens.accent.r(), tokens.accent.g(), tokens.accent.b(), 128]);
-    let oob_faded = scene.color([tokens.form_error.r(), tokens.form_error.g(), tokens.form_error.b(), 128]);
+    let pal = ScenePalette::new(&mut scene, tokens);
     let box_color = scene.color(tokens.grid_major.to_array());
     let grid_color = scene.color(tokens.grid.to_array());
     let margin_color = scene.color(tokens.text_dim.gamma_multiply(0.75).to_array());
@@ -202,19 +282,14 @@ pub fn build_gpu_scene_with_exclude(
             continue;
         };
         let tris = cache.part_tris(proto.id, &proto.mesh);
-        let entry = per_part.entry((proto.id, inst.transparent)).or_insert_with(|| InstancedMesh {
-            key: u64::from(proto.id.0),
-            tris,
-            instances: Vec::new(),
-            look: if inst.transparent {
-                InstanceLook::Faded
-            } else {
-                InstanceLook::Opaque
-            },
-            levels: Vec::new(),
-            closed: true,
-            edges: None,
-        });
+        let look = if inst.transparent {
+            InstanceLook::Faded
+        } else {
+            InstanceLook::Opaque
+        };
+        let entry = per_part
+            .entry((proto.id, inst.transparent))
+            .or_insert_with(|| new_instanced_mesh(u64::from(proto.id.0), tris, look, true));
 
         let wb = inst.mesh_world_bounds(&proto.mesh);
         let above_floor = job.world_bounds_above_floor(wb);
@@ -240,48 +315,19 @@ pub fn build_gpu_scene_with_exclude(
             }
             scene.color(rgba)
         } else {
-            instance_palette_color(
-                &mut scene,
-                inst.color,
-                valid,
-                is_selected,
-                inst.transparent,
-                part_color,
-                part_faded,
-                selected_color,
-                selected_faded,
-                oob_color,
-                oob_faded,
-            )
+            pal.instance_color(&mut scene, inst.color, valid, is_selected, inst.transparent)
         };
         entry.place(inst.transform, color);
 
         if is_selected {
-            draw_box_wireframe(&mut scene, wb[0], wb[1], if valid { selected_color } else { oob_color }, 1.6);
+            draw_box_wireframe(&mut scene, wb[0], wb[1], if valid { pal.selected } else { pal.oob }, 1.6);
         }
     }
 
     scene.instanced = per_part.into_values().collect();
 
-    if exclude != Some(&DragExclude::NoBuildZone)
-        && let Some(zone) = &job.no_build_zone
-        && zone.visible
-    {
-        let zone_color = scene.color([tokens.form_error.r(), tokens.form_error.g(), tokens.form_error.b(), 110]);
-        let tris = cache.no_build_zone_tris(&zone.mesh);
-        let mut nbz_mesh = InstancedMesh {
-            key: u64::MAX,
-            tris,
-            instances: Vec::new(),
-            look: InstanceLook::Faded,
-            levels: Vec::new(),
-            closed: true,
-            edges: None,
-        };
-        nbz_mesh.place(zone.transform(), zone_color);
-        scene.instanced.push(nbz_mesh);
-        let [lo, hi] = zone.world_bounds();
-        draw_box_wireframe(&mut scene, lo, hi, oob_color, 1.2);
+    if exclude != Some(&DragExclude::NoBuildZone) {
+        append_no_build_zone(&mut scene, job, tokens, cache, pal.oob);
     }
 
     scene
@@ -296,23 +342,7 @@ pub fn build_moving_scene(
     target: &DragExclude,
 ) -> GpuScene {
     let mut scene = GpuScene::with_palette(Palette::default());
-
-    let part_color = scene.color([
-        DEFAULT_PART_RGB[0],
-        DEFAULT_PART_RGB[1],
-        DEFAULT_PART_RGB[2],
-        255,
-    ]);
-    let selected_color = scene.color(tokens.accent.to_array());
-    let oob_color = scene.color(tokens.form_error.to_array());
-    let part_faded = scene.color([
-        DEFAULT_PART_RGB[0],
-        DEFAULT_PART_RGB[1],
-        DEFAULT_PART_RGB[2],
-        128,
-    ]);
-    let selected_faded = scene.color([tokens.accent.r(), tokens.accent.g(), tokens.accent.b(), 128]);
-    let oob_faded = scene.color([tokens.form_error.r(), tokens.form_error.g(), tokens.form_error.b(), 128]);
+    let pal = ScenePalette::new(&mut scene, tokens);
 
     match target {
         DragExclude::Instances(ids) => {
@@ -326,62 +356,27 @@ pub fn build_moving_scene(
                     continue;
                 };
                 let tris = cache.part_tris(proto.id, &proto.mesh);
-                let entry = per_part.entry((proto.id, inst.transparent)).or_insert_with(|| InstancedMesh {
-                    key: u64::from(proto.id.0),
-                    tris,
-                    instances: Vec::new(),
-                    look: if inst.transparent {
-                        InstanceLook::Faded
-                    } else {
-                        InstanceLook::Opaque
-                    },
-                    levels: Vec::new(),
-                    closed: true,
-                    edges: None,
-                });
+                let look = if inst.transparent {
+                    InstanceLook::Faded
+                } else {
+                    InstanceLook::Opaque
+                };
+                let entry = per_part
+                    .entry((proto.id, inst.transparent))
+                    .or_insert_with(|| new_instanced_mesh(u64::from(proto.id.0), tris, look, true));
                 let wb = inst.mesh_world_bounds(&proto.mesh);
                 let valid = job.world_bounds_above_floor(wb) && !job.instance_in_no_build_zone(inst);
                 let is_selected = selected.contains(&inst.id);
-                let color = instance_palette_color(
-                    &mut scene,
-                    inst.color,
-                    valid,
-                    is_selected,
-                    inst.transparent,
-                    part_color,
-                    part_faded,
-                    selected_color,
-                    selected_faded,
-                    oob_color,
-                    oob_faded,
-                );
+                let color = pal.instance_color(&mut scene, inst.color, valid, is_selected, inst.transparent);
                 entry.place(inst.transform, color);
                 if is_selected {
-                    draw_box_wireframe(&mut scene, wb[0], wb[1], if valid { selected_color } else { oob_color }, 1.6);
+                    draw_box_wireframe(&mut scene, wb[0], wb[1], if valid { pal.selected } else { pal.oob }, 1.6);
                 }
             }
             scene.instanced = per_part.into_values().collect();
         }
         DragExclude::NoBuildZone => {
-            if let Some(zone) = &job.no_build_zone
-                && zone.visible
-            {
-                let zone_color = scene.color([tokens.form_error.r(), tokens.form_error.g(), tokens.form_error.b(), 110]);
-                let tris = cache.no_build_zone_tris(&zone.mesh);
-                let mut nbz_mesh = InstancedMesh {
-                    key: u64::MAX,
-                    tris,
-                    instances: Vec::new(),
-                    look: InstanceLook::Faded,
-                    levels: Vec::new(),
-                    closed: true,
-                    edges: None,
-                };
-                nbz_mesh.place(zone.transform(), zone_color);
-                scene.instanced.push(nbz_mesh);
-                let [lo, hi] = zone.world_bounds();
-                draw_box_wireframe(&mut scene, lo, hi, oob_color, 1.2);
-            }
+            append_no_build_zone(&mut scene, job, tokens, cache, pal.oob);
         }
     }
 
@@ -410,17 +405,14 @@ pub fn build_mesh_error_scene(
     let locator_color = scene.color([255, 96, 96, 220]);
 
     let tris = cache.part_tris(proto.id, &proto.mesh);
-    let mut part_mesh = InstancedMesh {
-        key: u64::from(proto.id.0),
+    scene.instanced.push(single_instance_mesh(
+        u64::from(proto.id.0),
         tris,
-        instances: Vec::new(),
-        look: InstanceLook::Faded,
-        levels: Vec::new(),
-        closed: false,
-        edges: None,
-    };
-    part_mesh.place(transform, part_ghost);
-    scene.instanced.push(part_mesh);
+        InstanceLook::Faded,
+        false,
+        transform,
+        part_ghost,
+    ));
 
     let wb = proto.mesh.world_bounds(&transform);
     draw_box_wireframe(&mut scene, wb[0], wb[1], box_color, 1.0);
@@ -502,7 +494,29 @@ fn aabb_diag([lo, hi]: Aabb) -> f32 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
-/// Frame `camera` cleanly onto world-space bounding box `[lo, hi]`.
+fn draw_studio_bounds_and_triad(
+    scene: &mut GpuScene,
+    wb: Aabb,
+    tokens: &Tokens,
+    axis_scale: f32,
+    axis_clamp: (f32, f32),
+    axis_width: f32,
+) -> [PaletteIndex; 3] {
+    let box_col = scene.color(tokens.grid_major.to_array());
+    draw_box_wireframe(scene, wb[0], wb[1], box_col, 1.0);
+
+    let diag = aabb_diag(wb).max(10.0);
+    let axis_len = (diag * axis_scale).clamp(axis_clamp.0, axis_clamp.1);
+    let o = wb[0];
+    let ax_x = scene.color(tokens.axis_x.to_array());
+    let ax_y = scene.color(tokens.axis_y.to_array());
+    let ax_z = scene.color(tokens.axis_z.to_array());
+    scene.line(o, [o[0] + axis_len, o[1], o[2]], ax_x, axis_width, false);
+    scene.line(o, [o[0], o[1] + axis_len, o[2]], ax_y, axis_width, false);
+    scene.line(o, [o[0], o[1], o[2] + axis_len], ax_z, axis_width, false);
+    [ax_x, ax_y, ax_z]
+}
+
 /// Build an isolated 3D scene for the Part Text Labeling viewport (similar to Part Repair):
 /// shows only the active target part, its bounding wireframe, a global XYZ triad, and the live
 /// 3D multiline text preview mesh right on the part surface.
@@ -521,34 +535,19 @@ pub fn build_label_studio_scene(
         .map(|[r, g, b]| [r, g, b, 255])
         .unwrap_or([186, 196, 210, 255]);
     let part_col = scene.color(fill_rgba);
-    let box_col = scene.color(tokens.grid_major.to_array());
 
     let tris = cache.part_tris(proto.id, &proto.mesh);
-    let mut part_mesh = InstancedMesh {
-        key: u64::from(proto.id.0),
+    scene.instanced.push(single_instance_mesh(
+        u64::from(proto.id.0),
         tris,
-        instances: Vec::new(),
-        look: InstanceLook::Opaque,
-        levels: Vec::new(),
-        closed: false,
-        edges: None,
-    };
-    part_mesh.place(transform, part_col);
-    scene.instanced.push(part_mesh);
+        InstanceLook::Opaque,
+        false,
+        transform,
+        part_col,
+    ));
 
     let wb = proto.mesh.world_bounds(&transform);
-    draw_box_wireframe(&mut scene, wb[0], wb[1], box_col, 1.0);
-
-    // Draw a crisp global XYZ axis triad at the min corner so global axis directions are clear.
-    let diag = aabb_diag(wb).max(10.0);
-    let axis_len = (diag * 0.22).clamp(6.0, 45.0);
-    let o = wb[0];
-    let ax_x = scene.color(tokens.axis_x.to_array());
-    let ax_y = scene.color(tokens.axis_y.to_array());
-    let ax_z = scene.color(tokens.axis_z.to_array());
-    scene.line(o, [o[0] + axis_len, o[1], o[2]], ax_x, 2.5, false);
-    scene.line(o, [o[0], o[1] + axis_len, o[2]], ax_y, 2.5, false);
-    scene.line(o, [o[0], o[1], o[2] + axis_len], ax_z, 2.5, false);
+    draw_studio_bounds_and_triad(&mut scene, wb, tokens, 0.22, (6.0, 45.0), 2.5);
 
     // Render live 3D multiline text preview mesh right on the part surface.
     if let Some(text_mesh) = preview_text_mesh {
@@ -559,17 +558,14 @@ pub fn build_label_studio_scene(
         };
         let preview_col = scene.color(preview_rgba);
         let text_tris = mesh_to_shared_tris(text_mesh);
-        let mut preview_inst = InstancedMesh {
-            key: 0x4C41_4245_4C50_5256,
-            tris: text_tris,
-            instances: Vec::new(),
-            look: InstanceLook::Opaque,
-            levels: Vec::new(),
-            closed: false,
-            edges: None,
-        };
-        preview_inst.place(IDENTITY_TRANSFORM, preview_col);
-        scene.instanced.push(preview_inst);
+        scene.instanced.push(single_instance_mesh(
+            0x4C41_4245_4C50_5256,
+            text_tris,
+            InstanceLook::Opaque,
+            false,
+            IDENTITY_TRANSFORM,
+            preview_col,
+        ));
     }
 
     scene
@@ -597,18 +593,9 @@ pub fn build_sprue_studio_scene(
     ];
     let primary_col = scene.color(fill_rgba);
     let copy_col = scene.color(copy_rgba);
-    let box_col = scene.color(tokens.grid_major.to_array());
 
     let tris = cache.part_tris(proto.id, &proto.mesh);
-    let mut part_mesh = InstancedMesh {
-        key: u64::from(proto.id.0),
-        tris,
-        instances: Vec::new(),
-        look: InstanceLook::Opaque,
-        levels: Vec::new(),
-        closed: false,
-        edges: None,
-    };
+    let mut part_mesh = new_instanced_mesh(u64::from(proto.id.0), tris, InstanceLook::Opaque, false);
 
     if let Some(prev) = preview
         && show_full_cluster
@@ -628,34 +615,20 @@ pub fn build_sprue_studio_scene(
     } else {
         proto.mesh.world_bounds(&primary_transform)
     };
-    draw_box_wireframe(&mut scene, wb[0], wb[1], box_col, 1.0);
-
-    // Draw global XYZ axis triad at the min corner.
-    let diag = aabb_diag(wb).max(10.0);
-    let axis_len = (diag * 0.22).clamp(6.0, 45.0);
-    let o = wb[0];
-    let ax_x = scene.color(tokens.axis_x.to_array());
-    let ax_y = scene.color(tokens.axis_y.to_array());
-    let ax_z = scene.color(tokens.axis_z.to_array());
-    scene.line(o, [o[0] + axis_len, o[1], o[2]], ax_x, 2.5, false);
-    scene.line(o, [o[0], o[1] + axis_len, o[2]], ax_y, 2.5, false);
-    scene.line(o, [o[0], o[1], o[2] + axis_len], ax_z, 2.5, false);
+    draw_studio_bounds_and_triad(&mut scene, wb, tokens, 0.22, (6.0, 45.0), 2.5);
 
     // Render live 3D sprue branches / spine / hub / label tag mesh.
     if let Some(prev) = preview {
         let sprue_col = scene.color(tokens.accent.to_array());
         let sprue_tris = mesh_to_shared_tris(&prev.sprue_mesh);
-        let mut sprue_inst = InstancedMesh {
-            key: 0x5350_5255_4550_5256,
-            tris: sprue_tris,
-            instances: Vec::new(),
-            look: InstanceLook::Opaque,
-            levels: Vec::new(),
-            closed: false,
-            edges: None,
-        };
-        sprue_inst.place(IDENTITY_TRANSFORM, sprue_col);
-        scene.instanced.push(sprue_inst);
+        scene.instanced.push(single_instance_mesh(
+            0x5350_5255_4550_5256,
+            sprue_tris,
+            InstanceLook::Opaque,
+            false,
+            IDENTITY_TRANSFORM,
+            sprue_col,
+        ));
     }
 
     scene
@@ -734,6 +707,23 @@ fn draw_circle_3d(
     scene.line(d0, d1, col, (width * 0.75).max(1.2), on_top);
 }
 
+fn append_banded_faces<const N: usize>(
+    scene: &mut GpuScene,
+    band_rgba: impl Fn(usize) -> [u8; 4],
+    faces: impl IntoIterator<Item = (usize, [[f32; 3]; 3], [f32; 3])>,
+) {
+    let mut palette = [PaletteIndex(0); N];
+    for (idx, slot) in palette.iter_mut().enumerate() {
+        *slot = scene.color(band_rgba(idx));
+    }
+    for (band, verts, normal) in faces {
+        let col = palette[band.min(N - 1)];
+        for v in verts {
+            scene.tri(v, normal, col);
+        }
+    }
+}
+
 /// Append wall-thickness heatmap faces into `scene`.
 pub fn append_thickness_heatmap(
     scene: &mut GpuScene,
@@ -742,19 +732,11 @@ pub fn append_thickness_heatmap(
     if rep.faces.is_empty() {
         return;
     }
-    let mut palette = [PaletteIndex(0); nestcraft_core::measure::THICKNESS_BANDS];
-    for (idx, slot) in palette.iter_mut().enumerate() {
-        let rgba = nestcraft_core::measure::thickness_rgba(
-            nestcraft_core::measure::band_severity(idx),
-        );
-        *slot = scene.color(rgba);
-    }
-    for face in &rep.faces {
-        let col = palette[(face.band as usize).min(palette.len() - 1)];
-        for v in face.verts {
-            scene.tri(v, face.normal, col);
-        }
-    }
+    append_banded_faces::<{ nestcraft_core::measure::THICKNESS_BANDS }>(
+        scene,
+        |idx| nestcraft_core::measure::thickness_rgba(nestcraft_core::measure::band_severity(idx)),
+        rep.faces.iter().map(|f| (f.band as usize, f.verts, f.normal)),
+    );
 }
 
 /// Build an isolated 3D scene for the Measure Studio viewport showing only the selected
@@ -790,17 +772,14 @@ pub fn build_measure_studio_scene(
             .unwrap_or([186, 196, 210, if state.xray_parts { 115 } else { 255 }]);
         let part_col = scene.color(fill_rgba);
         let tris = cache.part_tris(proto.id, &proto.mesh);
-        let mut part_mesh = InstancedMesh {
-            key: u64::from(proto.id.0) ^ (u64::from(iid.0) << 32),
+        scene.instanced.push(single_instance_mesh(
+            u64::from(proto.id.0) ^ (u64::from(iid.0) << 32),
             tris,
-            instances: Vec::new(),
             look,
-            levels: Vec::new(),
-            closed: false,
-            edges: None,
-        };
-        part_mesh.place(inst.transform, part_col);
-        scene.instanced.push(part_mesh);
+            false,
+            inst.transform,
+            part_col,
+        ));
 
         let wb = inst.mesh_world_bounds(&proto.mesh);
         for k in 0..3 {
@@ -815,19 +794,9 @@ pub fn build_measure_studio_scene(
     }
 
     let wb = [lo, hi];
-    let box_col = scene.color(tokens.grid_major.to_array());
-    draw_box_wireframe(&mut scene, wb[0], wb[1], box_col, 1.0);
-
-    let diag = aabb_diag(wb).max(10.0);
-    let axis_len = (diag * 0.20).clamp(5.0, 40.0);
-    let cross_r = (diag * 0.015).clamp(0.4, 3.0);
-    let o = wb[0];
-    let ax_x = scene.color(tokens.axis_x.to_array());
-    let ax_y = scene.color(tokens.axis_y.to_array());
-    let ax_z = scene.color(tokens.axis_z.to_array());
-    scene.line(o, [o[0] + axis_len, o[1], o[2]], ax_x, 2.2, false);
-    scene.line(o, [o[0], o[1] + axis_len, o[2]], ax_y, 2.2, false);
-    scene.line(o, [o[0], o[1], o[2] + axis_len], ax_z, 2.2, false);
+    let [ax_x, ax_y, ax_z] =
+        draw_studio_bounds_and_triad(&mut scene, wb, tokens, 0.20, (5.0, 40.0), 2.2);
+    let cross_r = (aabb_diag(wb).max(10.0) * 0.015).clamp(0.4, 3.0);
 
     // Optional sharp feature edges overlay
     if state.show_sharp_edges
@@ -1479,18 +1448,15 @@ pub fn intersect_vertical_plane(
     Some(origin[2] + dir[2] * t)
 }
 
-/// Pick the closest instance whose world AABB and triangles are hit by a screen-space pointer ray.
-pub fn pick_instance(
+fn ray_pick_instance_tri(
     job: &BuildJob,
-    cam: &Camera,
-    rect: egui::Rect,
-    pointer: egui::Pos2,
-) -> Option<InstanceId> {
-    let (ray_origin, ray_dir) = screen_ray(cam, rect, pointer)?;
-
-    let mut best: Option<(f32, InstanceId)> = None;
+    ray_origin: [f32; 3],
+    ray_dir: [f32; 3],
+    filter_instance: Option<InstanceId>,
+) -> Option<(f32, InstanceId, usize)> {
+    let mut best: Option<(f32, InstanceId, usize)> = None;
     for inst in &job.instances {
-        if !job.is_instance_visible(inst) {
+        if filter_instance.is_some_and(|id| id != inst.id) || !job.is_instance_visible(inst) {
             continue;
         }
         let Some(proto) = job.part(inst.part_id) else {
@@ -1501,17 +1467,29 @@ pub fn pick_instance(
             continue;
         }
         let (local_origin, local_dir) = inverse_transform_ray(&inst.transform, ray_origin, ray_dir);
-        for tri in &proto.mesh.indices {
+        for (tri_i, tri) in proto.mesh.indices.iter().enumerate() {
             let a = proto.mesh.positions[tri[0] as usize];
             let b = proto.mesh.positions[tri[1] as usize];
             let c = proto.mesh.positions[tri[2] as usize];
             if let Some(t) = ray_triangle_intersect(local_origin, local_dir, a, b, c)
-                && best.is_none_or(|(best_t, _)| t < best_t) {
-                    best = Some((t, inst.id));
-                }
+                && best.is_none_or(|(best_t, _, _)| t < best_t)
+            {
+                best = Some((t, inst.id, tri_i));
+            }
         }
     }
-    best.map(|(_, id)| id)
+    best
+}
+
+/// Pick the closest instance whose world AABB and triangles are hit by a screen-space pointer ray.
+pub fn pick_instance(
+    job: &BuildJob,
+    cam: &Camera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+) -> Option<InstanceId> {
+    let (ray_origin, ray_dir) = screen_ray(cam, rect, pointer)?;
+    ray_pick_instance_tri(job, ray_origin, ray_dir, None).map(|(_, id, _)| id)
 }
 
 /// Result of picking a face (triangle + coplanar face) on a part instance.
@@ -1536,33 +1514,8 @@ pub fn pick_face(
     filter_instance: Option<InstanceId>,
 ) -> Option<FacePick> {
     let (ray_origin, ray_dir) = screen_ray(cam, rect, pointer)?;
-    let mut best: Option<(f32, InstanceId, usize)> = None;
-
-    for inst in &job.instances {
-        if filter_instance.is_some_and(|id| id != inst.id) || !job.is_instance_visible(inst) {
-            continue;
-        }
-        let Some(proto) = job.part(inst.part_id) else {
-            continue;
-        };
-        let wb = inst.mesh_world_bounds(&proto.mesh);
-        if ray_aabb_intersect(ray_origin, ray_dir, wb).is_none() {
-            continue;
-        }
-        let (local_origin, local_dir) = inverse_transform_ray(&inst.transform, ray_origin, ray_dir);
-        for (tri_i, tri) in proto.mesh.indices.iter().enumerate() {
-            let a = proto.mesh.positions[tri[0] as usize];
-            let b = proto.mesh.positions[tri[1] as usize];
-            let c = proto.mesh.positions[tri[2] as usize];
-            if let Some(t) = ray_triangle_intersect(local_origin, local_dir, a, b, c)
-                && best.is_none_or(|(best_t, _, _)| t < best_t)
-            {
-                best = Some((t, inst.id, tri_i));
-            }
-        }
-    }
-
-    let (hit_t, inst_id, hit_tri) = best?;
+    let (hit_t, inst_id, hit_tri) =
+        ray_pick_instance_tri(job, ray_origin, ray_dir, filter_instance)?;
     let inst = job.instances.iter().find(|i| i.id == inst_id)?;
     let proto = job.part(inst.part_id)?;
     let (local_origin, local_dir) = inverse_transform_ray(&inst.transform, ray_origin, ray_dir);
@@ -1655,6 +1608,19 @@ pub fn build_face_highlight_scene(pick: &FacePick, tokens: &Tokens) -> GpuScene 
     scene
 }
 
+/// Draw a 3-axis lifted crosshair marker centered at `p` with half-arm `arm`.
+fn draw_lifted_crosshair(
+    scene: &mut GpuScene,
+    p: [f32; 3],
+    arm: f32,
+    col: PaletteIndex,
+    width: f32,
+) {
+    scene.lifted_line([p[0] - arm, p[1], p[2]], [p[0] + arm, p[1], p[2]], col, width, [[0.0; 3]; 2]);
+    scene.lifted_line([p[0], p[1] - arm, p[2]], [p[0], p[1] + arm, p[2]], col, width, [[0.0; 3]; 2]);
+    scene.lifted_line([p[0], p[1], p[2] - arm], [p[0], p[1], p[2] + arm], col, width, [[0.0; 3]; 2]);
+}
+
 /// Append collision volumes, intersection seams, and contacts into an existing highlight [`GpuScene`].
 pub fn append_collision_highlight(scene: &mut GpuScene, rep: &nestcraft_core::collision::CollisionReport) {
     if rep.colliding_ids.is_empty()
@@ -1697,10 +1663,7 @@ pub fn append_collision_highlight(scene: &mut GpuScene, rep: &nestcraft_core::co
             (c.point_a[1] + c.point_b[1]) * 0.5,
             (c.point_a[2] + c.point_b[2]) * 0.5,
         ];
-        const ARM: f32 = 2.0;
-        scene.lifted_line([mid[0] - ARM, mid[1], mid[2]], [mid[0] + ARM, mid[1], mid[2]], col, 2.4, [[0.0; 3]; 2]);
-        scene.lifted_line([mid[0], mid[1] - ARM, mid[2]], [mid[0], mid[1] + ARM, mid[2]], col, 2.4, [[0.0; 3]; 2]);
-        scene.lifted_line([mid[0], mid[1], mid[2] - ARM], [mid[0], mid[1], mid[2] + ARM], col, 2.4, [[0.0; 3]; 2]);
+        draw_lifted_crosshair(scene, mid, 2.0, col, 2.4);
 
         if draw_octa {
             let fill = if c.is_hard { hard_fill } else { clear_fill };
@@ -1757,10 +1720,7 @@ pub fn append_interlock_highlight(
                 (wb[0][1] + wb[1][1]) * 0.5,
                 (wb[0][2] + wb[1][2]) * 0.5,
             ];
-            const ARM: f32 = 3.0;
-            scene.lifted_line([c[0] - ARM, c[1], c[2]], [c[0] + ARM, c[1], c[2]], lock_col, 2.4, [[0.0; 3]; 2]);
-            scene.lifted_line([c[0], c[1] - ARM, c[2]], [c[0], c[1] + ARM, c[2]], lock_col, 2.4, [[0.0; 3]; 2]);
-            scene.lifted_line([c[0], c[1], c[2] - ARM], [c[0], c[1], c[2] + ARM], lock_col, 2.4, [[0.0; 3]; 2]);
+            draw_lifted_crosshair(scene, c, 3.0, lock_col, 2.4);
             centers.push(c);
         }
         for pair in centers.windows(2) {
@@ -1774,17 +1734,11 @@ pub fn append_stair_highlight(scene: &mut GpuScene, rep: &nestcraft_core::stair:
     if rep.faces.is_empty() {
         return;
     }
-    let mut palette = [PaletteIndex(0); nestcraft_core::stair::STAIR_BANDS];
-    for (idx, slot) in palette.iter_mut().enumerate() {
-        let rgba = nestcraft_core::stair::stair_rgba(nestcraft_core::stair::band_severity(idx));
-        *slot = scene.color(rgba);
-    }
-    for face in &rep.faces {
-        let col = palette[(face.band as usize).min(palette.len() - 1)];
-        for v in face.verts {
-            scene.tri(v, face.normal, col);
-        }
-    }
+    append_banded_faces::<{ nestcraft_core::stair::STAIR_BANDS }>(
+        scene,
+        |idx| nestcraft_core::stair::stair_rgba(nestcraft_core::stair::band_severity(idx)),
+        rep.faces.iter().map(|f| (f.band as usize, f.verts, f.normal)),
+    );
 }
 
 /// Live 3D viewport preview parameters for the Cut / Split modal.
@@ -1986,11 +1940,6 @@ pub fn instances_in_screen_rect(
     rect: egui::Rect,
     sel_rect: egui::Rect,
 ) -> Vec<InstanceId> {
-    let w = f64::from(rect.width().max(1.0));
-    let h = f64::from(rect.height().max(1.0));
-    let [mw, md, mh] = job.machine.size_mm();
-    let radius = f64::from((mw * mw + md * md + mh * mh).sqrt()) * 2.0;
-
     let mut hits = Vec::new();
     for inst in &job.instances {
         if !job.is_instance_visible(inst) {
@@ -2008,14 +1957,11 @@ pub fn instances_in_screen_rect(
         for sx in [lo[0], hi[0]] {
             for sy in [lo[1], hi[1]] {
                 for sz in [lo[2], hi[2]] {
-                    let p = [f64::from(sx), f64::from(sy), f64::from(sz)].into();
-                    if let Some((px, py, _)) = cam.to_screen(p, w, h, radius) {
-                        let x = rect.left() + px as f32;
-                        let y = rect.top() + py as f32;
-                        min_x = min_x.min(x);
-                        min_y = min_y.min(y);
-                        max_x = max_x.max(x);
-                        max_y = max_y.max(y);
+                    if let Some(sp) = project_world_to_screen(job, cam, rect, [sx, sy, sz]) {
+                        min_x = min_x.min(sp.x);
+                        min_y = min_y.min(sp.y);
+                        max_x = max_x.max(sp.x);
+                        max_y = max_y.max(sp.y);
                         any_projected = true;
                     }
                 }
@@ -2040,64 +1986,11 @@ pub struct CenterpointHandle {
     pub valid: bool,
 }
 
-/// Project the world-space bounding-box centers of visible selected instances to viewport coordinates.
-pub fn selected_centerpoints(
+/// Compute the combined world-space AABB of all visible instances matching `selected`.
+pub(crate) fn combined_world_bounds(
     job: &BuildJob,
     selected: &HashSet<InstanceId>,
-    cam: &Camera,
-    rect: egui::Rect,
-) -> Vec<CenterpointHandle> {
-    if selected.is_empty() {
-        return Vec::new();
-    }
-    let w = f64::from(rect.width().max(1.0));
-    let h = f64::from(rect.height().max(1.0));
-    let [mw, md, mh] = job.machine.size_mm();
-    let radius = f64::from((mw * mw + md * md + mh * mh).sqrt()) * 2.0;
-
-    let mut centers = Vec::new();
-    for inst in &job.instances {
-        if !selected.contains(&inst.id) || !job.is_instance_visible(inst) {
-            continue;
-        }
-        let Some(proto) = job.part(inst.part_id) else {
-            continue;
-        };
-        let wb = inst.mesh_world_bounds(&proto.mesh);
-        let world_pos = [
-            (wb[0][0] + wb[1][0]) * 0.5,
-            (wb[0][1] + wb[1][1]) * 0.5,
-            (wb[0][2] + wb[1][2]) * 0.5,
-        ];
-        if let Some((px, py, _)) = cam.to_screen(
-            [f64::from(world_pos[0]), f64::from(world_pos[1]), f64::from(world_pos[2])].into(),
-            w,
-            h,
-            radius,
-        ) {
-            let screen_pos = egui::pos2(rect.left() + px as f32, rect.top() + py as f32);
-            if rect.contains(screen_pos) {
-                let valid = job.world_bounds_above_floor(wb) && !job.instance_in_no_build_zone(inst);
-                centers.push(CenterpointHandle {
-                    id: inst.id,
-                    screen_pos,
-                    world_pos,
-                    valid,
-                });
-            }
-        }
-    }
-    centers
-}
-
-/// Project the top-left-front corner of the combined bounding box of visible selected instances
-/// for the free-rotation handle, returning `(screen_pos, combined_center_pivot)`.
-pub fn selected_rotation_handle(
-    job: &BuildJob,
-    selected: &HashSet<InstanceId>,
-    cam: &Camera,
-    rect: egui::Rect,
-) -> Option<(egui::Pos2, [f32; 3])> {
+) -> Option<Aabb> {
     if selected.is_empty() {
         return None;
     }
@@ -2118,26 +2011,65 @@ pub fn selected_rotation_handle(
         }
         any = true;
     }
-    if !any {
-        return None;
+    any.then_some([lo, hi])
+}
+
+/// Project the world-space bounding-box centers of visible selected instances to viewport coordinates.
+pub fn selected_centerpoints(
+    job: &BuildJob,
+    selected: &HashSet<InstanceId>,
+    cam: &Camera,
+    rect: egui::Rect,
+) -> Vec<CenterpointHandle> {
+    if selected.is_empty() {
+        return Vec::new();
     }
+
+    let mut centers = Vec::new();
+    for inst in &job.instances {
+        if !selected.contains(&inst.id) || !job.is_instance_visible(inst) {
+            continue;
+        }
+        let Some(proto) = job.part(inst.part_id) else {
+            continue;
+        };
+        let wb = inst.mesh_world_bounds(&proto.mesh);
+        let world_pos = [
+            (wb[0][0] + wb[1][0]) * 0.5,
+            (wb[0][1] + wb[1][1]) * 0.5,
+            (wb[0][2] + wb[1][2]) * 0.5,
+        ];
+        if let Some(screen_pos) = project_world_to_screen(job, cam, rect, world_pos)
+            && rect.contains(screen_pos)
+        {
+            let valid = job.world_bounds_above_floor(wb) && !job.instance_in_no_build_zone(inst);
+            centers.push(CenterpointHandle {
+                id: inst.id,
+                screen_pos,
+                world_pos,
+                valid,
+            });
+        }
+    }
+    centers
+}
+
+/// Project the top-left-front corner of the combined bounding box of visible selected instances
+/// for the free-rotation handle, returning `(screen_pos, combined_center_pivot)`.
+pub fn selected_rotation_handle(
+    job: &BuildJob,
+    selected: &HashSet<InstanceId>,
+    cam: &Camera,
+    rect: egui::Rect,
+) -> Option<(egui::Pos2, [f32; 3])> {
+    let [lo, hi] = combined_world_bounds(job, selected)?;
     let corner = [lo[0], lo[1], hi[2]];
     let pivot = [
         (lo[0] + hi[0]) * 0.5,
         (lo[1] + hi[1]) * 0.5,
         (lo[2] + hi[2]) * 0.5,
     ];
-    let w = f64::from(rect.width().max(1.0));
-    let h = f64::from(rect.height().max(1.0));
-    let [mw, md, mh] = job.machine.size_mm();
-    let radius = f64::from((mw * mw + md * md + mh * mh).sqrt()) * 2.0;
-    let (px, py, _) = cam.to_screen(
-        [f64::from(corner[0]), f64::from(corner[1]), f64::from(corner[2])].into(),
-        w,
-        h,
-        radius,
-    )?;
-    let screen_pos = egui::pos2(rect.left() + px as f32, rect.top() + py as f32);
+    let screen_pos = project_world_to_screen(job, cam, rect, corner)?;
     rect.contains(screen_pos).then_some((screen_pos, pivot))
 }
 
@@ -2166,51 +2098,16 @@ pub fn project_rotation_gizmo(
     rect: egui::Rect,
     z_only: bool,
 ) -> Option<RotationGizmo> {
-    if selected.is_empty() {
-        return None;
-    }
-    let mut lo = [f32::INFINITY; 3];
-    let mut hi = [f32::NEG_INFINITY; 3];
-    let mut any = false;
-    for inst in &job.instances {
-        if !selected.contains(&inst.id) || !job.is_instance_visible(inst) {
-            continue;
-        }
-        let Some(proto) = job.part(inst.part_id) else {
-            continue;
-        };
-        let wb = inst.mesh_world_bounds(&proto.mesh);
-        for k in 0..3 {
-            lo[k] = lo[k].min(wb[0][k]);
-            hi[k] = hi[k].max(wb[1][k]);
-        }
-        any = true;
-    }
-    if !any {
-        return None;
-    }
+    let [lo, hi] = combined_world_bounds(job, selected)?;
     let pivot = [
         (lo[0] + hi[0]) * 0.5,
         (lo[1] + hi[1]) * 0.5,
         (lo[2] + hi[2]) * 0.5,
     ];
-    let diag = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
+    let diag = aabb_diag([lo, hi]);
     let gizmo_r = (diag * 0.65).clamp(18.0, 220.0);
 
-    let w = f64::from(rect.width().max(1.0));
-    let h = f64::from(rect.height().max(1.0));
-    let [mw, md, mh] = job.machine.size_mm();
-    let radius = f64::from((mw * mw + md * md + mh * mh).sqrt()) * 2.0;
-
-    let project_pt = |pt: [f32; 3]| -> Option<egui::Pos2> {
-        let (px, py, _) = cam.to_screen(
-            [f64::from(pt[0]), f64::from(pt[1]), f64::from(pt[2])].into(),
-            w,
-            h,
-            radius,
-        )?;
-        Some(egui::pos2(rect.left() + px as f32, rect.top() + py as f32))
-    };
+    let project_pt = |pt: [f32; 3]| project_world_to_screen(job, cam, rect, pt);
 
     let pivot_screen = project_pt(pivot)?;
     let axes: &[(usize, [f32; 3], [f32; 3], [f32; 3])] = if z_only {

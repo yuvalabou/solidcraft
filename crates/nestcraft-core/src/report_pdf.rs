@@ -45,7 +45,7 @@ impl BuildReport {
             && !logo_bytes.is_empty()
             && let Some(img) = decode_png_to_opaque_rgb(logo_bytes)
         {
-            let (x, y, w, h) = fit_box_left(img.width, img.height, 45.0, 756.0, 170.0, 48.0);
+            let (x, y, w, h) = fit_box(img.width, img.height, 45.0, 756.0, 170.0, 48.0, false);
             placed.push(PlacedImage {
                 name: "ImLogo",
                 image: img,
@@ -63,7 +63,7 @@ impl BuildReport {
         if !self.views.iso_png.is_empty()
             && let Some(img) = decode_png_to_opaque_rgb(&self.views.iso_png)
         {
-            let (x, y, w, h) = fit_box_centered(img.width, img.height, 45.0, 55.0, 340.0, 455.0);
+            let (x, y, w, h) = fit_box(img.width, img.height, 45.0, 55.0, 340.0, 455.0, true);
             placed.push(PlacedImage {
                 name: "ImIso",
                 image: img,
@@ -76,7 +76,7 @@ impl BuildReport {
         if !self.views.front_png.is_empty()
             && let Some(img) = decode_png_to_opaque_rgb(&self.views.front_png)
         {
-            let (x, y, w, h) = fit_box_centered(img.width, img.height, 398.0, 370.0, 152.0, 135.0);
+            let (x, y, w, h) = fit_box(img.width, img.height, 398.0, 370.0, 152.0, 135.0, true);
             placed.push(PlacedImage {
                 name: "ImFront",
                 image: img,
@@ -89,7 +89,7 @@ impl BuildReport {
         if !self.views.top_png.is_empty()
             && let Some(img) = decode_png_to_opaque_rgb(&self.views.top_png)
         {
-            let (x, y, w, h) = fit_box_centered(img.width, img.height, 398.0, 212.0, 152.0, 148.0);
+            let (x, y, w, h) = fit_box(img.width, img.height, 398.0, 212.0, 152.0, 148.0, true);
             placed.push(PlacedImage {
                 name: "ImTop",
                 image: img,
@@ -102,7 +102,7 @@ impl BuildReport {
         if !self.views.side_png.is_empty()
             && let Some(img) = decode_png_to_opaque_rgb(&self.views.side_png)
         {
-            let (x, y, w, h) = fit_box_centered(img.width, img.height, 398.0, 55.0, 152.0, 145.0);
+            let (x, y, w, h) = fit_box(img.width, img.height, 398.0, 55.0, 152.0, 145.0, true);
             placed.push(PlacedImage {
                 name: "ImSide",
                 image: img,
@@ -870,39 +870,23 @@ fn sanitize_pdf_ascii(s: &str) -> String {
     out
 }
 
-fn fit_box_centered(
+fn fit_box(
     img_w: u32,
     img_h: u32,
     box_x: f32,
     box_y: f32,
     box_w: f32,
     box_h: f32,
+    centered: bool,
 ) -> (f32, f32, f32, f32) {
     let iw = (img_w.max(1)) as f32;
     let ih = (img_h.max(1)) as f32;
     let scale = (box_w / iw).min(box_h / ih);
     let w = iw * scale;
     let h = ih * scale;
-    let x = box_x + (box_w - w) * 0.5;
+    let x = if centered { box_x + (box_w - w) * 0.5 } else { box_x };
     let y = box_y + (box_h - h) * 0.5;
     (x, y, w, h)
-}
-
-fn fit_box_left(
-    img_w: u32,
-    img_h: u32,
-    box_x: f32,
-    box_y: f32,
-    box_w: f32,
-    box_h: f32,
-) -> (f32, f32, f32, f32) {
-    let iw = (img_w.max(1)) as f32;
-    let ih = (img_h.max(1)) as f32;
-    let scale = (box_w / iw).min(box_h / ih);
-    let w = iw * scale;
-    let h = ih * scale;
-    let y = box_y + (box_h - h) * 0.5;
-    (box_x, y, w, h)
 }
 
 /// Decode a PNG byte slice into opaque RGB (composited over white) and Flate-compress it.

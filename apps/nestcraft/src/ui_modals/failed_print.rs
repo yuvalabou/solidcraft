@@ -5,10 +5,10 @@ use solidcraft_ui_kit::{Button, Segments, button, row, segmented};
 
 impl NestCraftApp {
     pub(crate) fn draw_failed_print_modal(&mut self, ctx: &egui::Context) {
-        if !self.failed_print_dialog_open {
+        if !self.failed_print.open {
             return;
         }
-        let mut open = self.failed_print_dialog_open;
+        let mut open = self.failed_print.open;
         let mut use_current = false;
         let mut browse_job = false;
         let mut select_reprint = false;
@@ -17,10 +17,10 @@ impl NestCraftApp {
         let mut close_now = false;
         let t = Tokens::get();
 
-        let inspecting_current = self.failed_print_external_job.is_none();
+        let inspecting_current = self.failed_print.external_job.is_none();
         let report = {
-            let target_job = self.failed_print_external_job.as_ref().unwrap_or(&self.job);
-            nestcraft_core::recovery::FailedPrintReport::classify(target_job, self.failed_print_z_mm)
+            let target_job = self.failed_print.external_job.as_ref().unwrap_or(&self.job);
+            nestcraft_core::recovery::FailedPrintReport::classify(target_job, self.failed_print.z_mm)
         };
         let max_slider_z = report.job_max_z_mm.max(1.0);
         let reprint_total = report.partial_count + report.not_started_count;
@@ -40,7 +40,7 @@ impl NestCraftApp {
                         ui.label(
                             egui::RichText::new(format!(
                                 "{} ({} parts inside machine)",
-                                self.failed_print_source_label,
+                                self.failed_print.source_label,
                                 report.rows.len()
                             ))
                             .small()
@@ -52,16 +52,16 @@ impl NestCraftApp {
                 row(ui, "Aborted Z (mm)", |ui| {
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::DragValue::new(&mut self.failed_print_z_mm)
+                            egui::DragValue::new(&mut self.failed_print.z_mm)
                                 .range(0.0..=max_slider_z)
                                 .speed(0.5)
                                 .suffix(" mm"),
                         );
                         ui.add(
-                            egui::Slider::new(&mut self.failed_print_z_mm, 0.0..=max_slider_z)
+                            egui::Slider::new(&mut self.failed_print.z_mm, 0.0..=max_slider_z)
                                 .show_value(false),
                         );
-                        let layer_num = (self.failed_print_z_mm / 0.1).round() as u32;
+                        let layer_num = (self.failed_print.z_mm / 0.1).round() as u32;
                         ui.label(
                             egui::RichText::new(format!("Layer ~{layer_num}"))
                                 .small()
@@ -111,7 +111,7 @@ impl NestCraftApp {
                 ui.push_id("failed_print_filter_seg", |ui| {
                     segmented(
                         ui,
-                        &mut self.failed_print_filter,
+                        &mut self.failed_print.filter,
                         &["All", "Needs Reprint", "Completed"],
                         Segments {
                             dense: true,
@@ -138,7 +138,7 @@ impl NestCraftApp {
                                 ui.end_row();
 
                                 for r in &report.rows {
-                                    let show = match self.failed_print_filter {
+                                    let show = match self.failed_print.filter {
                                         1 => r.needs_reprint(),
                                         2 => !r.needs_reprint(),
                                         _ => true,
@@ -201,9 +201,9 @@ impl NestCraftApp {
             });
 
         if use_current {
-            self.failed_print_external_job = None;
-            self.failed_print_source_label = "Current Bed".to_owned();
-            self.failed_print_z_mm = (self.job.max_z_mm() * 0.5).max(0.0);
+            self.failed_print.external_job = None;
+            self.failed_print.source_label = "Current Bed".to_owned();
+            self.failed_print.z_mm = (self.job.max_z_mm() * 0.5).max(0.0);
         } else if browse_job
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("NestCraft Bed", &["nestc"])
@@ -213,12 +213,12 @@ impl NestCraftApp {
                 nestcraft_core::io::nestc::read_nestc(&b).map_err(std::io::Error::other)
             }) {
                 Ok(loaded) => {
-                    self.failed_print_z_mm = (loaded.max_z_mm() * 0.5).max(0.0);
-                    self.failed_print_source_label = path
+                    self.failed_print.z_mm = (loaded.max_z_mm() * 0.5).max(0.0);
+                    self.failed_print.source_label = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| path.display().to_string());
-                    self.failed_print_external_job = Some(loaded);
+                    self.failed_print.external_job = Some(loaded);
                 }
                 Err(e) => {
                     self.status = format!("Failed to load job: {e}");
@@ -236,12 +236,12 @@ impl NestCraftApp {
             self.status = format!("Selected {} part(s) needing reprint", ids.len());
         } else if load_reprint_job {
             let reprint_job = {
-                let target_job = self.failed_print_external_job.as_ref().unwrap_or(&self.job);
-                nestcraft_core::recovery::build_reprint_job(target_job, self.failed_print_z_mm)
+                let target_job = self.failed_print.external_job.as_ref().unwrap_or(&self.job);
+                nestcraft_core::recovery::build_reprint_job(target_job, self.failed_print.z_mm)
             };
             let count = reprint_job.instances.len();
             self.apply_loaded_bed(reprint_job, "Reprint Job", None);
-            self.failed_print_dialog_open = false;
+            self.failed_print.open = false;
             self.status = format!("Loaded reprint job with {count} part(s)");
             return;
         } else if export_csv
@@ -259,7 +259,7 @@ impl NestCraftApp {
         }
 
         if close_now || !open {
-            self.failed_print_dialog_open = false;
+            self.failed_print.open = false;
         }
     }
 }

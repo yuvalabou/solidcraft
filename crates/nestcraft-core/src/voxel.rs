@@ -215,16 +215,6 @@ impl BitGrid3D {
         })
     }
 
-    /// Memory consumed by the `words` backing buffer in bytes.
-    pub fn byte_len(&self) -> usize {
-        self.words.len().saturating_mul(std::mem::size_of::<u64>())
-    }
-
-    /// Clear all voxels to `0`.
-    pub fn clear_all(&mut self) {
-        self.words.fill(0);
-    }
-
     /// Read voxel occupancy at `(x, y, z)`. Returns `false` if out of bounds.
     #[inline]
     pub fn get(&self, x: usize, y: usize, z: usize) -> bool {
@@ -283,33 +273,9 @@ impl BitGrid3D {
         if ox + mask.nx > self.nx || oy + mask.ny > self.ny || oz + mask.nz > self.nz {
             return true;
         }
-        let word_off = ox >> 6;
-        let bit_shift = (ox & 63) as u32;
-        for iz in 0..mask.nz {
-            let sz_off = (oz + iz) * self.ny;
-            let mz_off = iz * mask.ny;
-            for iy in 0..mask.ny {
-                let s_row = (sz_off + oy + iy) * self.words_x + word_off;
-                let m_row = (mz_off + iy) * mask.words_x;
-                for wx in 0..mask.words_x {
-                    let mw = mask.words[m_row + wx];
-                    if mw == 0 {
-                        continue;
-                    }
-                    let lo = mw << bit_shift;
-                    if (self.words[s_row + wx] & lo) != 0 {
-                        return true;
-                    }
-                    if bit_shift != 0 {
-                        let hi = mw >> (64 - bit_shift);
-                        if hi != 0 && word_off + wx + 1 < self.words_x && (self.words[s_row + wx + 1] & hi) != 0 {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
+        visit_mask_words(self.ny, self.words_x, mask, ox, oy, oz, |idx, bits| {
+            (self.words[idx] & bits) != 0
+        })
     }
 
     /// OR-stamp `mask` into `self` at `(ox, oy, oz)`.
@@ -317,29 +283,10 @@ impl BitGrid3D {
         if ox + mask.nx > self.nx || oy + mask.ny > self.ny || oz + mask.nz > self.nz {
             return;
         }
-        let word_off = ox >> 6;
-        let bit_shift = (ox & 63) as u32;
-        for iz in 0..mask.nz {
-            let sz_off = (oz + iz) * self.ny;
-            let mz_off = iz * mask.ny;
-            for iy in 0..mask.ny {
-                let s_row = (sz_off + oy + iy) * self.words_x + word_off;
-                let m_row = (mz_off + iy) * mask.words_x;
-                for wx in 0..mask.words_x {
-                    let mw = mask.words[m_row + wx];
-                    if mw == 0 {
-                        continue;
-                    }
-                    self.words[s_row + wx] |= mw << bit_shift;
-                    if bit_shift != 0 {
-                        let hi = mw >> (64 - bit_shift);
-                        if hi != 0 && word_off + wx + 1 < self.words_x {
-                            self.words[s_row + wx + 1] |= hi;
-                        }
-                    }
-                }
-            }
-        }
+        visit_mask_words(self.ny, self.words_x, mask, ox, oy, oz, |idx, bits| {
+            self.words[idx] |= bits;
+            false
+        });
     }
 
     /// Clear `mask`'s `1` bits from `self` at `(ox, oy, oz)` (for Ruin-and-Recreate un-placement).
@@ -347,29 +294,10 @@ impl BitGrid3D {
         if ox + mask.nx > self.nx || oy + mask.ny > self.ny || oz + mask.nz > self.nz {
             return;
         }
-        let word_off = ox >> 6;
-        let bit_shift = (ox & 63) as u32;
-        for iz in 0..mask.nz {
-            let sz_off = (oz + iz) * self.ny;
-            let mz_off = iz * mask.ny;
-            for iy in 0..mask.ny {
-                let s_row = (sz_off + oy + iy) * self.words_x + word_off;
-                let m_row = (mz_off + iy) * mask.words_x;
-                for wx in 0..mask.words_x {
-                    let mw = mask.words[m_row + wx];
-                    if mw == 0 {
-                        continue;
-                    }
-                    self.words[s_row + wx] &= !(mw << bit_shift);
-                    if bit_shift != 0 {
-                        let hi = mw >> (64 - bit_shift);
-                        if hi != 0 && word_off + wx + 1 < self.words_x {
-                            self.words[s_row + wx + 1] &= !hi;
-                        }
-                    }
-                }
-            }
-        }
+        visit_mask_words(self.ny, self.words_x, mask, ox, oy, oz, |idx, bits| {
+            self.words[idx] &= !bits;
+            false
+        });
     }
 
     /// OR-stamp `mask` into `self` at a signed offset, clipping anything outside `self`.
@@ -419,69 +347,44 @@ impl BitGrid3D {
         }
     }
 
-    /// Score floor, wall, and neighbor-voxel contact for `mask` placed at `(ox, oy, oz)`.
-    pub fn contact_score_at(&self, mask: &BitGrid3D, ox: usize, oy: usize, oz: usize) -> u32 {
-        if ox + mask.nx > self.nx || oy + mask.ny > self.ny || oz + mask.nz > self.nz {
-            return 0;
-        }
-        let mut score = 0_u32;
-        if ox == 0 || ox + mask.nx == self.nx {
-            score += (mask.ny * mask.nz) as u32;
-        }
-        if oy == 0 || oy + mask.ny == self.ny {
-            score += (mask.nx * mask.nz) as u32;
-        }
-        let word_off = ox >> 6;
-        let bit_shift = (ox & 63) as u32;
+}
 
-        for iz in 0..mask.nz {
-            let z = oz + iz;
-            let mz_off = iz * mask.ny;
-            for iy in 0..mask.ny {
-                let y = oy + iy;
-                let m_row = (mz_off + iy) * mask.words_x;
-                for wx in 0..mask.words_x {
-                    let mw = mask.words[m_row + wx];
-                    if mw == 0 {
-                        continue;
-                    }
-                    if z == 0 {
-                        score += mw.count_ones() * 2;
-                    } else {
-                        let below_row = ((z - 1) * self.ny + y) * self.words_x + word_off + wx;
-                        score += (self.words[below_row] & (mw << bit_shift)).count_ones() * 2;
-                        if bit_shift != 0 {
-                            let hi = mw >> (64 - bit_shift);
-                            if hi != 0 && word_off + wx + 1 < self.words_x {
-                                score += (self.words[below_row + 1] & hi).count_ones() * 2;
-                            }
-                        }
-                    }
-                    let lo = mw << bit_shift;
-                    let hi = if bit_shift != 0 && word_off + wx + 1 < self.words_x {
-                        mw >> (64 - bit_shift)
-                    } else {
-                        0
-                    };
-                    if y > 0 {
-                        let ym_row = (z * self.ny + (y - 1)) * self.words_x + word_off + wx;
-                        score += (self.words[ym_row] & lo).count_ones();
-                        if hi != 0 {
-                            score += (self.words[ym_row + 1] & hi).count_ones();
-                        }
-                    }
-                    if y + 1 < self.ny {
-                        let yp_row = (z * self.ny + (y + 1)) * self.words_x + word_off + wx;
-                        score += (self.words[yp_row] & lo).count_ones();
-                        if hi != 0 {
-                            score += (self.words[yp_row + 1] & hi).count_ones();
-                        }
+#[inline(always)]
+fn visit_mask_words(
+    dst_ny: usize,
+    dst_words_x: usize,
+    mask: &BitGrid3D,
+    ox: usize,
+    oy: usize,
+    oz: usize,
+    mut f: impl FnMut(usize, u64) -> bool,
+) -> bool {
+    let word_off = ox >> 6;
+    let bit_shift = (ox & 63) as u32;
+    for iz in 0..mask.nz {
+        let sz_off = (oz + iz) * dst_ny;
+        let mz_off = iz * mask.ny;
+        for iy in 0..mask.ny {
+            let s_row = (sz_off + oy + iy) * dst_words_x + word_off;
+            let m_row = (mz_off + iy) * mask.words_x;
+            for wx in 0..mask.words_x {
+                let mw = mask.words[m_row + wx];
+                if mw == 0 {
+                    continue;
+                }
+                if f(s_row + wx, mw << bit_shift) {
+                    return true;
+                }
+                if bit_shift != 0 {
+                    let hi = mw >> (64 - bit_shift);
+                    if hi != 0 && word_off + wx + 1 < dst_words_x && f(s_row + wx + 1, hi) {
+                        return true;
                     }
                 }
             }
         }
-        score
     }
+    false
 }
 
 /// Mask with bits `[lo, hi)` set (`lo <= hi <= 64`).
@@ -569,12 +472,6 @@ impl HeightMap2D {
                 }
             });
         }
-    }
-
-    /// Recompute exact column heights from a `BitGrid3D` (used after Ruin-and-Recreate un-stamping).
-    pub fn rebuild_from_grid(&mut self, grid: &BitGrid3D) {
-        self.heights.fill(0);
-        self.rebuild_rect_from_grid(grid, 0, 0, self.nx, self.ny);
     }
 
     /// Recompute exact column heights inside `[x0..x1, y0..y1]` from `grid` (fast localized Ruin-and-Recreate update).
@@ -672,11 +569,6 @@ impl PrefixSum3D {
             - p(x1, y1, z0)
             - p(x0, y0, z0)
     }
-}
-
-/// Exact 13-axis SAT triangle-vs-axis-aligned-box overlap test (`center`, cubic `half_extent`).
-pub fn tri_overlaps_voxel_box(a: [f32; 3], b: [f32; 3], c: [f32; 3], center: [f32; 3], half: f32) -> bool {
-    tri_overlaps_aabb(a, b, c, center, [half; 3])
 }
 
 /// Exact 13-axis SAT triangle-vs-axis-aligned-box overlap test with per-axis half extents.
@@ -1395,16 +1287,6 @@ impl XyRotationStep {
         }
     }
 
-    pub fn deg(self) -> u16 {
-        match self {
-            Self::Locked0 => 0,
-            Self::Deg180 => 180,
-            Self::Deg90 => 90,
-            Self::Deg45 => 45,
-            Self::Deg30 => 30,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Locked0 => "0° (Locked)",
@@ -1412,16 +1294,6 @@ impl XyRotationStep {
             Self::Deg90 => "90°",
             Self::Deg45 => "45°",
             Self::Deg30 => "30°",
-        }
-    }
-
-    pub fn base_tilt_count(self) -> usize {
-        match self {
-            Self::Locked0 => 1,
-            Self::Deg180 => 2,
-            Self::Deg90 => 6,
-            Self::Deg45 => 10,
-            Self::Deg30 => 14,
         }
     }
 }
@@ -1464,17 +1336,6 @@ impl ZRotationStep {
             3 => Self::Deg45,
             4 => Self::Deg30,
             _ => Self::Deg15,
-        }
-    }
-
-    pub fn deg(self) -> u16 {
-        match self {
-            Self::Locked0 => 0,
-            Self::Deg180 => 180,
-            Self::Deg90 => 90,
-            Self::Deg45 => 45,
-            Self::Deg30 => 30,
-            Self::Deg15 => 15,
         }
     }
 
@@ -2258,6 +2119,78 @@ impl MeshBvh {
             req_xy,
             req_z,
         )
+    }
+
+    /// Count forward ray intersections (`t > 0`) along `(origin, dir)` in local mesh space.
+    pub fn ray_hit_count(&self, mesh: &TriMesh, origin: [f32; 3], dir: [f32; 3]) -> usize {
+        if self.nodes.is_empty() {
+            return 0;
+        }
+        let mut hits = 0usize;
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            if ray_aabb_t(origin, dir, node.bounds, 0.0, f32::INFINITY).is_none() {
+                continue;
+            }
+            if node.is_leaf {
+                let start = node.left_or_first as usize;
+                let end = start + node.count_or_right as usize;
+                for &ti in &self.tri_order[start..end] {
+                    let [a, b, c] = mesh.indices[ti as usize];
+                    if let Some(t) = ray_tri_hit(
+                        origin,
+                        dir,
+                        mesh.positions[a as usize],
+                        mesh.positions[b as usize],
+                        mesh.positions[c as usize],
+                    ) && t > 0.0
+                    {
+                        hits += 1;
+                    }
+                }
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.left_or_first;
+                stack[sp + 1] = node.count_or_right;
+                sp += 2;
+            }
+        }
+        hits
+    }
+
+    /// Robust 3-ray majority-vote point-in-mesh test in local mesh space.
+    pub fn point_inside_3ray(&self, mesh: &TriMesh, point: [f32; 3]) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let [lo, hi] = self.nodes[0].bounds;
+        if point[0] < lo[0] - 1e-4
+            || point[0] > hi[0] + 1e-4
+            || point[1] < lo[1] - 1e-4
+            || point[1] > hi[1] + 1e-4
+            || point[2] < lo[2] - 1e-4
+            || point[2] > hi[2] + 1e-4
+        {
+            return false;
+        }
+        const DIRS: [[f32; 3]; 3] = [
+            [0.987_654_3, 0.123_456_8, 0.098_765_4],
+            [0.141_592_6, 0.971_828_2, 0.188_495_5],
+            [0.173_205_1, 0.115_470_1, 0.978_093_4],
+        ];
+        let mut inside_votes = 0u32;
+        for &dir in &DIRS {
+            if self.ray_hit_count(mesh, point, dir) % 2 == 1 {
+                inside_votes += 1;
+                if inside_votes >= 2 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// BVH-accelerated +X ray parity containment test (equivalent to `point_inside_mesh_x_ray`

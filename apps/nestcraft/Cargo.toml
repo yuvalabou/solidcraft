@@ -24,7 +24,6 @@ solidcraft-viewport = { workspace = true }
 solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 sysinfo = { workspace = true }
-wgpu = { workspace = true }
 
 [lints]
 workspace = true

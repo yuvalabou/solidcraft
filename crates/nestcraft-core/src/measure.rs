@@ -12,15 +12,18 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rapier3d::glamx::{DMat3, DVec3, Mat3, Vec3};
 use rayon::prelude::*;
 
 use crate::model::{
-    BuildJob, InstanceId, PartId, Transform3x4, clamp_finite, transform_point,
+    BuildJob, InstanceId, PartId, Transform3x4, clamp_finite, orthonormal_basis,
+    orthonormal_basis_f64, transform_point,
 };
+use crate::stair::{SEVERITY_BANDS, severity_band, severity_rgba};
 use crate::voxel::MeshBvh;
 
 /// Number of discrete severity color bands emitted for wall-thickness heatmaps.
-pub const THICKNESS_BANDS: usize = 8;
+pub const THICKNESS_BANDS: usize = SEVERITY_BANDS;
 
 /// Snap classification for a picked point in Measure Studio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,10 +173,11 @@ impl FeatureEdgeIndex {
                     continue;
                 }
                 let local_n = mesh.tri_normals.get(tri_i).copied().unwrap_or([0.0, 0.0, 1.0]);
-                let wn = normalize3(transform_normal(&inst.transform, local_n));
-                if vec3_len_sq(wn) < 1e-10 {
+                let wn = (linear_mat3(&inst.transform) * Vec3::from_array(local_n)).normalize_or_zero();
+                if wn.length_squared() < 1e-10 {
                     continue;
                 }
+                let wn = wn.to_array();
                 for (a, b) in [(w0, w1), (w1, w2), (w2, w0)] {
                     let key = if a < b { (a, b) } else { (b, a) };
                     edge_adj
@@ -208,7 +212,7 @@ impl FeatureEdgeIndex {
                 let (keep, is_boundary, dihedral_deg) = match n1_opt {
                     None => (true, true, 180.0),
                     Some(n1) => {
-                        let dot = dot3(n0, n1).clamp(-1.0, 1.0);
+                        let dot = Vec3::from_array(n0).dot(Vec3::from_array(n1)).clamp(-1.0, 1.0);
                         let deg = dot.acos().to_degrees();
                         (count != 2 || dot <= cos_thresh, count == 1, deg)
                     }
@@ -221,7 +225,7 @@ impl FeatureEdgeIndex {
                 };
                 let a = vertices[v0].pos;
                 let b = vertices[v1].pos;
-                if dist3_sq(a, b) < 1e-8 {
+                if Vec3::from_array(a).distance_squared(Vec3::from_array(b)) < 1e-8 {
                     continue;
                 }
                 let midpoint = [
@@ -299,9 +303,9 @@ pub fn measure_edge_to_edge(
     edge_b: ([f32; 3], [f32; 3]),
 ) -> EdgeToEdgeMeasurement {
     let (closest_a, closest_b, dist) = closest_points_segments(edge_a.0, edge_a.1, edge_b.0, edge_b.1);
-    let da = normalize3(sub3(edge_a.1, edge_a.0));
-    let db = normalize3(sub3(edge_b.1, edge_b.0));
-    let cos_ang = dot3(da, db).abs().clamp(0.0, 1.0);
+    let da = (Vec3::from_array(edge_a.1) - Vec3::from_array(edge_a.0)).normalize_or_zero();
+    let db = (Vec3::from_array(edge_b.1) - Vec3::from_array(edge_b.0)).normalize_or_zero();
+    let cos_ang = da.dot(db).abs().clamp(0.0, 1.0);
     let angle_deg = cos_ang.acos().to_degrees();
     EdgeToEdgeMeasurement {
         edge_a,
@@ -406,35 +410,33 @@ pub fn circle_from_three_points(
     p1: [f32; 3],
     p2: [f32; 3],
 ) -> Option<CircularMeasurement> {
-    let a = [f64::from(p0[0]), f64::from(p0[1]), f64::from(p0[2])];
-    let b = [f64::from(p1[0]), f64::from(p1[1]), f64::from(p1[2])];
-    let c = [f64::from(p2[0]), f64::from(p2[1]), f64::from(p2[2])];
+    let a = DVec3::new(f64::from(p0[0]), f64::from(p0[1]), f64::from(p0[2]));
+    let b = DVec3::new(f64::from(p1[0]), f64::from(p1[1]), f64::from(p1[2]));
+    let c = DVec3::new(f64::from(p2[0]), f64::from(p2[1]), f64::from(p2[2]));
 
-    let ab = sub3_f64(b, a);
-    let ac = sub3_f64(c, a);
-    let cross = cross3_f64(ab, ac);
-    let cross_sq = dot3_f64(cross, cross);
+    let ab = b - a;
+    let ac = c - a;
+    let cross = ab.cross(ac);
+    let cross_sq = cross.length_squared();
     if cross_sq < 1e-12 {
         return None;
     }
-    let ab_sq = dot3_f64(ab, ab);
-    let ac_sq = dot3_f64(ac, ac);
+    let ab_sq = ab.length_squared();
+    let ac_sq = ac.length_squared();
 
-    let term1 = scale3_f64(cross3_f64(cross, ab), ac_sq);
-    let term2 = scale3_f64(cross3_f64(ac, cross), ab_sq);
-    let offset = scale3_f64(add3_f64(term1, term2), 1.0 / (2.0 * cross_sq));
-    let center_d = add3_f64(a, offset);
-    let radius = dot3_f64(offset, offset).sqrt();
+    let offset = (cross.cross(ab) * ac_sq + ac.cross(cross) * ab_sq) / (2.0 * cross_sq);
+    let center_d = a + offset;
+    let radius = offset.length();
     if !radius.is_finite() || radius < 1e-4 || radius > 1e6 {
         return None;
     }
     let n_len = cross_sq.sqrt();
     let normal = [
-        (cross[0] / n_len) as f32,
-        (cross[1] / n_len) as f32,
-        (cross[2] / n_len) as f32,
+        (cross.x / n_len) as f32,
+        (cross.y / n_len) as f32,
+        (cross.z / n_len) as f32,
     ];
-    let center = [center_d[0] as f32, center_d[1] as f32, center_d[2] as f32];
+    let center = [center_d.x as f32, center_d.y as f32, center_d.z as f32];
     let r = radius as f32;
     Some(CircularMeasurement {
         center,
@@ -473,15 +475,40 @@ pub fn probe_wall_thickness(
 ) -> Option<ThicknessProbeMeasurement> {
     let inst = job.instances.iter().find(|i| i.id == instance_id)?;
     let proto = job.part(inst.part_id)?;
-    let wn = normalize3(world_normal);
-    if vec3_len_sq(wn) < 1e-8 {
+    let wn = Vec3::from_array(world_normal).normalize_or_zero();
+    if wn.length_squared() < 1e-8 {
         return None;
     }
 
-    let (local_origin, local_inward) =
-        inverse_transform_ray(&inst.transform, world_point, [-wn[0], -wn[1], -wn[2]]);
-    let local_dir = normalize3(local_inward);
-    if vec3_len_sq(local_dir) < 1e-8 {
+    let m = &inst.transform;
+    let lin = DMat3::from_cols(
+        DVec3::new(f64::from(m[0][0]), f64::from(m[1][0]), f64::from(m[2][0])),
+        DVec3::new(f64::from(m[0][1]), f64::from(m[1][1]), f64::from(m[2][1])),
+        DVec3::new(f64::from(m[0][2]), f64::from(m[1][2]), f64::from(m[2][2])),
+    );
+    let det = lin.determinant();
+    let (local_origin, local_inward) = if det.is_finite() && det.abs() >= 1e-12 {
+        let inv = lin.inverse();
+        let lo = inv
+            * DVec3::new(
+                f64::from(world_point[0] - m[0][3]),
+                f64::from(world_point[1] - m[1][3]),
+                f64::from(world_point[2] - m[2][3]),
+            );
+        let ld = inv * DVec3::new(f64::from(-wn.x), f64::from(-wn.y), f64::from(-wn.z));
+        if lo.is_finite() && ld.is_finite() {
+            (
+                Vec3::new(lo.x as f32, lo.y as f32, lo.z as f32),
+                Vec3::new(ld.x as f32, ld.y as f32, ld.z as f32),
+            )
+        } else {
+            (Vec3::ZERO, Vec3::NEG_Z)
+        }
+    } else {
+        (Vec3::ZERO, Vec3::NEG_Z)
+    };
+    let local_dir = local_inward.normalize_or_zero();
+    if local_dir.length_squared() < 1e-8 {
         return None;
     }
 
@@ -489,12 +516,20 @@ pub fn probe_wall_thickness(
     let max_t = 1e5_f32;
     let mut best_dist = f32::INFINITY;
     let mut best_exit_world: Option<[f32; 3]> = None;
+    let wp_v = Vec3::from_array(world_point);
 
     // 1. Primary axial inward ray along -normal.
-    if let Some((t, hit_tri)) = bvh.raycast(&proto.mesh, local_origin, local_dir, eps, max_t, Some(tri_index)) {
-        let local_exit = add3(local_origin, scale3(local_dir, t));
-        let world_exit = transform_point(&inst.transform, local_exit);
-        let d = dist3_sq(world_point, world_exit).sqrt();
+    if let Some((t, hit_tri)) = bvh.raycast(
+        &proto.mesh,
+        local_origin.to_array(),
+        local_dir.to_array(),
+        eps,
+        max_t,
+        Some(tri_index),
+    ) {
+        let local_exit = local_origin + local_dir * t;
+        let world_exit = transform_point(&inst.transform, local_exit.to_array());
+        let d = wp_v.distance(Vec3::from_array(world_exit));
         if d.is_finite() && d > 1e-4 {
             // Check opposing normal when possible; accept axial hit even on non-manifold thin walls.
             let _ = hit_tri;
@@ -504,24 +539,28 @@ pub fn probe_wall_thickness(
     }
 
     // 2. Narrow 6-ray cone (8 deg) around -normal to catch slightly tilted opposite walls.
-    let (u, v) = ortho_basis(local_dir);
+    let (u, v) = orthonormal_basis(local_dir.to_array());
+    let (u, v) = (Vec3::from_array(u), Vec3::from_array(v));
     let tilt = 8.0_f32.to_radians();
     let (sin_t, cos_t) = tilt.sin_cos();
     for k in 0..6 {
         let ang = (k as f32) * (std::f32::consts::TAU / 6.0);
         let (sa, ca) = ang.sin_cos();
-        let ray_dir = normalize3([
-            local_dir[0] * cos_t + (u[0] * ca + v[0] * sa) * sin_t,
-            local_dir[1] * cos_t + (u[1] * ca + v[1] * sa) * sin_t,
-            local_dir[2] * cos_t + (u[2] * ca + v[2] * sa) * sin_t,
-        ]);
-        if let Some((t, hit_tri)) = bvh.raycast(&proto.mesh, local_origin, ray_dir, eps, max_t, Some(tri_index)) {
-            let hit_n = proto.mesh.tri_normals.get(hit_tri).copied().unwrap_or([0.0; 3]);
+        let ray_dir = (local_dir * cos_t + (u * ca + v * sa) * sin_t).normalize_or_zero();
+        if let Some((t, hit_tri)) = bvh.raycast(
+            &proto.mesh,
+            local_origin.to_array(),
+            ray_dir.to_array(),
+            eps,
+            max_t,
+            Some(tri_index),
+        ) {
+            let hit_n = Vec3::from_array(proto.mesh.tri_normals.get(hit_tri).copied().unwrap_or([0.0; 3]));
             // Only accept cone hits that strike an opposing wall (outward normal points away from inward ray).
-            if dot3(hit_n, local_dir) > 0.25 {
-                let local_exit = add3(local_origin, scale3(ray_dir, t));
-                let world_exit = transform_point(&inst.transform, local_exit);
-                let d = dist3_sq(world_point, world_exit).sqrt();
+            if hit_n.dot(local_dir) > 0.25 {
+                let local_exit = local_origin + ray_dir * t;
+                let world_exit = transform_point(&inst.transform, local_exit.to_array());
+                let d = wp_v.distance(Vec3::from_array(world_exit));
                 if d.is_finite() && d > 1e-4 && d < best_dist {
                     best_dist = d;
                     best_exit_world = Some(world_exit);
@@ -536,7 +575,7 @@ pub fn probe_wall_thickness(
         instance_id,
         entry_point: world_point,
         exit_point,
-        entry_normal: wn,
+        entry_normal: wn.to_array(),
         thickness_mm: best_dist,
         below_threshold: best_dist < threshold,
     })
@@ -567,14 +606,14 @@ pub fn collect_coplanar_face(
     let proto = job.part(inst.part_id)?;
     let mesh = &proto.mesh;
     let seed = *mesh.indices.get(seed_tri)?;
-    let seed_n = mesh.tri_normals.get(seed_tri).copied().unwrap_or([0.0, 0.0, 1.0]);
-    let v0 = *mesh.positions.get(seed[0] as usize)?;
-    let seed_d = dot3(seed_n, v0);
+    let seed_n = Vec3::from_array(mesh.tri_normals.get(seed_tri).copied().unwrap_or([0.0, 0.0, 1.0]));
+    let v0 = Vec3::from_array(*mesh.positions.get(seed[0] as usize)?);
+    let seed_d = seed_n.dot(v0);
 
     let mut tris = Vec::new();
     for (ti, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
-        let n = mesh.tri_normals.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
-        if dot3(n, seed_n) < 0.996 {
+        let n = Vec3::from_array(mesh.tri_normals.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]));
+        if n.dot(seed_n) < 0.996 {
             continue;
         }
         let (Some(&a), Some(&b), Some(&c)) = (
@@ -584,7 +623,7 @@ pub fn collect_coplanar_face(
         ) else {
             continue;
         };
-        if (dot3(seed_n, a) - seed_d).abs() > 0.05 {
+        if (seed_n.dot(Vec3::from_array(a)) - seed_d).abs() > 0.05 {
             continue;
         }
         tris.push([
@@ -607,7 +646,7 @@ pub fn collect_coplanar_face(
             transform_point(&inst.transform, c),
         ]);
     }
-    let wn = normalize3(transform_normal(&inst.transform, seed_n));
+    let wn = (linear_mat3(&inst.transform) * seed_n).normalize_or_zero().to_array();
     Some((tris, wn))
 }
 
@@ -622,18 +661,20 @@ pub fn measure_face_to_face(
     if face_a_tris.is_empty() || face_b_tris.is_empty() {
         return None;
     }
-    let na = normalize3(normal_a);
-    let nb = normalize3(normal_b);
-    let dot = dot3(na, nb).clamp(-1.0, 1.0);
+    let na = Vec3::from_array(normal_a).normalize_or_zero();
+    let nb = Vec3::from_array(normal_b).normalize_or_zero();
+    let dot = na.dot(nb).clamp(-1.0, 1.0);
     // Dihedral angle between planes (0° = parallel same normal, 180° = antiparallel opposite faces).
     let angle_deg = dot.acos().to_degrees();
     let is_parallel = dot.abs() >= 2.0_f32.to_radians().cos();
 
     let centroid_a = face_centroid(&face_a_tris);
     let centroid_b = face_centroid(&face_b_tris);
+    let ca_v = Vec3::from_array(centroid_a);
+    let cb_v = Vec3::from_array(centroid_b);
 
     let perpendicular_distance_mm = if is_parallel {
-        Some(dot3(sub3(centroid_b, centroid_a), na).abs())
+        Some((cb_v - ca_v).dot(na).abs())
     } else {
         None
     };
@@ -656,17 +697,18 @@ pub fn measure_face_to_face(
 
     if is_parallel {
         // For parallel faces, drop perpendicular from centroid_a onto plane B for a clean visual line.
-        let signed = dot3(sub3(centroid_b, centroid_a), na);
+        let signed = (cb_v - ca_v).dot(na);
         closest_a = centroid_a;
-        closest_b = add3(centroid_a, scale3(na, signed));
+        closest_b = (ca_v + na * signed).to_array();
         best_d2 = signed * signed;
     } else {
         // Cap quadratic search on dense planar faces by striding deterministically.
         let step_a = (pts_a.len() / 256).max(1);
         let step_b = (pts_b.len() / 256).max(1);
         for &pa in pts_a.iter().step_by(step_a) {
+            let pa_v = Vec3::from_array(pa);
             for &pb in pts_b.iter().step_by(step_b) {
-                let d2 = dist3_sq(pa, pb);
+                let d2 = pa_v.distance_squared(Vec3::from_array(pb));
                 if d2 < best_d2 {
                     best_d2 = d2;
                     closest_a = pa;
@@ -679,8 +721,8 @@ pub fn measure_face_to_face(
     Some(FaceToFaceMeasurement {
         face_a_tris,
         face_b_tris,
-        normal_a: na,
-        normal_b: nb,
+        normal_a: na.to_array(),
+        normal_b: nb.to_array(),
         closest_a,
         closest_b,
         min_distance_mm: best_d2.max(0.0).sqrt(),
@@ -760,33 +802,13 @@ pub struct WallThicknessReport {
 /// Normalized severity `[0.0, 1.0]` for discrete heatmap band index `0..THICKNESS_BANDS`.
 #[must_use]
 pub fn band_severity(band: usize) -> f32 {
-    if THICKNESS_BANDS <= 1 {
-        return 1.0;
-    }
-    (band.min(THICKNESS_BANDS - 1) as f32) / ((THICKNESS_BANDS - 1) as f32)
+    crate::stair::band_severity(band)
 }
 
 /// Map normalized thin-wall severity `0.0` (warning yellow-amber) .. `1.0` (critical crimson red) to RGBA.
 #[must_use]
 pub fn thickness_rgba(severity: f32) -> [u8; 4] {
-    let t = severity.clamp(0.0, 1.0);
-    // Amber-yellow [250, 204, 21] -> Orange [249, 115, 22] -> Critical Red [220, 38, 38]
-    let (r, g, b) = if t < 0.5 {
-        let k = t * 2.0;
-        (
-            250.0 + (249.0 - 250.0) * k,
-            204.0 + (115.0 - 204.0) * k,
-            21.0 + (22.0 - 21.0) * k,
-        )
-    } else {
-        let k = (t - 0.5) * 2.0;
-        (
-            249.0 + (220.0 - 249.0) * k,
-            115.0 + (38.0 - 115.0) * k,
-            22.0 + (38.0 - 22.0) * k,
-        )
-    };
-    [r.round() as u8, g.round() as u8, b.round() as u8, 225]
+    severity_rgba(severity)
 }
 
 /// Run parallel BVH-accelerated wall-thickness heatmap analysis across `target_ids`.
@@ -848,45 +870,48 @@ pub fn analyze_wall_thickness(
                     return (0.0, None, None);
                 }
 
-                let local_n = mesh.tri_normals.get(tri_i).copied().unwrap_or([0.0, 0.0, 1.0]);
-                let inward = normalize3([-local_n[0], -local_n[1], -local_n[2]]);
-                if vec3_len_sq(inward) < 1e-8 {
+                let local_n = Vec3::from_array(mesh.tri_normals.get(tri_i).copied().unwrap_or([0.0, 0.0, 1.0]));
+                let inward = (-local_n).normalize_or_zero();
+                if inward.length_squared() < 1e-8 {
                     return (area, None, None);
                 }
-                let centroid_loc = [
-                    (a_loc[0] + b_loc[0] + c_loc[0]) / 3.0,
-                    (a_loc[1] + b_loc[1] + c_loc[1]) / 3.0,
-                    (a_loc[2] + b_loc[2] + c_loc[2]) / 3.0,
-                ];
-                let centroid_w = transform_point(&tf, centroid_loc);
+                let centroid_loc = (Vec3::from_array(a_loc) + Vec3::from_array(b_loc) + Vec3::from_array(c_loc)) / 3.0;
+                let centroid_w = Vec3::from_array(transform_point(&tf, centroid_loc.to_array()));
 
                 let mut best_mm = f32::INFINITY;
                 // Primary inward ray
-                if let Some((t, _)) =
-                    bvh.raycast(mesh, centroid_loc, inward, 1e-3, local_max_t, Some(tri_i))
-                {
-                    let hit_w = transform_point(&tf, add3(centroid_loc, scale3(inward, t)));
-                    let d = dist3_sq(centroid_w, hit_w).sqrt();
+                if let Some((t, _)) = bvh.raycast(
+                    mesh,
+                    centroid_loc.to_array(),
+                    inward.to_array(),
+                    1e-3,
+                    local_max_t,
+                    Some(tri_i),
+                ) {
+                    let hit_w = Vec3::from_array(transform_point(&tf, (centroid_loc + inward * t).to_array()));
+                    let d = centroid_w.distance(hit_w);
                     if d.is_finite() && d > 1e-4 {
                         best_mm = best_mm.min(d);
                     }
                 }
                 // 4-ray narrow 10 deg cone for robust thin-rib / fillet capture
-                let (u, v) = ortho_basis(inward);
+                let (u, v) = orthonormal_basis(inward.to_array());
+                let (u, v) = (Vec3::from_array(u), Vec3::from_array(v));
                 let (sin_t, cos_t) = 10.0_f32.to_radians().sin_cos();
                 for &(cu, cv) in &[(1.0_f32, 0.0_f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-                    let dir = normalize3([
-                        inward[0] * cos_t + (u[0] * cu + v[0] * cv) * sin_t,
-                        inward[1] * cos_t + (u[1] * cu + v[1] * cv) * sin_t,
-                        inward[2] * cos_t + (u[2] * cu + v[2] * cv) * sin_t,
-                    ]);
-                    if let Some((t, hit_tri)) =
-                        bvh.raycast(mesh, centroid_loc, dir, 1e-3, local_max_t, Some(tri_i))
-                    {
-                        let hn = mesh.tri_normals.get(hit_tri).copied().unwrap_or([0.0; 3]);
-                        if dot3(hn, inward) > 0.25 {
-                            let hit_w = transform_point(&tf, add3(centroid_loc, scale3(dir, t)));
-                            let d = dist3_sq(centroid_w, hit_w).sqrt();
+                    let dir = (inward * cos_t + (u * cu + v * cv) * sin_t).normalize_or_zero();
+                    if let Some((t, hit_tri)) = bvh.raycast(
+                        mesh,
+                        centroid_loc.to_array(),
+                        dir.to_array(),
+                        1e-3,
+                        local_max_t,
+                        Some(tri_i),
+                    ) {
+                        let hn = Vec3::from_array(mesh.tri_normals.get(hit_tri).copied().unwrap_or([0.0; 3]));
+                        if hn.dot(inward) > 0.25 {
+                            let hit_w = Vec3::from_array(transform_point(&tf, (centroid_loc + dir * t).to_array()));
+                            let d = centroid_w.distance(hit_w);
                             if d.is_finite() && d > 1e-4 {
                                 best_mm = best_mm.min(d);
                             }
@@ -907,9 +932,8 @@ pub fn analyze_wall_thickness(
                     let span = (cfg.min_wall_mm - floor).max(1e-4);
                     0.5 + 0.5 * (1.0 - ((best_mm - floor) / span).clamp(0.0, 1.0))
                 };
-                let band = ((sev * (THICKNESS_BANDS - 1) as f32).round() as usize)
-                    .min(THICKNESS_BANDS - 1) as u8;
-                let wn = normalize3(transform_normal(&tf, local_n));
+                let band = severity_band(sev) as u8;
+                let wn = (linear_mat3(&tf) * local_n).normalize_or_zero().to_array();
                 let face = ThinWallFace {
                     verts: [a, b, c],
                     normal: wn,
@@ -997,7 +1021,7 @@ fn trace_smooth_chain(
     closed: &mut bool,
 ) {
     let max_steps = 1024usize;
-    let mut plane_normal: Option<[f32; 3]> = None;
+    let mut plane_normal: Option<Vec3> = None;
 
     for _ in 0..max_steps {
         if verts.len() < 2 {
@@ -1005,14 +1029,14 @@ fn trace_smooth_chain(
         }
         let prev_v = verts[verts.len() - 2];
         let curr_v = verts[verts.len() - 1];
-        let p_prev = index.vertices[prev_v].pos;
-        let p_curr = index.vertices[curr_v].pos;
-        let incoming = normalize3(sub3(p_curr, p_prev));
-        if vec3_len_sq(incoming) < 1e-8 {
+        let p_prev = Vec3::from_array(index.vertices[prev_v].pos);
+        let p_curr = Vec3::from_array(index.vertices[curr_v].pos);
+        let incoming = (p_curr - p_prev).normalize_or_zero();
+        if incoming.length_squared() < 1e-8 {
             break;
         }
 
-        let mut best_next: Option<(f32, usize, usize, [f32; 3])> = None;
+        let mut best_next: Option<(f32, usize, usize, Vec3)> = None;
         for &ei in &index.vertices[curr_v].edges {
             if visited_edges.contains(&ei) {
                 continue;
@@ -1025,19 +1049,19 @@ fn trace_smooth_chain(
             } else {
                 continue;
             };
-            let p_next = index.vertices[next_v].pos;
-            let outgoing = normalize3(sub3(p_next, p_curr));
-            if vec3_len_sq(outgoing) < 1e-8 {
+            let p_next = Vec3::from_array(index.vertices[next_v].pos);
+            let outgoing = (p_next - p_curr).normalize_or_zero();
+            if outgoing.length_squared() < 1e-8 {
                 continue;
             }
-            let turn_dot = dot3(incoming, outgoing);
+            let turn_dot = incoming.dot(outgoing);
             // Reject sharp corners (>= 60 deg turn) so rectangular faces never chain as circles.
             if turn_dot < 0.50 {
                 continue;
             }
             // Reject collinear straight runs if they break out of established plane.
             if let Some(pn) = plane_normal {
-                let out_of_plane = dot3(outgoing, pn).abs();
+                let out_of_plane = outgoing.dot(pn).abs();
                 if out_of_plane > 0.22 {
                     continue;
                 }
@@ -1052,9 +1076,9 @@ fn trace_smooth_chain(
             break;
         };
         if plane_normal.is_none() {
-            let c = cross3(incoming, outgoing);
-            if vec3_len_sq(c) > 1e-6 {
-                plane_normal = Some(normalize3(c));
+            let c = incoming.cross(outgoing);
+            if c.length_squared() > 1e-6 {
+                plane_normal = Some(c.normalize_or_zero());
             }
         }
         visited_edges.insert(best_ei);
@@ -1099,19 +1123,20 @@ fn fit_circle_3d(
     }
 
     let plane_n = smallest_eigenvector_3x3(cov)?;
-    let (u, v) = ortho_basis_f64(plane_n);
+    let (u_arr, v_arr) = orthonormal_basis_f64(plane_n.to_array());
+    let (u, v) = (DVec3::from_array(u_arr), DVec3::from_array(v_arr));
 
     // Project onto 2D plane coordinates (x_i, y_i)
     let mut pts_2d = Vec::with_capacity(pts.len());
     let mut max_out_of_plane = 0.0_f64;
     for p in pts {
-        let d = [
+        let d = DVec3::new(
             f64::from(p[0]) - mean[0],
             f64::from(p[1]) - mean[1],
             f64::from(p[2]) - mean[2],
-        ];
-        max_out_of_plane = max_out_of_plane.max(dot3_f64(d, plane_n).abs());
-        pts_2d.push([dot3_f64(d, u), dot3_f64(d, v)]);
+        );
+        max_out_of_plane = max_out_of_plane.max(d.dot(plane_n).abs());
+        pts_2d.push([d.dot(u), d.dot(v)]);
     }
 
     // Algebraic Kasa circle fit: x^2 + y^2 = A*x + B*y + C
@@ -1133,11 +1158,22 @@ fn fit_circle_3d(
         rhs[2] += z;
     }
 
-    let mat = [[s_xx, s_xy, s_x], [s_xy, s_yy, s_y], [s_x, s_y, n]];
-    let sol = solve_3x3(mat, rhs)?;
-    let cx = 0.5 * sol[0];
-    let cy = 0.5 * sol[1];
-    let r_sq = cx * cx + cy * cy + sol[2];
+    let mat = DMat3::from_cols(
+        DVec3::new(s_xx, s_xy, s_x),
+        DVec3::new(s_xy, s_yy, s_y),
+        DVec3::new(s_x, s_y, n),
+    );
+    let det = mat.determinant();
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let sol = mat.inverse() * DVec3::from_array(rhs);
+    if !sol.is_finite() {
+        return None;
+    }
+    let cx = 0.5 * sol.x;
+    let cy = 0.5 * sol.y;
+    let r_sq = cx * cx + cy * cy + sol.z;
     if !r_sq.is_finite() || r_sq <= 1e-8 {
         return None;
     }
@@ -1179,15 +1215,11 @@ fn fit_circle_3d(
         (total_ang.abs().to_degrees()).clamp(0.0, 360.0) as f32
     };
 
-    let center_d = [
-        mean[0] + cx * u[0] + cy * v[0],
-        mean[1] + cx * u[1] + cy * v[1],
-        mean[2] + cx * u[2] + cy * v[2],
-    ];
+    let center_d = DVec3::from_array(mean) + u * cx + v * cy;
     let r_f32 = r as f32;
     Some(CircularMeasurement {
-        center: [center_d[0] as f32, center_d[1] as f32, center_d[2] as f32],
-        normal: [plane_n[0] as f32, plane_n[1] as f32, plane_n[2] as f32],
+        center: [center_d.x as f32, center_d.y as f32, center_d.z as f32],
+        normal: [plane_n.x as f32, plane_n.y as f32, plane_n.z as f32],
         radius_mm: r_f32,
         diameter_mm: r_f32 * 2.0,
         rms_error_mm: rms as f32,
@@ -1198,7 +1230,7 @@ fn fit_circle_3d(
 }
 
 /// Jacobi symmetric 3×3 eigensolver returning the unit eigenvector for the smallest eigenvalue.
-fn smallest_eigenvector_3x3(mut a: [[f64; 3]; 3]) -> Option<[f64; 3]> {
+fn smallest_eigenvector_3x3(mut a: [[f64; 3]; 3]) -> Option<DVec3> {
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for _ in 0..24 {
         // Pick largest off-diagonal element.
@@ -1258,35 +1290,12 @@ fn smallest_eigenvector_3x3(mut a: [[f64; 3]; 3]) -> Option<[f64; 3]> {
             min_col = k;
         }
     }
-    let vec = [v[0][min_col], v[1][min_col], v[2][min_col]];
-    let len = dot3_f64(vec, vec).sqrt();
+    let vec = DVec3::new(v[0][min_col], v[1][min_col], v[2][min_col]);
+    let len = vec.length();
     if len < 1e-12 || !len.is_finite() {
         return None;
     }
-    Some([vec[0] / len, vec[1] / len, vec[2] / len])
-}
-
-/// Solve a 3×3 linear system `m * x = b` via Cramer's rule in `f64`.
-fn solve_3x3(m: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
-    let det = det3(m);
-    if !det.is_finite() || det.abs() < 1e-12 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    let x0 = det3([[b[0], m[0][1], m[0][2]], [b[1], m[1][1], m[1][2]], [b[2], m[2][1], m[2][2]]]) * inv;
-    let x1 = det3([[m[0][0], b[0], m[0][2]], [m[1][0], b[1], m[1][2]], [m[2][0], b[2], m[2][2]]]) * inv;
-    let x2 = det3([[m[0][0], m[0][1], b[0]], [m[1][0], m[1][1], b[1]], [m[2][0], m[2][1], b[2]]]) * inv;
-    if x0.is_finite() && x1.is_finite() && x2.is_finite() {
-        Some([x0, x1, x2])
-    } else {
-        None
-    }
-}
-
-fn det3(m: [[f64; 3]; 3]) -> f64 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    Some(vec / len)
 }
 
 /// Exact closest points `(ca, cb, dist)` between 3D line segments `a0-a1` and `b0-b1`.
@@ -1296,23 +1305,27 @@ pub fn closest_points_segments(
     b0: [f32; 3],
     b1: [f32; 3],
 ) -> ([f32; 3], [f32; 3], f32) {
-    let d1 = sub3(a1, a0);
-    let d2 = sub3(b1, b0);
-    let r = sub3(a0, b0);
-    let a = dot3(d1, d1);
-    let e = dot3(d2, d2);
-    let f = dot3(d2, r);
+    let a0 = Vec3::from_array(a0);
+    let a1 = Vec3::from_array(a1);
+    let b0 = Vec3::from_array(b0);
+    let b1 = Vec3::from_array(b1);
+    let d1 = a1 - a0;
+    let d2 = b1 - b0;
+    let r = a0 - b0;
+    let a = d1.length_squared();
+    let e = d2.length_squared();
+    let f = d2.dot(r);
 
     let (s, t) = if a <= 1e-12 && e <= 1e-12 {
         (0.0_f32, 0.0_f32)
     } else if a <= 1e-12 {
         (0.0, (f / e).clamp(0.0, 1.0))
     } else {
-        let c = dot3(d1, r);
+        let c = d1.dot(r);
         if e <= 1e-12 {
             ((-c / a).clamp(0.0, 1.0), 0.0)
         } else {
-            let b = dot3(d1, d2);
+            let b = d1.dot(d2);
             let denom = a * e - b * b;
             let mut s = if denom.abs() > 1e-12 {
                 ((b * f - c * e) / denom).clamp(0.0, 1.0)
@@ -1331,9 +1344,9 @@ pub fn closest_points_segments(
         }
     };
 
-    let ca = add3(a0, scale3(d1, s));
-    let cb = add3(b0, scale3(d2, t));
-    (ca, cb, dist3_sq(ca, cb).sqrt())
+    let ca = a0 + d1 * s;
+    let cb = b0 + d2 * t;
+    (ca.to_array(), cb.to_array(), ca.distance(cb))
 }
 
 fn quantize_pos(p: [f32; 3]) -> [i64; 3] {
@@ -1374,139 +1387,17 @@ fn tri_area_f64(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f64 {
     0.5 * (cx * cx + cy * cy + cz * cz).sqrt()
 }
 
-fn transform_normal(m: &Transform3x4, n: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * n[0] + m[0][1] * n[1] + m[0][2] * n[2],
-        m[1][0] * n[0] + m[1][1] * n[1] + m[1][2] * n[2],
-        m[2][0] * n[0] + m[2][1] * n[1] + m[2][2] * n[2],
-    ]
-}
-
-fn transform_scale_estimate(m: &Transform3x4) -> f32 {
-    let sx = (m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0]).sqrt();
-    let sy = (m[0][1] * m[0][1] + m[1][1] * m[1][1] + m[2][1] * m[2][1]).sqrt();
-    let sz = (m[0][2] * m[0][2] + m[1][2] * m[1][2] + m[2][2] * m[2][2]).sqrt();
-    sx.min(sy).min(sz)
-}
-
-fn inverse_transform_ray(
-    m: &Transform3x4,
-    origin: [f32; 3],
-    dir: [f32; 3],
-) -> ([f32; 3], [f32; 3]) {
-    let a = [
-        [f64::from(m[0][0]), f64::from(m[0][1]), f64::from(m[0][2])],
-        [f64::from(m[1][0]), f64::from(m[1][1]), f64::from(m[1][2])],
-        [f64::from(m[2][0]), f64::from(m[2][1]), f64::from(m[2][2])],
-    ];
-    let rhs_o = [
-        f64::from(origin[0] - m[0][3]),
-        f64::from(origin[1] - m[1][3]),
-        f64::from(origin[2] - m[2][3]),
-    ];
-    let rhs_d = [f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2])];
-    let lo = solve_3x3(a, rhs_o).unwrap_or([0.0; 3]);
-    let ld = solve_3x3(a, rhs_d).unwrap_or([0.0, 0.0, -1.0]);
-    (
-        [lo[0] as f32, lo[1] as f32, lo[2] as f32],
-        [ld[0] as f32, ld[1] as f32, ld[2] as f32],
+fn linear_mat3(m: &Transform3x4) -> Mat3 {
+    Mat3::from_cols(
+        Vec3::new(m[0][0], m[1][0], m[2][0]),
+        Vec3::new(m[0][1], m[1][1], m[2][1]),
+        Vec3::new(m[0][2], m[1][2], m[2][2]),
     )
 }
 
-fn ortho_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    let ref_v = if n[0].abs() < 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let u = normalize3(cross3(n, ref_v));
-    let v = normalize3(cross3(n, u));
-    (u, v)
-}
-
-fn ortho_basis_f64(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
-    let ref_v = if n[0].abs() < 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let u = normalize3_f64(cross3_f64(n, ref_v));
-    let v = normalize3_f64(cross3_f64(n, u));
-    (u, v)
-}
-
-fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn vec3_len_sq(a: [f32; 3]) -> f32 {
-    dot3(a, a)
-}
-
-fn dist3_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
-    vec3_len_sq(sub3(a, b))
-}
-
-fn normalize3(a: [f32; 3]) -> [f32; 3] {
-    let len = vec3_len_sq(a).sqrt();
-    if len > 1e-12 && len.is_finite() {
-        [a[0] / len, a[1] / len, a[2] / len]
-    } else {
-        [0.0, 0.0, 0.0]
-    }
-}
-
-fn add3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn sub3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn scale3_f64(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-fn dot3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn normalize3_f64(a: [f64; 3]) -> [f64; 3] {
-    let len = dot3_f64(a, a).sqrt();
-    if len > 1e-14 && len.is_finite() {
-        [a[0] / len, a[1] / len, a[2] / len]
-    } else {
-        [0.0, 0.0, 0.0]
-    }
+fn transform_scale_estimate(m: &Transform3x4) -> f32 {
+    let lin = linear_mat3(m);
+    lin.x_axis.length().min(lin.y_axis.length()).min(lin.z_axis.length())
 }
 
 #[cfg(test)]

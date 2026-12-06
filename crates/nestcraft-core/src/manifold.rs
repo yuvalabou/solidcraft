@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::model::TriMesh;
+use rapier3d::glamx::DVec3;
+
+use crate::model::{TriMesh, orthonormal_basis_f64};
 use crate::{NestCraftError, Result};
 
 /// Minimum triangle area (mm²) below which a triangle is considered degenerate.
@@ -50,20 +52,24 @@ struct EdgeCounts {
     reverse: usize,
 }
 
-/// Analyze `mesh` for watertightness, winding consistency, non-manifold edges,
-/// degenerate triangles, and connected shell count.
-pub fn analyze_mesh(mesh: &TriMesh) -> ManifoldReport {
+fn build_edge_counts(mesh: &TriMesh, with_shells: bool) -> (HashMap<(u32, u32), EdgeCounts>, UnionFind, Vec<usize>) {
     let triangle_count = mesh.indices.len();
-    let vertex_count = mesh.positions.len();
-
     let mut edges: HashMap<(u32, u32), EdgeCounts> = HashMap::with_capacity(triangle_count * 3 / 2);
-    let mut edge_first_tri: HashMap<(u32, u32), usize> = HashMap::with_capacity(triangle_count * 3 / 2);
-    let mut uf = UnionFind::new(triangle_count);
-    let mut degenerate_triangle_count = 0_usize;
+    let mut edge_first_tri: HashMap<(u32, u32), usize> = if with_shells {
+        HashMap::with_capacity(triangle_count * 3 / 2)
+    } else {
+        HashMap::new()
+    };
+    let mut uf = UnionFind::new(if with_shells { triangle_count } else { 0 });
+    let mut degenerate_tris = Vec::new();
 
     for (tri_idx, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
-        if i0 == i1 || i1 == i2 || i2 == i0 || tri_area_sq(&mesh.positions, i0, i1, i2) <= DEGENERATE_AREA_EPS * DEGENERATE_AREA_EPS {
-            degenerate_triangle_count += 1;
+        if i0 == i1
+            || i1 == i2
+            || i2 == i0
+            || tri_area_sq(&mesh.positions, i0, i1, i2) <= DEGENERATE_AREA_EPS * DEGENERATE_AREA_EPS
+        {
+            degenerate_tris.push(tri_idx);
         }
 
         for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
@@ -77,6 +83,29 @@ pub fn analyze_mesh(mesh: &TriMesh) -> ManifoldReport {
             } else {
                 entry.reverse += 1;
             }
+            if with_shells {
+                if let Some(&other_tri) = edge_first_tri.get(&key) {
+                    uf.union(tri_idx, other_tri);
+                } else {
+                    edge_first_tri.insert(key, tri_idx);
+                }
+            }
+        }
+    }
+    (edges, uf, degenerate_tris)
+}
+
+/// Union triangles that share at least one undirected edge.
+fn union_mesh_edges(indices: &[[u32; 3]]) -> UnionFind {
+    let n_tris = indices.len();
+    let mut edge_first_tri: HashMap<(u32, u32), usize> = HashMap::with_capacity(n_tris * 3 / 2);
+    let mut uf = UnionFind::new(n_tris);
+    for (tri_idx, &[i0, i1, i2]) in indices.iter().enumerate() {
+        for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
+            if a == b {
+                continue;
+            }
+            let key = edge_key(a, b);
             if let Some(&other_tri) = edge_first_tri.get(&key) {
                 uf.union(tri_idx, other_tri);
             } else {
@@ -84,7 +113,13 @@ pub fn analyze_mesh(mesh: &TriMesh) -> ManifoldReport {
             }
         }
     }
+    uf
+}
 
+/// Analyze `mesh` for watertightness, winding consistency, non-manifold edges,
+/// degenerate triangles, and connected shell count.
+pub fn analyze_mesh(mesh: &TriMesh) -> ManifoldReport {
+    let (edges, mut uf, degenerate_tris) = build_edge_counts(mesh, true);
     let mut boundary_edge_count = 0_usize;
     let mut non_manifold_edge_count = 0_usize;
     let mut flipped_edge_count = 0_usize;
@@ -100,17 +135,26 @@ pub fn analyze_mesh(mesh: &TriMesh) -> ManifoldReport {
         }
     }
 
-    let shell_count = uf.count_components();
-
     ManifoldReport {
-        triangle_count,
-        vertex_count,
-        shell_count,
+        triangle_count: mesh.indices.len(),
+        vertex_count: mesh.positions.len(),
+        shell_count: uf.count_components(),
         boundary_edge_count,
         non_manifold_edge_count,
         flipped_edge_count,
-        degenerate_triangle_count,
+        degenerate_triangle_count: degenerate_tris.len(),
     }
+}
+
+/// Repair `mesh` if `auto_repair` is enabled and `analyze_mesh` reports defects.
+pub(crate) fn repair_if_needed(mesh: TriMesh, auto_repair: bool) -> (TriMesh, ManifoldReport, bool) {
+    let report = analyze_mesh(&mesh);
+    if auto_repair && !report.is_watertight_manifold()
+        && let Ok((repaired, summary)) = repair_mesh(&mesh)
+    {
+        return (repaired, summary.after, true);
+    }
+    (mesh, report, false)
 }
 
 /// 3D geometric segments and triangles identifying mesh defects for viewport error inspection.
@@ -167,35 +211,18 @@ impl MeshErrors {
 
 /// Extract 3D segments and triangles for every topological/geometric error in `mesh`.
 pub fn collect_mesh_errors(mesh: &TriMesh) -> MeshErrors {
-    let triangle_count = mesh.indices.len();
-    let mut edges: HashMap<(u32, u32), EdgeCounts> = HashMap::with_capacity(triangle_count * 3 / 2);
-    let mut degenerate_tris = Vec::new();
-
-    for &[i0, i1, i2] in &mesh.indices {
-        let p0 = mesh.positions.get(i0 as usize).copied().unwrap_or([0.0; 3]);
-        let p1 = mesh.positions.get(i1 as usize).copied().unwrap_or([0.0; 3]);
-        let p2 = mesh.positions.get(i2 as usize).copied().unwrap_or([0.0; 3]);
-        if i0 == i1
-            || i1 == i2
-            || i2 == i0
-            || tri_area_sq(&mesh.positions, i0, i1, i2) <= DEGENERATE_AREA_EPS * DEGENERATE_AREA_EPS
-        {
-            degenerate_tris.push([p0, p1, p2]);
-        }
-
-        for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
-            if a == b {
-                continue;
-            }
-            let (key, is_forward) = if a < b { ((a, b), true) } else { ((b, a), false) };
-            let entry = edges.entry(key).or_default();
-            if is_forward {
-                entry.forward += 1;
-            } else {
-                entry.reverse += 1;
-            }
-        }
-    }
+    let (edges, _, degenerate_indices) = build_edge_counts(mesh, false);
+    let degenerate_tris = degenerate_indices
+        .into_iter()
+        .map(|ti| {
+            let [i0, i1, i2] = mesh.indices[ti];
+            [
+                mesh.positions.get(i0 as usize).copied().unwrap_or([0.0; 3]),
+                mesh.positions.get(i1 as usize).copied().unwrap_or([0.0; 3]),
+                mesh.positions.get(i2 as usize).copied().unwrap_or([0.0; 3]),
+            ]
+        })
+        .collect();
 
     let mut boundary_edges = Vec::new();
     let mut non_manifold_edges = Vec::new();
@@ -226,23 +253,7 @@ pub fn collect_mesh_errors(mesh: &TriMesh) -> MeshErrors {
 
 /// Split a multi-shell [`TriMesh`] into separate edge-connected [`TriMesh`] parts.
 pub fn split_shells(mesh: &TriMesh) -> Result<Vec<TriMesh>> {
-    let n_tris = mesh.indices.len();
-    let mut edge_first_tri: HashMap<(u32, u32), usize> = HashMap::with_capacity(n_tris * 3 / 2);
-    let mut uf = UnionFind::new(n_tris);
-
-    for (tri_idx, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
-        for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
-            if a == b {
-                continue;
-            }
-            let key = if a < b { (a, b) } else { (b, a) };
-            if let Some(&other_tri) = edge_first_tri.get(&key) {
-                uf.union(tri_idx, other_tri);
-            } else {
-                edge_first_tri.insert(key, tri_idx);
-            }
-        }
-    }
+    let mut uf = union_mesh_edges(&mesh.indices);
 
     let mut root_to_group: HashMap<usize, usize> = HashMap::new();
     let mut groups: Vec<Vec<[u32; 3]>> = Vec::new();
@@ -315,20 +326,20 @@ fn tri_area_sq(positions: &[[f32; 3]], i0: u32, i1: u32, i2: u32) -> f64 {
     0.25 * (cx * cx + cy * cy + cz * cz)
 }
 
-struct UnionFind {
+pub(crate) struct UnionFind {
     parent: Vec<usize>,
     rank: Vec<u8>,
 }
 
 impl UnionFind {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         Self {
             parent: (0..n).collect(),
             rank: vec![0; n],
         }
     }
 
-    fn find(&mut self, mut x: usize) -> usize {
+    pub(crate) fn find(&mut self, mut x: usize) -> usize {
         while self.parent[x] != x {
             self.parent[x] = self.parent[self.parent[x]];
             x = self.parent[x];
@@ -336,7 +347,7 @@ impl UnionFind {
         x
     }
 
-    fn union(&mut self, a: usize, b: usize) {
+    pub(crate) fn union(&mut self, a: usize, b: usize) {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra == rb {
@@ -352,7 +363,7 @@ impl UnionFind {
         }
     }
 
-    fn count_components(&mut self) -> usize {
+    pub(crate) fn count_components(&mut self) -> usize {
         let mut count = 0_usize;
         for i in 0..self.parent.len() {
             if self.find(i) == i {
@@ -459,7 +470,7 @@ fn is_degenerate_tri(positions: &[[f32; 3]], [i0, i1, i2]: [u32; 3]) -> bool {
 }
 
 /// Pass 1: Boundary-safe vertex welding using a `3×3×3` spatial hash neighborhood.
-fn weld_vertices(positions: &[[f32; 3]], indices: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, usize) {
+pub(crate) fn weld_vertices(positions: &[[f32; 3]], indices: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, usize) {
     let eps_sq = WELD_EPS * WELD_EPS;
     let inv_eps = 1.0 / WELD_EPS;
     let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::with_capacity(positions.len());
@@ -918,7 +929,8 @@ fn pick_sharpest_interior_turn(
 ) -> usize {
     let p_prev = pos_f64(positions, prev);
     let p_curr = pos_f64(positions, curr);
-    let in_vec = sub3(p_prev, p_curr);
+    let in_vec = p_prev - p_curr;
+    let in_n = DVec3::from_array(in_normal);
 
     let mut best_ei = candidates[0];
     let mut best_angle = f64::INFINITY;
@@ -926,18 +938,18 @@ fn pick_sharpest_interior_turn(
     for &ei in candidates {
         let cand = boundary_edges[ei];
         let p_next = pos_f64(positions, cand.to);
-        let out_vec = sub3(p_next, p_curr);
+        let out_vec = p_next - p_curr;
 
         // Average adjacent face normals to establish the local tangent plane.
-        let avg_n = normalize3(add3(in_normal, cand.adj_normal));
-        let n = if len3(avg_n) > 1e-9 { avg_n } else { in_normal };
+        let avg_n = (in_n + DVec3::from_array(cand.adj_normal)).normalize_or_zero();
+        let n = if avg_n.length() > 1e-9 { avg_n } else { in_n };
 
         // Project incoming and outgoing vectors onto the tangent plane.
-        let in_proj = normalize3(sub3(in_vec, scale3(n, dot3(in_vec, n))));
-        let out_proj = normalize3(sub3(out_vec, scale3(n, dot3(out_vec, n))));
+        let in_proj = (in_vec - n * in_vec.dot(n)).normalize_or_zero();
+        let out_proj = (out_vec - n * out_vec.dot(n)).normalize_or_zero();
 
-        let sin_a = dot3(n, cross3(in_proj, out_proj));
-        let cos_a = dot3(in_proj, out_proj);
+        let sin_a = n.dot(in_proj.cross(out_proj));
+        let cos_a = in_proj.dot(out_proj);
         let mut angle = sin_a.atan2(cos_a);
         if angle <= 0.0 {
             angle += std::f64::consts::TAU;
@@ -1006,24 +1018,23 @@ fn triangulate_hole_loop(
 
     // N >= 5: Best-fit plane normal via Newell's method + minimum-dihedral advancing-front ear clipping.
     let plane_n = newell_normal(positions, loop_verts);
-    let plane_n = if len3(plane_n) > 1e-9 {
+    let plane_n = if plane_n.length() > 1e-9 {
         plane_n
     } else {
         // Fallback to average of adjacent boundary face normals.
-        let mut sum = [0.0; 3];
-        for &an in loop_normals {
-            sum = add3(sum, an);
-        }
-        let avg = normalize3(sum);
-        if len3(avg) > 1e-9 { avg } else { [0.0, 0.0, 1.0] }
+        let sum: DVec3 = loop_normals.iter().map(|&an| DVec3::from_array(an)).sum();
+        let avg = sum.normalize_or_zero();
+        if avg.length() > 1e-9 { avg } else { DVec3::Z }
     };
 
-    let (u_axis, v_axis) = orthonormal_basis(plane_n);
+    let (u_arr, v_arr) = orthonormal_basis_f64(plane_n.to_array());
+    let u_axis = DVec3::from_array(u_arr);
+    let v_axis = DVec3::from_array(v_arr);
     let origin = pos_f64(positions, loop_verts[0]);
 
     let project_2d = |vi: u32| -> [f64; 2] {
-        let d = sub3(pos_f64(positions, vi), origin);
-        [dot3(d, u_axis), dot3(d, v_axis)]
+        let d = pos_f64(positions, vi) - origin;
+        [d.dot(u_axis), d.dot(v_axis)]
     };
 
     let mut active_verts: Vec<u32> = loop_verts.to_vec();
@@ -1055,7 +1066,7 @@ fn triangulate_hole_loop(
 
             // Convexity check in the loop's best-fit plane (reject reflex corners).
             let tri_n = tri_unit_normal_f64(positions, vp, vc, vn);
-            let plane_dot = dot3(tri_n, plane_n);
+            let plane_dot = DVec3::from_array(tri_n).dot(plane_n);
             if plane_dot <= 1e-6 {
                 continue;
             }
@@ -1086,9 +1097,10 @@ fn triangulate_hole_loop(
             }
 
             // Score: combine dihedral alignment with adjacent edges and triangle shape quality.
-            let n_prev = active_normals[prev_i];
-            let n_curr = active_normals[i];
-            let dihedral_score = 0.5 * (dot3(tri_n, n_prev) + dot3(tri_n, n_curr));
+            let n_prev = DVec3::from_array(active_normals[prev_i]);
+            let n_curr = DVec3::from_array(active_normals[i]);
+            let tri_nv = DVec3::from_array(tri_n);
+            let dihedral_score = 0.5 * (tri_nv.dot(n_prev) + tri_nv.dot(n_curr));
             let quality = tri_shape_quality(positions, vp, vc, vn);
             let score = dihedral_score + 0.5 * quality;
 
@@ -1115,13 +1127,9 @@ fn triangulate_hole_loop(
             active_normals.remove(ear_i);
         } else {
             // Ear-clipping stalled: only allow a centroid-fan if the remaining loop is strictly star-shaped.
-            let mut sum = [0.0_f64; 3];
-            for &v in &active_verts {
-                sum = add3(sum, pos_f64(positions, v));
-            }
-            let inv_m = 1.0 / (m as f64);
-            let c64 = scale3(sum, inv_m);
-            let centroid_f32 = [c64[0] as f32, c64[1] as f32, c64[2] as f32];
+            let sum: DVec3 = active_verts.iter().map(|&v| pos_f64(positions, v)).sum();
+            let c64 = sum / (m as f64);
+            let centroid_f32 = [c64.x as f32, c64.y as f32, c64.z as f32];
             let c_idx = positions.len() as u32;
 
             let mut star_ok = true;
@@ -1133,13 +1141,13 @@ fn triangulate_hole_loop(
                 let vb = active_verts[(i + 1) % m];
                 let pa = pos_f64(positions, va);
                 let pb = pos_f64(positions, vb);
-                let fan_n = cross3(sub3(pa, c64), sub3(pb, c64));
-                let fan_len = len3(fan_n);
+                let fan_n = (pa - c64).cross(pb - c64);
+                let fan_len = fan_n.length();
                 if fan_len <= 2.0 * DEGENERATE_AREA_EPS {
                     star_ok = false;
                     break;
                 }
-                if dot3(scale3(fan_n, 1.0 / fan_len), plane_n) <= 1e-6 {
+                if (fan_n / fan_len).dot(plane_n) <= 1e-6 {
                     star_ok = false;
                     break;
                 }
@@ -1175,21 +1183,16 @@ fn quad_split_score(
     loop_normals: &[[f64; 3]],
     is_02_diag: bool,
 ) -> f64 {
-    let n0 = tri_unit_normal_f64(positions, t0[0], t0[1], t0[2]);
-    let n1 = tri_unit_normal_f64(positions, t1[0], t1[1], t1[2]);
-    let internal_dihedral = dot3(n0, n1);
+    let n0 = DVec3::from_array(tri_unit_normal_f64(positions, t0[0], t0[1], t0[2]));
+    let n1 = DVec3::from_array(tri_unit_normal_f64(positions, t1[0], t1[1], t1[2]));
+    let ln = |i: usize| DVec3::from_array(loop_normals[i]);
+    let internal_dihedral = n0.dot(n1);
     let boundary_align = if is_02_diag {
-        dot3(n0, loop_normals[0])
-            + dot3(n0, loop_normals[1])
-            + dot3(n1, loop_normals[2])
-            + dot3(n1, loop_normals[3])
+        n0.dot(ln(0)) + n0.dot(ln(1)) + n1.dot(ln(2)) + n1.dot(ln(3))
     } else {
-        dot3(n0, loop_normals[1])
-            + dot3(n0, loop_normals[2])
-            + dot3(n1, loop_normals[3])
-            + dot3(n1, loop_normals[0])
+        n0.dot(ln(1)) + n0.dot(ln(2)) + n1.dot(ln(3)) + n1.dot(ln(0))
     };
-    let diag_len = len3(sub3(pos_f64(positions, t0[0]), pos_f64(positions, t0[2])));
+    let diag_len = (pos_f64(positions, t0[0]) - pos_f64(positions, t0[2])).length();
     internal_dihedral + 0.25 * boundary_align - 1e-4 * diag_len
 }
 
@@ -1271,60 +1274,27 @@ fn compact_mesh(positions: &[[f32; 3]], indices: &[[u32; 3]]) -> (Vec<[f32; 3]>,
     (out_positions, out_indices)
 }
 
-fn pos_f64(positions: &[[f32; 3]], idx: u32) -> [f64; 3] {
+fn pos_f64(positions: &[[f32; 3]], idx: u32) -> DVec3 {
     let p = positions.get(idx as usize).copied().unwrap_or([0.0; 3]);
-    [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
-}
-
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn len3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
-
-fn normalize3(a: [f64; 3]) -> [f64; 3] {
-    let l = len3(a);
-    if l > 1e-15 { scale3(a, 1.0 / l) } else { [0.0; 3] }
+    DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
 }
 
 fn tri_unit_normal_f64(positions: &[[f32; 3]], i0: u32, i1: u32, i2: u32) -> [f64; 3] {
     let a = pos_f64(positions, i0);
     let b = pos_f64(positions, i1);
     let c = pos_f64(positions, i2);
-    normalize3(cross3(sub3(b, a), sub3(c, a)))
+    (b - a).cross(c - a).normalize_or_zero().to_array()
 }
 
 fn tri_shape_quality(positions: &[[f32; 3]], i0: u32, i1: u32, i2: u32) -> f64 {
     let a = pos_f64(positions, i0);
     let b = pos_f64(positions, i1);
     let c = pos_f64(positions, i2);
-    let ab = sub3(b, a);
-    let bc = sub3(c, b);
-    let ca = sub3(a, c);
-    let area = 0.5 * len3(cross3(ab, sub3(c, a)));
-    let denom = dot3(ab, ab) + dot3(bc, bc) + dot3(ca, ca);
+    let ab = b - a;
+    let bc = c - b;
+    let ca = a - c;
+    let area = 0.5 * ab.cross(c - a).length();
+    let denom = ab.length_squared() + bc.length_squared() + ca.length_squared();
     if denom > 1e-15 {
         // Normalized to ~1.0 for an equilateral triangle (4 * sqrt(3) / 3 ≈ 2.3094).
         (4.0 * 3.0_f64.sqrt() * area / denom).clamp(0.0, 1.0)
@@ -1337,31 +1307,20 @@ fn signed_tetra_vol6_f64(positions: &[[f32; 3]], i0: u32, i1: u32, i2: u32) -> f
     let a = pos_f64(positions, i0);
     let b = pos_f64(positions, i1);
     let c = pos_f64(positions, i2);
-    dot3(a, cross3(b, c))
+    a.dot(b.cross(c))
 }
 
-fn newell_normal(positions: &[[f32; 3]], loop_verts: &[u32]) -> [f64; 3] {
-    let mut n = [0.0_f64; 3];
+fn newell_normal(positions: &[[f32; 3]], loop_verts: &[u32]) -> DVec3 {
+    let mut n = DVec3::ZERO;
     let m = loop_verts.len();
     for i in 0..m {
         let p = pos_f64(positions, loop_verts[i]);
         let q = pos_f64(positions, loop_verts[(i + 1) % m]);
-        n[0] += (p[1] - q[1]) * (p[2] + q[2]);
-        n[1] += (p[2] - q[2]) * (p[0] + q[0]);
-        n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+        n.x += (p.y - q.y) * (p.z + q.z);
+        n.y += (p.z - q.z) * (p.x + q.x);
+        n.z += (p.x - q.x) * (p.y + q.y);
     }
-    normalize3(n)
-}
-
-fn orthonormal_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
-    let ref_v = if n[0].abs() < 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let u = normalize3(cross3(ref_v, n));
-    let v = cross3(n, u);
-    (u, v)
+    n.normalize_or_zero()
 }
 
 fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {

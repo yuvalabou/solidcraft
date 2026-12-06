@@ -590,8 +590,6 @@ fn coarse_5mm_voxel_nesting_packs_multipart_collision_free() {
     assert_eq!(res.placed_count, 9);
     assert_eq!(res.overflow_count, 0);
     assert_eq!(res.stage2_iterations, 0);
-    assert!(res.peak_thermal_pct.is_none());
-    assert!(res.slice_fill_std_pct.is_none());
     for inst in &job.instances {
         assert!(job.is_instance_in_bounds(inst.id), "inst {} out of bounds", inst.id.0);
     }

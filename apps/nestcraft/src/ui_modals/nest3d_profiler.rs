@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 
+use super::segmented_enum;
+use crate::app::NestCraftApp;
+use crate::ui_bars::show_edge_panel;
 use nestcraft_core::model::PartId;
 use nestcraft_core::nest3d::Nest3dProfile;
 use solidcraft_theme::Tokens;
-use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Edge, Surface};
-use solidcraft_ui_kit::{Button, Segments, button, scope, segmented};
-
-use crate::app::NestCraftApp;
+use solidcraft_ui_kit::container::{BackingTooltipExt as _, Edge, Surface};
+use solidcraft_ui_kit::{Button, Segments, button};
 
 /// Active metric view in the timing bar chart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,7 +36,6 @@ pub(crate) struct Nest3dProfilerUiState {
 }
 
 struct BarItem {
-    label: String,
     value_ms: f64,
     tooltip: String,
     is_overflow: bool,
@@ -68,61 +68,39 @@ pub(crate) fn draw_nest3d_profiler(
     ui.add_space(6.0);
 
     // 2. View & sort controls.
+    let dense = || Segments {
+        dense: true,
+        ..Default::default()
+    };
     ui.horizontal(|ui| {
-        let mut view_idx = match ui_state.view_mode {
-            ProfilerViewMode::Placement => 0,
-            ProfilerViewMode::Catalog => 1,
-        };
-        if ui
-            .push_id("nest3d_prof_view_seg", |ui| {
-                segmented(
-                    ui,
-                    &mut view_idx,
-                    &["Placement", "Catalog"],
-                    Segments {
-                        dense: true,
-                        ..Default::default()
-                    },
-                )
-            })
-            .inner
-        {
-            ui_state.view_mode = if view_idx == 1 {
-                ProfilerViewMode::Catalog
-            } else {
-                ProfilerViewMode::Placement
-            };
-        }
+        ui.push_id("nest3d_prof_view_seg", |ui| {
+            segmented_enum(
+                ui,
+                &mut ui_state.view_mode,
+                &[
+                    (ProfilerViewMode::Placement, "Placement"),
+                    (ProfilerViewMode::Catalog, "Catalog"),
+                ],
+                dense(),
+            )
+        });
     });
 
     if ui_state.view_mode == ProfilerViewMode::Placement {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            let mut sort_idx = match ui_state.sort_mode {
-                ProfilerSortMode::Top25Slowest => 0,
-                ProfilerSortMode::GroupedByPartId => 1,
-                ProfilerSortMode::AllNestingOrder => 2,
-            };
-            if ui
-                .push_id("nest3d_prof_sort_seg", |ui| {
-                    segmented(
-                        ui,
-                        &mut sort_idx,
-                        &["Top 25 Slowest", "By PartId", "All (Order)"],
-                        Segments {
-                            dense: true,
-                            ..Default::default()
-                        },
-                    )
-                })
-                .inner
-            {
-                ui_state.sort_mode = match sort_idx {
-                    1 => ProfilerSortMode::GroupedByPartId,
-                    2 => ProfilerSortMode::AllNestingOrder,
-                    _ => ProfilerSortMode::Top25Slowest,
-                };
-            }
+            ui.push_id("nest3d_prof_sort_seg", |ui| {
+                segmented_enum(
+                    ui,
+                    &mut ui_state.sort_mode,
+                    &[
+                        (ProfilerSortMode::Top25Slowest, "Top 25 Slowest"),
+                        (ProfilerSortMode::GroupedByPartId, "By PartId"),
+                        (ProfilerSortMode::AllNestingOrder, "All (Order)"),
+                    ],
+                    dense(),
+                )
+            });
         });
     }
 
@@ -255,7 +233,6 @@ fn draw_timing_bar_chart(
                         0.0
                     };
                     BarItem {
-                        label: name.to_string(),
                         value_ms: c.catalog_work_ms,
                         tooltip: format!(
                             "{name} (Part #{})\nCatalog work: {:.2} ms ({pct:.1}% of work time)\nOrientations: {}\nBase voxels: {}",
@@ -291,7 +268,6 @@ fn draw_timing_bar_chart(
                             };
                             let status = if inst.placed { "Placed" } else { "Overflow" };
                             BarItem {
-                                label: format!("#{}", inst.instance_id.0),
                                 value_ms: inst.placement_ms,
                                 tooltip: format!(
                                     "{name} (Inst #{}, {status})\nPlacement work: {:.2} ms ({pct:.1}% of work time)\nOrientations: {} | Base voxels: {}\nCandidates tested: {} | Collision checks: {}",
@@ -362,7 +338,6 @@ fn draw_timing_bar_chart(
                                 0.0
                             };
                             BarItem {
-                                label: name.to_string(),
                                 value_ms: g.total_ms,
                                 tooltip: format!(
                                     "{name} ({} instances, {} placed)\nTotal work: {:.2} ms ({pct:.1}% of work time) | Avg: {avg_ms:.2} ms/inst\nOrientations: {} | Base voxels: {}\nCandidates tested: {} | Collision checks: {}",
@@ -402,7 +377,6 @@ fn draw_timing_bar_chart(
                             };
                             let status = if inst.placed { "Placed" } else { "Overflow" };
                             BarItem {
-                                label: format!("#{}", inst.instance_id.0),
                                 value_ms: inst.placement_ms,
                                 tooltip: format!(
                                     "{name} (Inst #{}, {status})\nPlacement work: {:.2} ms ({pct:.1}% of work time)\nOrientations: {} | Base voxels: {}\nCandidates tested: {} | Collision checks: {}",
@@ -502,7 +476,6 @@ fn draw_timing_bar_chart(
             painter.rect_filled(bar_rect, 2.0, fill);
             if is_hovered {
                 hovered_tip = Some(item.tooltip.clone());
-                let _ = &item.label;
             }
         }
 
@@ -747,7 +720,7 @@ impl NestCraftApp {
     pub(crate) fn draw_nest3d_profiler_panel(
         &mut self,
         ui: &mut egui::Ui,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
         t: &Tokens,
     ) {
         if !self.nest3d_profiler_open {
@@ -758,17 +731,6 @@ impl NestCraftApp {
         };
 
         let is_running = self.is_nest3d_running();
-        let side_c = Container::new(ctx, Surface::Panel);
-        let panel = side_c
-            .edge("sls_nest3d_profiler_panel", Edge::Right)
-            .default_size(320.0)
-            .min_size(240.0)
-            .max_size(560.0)
-            .resizable(true);
-        let frame = side_c
-            .edge_frame(t.panel)
-            .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_10 as i8));
-
         let part_names: HashMap<PartId, String> = self
             .job
             .parts
@@ -777,8 +739,22 @@ impl NestCraftApp {
             .collect();
 
         let mut close_now = false;
-        side_c.show_edge(ui, panel, frame, |ui| {
-            scope(ui, |ui| {
+        show_edge_panel(
+            ui,
+            Surface::Panel,
+            "sls_nest3d_profiler_panel",
+            Edge::Right,
+            t.panel,
+            |p, f| {
+                (
+                    p.default_size(320.0)
+                        .min_size(240.0)
+                        .max_size(560.0)
+                        .resizable(true),
+                    f.inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_10 as i8)),
+                )
+            },
+            |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
 
                 ui.horizontal(|ui| {
@@ -813,8 +789,8 @@ impl NestCraftApp {
                             &mut self.nest3d_profiler_ui,
                         );
                     });
-            });
-        });
+            },
+        );
 
         if close_now {
             self.nest3d_profiler_open = false;

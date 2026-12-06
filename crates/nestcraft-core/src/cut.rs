@@ -5,17 +5,18 @@
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
-use crate::manifold::{ManifoldReport, analyze_mesh, repair_mesh};
-use crate::model::{Aabb, Transform3x4, TriMesh, clamp_finite, transform_point};
-use crate::text_mesh::triangulate_loops;
+use rapier3d::glamx::Vec3;
+
+use crate::manifold::{ManifoldReport, repair_if_needed, weld_vertices};
+use crate::model::{Aabb, Transform3x4, TriMesh, clamp_finite, orthonormal_basis, transform_point};
+use crate::text_mesh::{point_in_ring, signed_area_2d, triangulate_loops};
+use crate::voxel::MeshBvh;
 use crate::{NestCraftError, Result};
 
 /// Signed-distance epsilon (mm) for classifying vertices as lying on the cut plane.
 const PLANE_EPS: f64 = 1e-5;
 /// Tolerance (mm) for identifying open boundary edges that lie on the cut plane.
 const CAP_EDGE_PLANE_EPS: f64 = 1e-3;
-/// Spatial vertex welding tolerance (mm), matching `manifold.rs`.
-const WELD_EPS: f64 = 1e-4;
 /// Minimum 2D wall margin (mm) between a socket/pin rim and the cut cross-section perimeter.
 const PIN_WALL_MARGIN_MM: f32 = 0.8;
 /// Minimum 3D wall thickness (mm) behind a recessed socket bottom.
@@ -134,8 +135,12 @@ impl CutPlane {
         let origin = transform_point(transform, local_origin);
 
         let col = axis.index();
-        let raw_n = [transform[0][col], transform[1][col], transform[2][col]];
-        let normal = normalize3(raw_n).unwrap_or_else(|| axis.unit_vec());
+        let raw_n = Vec3::new(transform[0][col], transform[1][col], transform[2][col]);
+        let normal = if raw_n.length_squared() > 1e-16 {
+            raw_n.normalize().to_array()
+        } else {
+            axis.unit_vec()
+        };
         Self { origin, normal }
     }
 
@@ -146,9 +151,13 @@ impl CutPlane {
                 "cut plane origin and normal must be finite".to_owned(),
             ));
         }
-        let n = normalize3(normal).ok_or_else(|| {
-            NestCraftError::InvalidInput("cut plane normal must be non-zero".to_owned())
-        })?;
+        let n_vec = Vec3::from_array(normal);
+        if n_vec.length_squared() <= 1e-16 {
+            return Err(NestCraftError::InvalidInput(
+                "cut plane normal must be non-zero".to_owned(),
+            ));
+        }
+        let n = n_vec.normalize().to_array();
         let off = if offset_mm.is_finite() { offset_mm } else { 0.0 };
         Ok(Self {
             origin: [
@@ -180,26 +189,16 @@ impl CutPlane {
     /// Deterministic right-handed orthonormal basis `(u, v, n)` for this plane.
     #[must_use]
     pub fn basis(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
-        let n = normalize3(self.normal).unwrap_or([0.0, 0.0, 1.0]);
-        let ref_axis = if n[2].abs() < 0.9 {
-            [0.0_f32, 0.0, 1.0]
-        } else {
-            [1.0_f32, 0.0, 0.0]
-        };
-        let u = normalize3(cross3(ref_axis, n)).unwrap_or([1.0, 0.0, 0.0]);
-        let v = normalize3(cross3(n, u)).unwrap_or([0.0, 1.0, 0.0]);
+        let n = Vec3::from_array(self.normal).normalize_or(Vec3::Z).to_array();
+        let (u, v) = orthonormal_basis(n);
         (u, v, n)
     }
 
     /// Project a 3D point onto this plane's 2D `(u, v)` coordinates.
     #[must_use]
     pub fn project_2d(&self, p: [f32; 3], u: [f32; 3], v: [f32; 3]) -> [f32; 2] {
-        let d = [
-            p[0] - self.origin[0],
-            p[1] - self.origin[1],
-            p[2] - self.origin[2],
-        ];
-        [dot3(d, u), dot3(d, v)]
+        let d = Vec3::from_array(p) - Vec3::from_array(self.origin);
+        [d.dot(Vec3::from_array(u)), d.dot(Vec3::from_array(v))]
     }
 
     /// Lift a 2D `(u, v)` point and normal offset `h` back to 3D world space.
@@ -278,7 +277,7 @@ pub struct CutOptions {
     pub keep: CutKeep,
     /// Optional cylindrical alignment pin & socket settings.
     pub pins: AlignmentPinOptions,
-    /// Automatically run [`repair_mesh`] if a resulting half is not watertight manifold.
+    /// Automatically run [`crate::manifold::repair_mesh`] if a resulting half is not watertight manifold.
     pub auto_repair: bool,
 }
 
@@ -501,12 +500,11 @@ struct RawMesh {
 impl RawMesh {
     fn push_tri(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3]) {
         // Drop degenerate zero-area slivers.
-        let ab = sub3(b, a);
-        let ac = sub3(c, a);
-        let cr = cross3(ab, ac);
-        let area2_sq = f64::from(cr[0]) * f64::from(cr[0])
-            + f64::from(cr[1]) * f64::from(cr[1])
-            + f64::from(cr[2]) * f64::from(cr[2]);
+        let va = Vec3::from_array(a);
+        let cr = (Vec3::from_array(b) - va).cross(Vec3::from_array(c) - va);
+        let area2_sq = f64::from(cr.x) * f64::from(cr.x)
+            + f64::from(cr.y) * f64::from(cr.y)
+            + f64::from(cr.z) * f64::from(cr.z);
         if area2_sq <= 1e-18 {
             return;
         }
@@ -549,8 +547,14 @@ fn clip_mesh_by_plane(mesh: &TriMesh, plane: &CutPlane) -> (RawMesh, RawMesh) {
                 .tri_normals
                 .get(ti)
                 .copied()
-                .unwrap_or_else(|| compute_normal(p[0], p[1], p[2]));
-            if dot3(tri_n, plane.normal) > 0.0 {
+                .unwrap_or_else(|| {
+                    let p0 = Vec3::from_array(p[0]);
+                    (Vec3::from_array(p[1]) - p0)
+                        .cross(Vec3::from_array(p[2]) - p0)
+                        .normalize_or(Vec3::Z)
+                        .to_array()
+                });
+            if Vec3::from_array(tri_n).dot(Vec3::from_array(plane.normal)) > 0.0 {
                 neg.push_tri(p[0], p[1], p[2]);
             } else {
                 pos.push_tri(p[0], p[1], p[2]);
@@ -633,39 +637,13 @@ fn clip_straddling_tri(
     }
 }
 
-/// Quantized spatial welding of vertices at `WELD_EPS` (0.1 µm).
+/// Spatial welding of vertices at `0.1 µm` via [`weld_vertices`].
 fn weld_raw_mesh(positions: &[[f32; 3]], indices: &[[u32; 3]]) -> RawMesh {
-    let inv = 1.0 / WELD_EPS;
-    let mut cell_map: HashMap<(i64, i64, i64), u32> = HashMap::with_capacity(positions.len());
-    let mut remap: Vec<u32> = Vec::with_capacity(positions.len());
-    let mut out_pos: Vec<[f32; 3]> = Vec::with_capacity(positions.len());
-
-    for &p in positions {
-        let key = (
-            (f64::from(p[0]) * inv).round() as i64,
-            (f64::from(p[1]) * inv).round() as i64,
-            (f64::from(p[2]) * inv).round() as i64,
-        );
-        if let Some(&idx) = cell_map.get(&key) {
-            remap.push(idx);
-        } else {
-            let idx = out_pos.len() as u32;
-            cell_map.insert(key, idx);
-            out_pos.push(p);
-            remap.push(idx);
-        }
-    }
-
-    let mut out_idx: Vec<[u32; 3]> = Vec::with_capacity(indices.len());
-    for &[a, b, c] in indices {
-        let ra = remap[a as usize];
-        let rb = remap[b as usize];
-        let rc = remap[c as usize];
-        if ra != rb && rb != rc && rc != ra {
-            out_idx.push([ra, rb, rc]);
-        }
-    }
-
+    let (out_pos, welded_idx, _) = weld_vertices(positions, indices);
+    let out_idx = welded_idx
+        .into_iter()
+        .filter(|&[a, b, c]| a != b && b != c && c != a)
+        .collect();
     RawMesh {
         positions: out_pos,
         indices: out_idx,
@@ -723,11 +701,7 @@ fn extract_cut_loops(
     let mut loops: Vec<CutLoop> = Vec::new();
 
     for start in starts {
-        loop {
-            let Some(next) = pick_unused_next(&adj, &used_edges, start, None, positions, plane, u, v)
-            else {
-                break;
-            };
+        while let Some(next) = pick_unused_next(&adj, &used_edges, start, None, positions, plane, u, v) {
             *used_edges.entry((start, next)).or_insert(0) += 1;
 
             let mut chain: Vec<u32> = vec![start, next];
@@ -934,6 +908,18 @@ fn plan_alignment_pins(
 
     // Filter candidates by 3D depth on the socket half (so sockets never pierce the outer shell)
     // and clearance on the pin half (so protruding pins don't hit overhanging walls).
+    let (Ok(socket_tri), Ok(pin_tri)) = (
+        TriMesh::from_indexed(socket_mesh.positions.clone(), socket_mesh.indices.clone()),
+        TriMesh::from_indexed(pin_mesh.positions.clone(), pin_mesh.indices.clone()),
+    ) else {
+        return (
+            Vec::new(),
+            Some("No valid 3D interior location for alignment pins".to_owned()),
+        );
+    };
+    let socket_bvh = MeshBvh::build(&socket_tri);
+    let pin_bvh = MeshBvh::build(&pin_tri);
+
     let req_socket_depth = socket_depth + SOCKET_BACK_WALL_MM;
     let req_pin_clearance = pin_height + 0.2;
     let mut valid: Vec<([f32; 2], f32)> = Vec::new();
@@ -949,8 +935,10 @@ fn plan_alignment_pins(
             u,
             v,
             socket_dir,
-            socket_mesh,
-            pin_mesh,
+            &socket_bvh,
+            &socket_tri,
+            &pin_bvh,
+            &pin_tri,
         ) {
             valid.push((uv, bdist));
         } else {
@@ -1038,8 +1026,10 @@ fn check_pin_3d_clearance(
     u: [f32; 3],
     v: [f32; 3],
     socket_dir: [f32; 3],
-    socket_mesh: &RawMesh,
-    pin_mesh: &RawMesh,
+    socket_bvh: &MeshBvh,
+    socket_mesh: &TriMesh,
+    pin_bvh: &MeshBvh,
+    pin_mesh: &TriMesh,
 ) -> bool {
     // Sample center + 8 rim points on the socket circle.
     let mut offsets = Vec::with_capacity(9);
@@ -1058,7 +1048,9 @@ fn check_pin_3d_clearance(
         ];
 
         // 1. Socket half must have solid thickness >= req_socket_depth along socket_dir.
-        let Some(hit_socket) = closest_ray_hit(ray_origin, socket_dir, socket_mesh) else {
+        let Some((hit_socket, _)) =
+            socket_bvh.raycast(socket_mesh, ray_origin, socket_dir, 1e-4, f32::MAX, None)
+        else {
             return false;
         };
         if hit_socket < req_socket_depth {
@@ -1066,53 +1058,15 @@ fn check_pin_3d_clearance(
         }
 
         // 2. Pin half must not have overhanging geometry blocking the protruding pin along socket_dir.
-        if let Some(hit_pin) = closest_ray_hit(ray_origin, socket_dir, pin_mesh)
-            && hit_pin < req_pin_clearance
+        if pin_bvh
+            .raycast(pin_mesh, ray_origin, socket_dir, 1e-4, req_pin_clearance, None)
+            .is_some()
         {
             return false;
         }
     }
 
     true
-}
-
-fn closest_ray_hit(origin: [f32; 3], dir: [f32; 3], mesh: &RawMesh) -> Option<f32> {
-    let mut best: Option<f32> = None;
-    for &[i0, i1, i2] in &mesh.indices {
-        let a = mesh.positions[i0 as usize];
-        let b = mesh.positions[i1 as usize];
-        let c = mesh.positions[i2 as usize];
-        if let Some(t) = ray_tri_hit(origin, dir, a, b, c)
-            && t > 1e-4
-            && best.is_none_or(|b_t| t < b_t)
-        {
-            best = Some(t);
-        }
-    }
-    best
-}
-
-fn ray_tri_hit(orig: [f32; 3], dir: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<f32> {
-    let e1 = sub3(b, a);
-    let e2 = sub3(c, a);
-    let p = cross3(dir, e2);
-    let det = dot3(e1, p);
-    if det.abs() < 1e-8 {
-        return None;
-    }
-    let inv_det = 1.0 / det;
-    let tvec = sub3(orig, a);
-    let u = dot3(tvec, p) * inv_det;
-    if !(-1e-5..=1.0 + 1e-5).contains(&u) {
-        return None;
-    }
-    let q = cross3(tvec, e1);
-    let v = dot3(dir, q) * inv_det;
-    if v < -1e-5 || u + v > 1.0 + 1e-5 {
-        return None;
-    }
-    let t = dot3(e2, q) * inv_det;
-    if t > 0.0 { Some(t) } else { None }
 }
 
 /// Build the conformal 2D cap (with pin/socket openings) and stitch male pins or female sockets.
@@ -1202,27 +1156,42 @@ fn cap_and_add_pins(
             // Stitch male pin cylinders or recessed female socket cavities directly onto the circle loops.
             for pin in placed_pins {
                 if is_male {
-                    append_male_pin(
-                        &mut out,
-                        pin.center_world,
-                        u_c,
-                        v_c,
-                        pin_dir,
-                        pin.radius_mm,
-                        pin.height_mm,
-                        pin_opts.chamfer_mm,
-                        segs,
-                    );
+                    let r = pin.radius_mm;
+                    let h = pin.height_mm;
+                    let ch = pin_opts.chamfer_mm;
+                    if ch > 1e-3 && ch < r * 0.45 && ch < h * 0.45 {
+                        append_revolved_rings(
+                            &mut out,
+                            pin.center_world,
+                            u_c,
+                            v_c,
+                            pin_dir,
+                            &[(r, 0.0), (r, h - ch), (r - ch, h)],
+                            segs,
+                            false,
+                        );
+                    } else {
+                        append_revolved_rings(
+                            &mut out,
+                            pin.center_world,
+                            u_c,
+                            v_c,
+                            pin_dir,
+                            &[(r, 0.0), (r, h)],
+                            segs,
+                            false,
+                        );
+                    }
                 } else {
-                    append_female_socket(
+                    append_revolved_rings(
                         &mut out,
                         pin.center_world,
                         u_c,
                         v_c,
                         pin_dir,
-                        pin.socket_radius_mm,
-                        pin.socket_depth_mm,
+                        &[(pin.socket_radius_mm, 0.0), (pin.socket_radius_mm, pin.socket_depth_mm)],
                         segs,
+                        true,
                     );
                 }
             }
@@ -1233,162 +1202,83 @@ fn cap_and_add_pins(
     TriMesh::from_indexed(welded.positions, welded.indices)
 }
 
-/// Append a protruding male alignment pin (cylinder + optional tip chamfer + top cap)
-/// along `+dir` from `center` with outward normals.
+/// Append a revolved cylindrical/chamfered profile defined by `(radius, height)` rings along `+dir`,
+/// capped at the final ring. Set `inward = true` for recessed sockets (flipped normals).
 #[allow(clippy::too_many_arguments)]
-fn append_male_pin(
+fn append_revolved_rings(
     out: &mut RawMesh,
     center: [f32; 3],
     u_c: [f32; 3],
     v_c: [f32; 3],
     dir: [f32; 3],
-    radius: f32,
-    height: f32,
-    chamfer: f32,
+    rings: &[(f32, f32)],
     segs: usize,
+    inward: bool,
 ) {
-    let ring_pt = |r: f32, h: f32, k: usize| -> [f32; 3] {
-        let ang = (k as f32) * (TAU / segs as f32);
-        let ca = ang.cos();
-        let sa = ang.sin();
-        [
-            center[0] + u_c[0] * (r * ca) + v_c[0] * (r * sa) + dir[0] * h,
-            center[1] + u_c[1] * (r * ca) + v_c[1] * (r * sa) + dir[1] * h,
-            center[2] + u_c[2] * (r * ca) + v_c[2] * (r * sa) + dir[2] * h,
-        ]
+    let Some(&(_, end_h)) = rings.last() else {
+        return;
     };
-
-    let use_chamfer = chamfer > 1e-3 && chamfer < radius * 0.45 && chamfer < height * 0.45;
-    let body_h = if use_chamfer { height - chamfer } else { height };
-    let tip_r = if use_chamfer { radius - chamfer } else { radius };
-
-    let base_start = out.positions.len() as u32;
-    for k in 0..segs {
-        out.positions.push(ring_pt(radius, 0.0, k));
-    }
-    let mid_start = out.positions.len() as u32;
-    for k in 0..segs {
-        out.positions.push(ring_pt(radius, body_h, k));
+    if rings.len() < 2 {
+        return;
     }
 
-    // Cylindrical side wall (outward normal).
-    for k in 0..segs {
-        let k1 = (k + 1) % segs;
-        let b0 = base_start + k as u32;
-        let b1 = base_start + k1 as u32;
-        let m0 = mid_start + k as u32;
-        let m1 = mid_start + k1 as u32;
-        out.indices.push([b0, b1, m1]);
-        out.indices.push([b0, m1, m0]);
-    }
-
-    let top_start = if use_chamfer {
-        let ts = out.positions.len() as u32;
+    let mut ring_starts = Vec::with_capacity(rings.len());
+    for &(r, h) in rings {
+        let start = out.positions.len() as u32;
         for k in 0..segs {
-            out.positions.push(ring_pt(tip_r, height, k));
+            let ang = (k as f32) * (TAU / segs as f32);
+            let (sa, ca) = ang.sin_cos();
+            out.positions.push([
+                center[0] + u_c[0] * (r * ca) + v_c[0] * (r * sa) + dir[0] * h,
+                center[1] + u_c[1] * (r * ca) + v_c[1] * (r * sa) + dir[1] * h,
+                center[2] + u_c[2] * (r * ca) + v_c[2] * (r * sa) + dir[2] * h,
+            ]);
         }
+        ring_starts.push(start);
+    }
+
+    for pair in ring_starts.windows(2) {
+        let s0 = pair[0];
+        let s1 = pair[1];
         for k in 0..segs {
             let k1 = (k + 1) % segs;
-            let m0 = mid_start + k as u32;
-            let m1 = mid_start + k1 as u32;
-            let t0 = ts + k as u32;
-            let t1 = ts + k1 as u32;
-            out.indices.push([m0, m1, t1]);
-            out.indices.push([m0, t1, t0]);
+            let a0 = s0 + k as u32;
+            let a1 = s0 + k1 as u32;
+            let b0 = s1 + k as u32;
+            let b1 = s1 + k1 as u32;
+            if inward {
+                out.indices.push([a1, a0, b0]);
+                out.indices.push([a1, b0, b1]);
+            } else {
+                out.indices.push([a0, a1, b1]);
+                out.indices.push([a0, b1, b0]);
+            }
         }
-        ts
-    } else {
-        mid_start
-    };
+    }
 
-    // Flat top cap facing `+dir`.
-    let top_center = out.positions.len() as u32;
+    let Some(&last_start) = ring_starts.last() else {
+        return;
+    };
+    let cap_center = out.positions.len() as u32;
     out.positions.push([
-        center[0] + dir[0] * height,
-        center[1] + dir[1] * height,
-        center[2] + dir[2] * height,
+        center[0] + dir[0] * end_h,
+        center[1] + dir[1] * end_h,
+        center[2] + dir[2] * end_h,
     ]);
     for k in 0..segs {
         let k1 = (k + 1) % segs;
-        out.indices
-            .push([top_center, top_start + k as u32, top_start + k1 as u32]);
-    }
-}
-
-/// Append a recessed female socket cavity extending along `+dir` into the socket half,
-/// with inward-pointing wall normals and bottom cap facing `-dir`.
-#[allow(clippy::too_many_arguments)]
-fn append_female_socket(
-    out: &mut RawMesh,
-    center: [f32; 3],
-    u_c: [f32; 3],
-    v_c: [f32; 3],
-    dir: [f32; 3],
-    radius: f32,
-    depth: f32,
-    segs: usize,
-) {
-    let ring_pt = |h: f32, k: usize| -> [f32; 3] {
-        let ang = (k as f32) * (TAU / segs as f32);
-        let ca = ang.cos();
-        let sa = ang.sin();
-        [
-            center[0] + u_c[0] * (radius * ca) + v_c[0] * (radius * sa) + dir[0] * h,
-            center[1] + u_c[1] * (radius * ca) + v_c[1] * (radius * sa) + dir[1] * h,
-            center[2] + u_c[2] * (radius * ca) + v_c[2] * (radius * sa) + dir[2] * h,
-        ]
-    };
-
-    let open_start = out.positions.len() as u32;
-    for k in 0..segs {
-        out.positions.push(ring_pt(0.0, k));
-    }
-    let bot_start = out.positions.len() as u32;
-    for k in 0..segs {
-        out.positions.push(ring_pt(depth, k));
-    }
-
-    // Inward cylindrical socket wall.
-    for k in 0..segs {
-        let k1 = (k + 1) % segs;
-        let o0 = open_start + k as u32;
-        let o1 = open_start + k1 as u32;
-        let b0 = bot_start + k as u32;
-        let b1 = bot_start + k1 as u32;
-        out.indices.push([o1, o0, b0]);
-        out.indices.push([o1, b0, b1]);
-    }
-
-    // Socket bottom cap facing `-dir` (outward from the solid into the cavity).
-    let bot_center = out.positions.len() as u32;
-    out.positions.push([
-        center[0] + dir[0] * depth,
-        center[1] + dir[1] * depth,
-        center[2] + dir[2] * depth,
-    ]);
-    for k in 0..segs {
-        let k1 = (k + 1) % segs;
-        out.indices
-            .push([bot_center, bot_start + k1 as u32, bot_start + k as u32]);
-    }
-}
-
-fn finalize_side_mesh(mut mesh: TriMesh, auto_repair: bool) -> CutSideOutput {
-    let mut report = analyze_mesh(&mesh);
-    let mut repaired = false;
-    if auto_repair
-        && !report.is_watertight_manifold()
-        && let Ok((fixed, _summary)) = repair_mesh(&mesh)
-    {
-        let fixed_report = analyze_mesh(&fixed);
-        if fixed_report.is_watertight_manifold()
-            || fixed_report.boundary_edge_count <= report.boundary_edge_count
-        {
-            mesh = fixed;
-            report = fixed_report;
-            repaired = true;
+        if inward {
+            out.indices
+                .push([cap_center, last_start + k1 as u32, last_start + k as u32]);
+        } else {
+            out.indices
+                .push([cap_center, last_start + k as u32, last_start + k1 as u32]);
         }
     }
+}
+
+fn finalize_side_mesh(mesh: TriMesh, auto_repair: bool) -> CutSideOutput {
+    let (mesh, report, repaired) = repair_if_needed(mesh, auto_repair);
     CutSideOutput {
         mesh,
         report,
@@ -1397,44 +1287,13 @@ fn finalize_side_mesh(mut mesh: TriMesh, auto_repair: bool) -> CutSideOutput {
 }
 
 // ---------------------------------------------------------------------------
-// 2D / 3D geometry helpers
+// 2D geometry helpers
 // ---------------------------------------------------------------------------
-
-fn signed_area_2d(ring: &[[f32; 2]]) -> f32 {
-    let n = ring.len();
-    if n < 3 {
-        return 0.0;
-    }
-    let mut sum = 0.0_f64;
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
-        sum += f64::from(a[0]) * f64::from(b[1]) - f64::from(b[0]) * f64::from(a[1]);
-    }
-    (0.5 * sum) as f32
-}
-
-fn point_in_ring_2d(p: [f32; 2], ring: &[[f32; 2]]) -> bool {
-    let n = ring.len();
-    let mut inside = false;
-    let mut j = n.saturating_sub(1);
-    for i in 0..n {
-        let pi = ring[i];
-        let pj = ring[j];
-        let intersect = ((pi[1] > p[1]) != (pj[1] > p[1]))
-            && (p[0] < (pj[0] - pi[0]) * (p[1] - pi[1]) / ((pj[1] - pi[1]) + 1e-18) + pi[0]);
-        if intersect {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
 
 fn point_in_cross_section(p: [f32; 2], loops: &[Vec<[f32; 2]>]) -> bool {
     let mut count = 0usize;
     for ring in loops {
-        if point_in_ring_2d(p, ring) {
+        if point_in_ring(p, ring) {
             count += 1;
         }
     }
@@ -1470,41 +1329,6 @@ fn min_dist_to_loops(p: [f32; 2], loops: &[Vec<[f32; 2]>]) -> f32 {
         }
     }
     best
-}
-
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn normalize3(v: [f32; 3]) -> Option<[f32; 3]> {
-    let len_sq = f64::from(v[0]) * f64::from(v[0])
-        + f64::from(v[1]) * f64::from(v[1])
-        + f64::from(v[2]) * f64::from(v[2]);
-    if !len_sq.is_finite() || len_sq <= 1e-16 {
-        return None;
-    }
-    let inv = 1.0 / len_sq.sqrt();
-    Some([
-        (f64::from(v[0]) * inv) as f32,
-        (f64::from(v[1]) * inv) as f32,
-        (f64::from(v[2]) * inv) as f32,
-    ])
-}
-
-fn compute_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
-    normalize3(cross3(sub3(b, a), sub3(c, a))).unwrap_or([0.0, 0.0, 1.0])
 }
 
 #[cfg(test)]

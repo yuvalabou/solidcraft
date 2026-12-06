@@ -4045,7 +4045,6 @@ dependencies = [
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
  "sysinfo",
- "wgpu",
 ]
 
 [[package]]

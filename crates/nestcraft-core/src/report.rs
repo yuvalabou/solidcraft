@@ -797,18 +797,18 @@ impl BuildReport {
 
     /// Render a single-page A4 print-optimized HTML quote sheet modeled after `sample.pdf`.
     pub fn to_html(&self) -> String {
-        let cur = escape_html(&self.config.currency_code);
+        let cur = escape_xml(&self.config.currency_code);
         let header_brand = match &self.logo_png {
             Some(bytes) if !bytes.is_empty() => {
                 let b64 = encode_base64(bytes);
                 format!(
                     "<img class=\"brand-logo\" src=\"data:image/png;base64,{b64}\" alt=\"{}\">",
-                    escape_html(&self.config.company_name)
+                    escape_xml(&self.config.company_name)
                 )
             }
             _ => format!(
                 "<div class=\"brand-text\">{}</div>",
-                escape_html(&self.config.company_name)
+                escape_xml(&self.config.company_name)
             ),
         };
 
@@ -835,13 +835,13 @@ impl BuildReport {
                     let label = if line.finishing_label.is_empty() {
                         "-".to_owned()
                     } else {
-                        escape_html(&line.finishing_label)
+                        escape_xml(&line.finishing_label)
                     };
                     let _ = writeln!(
                         parts_rows,
                         "<tr><td class=\"num\">{}</td><td>{}</td><td class=\"num\">{:.1} &times; {:.1} &times; {:.1}</td><td class=\"num\">{:.2}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
                         line.qty,
-                        escape_html(&line.name),
+                        escape_xml(&line.name),
                         line.size_mm[0],
                         line.size_mm[1],
                         line.size_mm[2],
@@ -857,8 +857,8 @@ impl BuildReport {
                         parts_rows,
                         "<tr class=\"addon-row\"><td class=\"num\">{}</td><td class=\"addon-indent\">&rdsh; {}</td><td></td><td></td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td></td></tr>",
                         line.qty,
-                        escape_html(&line.name),
-                        escape_html(&line.finishing_label),
+                        escape_xml(&line.name),
+                        escape_xml(&line.finishing_label),
                         format_money_1dp(line.unit_price),
                         format_money_1dp(line.line_total),
                     );
@@ -887,7 +887,7 @@ impl BuildReport {
             let items: Vec<String> = self
                 .insert_procurement
                 .iter()
-                .map(|(thread, qty)| format!("<strong>{qty}&times; {}</strong>", escape_html(thread)))
+                .map(|(thread, qty)| format!("<strong>{qty}&times; {}</strong>", escape_xml(thread)))
                 .collect();
             format!(
                 "<p style=\"font-size:9pt;margin:8px 0;\">Hardware Procurement (<strong>{} total inserts</strong>): {}</p>",
@@ -908,7 +908,7 @@ impl BuildReport {
                 let _ = writeln!(
                     pp_rows,
                     "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
-                    escape_html(&row.label),
+                    escape_xml(&row.label),
                     row.part_qty,
                     format_money_1dp(row.cost),
                     format_money_1dp(row.quoted_price),
@@ -1086,10 +1086,10 @@ impl BuildReport {
   </main>\n\
 </body>\n\
 </html>\n",
-            machine = escape_html(&self.machine_name),
-            mat_code = escape_html(self.material.short_code),
+            machine = escape_xml(&self.machine_name),
+            mat_code = escape_xml(self.material.short_code),
             header_brand = header_brand,
-            created_at = escape_html(&self.created_at),
+            created_at = escape_xml(&self.created_at),
             ox = self.outbox_mm[0],
             oy = self.outbox_mm[1],
             oz = self.outbox_mm[2],
@@ -1539,19 +1539,20 @@ fn img_or_placeholder(png: &[u8], alt: &str, class: &str) -> String {
         let b64 = encode_base64(png);
         format!(
             "<img class=\"{class}\" src=\"data:image/png;base64,{b64}\" alt=\"{}\">",
-            escape_html(alt)
+            escape_xml(alt)
         )
     }
 }
 
-fn escape_html(s: &str) -> String {
+pub(crate) fn escape_xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
-fn csv_cell(s: &str) -> String {
+pub(crate) fn csv_cell(s: &str) -> String {
     if s.contains([',', '"', '\n']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {

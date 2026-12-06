@@ -84,10 +84,6 @@ impl ParametricShape {
         }
     }
 
-    /// Generate a watertight [`TriMesh`] for this parametric shape.
-    pub fn build_mesh(&self) -> Result<TriMesh> {
-        generate_primitive_mesh(self)
-    }
 }
 
 /// Generate a watertight [`TriMesh`] from a [`ParametricShape`].

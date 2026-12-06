@@ -1353,7 +1353,7 @@ fn emit_subgrid_mesh(
     (positions, indices)
 }
 
-use crate::text_mesh::{Poly2D, extrude_polys_into_frame, layout_text_2d};
+use crate::text_mesh::{Poly2D, TextAlign, extrude_polys_into_frame, layout_text_2d_multiline};
 
 struct LabelLayout2D {
     polys: Vec<Poly2D>,
@@ -1364,7 +1364,7 @@ struct LabelLayout2D {
 }
 
 fn layout_label_2d(text: &str, panel: &ChosenPanel, font_bytes: Option<&[u8]>) -> LabelLayout2D {
-    let mut layout = layout_text_2d(text, font_bytes, 0, 700.0, 1.0);
+    let mut layout = layout_text_2d_multiline(text, font_bytes, 0, 700.0, 1.0, 1.25, TextAlign::Center);
     let text_w = layout.width();
     let text_h = layout.height();
     let [text_cx, text_cy] = layout.center();

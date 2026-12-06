@@ -2,26 +2,24 @@
 //! live tapered breakaway branch ("splinter") sizing, Wheel & Tree runner layouts,
 //! auto-clearance spacing, optional 3D ID tag, and automatic `PartGroup` creation.
 
+use super::{copies_preset_row, dense_segmented_row, floating_tool_window, global_side_picker};
 use crate::app::NestCraftApp;
 use crate::viewport;
 use nestcraft_core::label::GlobalAxisSide;
 use nestcraft_core::model::InstanceId;
 use nestcraft_core::sprue::{
-    SprueAnchor, SprueConfig, SprueLayout, TreePattern, WheelHubStyle, compute_sprue_preview,
-    create_sprue_cluster,
+    SprueAnchor, SprueConfig, SprueLayout, SpruePreview, TreePattern, WheelHubStyle,
+    compute_sprue_preview, create_sprue_cluster,
 };
-use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
-use solidcraft_ui_kit::{
-    Button, Segments, StatusTone, button, checkbox_row, row, segmented, status_line,
-};
-use solidcraft_viewport::Camera;
+use solidcraft_ui_kit::container::BackingTooltipExt as _;
+use solidcraft_ui_kit::{Button, StatusTone, button, checkbox_row, row, status_line};
 
 #[derive(Debug, Clone)]
 pub(crate) struct SprueUiState {
     pub(crate) open: bool,
     pub(crate) target_instance_id: Option<InstanceId>,
-    pub(crate) prev_camera: Option<Camera>,
-    pub(crate) hud_rect: Option<egui::Rect>,
+    pub(crate) cached_preview: Option<SpruePreview>,
+    cached_for_pick: (Option<[f32; 3]>, Option<[f32; 3]>),
     /// `0` = Part & Anchor focus, `1` = Full Cluster preview.
     pub(crate) view_mode_idx: usize,
     pub(crate) show_preview: bool,
@@ -52,7 +50,6 @@ pub(crate) struct SprueUiState {
     pub(crate) label_text: String,
     pub(crate) label_depth_mm: f32,
     pub(crate) group_name: String,
-    pub(crate) group_name_edited: bool,
 }
 
 impl Default for SprueUiState {
@@ -60,8 +57,8 @@ impl Default for SprueUiState {
         Self {
             open: false,
             target_instance_id: None,
-            prev_camera: None,
-            hud_rect: None,
+            cached_preview: None,
+            cached_for_pick: (None, None),
             view_mode_idx: 1,
             show_preview: true,
             placement_mode_idx: 0,
@@ -87,7 +84,6 @@ impl Default for SprueUiState {
             label_text: String::new(),
             label_depth_mm: 0.6,
             group_name: String::new(),
-            group_name_edited: false,
         }
     }
 }
@@ -148,46 +144,47 @@ impl SprueUiState {
 }
 
 impl NestCraftApp {
+    /// Recompute `sprue_ui.cached_preview` from the current UI controls.
+    pub(crate) fn refresh_sprue_preview(&mut self) {
+        let Some(target_id) = self.sprue_ui.target_instance_id else {
+            self.sprue_ui.cached_preview = None;
+            return;
+        };
+        let cfg = self.sprue_ui.build_config();
+        self.sprue_ui.cached_preview = compute_sprue_preview(
+            &self.job,
+            target_id,
+            &cfg,
+            Some(solidcraft_look::fonts::PLEX_SANS),
+        )
+        .ok();
+        self.sprue_ui.cached_for_pick = (
+            self.sprue_ui.picked_world_point,
+            self.sprue_ui.picked_world_normal,
+        );
+    }
+
+    /// Ensure `sprue_ui.cached_preview` is populated and reflects any viewport surface pick.
+    pub(crate) fn ensure_sprue_preview(&mut self) {
+        let pick = (
+            self.sprue_ui.picked_world_point,
+            self.sprue_ui.picked_world_normal,
+        );
+        if self.sprue_ui.cached_preview.is_none() || self.sprue_ui.cached_for_pick != pick {
+            self.refresh_sprue_preview();
+        }
+    }
+
     pub(crate) fn open_sprue_studio(&mut self) {
-        let primary_id = self
-            .selected
-            .filter(|id| self.selected_set.contains(id))
-            .or_else(|| {
-                self.job
-                    .instances
-                    .iter()
-                    .find(|i| self.selected_set.contains(&i.id))
-                    .map(|i| i.id)
-            });
-        let Some(target_id) = primary_id else {
+        let Some(target_id) = self.ordered_selected_ids().into_iter().next() else {
             self.status = "Select a part to open Sprue Studio.".to_owned();
             return;
         };
 
-        if self.error_inspect.is_some() {
-            self.close_error_inspection();
-        }
-        if self.label_ui.open {
-            self.close_labels_studio();
-        }
-        if self.measure_ui.open {
-            self.close_measure_studio();
-        }
-        self.rotate_gizmo_open = false;
-        self.drag_state = None;
-        self.rotate_drag = None;
-        self.clear_align_face_mode();
-        self.zoom_rect_mode = false;
-        self.zoom_rect = None;
-
-        if !self.sprue_ui.open {
-            self.sprue_ui.prev_camera = Some(self.camera);
-        }
+        self.enter_isolated_studio();
         let part_name = self
             .job
-            .instances
-            .iter()
-            .find(|i| i.id == target_id)
+            .instance(target_id)
             .and_then(|i| self.job.part(i.part_id))
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Part".to_owned());
@@ -197,10 +194,10 @@ impl NestCraftApp {
         self.sprue_ui.picked_world_normal = None;
         self.sprue_ui.show_preview = true;
         self.sprue_ui.label_text = part_name.chars().take(12).collect();
-        self.sprue_ui.group_name_edited = false;
         self.sprue_ui.group_name = String::new();
         self.sprue_ui.open = true;
 
+        self.refresh_sprue_preview();
         self.frame_sprue_studio();
         self.mark_dirty();
         self.status = "Sprue Studio opened — click on the part to place the branch (Esc to exit).".to_owned();
@@ -210,13 +207,7 @@ impl NestCraftApp {
         if !self.sprue_ui.open {
             return;
         }
-        if let Some(prev_cam) = self.sprue_ui.prev_camera.take() {
-            self.camera = prev_cam;
-        }
-        self.sprue_ui.open = false;
-        self.sprue_ui.hud_rect = None;
-        self.clear_align_face_mode();
-        self.mark_dirty();
+        self.close_active_studio();
         self.status = "Exited Sprue Studio.".to_owned();
     }
 
@@ -225,18 +216,13 @@ impl NestCraftApp {
             return;
         };
         if self.sprue_ui.view_mode_idx == 1 {
-            let cfg = self.sprue_ui.build_config();
-            if let Ok(prev) = compute_sprue_preview(
-                &self.job,
-                target_id,
-                &cfg,
-                Some(solidcraft_look::fonts::PLEX_SANS),
-            ) {
+            self.ensure_sprue_preview();
+            if let Some(prev) = &self.sprue_ui.cached_preview {
                 viewport::frame_camera_on_bounds(&mut self.camera, prev.bounds, 1.35);
                 return;
             }
         }
-        if let Some(inst) = self.job.instances.iter().find(|i| i.id == target_id)
+        if let Some(inst) = self.job.instance(target_id)
             && let Some(proto) = self.job.part(inst.part_id)
         {
             let wb = proto.mesh.world_bounds(&inst.transform);
@@ -263,47 +249,21 @@ impl NestCraftApp {
         let mut preview_changed = false;
         let mut reframe = false;
 
-        let content = ctx.content_rect();
-        let anchor_pos = egui::pos2(content.right() - 16.0, content.top() + 92.0);
+        self.ensure_sprue_preview();
+        let metrics_opt = self.sprue_ui.cached_preview.as_ref().map(|p| p.metrics);
 
-        let cfg_snapshot = self.sprue_ui.build_config();
-        let metrics_opt = compute_sprue_preview(
-            &self.job,
-            target_id,
-            &cfg_snapshot,
-            Some(solidcraft_look::fonts::PLEX_SANS),
-        )
-        .ok()
-        .map(|p| p.metrics);
-
-        Container::new(ctx, Surface::Window)
-            .window("Sprue Tree Studio")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .movable(true)
-            .pivot(egui::Align2::RIGHT_TOP)
-            .default_pos(anchor_pos)
+        floating_tool_window(ctx, "Sprue Tree Studio", &mut open, 92.0)
             .show(ctx, |ui| {
                 ui.set_min_width(340.0);
 
                 // --- Anchor Point & Direction ---
-                let prev_place = self.sprue_ui.placement_mode_idx;
-                row(ui, "Anchor", |ui| {
-                    ui.push_id("sprue_place_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut self.sprue_ui.placement_mode_idx,
-                            &["Pick on Part", "Global XYZ Side"],
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                });
-                if self.sprue_ui.placement_mode_idx != prev_place {
+                if dense_segmented_row(
+                    ui,
+                    "sprue_place_seg",
+                    "Anchor",
+                    &mut self.sprue_ui.placement_mode_idx,
+                    &["Pick on Part", "Global XYZ Side"],
+                ) {
                     preview_changed = true;
                 }
 
@@ -333,45 +293,15 @@ impl NestCraftApp {
                         self.sprue_ui.snap_to_global_xyz = !self.sprue_ui.snap_to_global_xyz;
                         preview_changed = true;
                     }
-                } else {
-                    row(ui, "Global Side", |ui| {
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                for side in [
-                                    GlobalAxisSide::NegX,
-                                    GlobalAxisSide::PosX,
-                                    GlobalAxisSide::NegY,
-                                ] {
-                                    let tone = if self.sprue_ui.global_side == side {
-                                        Button::Primary
-                                    } else {
-                                        Button::Small
-                                    };
-                                    if button(ui, side.label(), tone).clicked() {
-                                        self.sprue_ui.global_side = side;
-                                        preview_changed = true;
-                                    }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                for side in [
-                                    GlobalAxisSide::PosY,
-                                    GlobalAxisSide::PosZ,
-                                    GlobalAxisSide::NegZ,
-                                ] {
-                                    let tone = if self.sprue_ui.global_side == side {
-                                        Button::Primary
-                                    } else {
-                                        Button::Small
-                                    };
-                                    if button(ui, side.label(), tone).clicked() {
-                                        self.sprue_ui.global_side = side;
-                                        preview_changed = true;
-                                    }
-                                }
-                            });
-                        });
-                    });
+                } else if global_side_picker(
+                    ui,
+                    &mut self.sprue_ui.global_side,
+                    &[
+                        [GlobalAxisSide::NegX, GlobalAxisSide::PosX, GlobalAxisSide::NegY],
+                        [GlobalAxisSide::PosY, GlobalAxisSide::PosZ, GlobalAxisSide::NegZ],
+                    ],
+                ) {
+                    preview_changed = true;
                 }
 
                 ui.separator();
@@ -437,37 +367,9 @@ impl NestCraftApp {
                 ui.separator();
 
                 // --- Multiplication & Spine Layout ---
-                row(ui, "Copies", |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut self.sprue_ui.copies)
-                                    .range(1..=200)
-                                    .speed(0.2)
-                                    .prefix("×"),
-                            )
-                            .changed()
-                        {
-                            preview_changed = true;
-                        }
-                        for preset in [1usize, 4, 6, 8, 12] {
-                            let lbl = if preset == 1 {
-                                "1".to_owned()
-                            } else {
-                                format!("×{preset}")
-                            };
-                            let tone = if self.sprue_ui.copies == preset {
-                                Button::Primary
-                            } else {
-                                Button::Small
-                            };
-                            if button(ui, &lbl, tone).clicked() {
-                                self.sprue_ui.copies = preset;
-                                preview_changed = true;
-                            }
-                        }
-                    });
-                });
+                if copies_preset_row(ui, &mut self.sprue_ui.copies, &[1, 4, 6, 8, 12]) {
+                    preview_changed = true;
+                }
 
                 if checkbox_row(
                     ui,
@@ -480,43 +382,25 @@ impl NestCraftApp {
                 }
 
                 if self.sprue_ui.connect_spine {
-                    let prev_layout = self.sprue_ui.layout_idx;
-                    row(ui, "Cluster Layout", |ui| {
-                        ui.push_id("sprue_layout_seg", |ui| {
-                            segmented(
-                                ui,
-                                &mut self.sprue_ui.layout_idx,
-                                &["Wheel (Radial)", "Tree (Spine)"],
-                                Segments {
-                                    dense: true,
-                                    ..Default::default()
-                                },
-                            )
-                        })
-                        .inner
-                    });
-                    if self.sprue_ui.layout_idx != prev_layout {
+                    if dense_segmented_row(
+                        ui,
+                        "sprue_layout_seg",
+                        "Cluster Layout",
+                        &mut self.sprue_ui.layout_idx,
+                        &["Wheel (Radial)", "Tree (Spine)"],
+                    ) {
                         preview_changed = true;
                         reframe = true;
                     }
 
                     if self.sprue_ui.layout_idx == 0 {
-                        let prev_hub = self.sprue_ui.wheel_hub_idx;
-                        row(ui, "Hub Style", |ui| {
-                            ui.push_id("sprue_hub_seg", |ui| {
-                                segmented(
-                                    ui,
-                                    &mut self.sprue_ui.wheel_hub_idx,
-                                    &["Solid Post", "Open Ring"],
-                                    Segments {
-                                        dense: true,
-                                        ..Default::default()
-                                    },
-                                )
-                            })
-                            .inner
-                        });
-                        if self.sprue_ui.wheel_hub_idx != prev_hub {
+                        if dense_segmented_row(
+                            ui,
+                            "sprue_hub_seg",
+                            "Hub Style",
+                            &mut self.sprue_ui.wheel_hub_idx,
+                            &["Solid Post", "Open Ring"],
+                        ) {
                             preview_changed = true;
                         }
 
@@ -533,25 +417,14 @@ impl NestCraftApp {
                                 preview_changed = true;
                             }
                         });
-                    } else {
-                        let prev_pat = self.sprue_ui.tree_pattern_idx;
-                        row(ui, "Tree Pattern", |ui| {
-                            ui.push_id("sprue_tree_pat_seg", |ui| {
-                                segmented(
-                                    ui,
-                                    &mut self.sprue_ui.tree_pattern_idx,
-                                    &["1-Sided", "2-Sided", "4-Way"],
-                                    Segments {
-                                        dense: true,
-                                        ..Default::default()
-                                    },
-                                )
-                            })
-                            .inner
-                        });
-                        if self.sprue_ui.tree_pattern_idx != prev_pat {
-                            preview_changed = true;
-                        }
+                    } else if dense_segmented_row(
+                        ui,
+                        "sprue_tree_pat_seg",
+                        "Tree Pattern",
+                        &mut self.sprue_ui.tree_pattern_idx,
+                        &["1-Sided", "2-Sided", "4-Way"],
+                    ) {
+                        preview_changed = true;
                     }
 
                     row(ui, "Spine Ø", |ui| {
@@ -666,16 +539,11 @@ impl NestCraftApp {
 
                 ui.separator();
                 row(ui, "Group Name", |ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.sprue_ui.group_name)
-                                .hint_text("Auto (e.g. Sprue Wheel: Part ×6)")
-                                .desired_width(190.0),
-                        )
-                        .changed()
-                    {
-                        self.sprue_ui.group_name_edited = true;
-                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sprue_ui.group_name)
+                            .hint_text("Auto (e.g. Sprue Wheel: Part ×6)")
+                            .desired_width(190.0),
+                    );
                 });
 
                 if let Some(m) = metrics_opt {
@@ -716,6 +584,7 @@ impl NestCraftApp {
             });
 
         if preview_changed {
+            self.refresh_sprue_preview();
             self.mark_dirty();
         }
         if reframe {
@@ -746,13 +615,9 @@ impl NestCraftApp {
             Some(solidcraft_look::fonts::PLEX_SANS),
         ) {
             Ok(res) => {
-                self.selected_set.clear();
-                for &id in &res.part_instance_ids {
-                    self.selected_set.insert(id);
-                }
-                self.selected_set.insert(res.sprue_instance_id);
-                self.selected = Some(res.sprue_instance_id);
-                self.selection_anchor = Some(res.sprue_instance_id);
+                let mut sel = res.part_instance_ids;
+                sel.push(res.sprue_instance_id);
+                self.select_instances(&sel);
                 self.close_sprue_studio();
                 self.status = format!(
                     "Created Sprue Group (×{} parts, {:.1}×{:.1}×{:.1} mm)",
