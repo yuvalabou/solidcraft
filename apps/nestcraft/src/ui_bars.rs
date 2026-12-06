@@ -491,19 +491,32 @@ impl NestCraftApp {
                                 {
                                     self.open_boolean_dialog();
                                 }
+                                if icon_label_button(
+                                    ui,
+                                    "Cut / Split",
+                                    "resize",
+                                    !self.job.instances.is_empty() && self.calc_task.is_none(),
+                                    self.split_ui.open,
+                                )
+                                .backing_on_hover_text(
+                                    "Split selected part(s) along World/Local X/Y/Z or a picked Part Plane with optional alignment pins",
+                                )
+                                .clicked()
+                                {
+                                    if self.split_ui.open {
+                                        self.close_split_dialog();
+                                    } else {
+                                        self.open_split_dialog();
+                                    }
+                                }
 
                                 StageBar::separator(ui);
 
-                                const PLACEHOLDERS: [(&str, &str, &str); 3] = [
+                                const PLACEHOLDERS: [(&str, &str, &str); 2] = [
                                     (
                                         "Shell",
                                         "mesh_body",
                                         "Hollow selected part with configurable wall thickness & drain holes (coming soon)",
-                                    ),
-                                    (
-                                        "Cut / Split",
-                                        "resize",
-                                        "Slice selected part along a plane with optional alignment pins (coming soon)",
                                     ),
                                     (
                                         "Offset",

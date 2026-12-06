@@ -1268,12 +1268,150 @@ pub fn append_stair_highlight(scene: &mut GpuScene, rep: &nestcraft_core::stair:
     }
 }
 
-/// Build a combined depth-tested highlight [`GpuScene`] for active stair, collision, and interlock overlays.
+/// Live 3D viewport preview parameters for the Cut / Split modal.
+#[derive(Debug, Clone)]
+pub struct SplitOverlayPreview {
+    /// Active cutting plane in world space.
+    pub plane: nestcraft_core::cut::CutPlane,
+    /// Combined world AABB of the target part(s) being split.
+    pub bounds: Aabb,
+    /// Planned alignment pin positions on the cut plane.
+    pub pins: Vec<nestcraft_core::cut::PlacedPin>,
+    /// Which half receives protruding male pins.
+    pub pin_side: nestcraft_core::cut::PinSide,
+    /// Which side(s) will be kept.
+    pub keep: nestcraft_core::cut::CutKeep,
+}
+
+/// Append a translucent cutting plane quad, border, `+` normal arrow, and optional
+/// alignment pin markers into `scene`.
+pub fn append_split_preview(scene: &mut GpuScene, preview: &SplitOverlayPreview) {
+    let (u, v, n) = preview.plane.basis();
+    let [bmin, bmax] = preview.bounds;
+
+    // Project all 8 corners of the target AABB into plane `(u, v)` space so the preview
+    // plane cleanly spans the target regardless of plane angle.
+    let mut min_u = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for &x in &[bmin[0], bmax[0]] {
+        for &y in &[bmin[1], bmax[1]] {
+            for &z in &[bmin[2], bmax[2]] {
+                let uv = preview.plane.project_2d([x, y, z], u, v);
+                min_u = min_u.min(uv[0]);
+                max_u = max_u.max(uv[0]);
+                min_v = min_v.min(uv[1]);
+                max_v = max_v.max(uv[1]);
+            }
+        }
+    }
+    if !min_u.is_finite() || !min_v.is_finite() {
+        return;
+    }
+
+    let pad = 10.0_f32;
+    let u0 = min_u - pad;
+    let u1 = max_u + pad;
+    let v0 = min_v - pad;
+    let v1 = max_v + pad;
+
+    let c00 = preview.plane.lift_3d([u0, v0], 0.0, u, v, n);
+    let c10 = preview.plane.lift_3d([u1, v0], 0.0, u, v, n);
+    let c11 = preview.plane.lift_3d([u1, v1], 0.0, u, v, n);
+    let c01 = preview.plane.lift_3d([u0, v1], 0.0, u, v, n);
+
+    let fill_col = scene.color([38, 198, 218, 72]);
+    let neg_n = [-n[0], -n[1], -n[2]];
+    // Double-sided translucent quad so the plane is visible from both sides.
+    for pt in [c00, c10, c11, c00, c11, c01] {
+        scene.trans_tri(pt, n, fill_col);
+    }
+    for pt in [c00, c11, c10, c00, c01, c11] {
+        scene.trans_tri(pt, neg_n, fill_col);
+    }
+
+    let edge_col = scene.color([56, 224, 245, 245]);
+    scene.lifted_line(c00, c10, edge_col, 2.2, [[0.0; 3]; 2]);
+    scene.lifted_line(c10, c11, edge_col, 2.2, [[0.0; 3]; 2]);
+    scene.lifted_line(c11, c01, edge_col, 2.2, [[0.0; 3]; 2]);
+    scene.lifted_line(c01, c00, edge_col, 2.2, [[0.0; 3]; 2]);
+
+    // `+` normal direction arrow at the center of the plane quad.
+    let center = preview
+        .plane
+        .lift_3d([0.5 * (u0 + u1), 0.5 * (v0 + v1)], 0.0, u, v, n);
+    let arrow_len = ((u1 - u0).max(v1 - v0) * 0.18).clamp(8.0, 28.0);
+    let tip = [
+        center[0] + n[0] * arrow_len,
+        center[1] + n[1] * arrow_len,
+        center[2] + n[2] * arrow_len,
+    ];
+    let head = arrow_len * 0.25;
+    let arrow_col = match preview.keep {
+        nestcraft_core::cut::CutKeep::Negative => scene.color([180, 190, 200, 180]),
+        _ => scene.color([255, 224, 90, 255]),
+    };
+    scene.lifted_line(center, tip, arrow_col, 2.8, [[0.0; 3]; 2]);
+    let head_u1 = [
+        tip[0] - n[0] * head + u[0] * (head * 0.5),
+        tip[1] - n[1] * head + u[1] * (head * 0.5),
+        tip[2] - n[2] * head + u[2] * (head * 0.5),
+    ];
+    let head_u2 = [
+        tip[0] - n[0] * head - u[0] * (head * 0.5),
+        tip[1] - n[1] * head - u[1] * (head * 0.5),
+        tip[2] - n[2] * head - u[2] * (head * 0.5),
+    ];
+    scene.lifted_line(tip, head_u1, arrow_col, 2.4, [[0.0; 3]; 2]);
+    scene.lifted_line(tip, head_u2, arrow_col, 2.4, [[0.0; 3]; 2]);
+
+    // Alignment pin / socket preview markers.
+    if !preview.pins.is_empty() {
+        let pin_dir = match preview.pin_side {
+            nestcraft_core::cut::PinSide::Negative => n,
+            nestcraft_core::cut::PinSide::Positive => neg_n,
+        };
+        let pin_col = scene.color([255, 165, 50, 255]);
+        let segs = 16usize;
+        for pin in &preview.pins {
+            let mut prev_base: Option<[f32; 3]> = None;
+            let mut prev_top: Option<[f32; 3]> = None;
+            for k in 0..=segs {
+                let ang = (k as f32) * (std::f32::consts::TAU / segs as f32);
+                let ca = ang.cos() * pin.radius_mm;
+                let sa = ang.sin() * pin.radius_mm;
+                let b_pt = [
+                    pin.center_world[0] + u[0] * ca + v[0] * sa,
+                    pin.center_world[1] + u[1] * ca + v[1] * sa,
+                    pin.center_world[2] + u[2] * ca + v[2] * sa,
+                ];
+                let t_pt = [
+                    b_pt[0] + pin_dir[0] * pin.height_mm,
+                    b_pt[1] + pin_dir[1] * pin.height_mm,
+                    b_pt[2] + pin_dir[2] * pin.height_mm,
+                ];
+                if let (Some(pb), Some(pt)) = (prev_base, prev_top) {
+                    scene.lifted_line(pb, b_pt, pin_col, 2.2, [[0.0; 3]; 2]);
+                    scene.lifted_line(pt, t_pt, pin_col, 2.0, [[0.0; 3]; 2]);
+                }
+                if k % 4 == 0 && k < segs {
+                    scene.lifted_line(b_pt, t_pt, pin_col, 1.8, [[0.0; 3]; 2]);
+                }
+                prev_base = Some(b_pt);
+                prev_top = Some(t_pt);
+            }
+        }
+    }
+}
+
+/// Build a combined depth-tested highlight [`GpuScene`] for active stair, collision, interlock, and split overlays.
 pub fn build_analysis_highlight_scene(
     job: &BuildJob,
     collision_rep: Option<&nestcraft_core::collision::CollisionReport>,
     interlock_rep: Option<&nestcraft_core::interlock::InterlockReport>,
     stair_rep: Option<&nestcraft_core::stair::StairReport>,
+    split_preview: Option<&SplitOverlayPreview>,
 ) -> GpuScene {
     let mut scene = GpuScene::with_palette(Palette::default());
     if let Some(rep) = stair_rep {
@@ -1284,6 +1422,9 @@ pub fn build_analysis_highlight_scene(
     }
     if let Some(rep) = interlock_rep {
         append_interlock_highlight(&mut scene, job, rep);
+    }
+    if let Some(preview) = split_preview {
+        append_split_preview(&mut scene, preview);
     }
     scene
 }
@@ -1928,7 +2069,7 @@ mod tests {
             .expect("b");
 
         let rep = nestcraft_core::collision::detect_collisions(&job, None, 3.0);
-        let hl = build_analysis_highlight_scene(&job, Some(&rep), None, None);
+        let hl = build_analysis_highlight_scene(&job, Some(&rep), None, None, None);
         assert!(hl.xray.is_empty(), "collision highlight should not use xray");
         assert!(hl.overlay.is_empty(), "collision highlight should not draw un-occluded overlay lines");
         assert!(!hl.trans.is_empty(), "expected depth-tested translucent yellow overlap quads");
@@ -1950,7 +2091,7 @@ mod tests {
             peeling_order: Vec::new(),
             checked_components: 1,
         };
-        let combined = build_analysis_highlight_scene(&job, Some(&rep), Some(&irep), None);
+        let combined = build_analysis_highlight_scene(&job, Some(&rep), Some(&irep), None, None);
         assert!(combined.xray.is_empty(), "analysis highlight must stay depth-tested");
         assert!(!combined.lines.is_empty(), "expected wireframe and cluster link lines");
     }
@@ -1995,7 +2136,7 @@ mod tests {
             nestcraft_core::stair::StairConfig::default(),
             None,
         );
-        let flat_hl = build_analysis_highlight_scene(&job, None, None, Some(&flat_rep));
+        let flat_hl = build_analysis_highlight_scene(&job, None, None, Some(&flat_rep), None);
         assert!(flat_hl.tris.is_empty(), "axis-aligned cube should emit no stair tris");
 
         if let Some(inst) = job.instances.iter_mut().find(|i| i.id == iid) {
@@ -2007,7 +2148,7 @@ mod tests {
             nestcraft_core::stair::StairConfig::default(),
             None,
         );
-        let tilted_hl = build_analysis_highlight_scene(&job, None, None, Some(&tilted_rep));
+        let tilted_hl = build_analysis_highlight_scene(&job, None, None, Some(&tilted_rep), None);
         assert!(tilted_hl.xray.is_empty(), "stair highlight must stay depth-tested");
         assert!(tilted_hl.overlay.is_empty(), "stair highlight must not draw xray overlay");
         assert!(!tilted_hl.tris.is_empty(), "tilted cube should emit depth-tested stair tris");

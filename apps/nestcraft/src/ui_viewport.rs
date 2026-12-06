@@ -482,7 +482,8 @@ impl NestCraftApp {
             let label_active_iid = self.label_ui.active_target().map(|(id, _)| id);
             let sprue_picking = self.sprue_ui.open && self.sprue_ui.placement_mode_idx == 0;
             let sprue_active_iid = self.sprue_ui.target_instance_id;
-            let studio_picking = label_picking || sprue_picking;
+            let split_picking = self.split_ui.open && self.split_ui.picking_face;
+            let studio_picking = label_picking || sprue_picking || split_picking;
             let over_studio_hud = resp.hover_pos().is_some_and(|p| {
                 self.label_ui.hud_rect.is_some_and(|r| r.contains(p))
                     || self.sprue_ui.hud_rect.is_some_and(|r| r.contains(p))
@@ -506,6 +507,8 @@ impl NestCraftApp {
                     label_active_iid
                 } else if sprue_picking {
                     sprue_active_iid
+                } else if split_picking {
+                    None
                 } else {
                     self.align_face_target
                 };
@@ -564,6 +567,10 @@ impl NestCraftApp {
                             "Picked sprue branch anchor at ({:.1}, {:.1}, {:.1}) mm",
                             pick.world_point[0], pick.world_point[1], pick.world_point[2]
                         );
+                    }
+                } else if split_picking {
+                    if let Some(pick) = viewport::pick_face(&self.job, &self.camera, rect, pos, None) {
+                        self.on_split_face_picked(&pick);
                     }
                 } else if isolated_view {
                     // Isolated viewport (Part Repair / Label Studio): ignore build-chamber part selection clicks.
@@ -633,6 +640,7 @@ impl NestCraftApp {
                 let mut ungroup_sel = false;
                 let mut assign_group: Option<GroupId> = None;
                 let mut align_face = false;
+                let mut open_split = false;
                 let mut shells_to_parts = false;
                 let mut merge_parts = false;
                 let mut export_sel = false;
@@ -731,6 +739,10 @@ impl NestCraftApp {
                     ui.separator();
                     if icon_label_button(ui, "Align Face to Z", "sls_orient_lock", true, false).clicked() {
                         align_face = true;
+                        ui.close();
+                    }
+                    if icon_label_button(ui, "Cut / Split...", "resize", true, false).clicked() {
+                        open_split = true;
                         ui.close();
                     }
                     if ui.button("Shells to Parts").clicked() {
@@ -853,6 +865,9 @@ impl NestCraftApp {
                     if let Some(sel) = self.selected {
                         self.start_align_face_mode(sel);
                     }
+                } else if open_split {
+                    self.viewport_ctx_menu = None;
+                    self.open_split_dialog();
                 } else if shells_to_parts {
                     self.viewport_ctx_menu = None;
                     let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();

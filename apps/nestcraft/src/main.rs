@@ -123,6 +123,7 @@ impl eframe::App for NestCraftApp {
         self.draw_labels_modal(&ctx);
         self.draw_sprue_modal(&ctx);
         self.draw_boolean_modal(&ctx);
+        self.draw_split_modal(&ctx);
         self.draw_color_picker_modal(&ctx);
         self.draw_export_stl_modal(&ctx);
         self.draw_report_modal(&ctx);

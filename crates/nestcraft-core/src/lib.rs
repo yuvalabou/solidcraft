@@ -13,6 +13,7 @@ pub mod boolean;
 pub mod cleaning_sheet;
 pub mod collision;
 pub mod compact;
+pub mod cut;
 pub mod interlock;
 pub mod io;
 pub mod label;

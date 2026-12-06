@@ -129,6 +129,11 @@ pub(crate) enum CalcOutcome {
         keep_originals: bool,
     },
     BooleanFailed(String),
+    SplitReady {
+        results: Vec<crate::ui_modals::split::SplitInstanceOutput>,
+        keep_originals: bool,
+    },
+    SplitFailed(String),
 }
 
 pub(crate) struct BackgroundCalcTask {
@@ -345,6 +350,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) label_ui: crate::ui_modals::labels::LabelUiState,
     pub(crate) sprue_ui: crate::ui_modals::sprue::SprueUiState,
     pub(crate) boolean_ui: crate::ui_modals::boolean::BooleanUiState,
+    pub(crate) split_ui: crate::ui_modals::split::SplitUiState,
     pub(crate) color_picker_open: bool,
     pub(crate) color_picker_rgb: [u8; 3],
     pub(crate) color_picker_undo_pushed: bool,
@@ -1082,6 +1088,7 @@ impl NestCraftApp {
             label_ui: crate::ui_modals::labels::LabelUiState::default(),
             sprue_ui: crate::ui_modals::sprue::SprueUiState::default(),
             boolean_ui: crate::ui_modals::boolean::BooleanUiState::default(),
+            split_ui: crate::ui_modals::split::SplitUiState::default(),
             color_picker_open: false,
             color_picker_rgb: [220, 220, 220],
             color_picker_undo_pushed: false,
@@ -2730,6 +2737,11 @@ impl NestCraftApp {
                     self.status = "Cancelled face alignment".to_owned();
                     return;
                 }
+                if self.split_ui.open && self.split_ui.picking_face {
+                    self.split_ui.picking_face = false;
+                    self.status = "Cancelled split face picking".to_owned();
+                    return;
+                }
                 if self.zoom_rect_mode || self.zoom_rect.is_some() {
                     self.zoom_rect_mode = false;
                     self.zoom_rect = None;
@@ -2870,6 +2882,7 @@ impl NestCraftApp {
             .stair_highlight_open
             .then_some(self.stair_report.as_ref())
             .flatten();
+        let split_preview = self.current_split_overlay_preview();
         let col_empty = col.is_none_or(|rep| {
             rep.colliding_ids.is_empty()
                 && rep.overlap_voxels.is_empty()
@@ -2879,11 +2892,11 @@ impl NestCraftApp {
         });
         let il_empty = il.is_none_or(|rep| rep.trapped_ids.is_empty());
         let st_empty = st.is_none_or(|rep| rep.faces.is_empty());
-        let is_empty = col_empty && il_empty && st_empty;
+        let is_empty = col_empty && il_empty && st_empty && split_preview.is_none();
         if is_empty && !self.collision_overlay_nonempty {
             return;
         }
-        let hl = viewport::build_analysis_highlight_scene(&self.job, col, il, st);
+        let hl = viewport::build_analysis_highlight_scene(&self.job, col, il, st, split_preview.as_ref());
         if let Ok(mut guard) = self.hl_slot.lock() {
             *guard = Some(hl);
         }
@@ -3736,6 +3749,74 @@ impl NestCraftApp {
                     CalcOutcome::BooleanFailed(err) => {
                         self.boolean_ui.last_error = Some(err.clone());
                         self.status = format!("Boolean failed: {err}");
+                    }
+                    CalcOutcome::SplitReady {
+                        results,
+                        keep_originals,
+                    } => {
+                        let total_pins: usize = results.iter().map(|r| r.placed_pins).sum();
+                        let all_watertight = results.iter().all(|r| r.watertight_all);
+                        let repaired_any = results.iter().any(|r| r.repaired_any);
+                        let first_pin_note = results.iter().find_map(|r| r.pin_note.clone());
+                        let source_ids: Vec<InstanceId> = results.iter().map(|r| r.source_id).collect();
+                        let entries: Vec<_> = results
+                            .into_iter()
+                            .map(|r| (r.source_id, r.positive, r.negative))
+                            .collect();
+
+                        self.push_undo();
+                        match self.job.apply_split_results(entries, keep_originals) {
+                            Ok(created_ids) if !created_ids.is_empty() => {
+                                if !keep_originals {
+                                    for id in &source_ids {
+                                        self.euler_edit.remove(id);
+                                    }
+                                }
+                                self.close_split_dialog();
+                                self.selected = created_ids.first().copied();
+                                self.selected_set.clear();
+                                for &cid in &created_ids {
+                                    self.selected_set.insert(cid);
+                                }
+                                self.mark_dirty();
+                                let quality = if all_watertight {
+                                    if repaired_any {
+                                        "watertight, auto-repaired"
+                                    } else {
+                                        "watertight"
+                                    }
+                                } else {
+                                    "non-manifold — run Repair Mesh if needed"
+                                };
+                                let pin_str = if total_pins > 0 {
+                                    format!(", {total_pins} alignment pin(s)")
+                                } else if let Some(note) = first_pin_note {
+                                    format!(" ({note})")
+                                } else {
+                                    String::new()
+                                };
+                                self.status = format!(
+                                    "Split complete: {} part(s) created ({quality}{pin_str})",
+                                    created_ids.len()
+                                );
+                            }
+                            Ok(_) => {
+                                self.undo_stack.pop();
+                                let msg = "Split produced no output parts (check Keep mode and plane position).".to_owned();
+                                self.split_ui.last_error = Some(msg.clone());
+                                self.status = msg;
+                            }
+                            Err(e) => {
+                                self.undo_stack.pop();
+                                let msg = format!("Split failed: {e}");
+                                self.split_ui.last_error = Some(msg.clone());
+                                self.status = msg;
+                            }
+                        }
+                    }
+                    CalcOutcome::SplitFailed(err) => {
+                        self.split_ui.last_error = Some(err.clone());
+                        self.status = format!("Split failed: {err}");
                     }
                 }
                 if self.interlock_check_active && self.interlock_dirty && self.calc_task.is_none() {

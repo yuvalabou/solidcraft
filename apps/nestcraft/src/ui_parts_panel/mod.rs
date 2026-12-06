@@ -378,6 +378,12 @@ impl NestCraftApp {
                 TreeAction::OpenBoolean => {
                     self.open_boolean_dialog();
                 }
+                TreeAction::OpenSplit(id) => {
+                    if !self.selected_set.contains(&id) {
+                        self.select_instance(Some(id));
+                    }
+                    self.open_split_dialog();
+                }
             }
         }
     }

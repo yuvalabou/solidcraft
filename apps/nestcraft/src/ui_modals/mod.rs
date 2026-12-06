@@ -12,6 +12,7 @@ pub(crate) mod nest3d_profiler;
 mod overlays;
 mod report;
 mod sinterbox;
+pub(crate) mod split;
 pub(crate) mod sprue;
 mod transform;
 

@@ -44,6 +44,7 @@ pub(super) enum TreeAction {
     SelectGroup(GroupId),
     MergeSelected,
     OpenBoolean,
+    OpenSplit(InstanceId),
 }
 
 #[derive(Clone)]
@@ -841,6 +842,10 @@ fn draw_instance_context_menu(
             .clicked()
         {
             actions.push(TreeAction::OpenBoolean);
+            ui.close();
+        }
+        if icon_label_button(ui, "Cut / Split...", "resize", true, false).clicked() {
+            actions.push(TreeAction::OpenSplit(inst.id));
             ui.close();
         }
         if icon_label_button(ui, "Create Sinterbox...", "sls_sinterbox", true, false).clicked() {

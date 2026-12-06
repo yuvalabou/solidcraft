@@ -1849,6 +1849,55 @@ impl BuildJob {
         Ok(new_id)
     }
 
+    /// Insert world-space positive (`+`) and/or negative (`-`) meshes produced by a plane split
+    /// into the build job, optionally removing the source instances that were split.
+    pub fn apply_split_results(
+        &mut self,
+        entries: Vec<(InstanceId, Option<TriMesh>, Option<TriMesh>)>,
+        keep_originals: bool,
+    ) -> Result<Vec<InstanceId>> {
+        let mut created_ids: Vec<InstanceId> = Vec::new();
+        let mut to_remove: Vec<InstanceId> = Vec::new();
+
+        for (source_id, positive, negative) in entries {
+            if positive.is_none() && negative.is_none() {
+                continue;
+            }
+            let src_inst = self.instance(source_id).cloned();
+            let base_name = src_inst
+                .as_ref()
+                .and_then(|inst| self.part(inst.part_id))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "Part".to_owned());
+            let inherited_group = src_inst.as_ref().and_then(|s| s.group_id);
+            let inherited_color = src_inst.as_ref().and_then(|s| s.color);
+            let inherited_transparent = src_inst.as_ref().is_some_and(|s| s.transparent);
+
+            for (mesh_opt, suffix) in [(positive, "+"), (negative, "-")] {
+                if let Some(mesh) = mesh_opt {
+                    let name = format!("{base_name} ({suffix})");
+                    let pid = self.add_part(name, Arc::new(mesh));
+                    let new_id = self.add_instance(pid, IDENTITY_TRANSFORM)?;
+                    if let Some(new_inst) = self.instances.iter_mut().find(|i| i.id == new_id) {
+                        new_inst.group_id = inherited_group;
+                        new_inst.color = inherited_color;
+                        new_inst.transparent = inherited_transparent;
+                    }
+                    created_ids.push(new_id);
+                }
+            }
+            if !keep_originals {
+                to_remove.push(source_id);
+            }
+        }
+
+        for id in to_remove {
+            self.remove_instance(id);
+        }
+
+        Ok(created_ids)
+    }
+
     /// Return `true` when `inst` is visible (neither itself nor its group is hidden).
     pub fn is_instance_visible(&self, inst: &PartInstance) -> bool {
         if inst.hidden {
