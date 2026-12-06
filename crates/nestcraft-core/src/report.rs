@@ -432,6 +432,8 @@ pub struct BuildReport {
     pub inserts_total_cost: f64,
     /// Combined per-part add-ons (`finishing_total_cost + inserts_total_cost`).
     pub addons_total_cost: f64,
+    /// Total number of threaded inserts across all included parts on the platform.
+    pub total_inserts: u32,
     /// Aggregated batch hardware procurement counts (`(thread_label, total_qty)`).
     pub insert_procurement: Vec<(String, u32)>,
     /// Subtotal before margin (`Handling + Printing + Material + Add-ons`) for full build.
@@ -568,7 +570,8 @@ impl BuildReport {
                     } else {
                         ins.thread.trim().to_owned()
                     };
-                    *insert_totals.entry(key).or_insert(0) += ins.qty_per_part;
+                    let entry = insert_totals.entry(key).or_insert(0);
+                    *entry = entry.saturating_add(ins.qty_per_part);
                 }
             }
 
@@ -738,6 +741,9 @@ impl BuildReport {
         }
 
         let insert_procurement: Vec<(String, u32)> = insert_totals.into_iter().collect();
+        let total_inserts: u32 = insert_procurement
+            .iter()
+            .fold(0u32, |acc, &(_, qty)| acc.saturating_add(qty));
 
         let total_build_height_mm = if n == 0 {
             0.0
@@ -777,6 +783,7 @@ impl BuildReport {
             finishing_total_cost,
             inserts_total_cost,
             addons_total_cost,
+            total_inserts,
             insert_procurement,
             total_build_cost,
             total_parts_cost,
@@ -866,6 +873,14 @@ impl BuildReport {
         } else {
             String::new()
         };
+        let total_inserts_row_html = if self.total_inserts > 0 {
+            format!(
+                "<tr><td class=\"lbl\" colspan=\"3\">Total Inserts:</td><td class=\"num\">{}</td></tr>",
+                self.total_inserts
+            )
+        } else {
+            String::new()
+        };
         let procurement_html = if self.insert_procurement.is_empty() {
             String::new()
         } else {
@@ -875,7 +890,8 @@ impl BuildReport {
                 .map(|(thread, qty)| format!("<strong>{qty}&times; {}</strong>", escape_html(thread)))
                 .collect();
             format!(
-                "<p style=\"font-size:9pt;margin:8px 0;\">Hardware Procurement: {}</p>",
+                "<p style=\"font-size:9pt;margin:8px 0;\">Hardware Procurement (<strong>{} total inserts</strong>): {}</p>",
+                self.total_inserts,
                 items.join(" &nbsp;|&nbsp; ")
             )
         };
@@ -1046,6 +1062,7 @@ impl BuildReport {
             <tr><td class=\"lbl\" colspan=\"2\">Platform Density:</td><td class=\"num\" colspan=\"2\">{dens:.2}</td></tr>\n\
             <tr><td class=\"lbl\">Machine:</td><td class=\"num\" colspan=\"3\">{machine}</td></tr>\n\
             <tr><td class=\"lbl\">Material:</td><td>{mat_code}</td><td class=\"num\">{weight:.2}</td><td class=\"num\">Kg</td></tr>\n\
+            {total_inserts_row_html}\n\
           </tbody>\n\
         </table>\n\
       </div>\n\
@@ -1079,6 +1096,7 @@ impl BuildReport {
             n = self.included_parts.len(),
             dens = self.platform_density_pct,
             weight = self.platform_weight_kg,
+            total_inserts_row_html = total_inserts_row_html,
             handling = format_money_1dp(self.handling_cost),
             print_b = format_money_1dp(self.printing_build_cost),
             print_p = format_money_1dp(self.printing_parts_cost),
@@ -1099,7 +1117,7 @@ impl BuildReport {
     /// Render a CSV build summary and consolidated part table.
     pub fn to_csv(&self) -> String {
         let mut out = format!(
-            "Created At,{}\nMachine,{}\nMaterial,{}\nCurrency,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Price,{:.2}\n\nQty,Line Type,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Line Total,Manifold\n",
+            "Created At,{}\nMachine,{}\nMaterial,{}\nCurrency,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Inserts,{}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Price,{:.2}\n\nQty,Line Type,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Line Total,Manifold\n",
             csv_cell(&self.created_at),
             csv_cell(&self.machine_name),
             csv_cell(self.material.name),
@@ -1120,6 +1138,7 @@ impl BuildReport {
             self.material_parts_cost,
             self.finishing_total_cost,
             self.inserts_total_cost,
+            self.total_inserts,
             self.total_build_cost,
             self.total_parts_cost,
             self.margin_build_price,
@@ -1696,10 +1715,16 @@ mod tests {
         assert!(rep.finishing_total_cost > 0.0);
         // 2 instances * 4 M3 inserts * (0.90 + 1.80) = 21.60 ILS
         assert!((rep.inserts_total_cost - 21.60).abs() < 1e-6);
+        assert_eq!(rep.total_inserts, 8);
         assert_eq!(rep.insert_procurement, vec![("M3".to_owned(), 8)]);
-        assert!(rep.to_html().contains("Add-ons:"));
-        assert!(rep.to_html().contains("8&times; M3"));
-        assert!(rep.to_csv().contains("AMT BLAST"));
+        let html = rep.to_html();
+        assert!(html.contains("Add-ons:"));
+        assert!(html.contains("Total Inserts:"));
+        assert!(html.contains("8 total inserts"));
+        assert!(html.contains("8&times; M3"));
+        let csv = rep.to_csv();
+        assert!(csv.contains("Total Inserts,8"));
+        assert!(csv.contains("AMT BLAST"));
         let pdf = rep.to_pdf().expect("pdf with addons");
         assert!(pdf.starts_with(b"%PDF-"));
 

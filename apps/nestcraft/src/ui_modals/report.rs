@@ -105,6 +105,16 @@ impl NestCraftApp {
                                 ui.label("");
                                 ui.label(format!("{:.1} h", rep.est_build_hours));
                                 ui.end_row();
+
+                                if rep.total_inserts > 0 {
+                                    ui.label("Total Inserts:");
+                                    ui.label("");
+                                    ui.label("");
+                                    ui.label(
+                                        egui::RichText::new(format!("{}", rep.total_inserts)).strong(),
+                                    );
+                                    ui.end_row();
+                                }
                             });
 
                         cols[1].label(egui::RichText::new("Quote Breakdown").strong());
@@ -339,7 +349,11 @@ impl NestCraftApp {
                         ui.add_space(4.0);
                         status_line(
                             ui,
-                            &format!("Hardware Procurement: {}", summary.join("  |  ")),
+                            &format!(
+                                "Hardware Procurement ({} total inserts): {}",
+                                rep.total_inserts,
+                                summary.join("  |  ")
+                            ),
                             StatusTone::Dim,
                         );
                     }

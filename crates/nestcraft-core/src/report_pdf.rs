@@ -250,7 +250,8 @@ fn build_page_content(
     // Structural rules matching sample.pdf.
     c.set_line_width(0.7);
     // Central vertical divider between metadata and pricing.
-    draw_line(&mut c, 305.0, 532.0, 305.0, 720.0);
+    let divider_bottom_y = if rep.total_inserts > 0 { 531.0 } else { 532.0 };
+    draw_line(&mut c, 305.0, divider_bottom_y, 305.0, 720.0);
     // Main header underline across both columns.
     draw_line(&mut c, 45.0, 682.0, 550.0, 682.0);
     // Short vertical divider between Build and Parts header.
@@ -289,6 +290,20 @@ fn build_page_content(
     draw_text_left(&mut c, b"F1", fs, 140.0, 562.0, rep.material.short_code);
     draw_text_right(&mut c, b"F1", fs, 264.0, 562.0, &format!("{:.2}", rep.platform_weight_kg));
     draw_text_right(&mut c, b"F1", fs, 298.0, 562.0, "Kg");
+
+    if rep.total_inserts > 0 {
+        c.set_line_width(0.55);
+        draw_line(&mut c, 45.0, 531.0, 305.0, 531.0);
+        draw_text_left(&mut c, b"F1", fs, 45.0, 537.0, "Total Inserts:");
+        draw_text_right(
+            &mut c,
+            b"F1",
+            fs,
+            298.0,
+            537.0,
+            &format!("{}", rep.total_inserts),
+        );
+    }
 
     // Right column headers (Build: | Parts:).
     draw_text_right(&mut c, b"F1", fs, 424.0, 688.0, "Build:");
@@ -419,7 +434,11 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
                     .iter()
                     .map(|(thread, qty)| format!("{qty}x {thread}"))
                     .collect();
-                let proc_text = format!("Hardware Procurement: {}", items.join("  |  "));
+                let proc_text = format!(
+                    "Hardware Procurement ({} total inserts): {}",
+                    rep.total_inserts,
+                    items.join("  |  ")
+                );
                 c.set_fill_rgb(0.25, 0.28, 0.34);
                 draw_text_left(
                     &mut c,
@@ -1058,7 +1077,10 @@ mod tests {
                 dye_color: "Black".to_owned(),
                 paint_coating: false,
                 paint_spec: String::new(),
-                inserts: vec![ThreadedInsertSpec::from_catalog("m3", 4)],
+                inserts: vec![
+                    ThreadedInsertSpec::from_catalog("m3", 4),
+                    ThreadedInsertSpec::from_catalog("m4", 2),
+                ],
                 shop_notes: String::new(),
             };
         }
@@ -1069,17 +1091,25 @@ mod tests {
         .expect("place");
 
         let rep = BuildReport::generate(&job);
+        assert_eq!(rep.total_inserts, 6);
+        let page1_bytes = build_page_content(&rep, false, &[], 2);
+        let page1_text = String::from_utf8_lossy(&page1_bytes);
+        assert!(page1_text.contains("Total Inserts:"));
+
         let parts_pages = build_parts_pages(&rep);
         assert_eq!(parts_pages.len(), 1);
         let page2_text = String::from_utf8_lossy(&parts_pages[0]);
         assert!(page2_text.contains("Parts & Post-Processing Breakdown"));
+        assert!(page2_text.contains("6 total inserts"));
         assert!(page2_text.contains("Enclosure"));
         assert!(page2_text.contains("Base Print"));
         assert!(page2_text.contains("AMT BLAST"));
         assert!(page2_text.contains("Dye: Black"));
         assert!(page2_text.contains("4x M3"));
+        assert!(page2_text.contains("2x M4"));
         assert!(page2_text.contains("Post-Processing Price Breakdown"));
         assert!(page2_text.contains("Inserts: M3"));
+        assert!(page2_text.contains("Inserts: M4"));
         assert!(page2_text.contains("Page 2 / 2"));
 
         let pdf_bytes = rep.to_pdf().expect("pdf");
