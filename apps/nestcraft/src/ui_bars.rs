@@ -471,6 +471,12 @@ impl NestCraftApp {
                                 {
                                     self.open_labels_dialog();
                                 }
+                                if icon_label_button(ui, "Sprue Tree", "sls_sinterbox", !self.selected_set.is_empty(), self.sprue_ui.open)
+                                    .backing_on_hover_text("Attach tapered breakaway branches and link parts into a radial Wheel or Tree sprue group")
+                                    .clicked()
+                                {
+                                    self.open_sprue_studio();
+                                }
 
                                 StageBar::separator(ui);
 

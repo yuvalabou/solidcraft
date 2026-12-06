@@ -564,6 +564,92 @@ pub fn build_label_studio_scene(
     scene
 }
 
+pub fn build_sprue_studio_scene(
+    proto: &PartPrototype,
+    primary_transform: Transform3x4,
+    part_color: Option<[u8; 3]>,
+    preview: Option<&nestcraft_core::sprue::SpruePreview>,
+    show_full_cluster: bool,
+    tokens: &Tokens,
+    cache: &mut SceneCache,
+) -> GpuScene {
+    let mut scene = GpuScene::with_palette(Palette::default());
+
+    let fill_rgba = part_color
+        .map(|[r, g, b]| [r, g, b, 255])
+        .unwrap_or([186, 196, 210, 255]);
+    let copy_rgba = [
+        fill_rgba[0].saturating_sub(14),
+        fill_rgba[1].saturating_sub(14),
+        fill_rgba[2].saturating_sub(10),
+        255,
+    ];
+    let primary_col = scene.color(fill_rgba);
+    let copy_col = scene.color(copy_rgba);
+    let box_col = scene.color(tokens.grid_major.to_array());
+
+    let tris = cache.part_tris(proto.id, &proto.mesh);
+    let mut part_mesh = InstancedMesh {
+        key: u64::from(proto.id.0),
+        tris,
+        instances: Vec::new(),
+        look: InstanceLook::Opaque,
+        levels: Vec::new(),
+        closed: false,
+        edges: None,
+    };
+
+    if let Some(prev) = preview
+        && show_full_cluster
+    {
+        for (idx, &tf) in prev.part_transforms.iter().enumerate() {
+            part_mesh.place(tf, if idx == 0 { primary_col } else { copy_col });
+        }
+    } else {
+        part_mesh.place(primary_transform, primary_col);
+    }
+    scene.instanced.push(part_mesh);
+
+    let wb = if let Some(prev) = preview
+        && show_full_cluster
+    {
+        prev.bounds
+    } else {
+        proto.mesh.world_bounds(&primary_transform)
+    };
+    draw_box_wireframe(&mut scene, wb[0], wb[1], box_col, 1.0);
+
+    // Draw global XYZ axis triad at the min corner.
+    let diag = aabb_diag(wb).max(10.0);
+    let axis_len = (diag * 0.22).clamp(6.0, 45.0);
+    let o = wb[0];
+    let ax_x = scene.color(tokens.axis_x.to_array());
+    let ax_y = scene.color(tokens.axis_y.to_array());
+    let ax_z = scene.color(tokens.axis_z.to_array());
+    scene.line(o, [o[0] + axis_len, o[1], o[2]], ax_x, 2.5, false);
+    scene.line(o, [o[0], o[1] + axis_len, o[2]], ax_y, 2.5, false);
+    scene.line(o, [o[0], o[1], o[2] + axis_len], ax_z, 2.5, false);
+
+    // Render live 3D sprue branches / spine / hub / label tag mesh.
+    if let Some(prev) = preview {
+        let sprue_col = scene.color(tokens.accent.to_array());
+        let sprue_tris = mesh_to_shared_tris(&prev.sprue_mesh);
+        let mut sprue_inst = InstancedMesh {
+            key: 0x5350_5255_4550_5256,
+            tris: sprue_tris,
+            instances: Vec::new(),
+            look: InstanceLook::Opaque,
+            levels: Vec::new(),
+            closed: false,
+            edges: None,
+        };
+        sprue_inst.place(IDENTITY_TRANSFORM, sprue_col);
+        scene.instanced.push(sprue_inst);
+    }
+
+    scene
+}
+
 pub fn frame_camera_on_bounds(camera: &mut Camera, [lo, hi]: Aabb, margin: f64) {
     let center = [
         f64::from(lo[0] + hi[0]) * 0.5,

@@ -11,6 +11,7 @@ pub(crate) mod nest3d_profiler;
 mod overlays;
 mod report;
 mod sinterbox;
+pub(crate) mod sprue;
 mod transform;
 
 use solidcraft_ui_kit::container::{Container, Surface};

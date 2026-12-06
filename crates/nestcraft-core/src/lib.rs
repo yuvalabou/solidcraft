@@ -26,6 +26,7 @@ pub mod report;
 pub mod report_pdf;
 pub mod sinterbox;
 pub mod slice;
+pub mod sprue;
 pub mod stair;
 pub mod text_mesh;
 pub mod thermal;

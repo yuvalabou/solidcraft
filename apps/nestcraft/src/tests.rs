@@ -2269,3 +2269,45 @@ use solidcraft_viewport::StandardView;
         assert!(app.undo(), "single undo must revert multiply + labeling");
         assert_eq!(app.job.instances.len(), 1);
     }
+
+    #[test]
+    fn sprue_studio_creates_wheel_and_tree_groups_and_undoes_cleanly() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let iid = app.job.instances[0].id;
+        app.select_instance(Some(iid));
+
+        // 1. Open Sprue Studio & apply a 6-part Radial Wheel
+        app.open_sprue_studio();
+        assert!(app.sprue_ui.open);
+        assert_eq!(app.sprue_ui.target_instance_id, Some(iid));
+        app.sprue_ui.layout_idx = 0; // Wheel
+        app.sprue_ui.wheel_hub_idx = 1; // Open Ring
+        app.sprue_ui.copies = 6;
+        app.sprue_ui.connection_diameter_mm = 1.0;
+        app.sprue_ui.ending_diameter_mm = 2.4;
+        app.sprue_ui.branch_length_mm = 5.5;
+        app.sync_scene_if_dirty();
+        app.apply_sprue_cluster();
+
+        assert!(!app.sprue_ui.open, "studio closes after applying");
+        assert_eq!(app.job.groups.len(), 1, "one PartGroup created");
+        assert_eq!(app.job.instances.len(), 7, "6 parts + 1 sprue mesh");
+        assert_eq!(app.selected_set.len(), 7, "entire sprue group selected");
+
+        // Undo reverts to the single original part
+        assert!(app.undo(), "undo must revert sprue wheel creation");
+        assert_eq!(app.job.instances.len(), 1);
+        assert!(app.job.groups.is_empty());
+
+        // 2. Re-open & apply a 4-part 2-Sided Tree
+        app.select_instance(Some(iid));
+        app.open_sprue_studio();
+        app.sprue_ui.layout_idx = 1; // Tree
+        app.sprue_ui.tree_pattern_idx = 1; // 2-Sided
+        app.sprue_ui.copies = 4;
+        app.apply_sprue_cluster();
+
+        assert_eq!(app.job.groups.len(), 1);
+        assert_eq!(app.job.instances.len(), 5, "4 parts + 1 tree sprue mesh");
+    }

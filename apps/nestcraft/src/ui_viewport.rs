@@ -86,7 +86,8 @@ impl NestCraftApp {
                     .all(|i| i.constraint == RotationConstraint::ZOnly);
             let inspecting_errors = self.error_inspect.is_some();
             let label_studio = self.label_ui.open;
-            let isolated_view = inspecting_errors || label_studio;
+            let sprue_studio = self.sprue_ui.open;
+            let isolated_view = inspecting_errors || label_studio || sprue_studio;
             let gizmo = if !isolated_view && self.rotate_gizmo_open && self.align_face_target.is_none() && !self.zoom_rect_mode {
                 viewport::project_rotation_gizmo(&self.job, &self.selected_set, &self.camera, rect, z_only_gizmo)
             } else {
@@ -479,26 +480,32 @@ impl NestCraftApp {
 
             let label_picking = self.label_ui.open && self.label_ui.placement_mode_idx == 1;
             let label_active_iid = self.label_ui.active_target().map(|(id, _)| id);
-            let over_label_hud = resp.hover_pos().is_some_and(|p| {
+            let sprue_picking = self.sprue_ui.open && self.sprue_ui.placement_mode_idx == 0;
+            let sprue_active_iid = self.sprue_ui.target_instance_id;
+            let studio_picking = label_picking || sprue_picking;
+            let over_studio_hud = resp.hover_pos().is_some_and(|p| {
                 self.label_ui.hud_rect.is_some_and(|r| r.contains(p))
+                    || self.sprue_ui.hud_rect.is_some_and(|r| r.contains(p))
             });
-            if label_picking
+            if studio_picking
                 && !over_compass
                 && !over_view_bar
-                && !over_label_hud
+                && !over_studio_hud
                 && resp.hovered()
             {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             if !over_compass
                 && !over_view_bar
-                && !over_label_hud
+                && !over_studio_hud
                 && self.compass_drag.at.is_none()
-                && (self.align_face_target.is_some() || label_picking)
+                && (self.align_face_target.is_some() || studio_picking)
                 && let Some(pos) = resp.hover_pos()
             {
                 let filter = if label_picking {
                     label_active_iid
+                } else if sprue_picking {
+                    sprue_active_iid
                 } else {
                     self.align_face_target
                 };
@@ -516,18 +523,18 @@ impl NestCraftApp {
                     self.collision_overlay_nonempty = true;
                     self.rebuild_analysis_overlay();
                 }
-            } else if self.hovered_face.is_some() && self.align_face_target.is_none() && !label_picking {
+            } else if self.hovered_face.is_some() && self.align_face_target.is_none() && !studio_picking {
                 self.hovered_face = None;
                 self.collision_overlay_nonempty = true;
                 self.rebuild_analysis_overlay();
             }
 
             let primary_click = resp.clicked_by(egui::PointerButton::Primary)
-                || (label_picking && resp.drag_stopped_by(egui::PointerButton::Primary));
+                || (studio_picking && resp.drag_stopped_by(egui::PointerButton::Primary));
             if !editing_locked
                 && !over_compass
                 && !over_view_bar
-                && !over_label_hud
+                && !over_studio_hud
                 && self.compass_drag.at.is_none()
                 && primary_click
                 && let Some(pos) = resp.interact_pointer_pos()
@@ -544,6 +551,17 @@ impl NestCraftApp {
                         self.mark_dirty();
                         self.status = format!(
                             "Picked label surface at ({:.1}, {:.1}, {:.1}) mm",
+                            pick.world_point[0], pick.world_point[1], pick.world_point[2]
+                        );
+                    }
+                } else if sprue_picking {
+                    if let Some(pick) = viewport::pick_face(&self.job, &self.camera, rect, pos, sprue_active_iid) {
+                        self.sprue_ui.picked_world_point = Some(pick.world_point);
+                        self.sprue_ui.picked_world_normal = Some(pick.world_normal);
+                        self.sprue_ui.show_preview = true;
+                        self.mark_dirty();
+                        self.status = format!(
+                            "Picked sprue branch anchor at ({:.1}, {:.1}, {:.1}) mm",
                             pick.world_point[0], pick.world_point[1], pick.world_point[2]
                         );
                     }
@@ -601,6 +619,7 @@ impl NestCraftApp {
                 let mut open_move = false;
                 let mut open_scale = false;
                 let mut open_sinterbox = false;
+                let mut open_sprue = false;
                 let mut open_dup = false;
                 let mut drop_floor = false;
                 let mut center_xy = false;
@@ -732,6 +751,10 @@ impl NestCraftApp {
                         open_sinterbox = true;
                         ui.close();
                     }
+                    if icon_label_button(ui, "Create Sprue Tree...", "sls_sinterbox", true, false).clicked() {
+                        open_sprue = true;
+                        ui.close();
+                    }
                     if ui.button(export_part_menu_label(self.selected_set.len())).clicked() {
                         export_sel = true;
                         ui.close();
@@ -763,6 +786,9 @@ impl NestCraftApp {
                 } else if open_sinterbox {
                     self.viewport_ctx_menu = None;
                     self.open_sinterbox_dialog();
+                } else if open_sprue {
+                    self.viewport_ctx_menu = None;
+                    self.open_sprue_studio();
                 } else if open_dup {
                     self.viewport_ctx_menu = None;
                     self.open_duplicate_dialog();
@@ -1434,6 +1460,112 @@ impl NestCraftApp {
                 }
             } else {
                 self.label_ui.hud_rect = None;
+            }
+
+            if self.sprue_ui.open
+                && let Some(target_id) = self.sprue_ui.target_instance_id
+            {
+                let part_name = self
+                    .job
+                    .instances
+                    .iter()
+                    .find(|i| i.id == target_id)
+                    .and_then(|i| self.job.part(i.part_id))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Part".to_owned());
+                let hud_max_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 12.0, rect.top() + 12.0),
+                    egui::pos2((rect.right() - 120.0).max(rect.left() + 260.0), rect.top() + 92.0),
+                );
+                let mut do_frame = false;
+                let mut do_toggle_view = false;
+                let mut do_exit = false;
+                let show_full = self.sprue_ui.view_mode_idx == 1;
+                let mode_txt = if !self.sprue_ui.connect_spine {
+                    format!("● Splinter ×{}", self.sprue_ui.copies)
+                } else if self.sprue_ui.layout_idx == 0 {
+                    format!("● Wheel ×{}", self.sprue_ui.copies)
+                } else {
+                    format!("● Tree ×{}", self.sprue_ui.copies)
+                };
+
+                let hud_resp = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(hud_max_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(t.panel.gamma_multiply(0.95))
+                            .stroke(egui::Stroke::new(1.25, t.accent))
+                            .corner_radius(t.radius_sm)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("Sprue Studio: {part_name}"))
+                                                .small()
+                                                .strong()
+                                                .color(t.form_ink),
+                                        );
+                                        ui.separator();
+                                        ui.label(
+                                            egui::RichText::new(&mode_txt)
+                                                .small()
+                                                .color(t.accent),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let view_btn_lbl = if show_full {
+                                            "Focus Part & Anchor"
+                                        } else {
+                                            "Show Full Cluster"
+                                        };
+                                        if ui
+                                            .small_button(view_btn_lbl)
+                                            .backing_on_hover_text(
+                                                "Toggle between close-up anchor picking and full cluster preview",
+                                            )
+                                            .clicked()
+                                        {
+                                            do_toggle_view = true;
+                                        }
+                                        if ui
+                                            .small_button("Frame")
+                                            .backing_on_hover_text("Frame camera on current studio view")
+                                            .clicked()
+                                        {
+                                            do_frame = true;
+                                        }
+                                        if ui
+                                            .small_button("Exit (Esc)")
+                                            .backing_on_hover_text("Return to build chamber view")
+                                            .clicked()
+                                        {
+                                            do_exit = true;
+                                        }
+                                    });
+                                });
+                            })
+                            .response
+                    },
+                );
+                self.sprue_ui.hud_rect = Some(hud_resp.inner.rect);
+
+                if do_toggle_view {
+                    self.sprue_ui.view_mode_idx = if show_full { 0 } else { 1 };
+                    self.frame_sprue_studio();
+                    self.mark_dirty();
+                }
+                if do_frame {
+                    self.frame_sprue_studio();
+                }
+                if do_exit {
+                    self.close_sprue_studio();
+                }
+            } else {
+                self.sprue_ui.hud_rect = None;
             }
         });
     }

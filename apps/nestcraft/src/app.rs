@@ -333,6 +333,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) sinterbox_single_copies: usize,
     pub(crate) sinterbox_single_gap: f32,
     pub(crate) label_ui: crate::ui_modals::labels::LabelUiState,
+    pub(crate) sprue_ui: crate::ui_modals::sprue::SprueUiState,
     pub(crate) color_picker_open: bool,
     pub(crate) color_picker_rgb: [u8; 3],
     pub(crate) color_picker_undo_pushed: bool,
@@ -1068,6 +1069,7 @@ impl NestCraftApp {
             sinterbox_single_copies: 1,
             sinterbox_single_gap: custom_clearance,
             label_ui: crate::ui_modals::labels::LabelUiState::default(),
+            sprue_ui: crate::ui_modals::sprue::SprueUiState::default(),
             color_picker_open: false,
             color_picker_rgb: [220, 220, 220],
             color_picker_undo_pushed: false,
@@ -1530,6 +1532,9 @@ impl NestCraftApp {
         self.clear_align_face_mode();
         if self.label_ui.open {
             self.close_labels_studio();
+        }
+        if self.sprue_ui.open {
+            self.close_sprue_studio();
         }
         self.zoom_rect_mode = false;
         self.zoom_rect = None;
@@ -2620,6 +2625,7 @@ impl NestCraftApp {
             || self.scale_dialog_open
             || self.sinterbox_dialog_open
             || self.label_ui.open
+            || self.sprue_ui.open
             || self.color_picker_open
             || self.export_stl_dialog_open
             || self.report_dialog_open
@@ -4538,6 +4544,37 @@ impl NestCraftApp {
                 inst.color,
                 preview_mesh.as_ref(),
                 is_subtract,
+                &tokens,
+                &mut self.scene_cache,
+            )
+        } else if self.sprue_ui.open
+            && let Some(target_id) = self.sprue_ui.target_instance_id
+            && let Some(inst) = self.job.instances.iter().find(|i| i.id == target_id).cloned()
+            && let Some(proto) = self.job.part(inst.part_id).cloned()
+        {
+            let show_full_cluster = self.sprue_ui.view_mode_idx == 1;
+            let preview = if self.sprue_ui.show_preview {
+                let mut cfg = self.sprue_ui.build_config();
+                if !show_full_cluster {
+                    cfg.copies = 1;
+                    cfg.connect_spine = false;
+                }
+                nestcraft_core::sprue::compute_sprue_preview(
+                    &self.job,
+                    target_id,
+                    &cfg,
+                    Some(solidcraft_look::fonts::PLEX_SANS),
+                )
+                .ok()
+            } else {
+                None
+            };
+            viewport::build_sprue_studio_scene(
+                &proto,
+                inst.transform,
+                inst.color,
+                preview.as_ref(),
+                show_full_cluster,
                 &tokens,
                 &mut self.scene_cache,
             )

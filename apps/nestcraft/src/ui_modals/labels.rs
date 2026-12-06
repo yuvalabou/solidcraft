@@ -271,6 +271,9 @@ impl NestCraftApp {
         if self.error_inspect.is_some() {
             self.close_error_inspection();
         }
+        if self.sprue_ui.open {
+            self.close_sprue_studio();
+        }
         self.rotate_gizmo_open = false;
         self.drag_state = None;
         self.rotate_drag = None;
