@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::model::{Aabb, BuildJob, InstanceId, aabbs_overlap};
@@ -214,12 +215,14 @@ pub fn can_part_escape_tray(
 
 /// Compact sparse list of non-zero `(iz, iy, wx, word)` entries extracted from a part's `BitGrid3D`
 /// for fast repeated signed overlap queries during ray sweeps and BFS.
-struct SparsePartWords {
+#[derive(Debug, Clone)]
+pub struct SparsePartWords {
     entries: Vec<(isize, isize, isize, u64)>, // (iz, iy, wx_bit_offset, non_zero_word)
 }
 
 impl SparsePartWords {
-    fn from_grid(mask: &BitGrid3D) -> Self {
+    /// Extract all non-zero 64-bit words from `mask` for fast repeated overlap queries.
+    pub fn from_grid(mask: &BitGrid3D) -> Self {
         let mut entries = Vec::new();
         for iz in 0..mask.nz {
             let z_off = iz * mask.ny;
@@ -269,10 +272,44 @@ impl SparsePartWords {
     }
 }
 
+/// Pre-voxelized solid part already placed on the tray, used for fast local-cluster
+/// peeling verification during 3D auto-nesting.
+#[derive(Debug, Clone)]
+pub struct TraySolidPart {
+    pub solid: Arc<BitGrid3D>,
+    pub sparse: Arc<SparsePartWords>,
+    pub origin: [isize; 3],
+    pub tight: VoxelAabb,
+    pub world_aabb: VoxelAabb,
+}
+
 /// Like [`can_part_escape_tray`], but with precomputed tight bounds of `part_solid`.
 pub fn can_part_escape_tray_with_bounds(
     tray_solid: &BitGrid3D,
     part_solid: &BitGrid3D,
+    tight: VoxelAabb,
+    origin: [usize; 3],
+    existing_aabbs: &[VoxelAabb],
+    cfg: &InterlockConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool> {
+    let sparse_part = SparsePartWords::from_grid(part_solid);
+    can_part_escape_tray_with_sparse(
+        tray_solid,
+        &sparse_part,
+        tight,
+        origin,
+        existing_aabbs,
+        cfg,
+        cancel,
+    )
+}
+
+/// Like [`can_part_escape_tray_with_bounds`], but accepts a precomputed [`SparsePartWords`]
+/// to avoid re-scanning `part_solid` on every candidate evaluation.
+pub fn can_part_escape_tray_with_sparse(
+    tray_solid: &BitGrid3D,
+    sparse_part: &SparsePartWords,
     tight: VoxelAabb,
     origin: [usize; 3],
     existing_aabbs: &[VoxelAabb],
@@ -306,7 +343,18 @@ pub fn can_part_escape_tray_with_bounds(
         [union_lo, union_hi]
     };
 
-    let sparse_part = SparsePartWords::from_grid(part_solid);
+    can_part_escape_box_with_sparse(tray_solid, sparse_part, part_world, origin, escape_box, cfg, cancel)
+}
+
+fn can_part_escape_box_with_sparse(
+    tray_solid: &BitGrid3D,
+    sparse_part: &SparsePartWords,
+    part_world: VoxelAabb,
+    origin: [usize; 3],
+    escape_box: VoxelAabb,
+    cfg: &InterlockConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool> {
 
     // Tier 1: Straight-line ray sweeps (+Z first, then cardinals, then optional 8 diagonals).
     let cardinals: [[isize; 3]; 6] = [
@@ -319,7 +367,7 @@ pub fn can_part_escape_tray_with_bounds(
     ];
     for dir in cardinals {
         check_cancel(cancel)?;
-        if straight_sweep_escapes(tray_solid, &sparse_part, origin, part_world, escape_box, dir) {
+        if straight_sweep_escapes(tray_solid, sparse_part, origin, part_world, escape_box, dir) {
             return Ok(true);
         }
     }
@@ -336,7 +384,7 @@ pub fn can_part_escape_tray_with_bounds(
         ];
         for dir in diagonals {
             check_cancel(cancel)?;
-            if straight_sweep_escapes(tray_solid, &sparse_part, origin, part_world, escape_box, dir) {
+            if straight_sweep_escapes(tray_solid, sparse_part, origin, part_world, escape_box, dir) {
                 return Ok(true);
             }
         }
@@ -523,6 +571,202 @@ fn straight_sweep_escapes(
     }
 }
 
+/// Verify whether placing `candidate_solid` at `candidate_origin` admits a valid
+/// sequential peeling order alongside `existing_parts`, matching [`detect_interlocking`].
+///
+/// Fast path: if `candidate_solid` has no AABB-overlapping neighbors or can escape on its own
+/// via a straight-line sweep against `tray_solid`, returns `Ok(true)` immediately.
+///
+/// Fallback: when the candidate is tucked underneath or between existing parts (e.g. fixed parts
+/// already on the tray), gathers only the AABB-overlapping connected component and runs
+/// top-down sequential peeling so upper parts can peel off first.
+#[allow(clippy::too_many_arguments)]
+pub fn can_candidate_peel_with_cluster(
+    tray_solid: &BitGrid3D,
+    candidate_solid: &BitGrid3D,
+    candidate_sparse: &SparsePartWords,
+    candidate_tight: VoxelAabb,
+    candidate_origin: [usize; 3],
+    existing_parts: &[TraySolidPart],
+    cfg: &InterlockConfig,
+    max_bytes: Option<usize>,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool> {
+    let part_world: VoxelAabb = [
+        [
+            candidate_origin[0] + candidate_tight[0][0],
+            candidate_origin[1] + candidate_tight[0][1],
+            candidate_origin[2] + candidate_tight[0][2],
+        ],
+        [
+            candidate_origin[0] + candidate_tight[1][0],
+            candidate_origin[1] + candidate_tight[1][1],
+            candidate_origin[2] + candidate_tight[1][2],
+        ],
+    ];
+
+    // Tier 0: Find directly AABB-overlapping neighbors.
+    let mut seed_neighbors = Vec::new();
+    let mut union_lo = [usize::MAX; 3];
+    let mut union_hi = [0_usize; 3];
+    for (idx, nb) in existing_parts.iter().enumerate() {
+        if voxel_aabbs_overlap(part_world, nb.world_aabb) {
+            seed_neighbors.push(idx);
+            for k in 0..3 {
+                union_lo[k] = union_lo[k].min(nb.world_aabb[0][k]);
+                union_hi[k] = union_hi[k].max(nb.world_aabb[1][k]);
+            }
+        }
+    }
+    if seed_neighbors.is_empty() {
+        return Ok(true);
+    }
+
+    // Tier 1 fast path: straight-line escape of the candidate alone against the static tray.
+    let fast_cfg = InterlockConfig {
+        max_bfs_states: 0,
+        use_diagonals: cfg.use_diagonals,
+    };
+    if can_part_escape_box_with_sparse(
+        tray_solid,
+        candidate_sparse,
+        part_world,
+        candidate_origin,
+        [union_lo, union_hi],
+        &fast_cfg,
+        cancel,
+    )? {
+        return Ok(true);
+    }
+
+    // Tier 2: Expand to the AABB-overlapping connected component of `existing_parts`
+    // and verify sequential peeling (identical semantics to `detect_interlocking`).
+    let mut in_cluster = vec![false; existing_parts.len()];
+    let mut cluster_indices = Vec::with_capacity(seed_neighbors.len() + 4);
+    let mut stack = seed_neighbors;
+    while let Some(idx) = stack.pop() {
+        if in_cluster[idx] {
+            continue;
+        }
+        in_cluster[idx] = true;
+        cluster_indices.push(idx);
+        let aabb_i = existing_parts[idx].world_aabb;
+        for (j, nb) in existing_parts.iter().enumerate() {
+            if !in_cluster[j] && voxel_aabbs_overlap(aabb_i, nb.world_aabb) {
+                stack.push(j);
+            }
+        }
+    }
+
+    struct ClusterItem<'a> {
+        solid: &'a BitGrid3D,
+        sparse: &'a SparsePartWords,
+        origin_signed: [isize; 3],
+        tight: VoxelAabb,
+    }
+
+    let mut items: Vec<ClusterItem<'_>> = Vec::with_capacity(cluster_indices.len() + 1);
+    items.push(ClusterItem {
+        solid: candidate_solid,
+        sparse: candidate_sparse,
+        origin_signed: [
+            candidate_origin[0] as isize,
+            candidate_origin[1] as isize,
+            candidate_origin[2] as isize,
+        ],
+        tight: candidate_tight,
+    });
+    for &ci in &cluster_indices {
+        let p = &existing_parts[ci];
+        items.push(ClusterItem {
+            solid: &p.solid,
+            sparse: &p.sparse,
+            origin_signed: p.origin,
+            tight: p.tight,
+        });
+    }
+
+    let mut comp_min = [isize::MAX; 3];
+    let mut comp_max = [isize::MIN; 3];
+    for item in &items {
+        let dims = [item.solid.nx as isize, item.solid.ny as isize, item.solid.nz as isize];
+        for k in 0..3 {
+            comp_min[k] = comp_min[k].min(item.origin_signed[k]);
+            comp_max[k] = comp_max[k].max(item.origin_signed[k] + dims[k]);
+        }
+    }
+    let local_dims = [
+        (comp_max[0] - comp_min[0]).max(1) as usize,
+        (comp_max[1] - comp_min[1]).max(1) as usize,
+        (comp_max[2] - comp_min[2]).max(1) as usize,
+    ];
+    let mut local_tray = BitGrid3D::new(local_dims[0], local_dims[1], local_dims[2], max_bytes)?;
+
+    let mut local_origins: Vec<[usize; 3]> = Vec::with_capacity(items.len());
+    let mut local_aabbs: Vec<VoxelAabb> = Vec::with_capacity(items.len());
+    for item in &items {
+        let lo = [
+            (item.origin_signed[0] - comp_min[0]) as usize,
+            (item.origin_signed[1] - comp_min[1]) as usize,
+            (item.origin_signed[2] - comp_min[2]) as usize,
+        ];
+        local_tray.stamp_at(item.solid, lo[0], lo[1], lo[2]);
+        let wa = [
+            [lo[0] + item.tight[0][0], lo[1] + item.tight[0][1], lo[2] + item.tight[0][2]],
+            [lo[0] + item.tight[1][0], lo[1] + item.tight[1][1], lo[2] + item.tight[1][2]],
+        ];
+        local_origins.push(lo);
+        local_aabbs.push(wa);
+    }
+
+    // Peel top-down (`max_z` descending) so upper parts lift off before lower ones.
+    let mut remaining: Vec<usize> = (0..items.len()).collect();
+    remaining.sort_by(|&a, &b| local_aabbs[b][1][2].cmp(&local_aabbs[a][1][2]));
+    let mut neighbor_aabbs: Vec<VoxelAabb> = Vec::with_capacity(items.len());
+
+    loop {
+        check_cancel(cancel)?;
+        let mut peeled_any = false;
+        let mut idx = 0_usize;
+        while idx < remaining.len() {
+            check_cancel(cancel)?;
+            let item_i = remaining[idx];
+            let it = &items[item_i];
+            let lo = local_origins[item_i];
+
+            neighbor_aabbs.clear();
+            for &other_i in &remaining {
+                if other_i != item_i {
+                    neighbor_aabbs.push(local_aabbs[other_i]);
+                }
+            }
+
+            local_tray.unstamp_at(it.solid, lo[0], lo[1], lo[2]);
+            let escaped = can_part_escape_tray_with_sparse(
+                &local_tray,
+                it.sparse,
+                it.tight,
+                lo,
+                &neighbor_aabbs,
+                cfg,
+                cancel,
+            )?;
+            if escaped {
+                remaining.remove(idx);
+                peeled_any = true;
+            } else {
+                local_tray.stamp_at(it.solid, lo[0], lo[1], lo[2]);
+                idx += 1;
+            }
+        }
+        if !peeled_any || remaining.is_empty() {
+            break;
+        }
+    }
+
+    Ok(remaining.is_empty())
+}
+
 /// Verify whether a full placement admits a valid sequential translational peeling order.
 ///
 /// Returns `(peeling_order, trapped_ids)`.
@@ -537,8 +781,12 @@ pub fn verify_peeling_order(
         return Ok((Vec::new(), Vec::new()));
     }
     let mut tray_solid = BitGrid3D::new(tray_dims[0], tray_dims[1], tray_dims[2], max_bytes)?;
+    let mut sparse_masks = Vec::with_capacity(placed.len());
+    let mut tight_bounds = Vec::with_capacity(placed.len());
     for p in placed {
         tray_solid.stamp_at(&p.solid, p.origin[0], p.origin[1], p.origin[2]);
+        sparse_masks.push(SparsePartWords::from_grid(&p.solid));
+        tight_bounds.push(tight_solid_bounds(&p.solid));
     }
 
     // Peel top-down (`max_z` descending) so upper caps un-nest before lower parts.
@@ -565,14 +813,18 @@ pub fn verify_peeling_order(
             }
 
             tray_solid.unstamp_at(&p.solid, p.origin[0], p.origin[1], p.origin[2]);
-            let escaped = can_part_escape_tray(
-                &tray_solid,
-                &p.solid,
-                p.origin,
-                &neighbor_aabbs,
-                cfg,
-                cancel,
-            )?;
+            let escaped = match tight_bounds[item_i] {
+                Some(tight) => can_part_escape_tray_with_sparse(
+                    &tray_solid,
+                    &sparse_masks[item_i],
+                    tight,
+                    p.origin,
+                    &neighbor_aabbs,
+                    cfg,
+                    cancel,
+                )?,
+                None => true,
+            };
             if escaped {
                 peeling_order.push(p.id);
                 remaining.remove(idx);

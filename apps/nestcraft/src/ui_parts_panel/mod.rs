@@ -180,6 +180,7 @@ impl NestCraftApp {
                     | TreeAction::MergeSelected
                     | TreeAction::GroupSelected(_)
                     | TreeAction::UngroupSelected(_)
+                    | TreeAction::PutAside(_)
             ) {
                 self.push_undo();
             }
@@ -260,6 +261,12 @@ impl NestCraftApp {
                         self.mark_dirty();
                         self.status = format!("Centered #{} in XY", id.0);
                     }
+                }
+                TreeAction::PutAside(id) => {
+                    if !self.selected_set.contains(&id) {
+                        self.select_instance(Some(id));
+                    }
+                    self.put_aside_selected();
                 }
                 TreeAction::ExportParts(id) => {
                     if !self.selected_set.contains(&id) {

@@ -602,6 +602,7 @@ impl NestCraftApp {
                 let mut open_dup = false;
                 let mut drop_floor = false;
                 let mut center_xy = false;
+                let mut put_aside = false;
                 let mut rot_z = false;
                 let mut toggle_hide = false;
                 let mut toggle_transparent = false;
@@ -655,6 +656,10 @@ impl NestCraftApp {
                     }
                     if ui.button("Center XY (C)").clicked() {
                         center_xy = true;
+                        ui.close();
+                    }
+                    if ui.button("Put Aside").clicked() {
+                        put_aside = true;
                         ui.close();
                     }
                     if ui.button("Rotate +90° Z (R)").clicked() {
@@ -780,6 +785,9 @@ impl NestCraftApp {
                             self.undo_stack.pop();
                         }
                     }
+                } else if put_aside {
+                    self.viewport_ctx_menu = None;
+                    self.put_aside_selected();
                 } else if rot_z {
                     self.viewport_ctx_menu = None;
                     self.rotate_selected_90(2);

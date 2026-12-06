@@ -167,6 +167,52 @@ use solidcraft_viewport::StandardView;
     }
 
     #[test]
+    fn put_aside_selected_moves_unlocked_parts_outside_bed_with_single_undo() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        app.add_sample_part();
+        app.add_sample_part();
+        let id0 = app.job.instances[0].id;
+        let id1 = app.job.instances[1].id;
+        let id2 = app.job.instances[2].id;
+        app.job.instances[0].set_translation([10.0, 10.0, 0.0]);
+        app.job.instances[1].set_translation([40.0, 10.0, 0.0]);
+        app.job.instances[2].set_translation([70.0, 10.0, 0.0]);
+        app.job.instances[2].locked = true;
+
+        let orig0 = app.job.instances[0].translation();
+        let orig1 = app.job.instances[1].translation();
+        let orig2 = app.job.instances[2].translation();
+        let ([_, _], [bx1, _]) = app.job.bed_xy_bounds();
+
+        app.select_instance(Some(id0));
+        app.toggle_select_instance(id1);
+        app.toggle_select_instance(id2);
+        app.put_aside_selected();
+
+        let wb = |id: nestcraft_core::model::InstanceId| {
+            let inst = app.job.instances.iter().find(|i| i.id == id).expect("inst");
+            let proto = app.job.part(inst.part_id).expect("proto");
+            inst.mesh_world_bounds(&proto.mesh)
+        };
+        let wb0 = wb(id0);
+        let wb1 = wb(id1);
+        assert!(wb0[0][0] > bx1, "part 0 must be outside bed (+X): {wb0:?}");
+        assert!(wb1[0][0] > bx1, "part 1 must be outside bed (+X): {wb1:?}");
+        assert!(
+            wb1[0][1] >= wb0[1][1] || wb1[0][0] >= wb0[1][0],
+            "put-aside parts must not overlap: {wb0:?} vs {wb1:?}"
+        );
+        // Locked part stays put.
+        assert_eq!(app.job.instances[2].translation(), orig2);
+
+        // Single undo restores both moved parts.
+        assert!(app.undo());
+        assert_eq!(app.job.instances[0].translation(), orig0);
+        assert_eq!(app.job.instances[1].translation(), orig1);
+    }
+
+    #[test]
     fn import_files_loads_multiple_stls_and_reports_partial_failures() {
         let dir = std::env::temp_dir().join(format!("nestcraft_multi_import_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);

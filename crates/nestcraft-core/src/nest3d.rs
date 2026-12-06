@@ -1,4 +1,4 @@
-//! Constructive 3D true-shape SLS auto-nester (`Stage 1` multi-order BLBF)
+﻿//! Constructive 3D true-shape SLS auto-nester (`Stage 1` multi-order BLBF)
 //! with resource guardrails, open-cavity support, topological interlocking rejection,
 //! Z-ceiling enforcement, incremental scope controls, Stage 3 gravity settle,
 //! and exact `MeshBvh` / `collision.rs` verification.
@@ -6,19 +6,22 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 
-use crate::interlock::{InterlockConfig, VoxelAabb, can_part_escape_tray_with_bounds, tight_solid_bounds};
+use crate::interlock::{
+    InterlockConfig, SparsePartWords, TraySolidPart, VoxelAabb, can_candidate_peel_with_cluster,
+    tight_solid_bounds,
+};
 use crate::model::{
     Aabb, BuildJob, InstanceId, PartId, PartInstance, RotationConstraint, Transform3x4, TriMesh,
     aabbs_overlap, clamp_finite, transform_point,
 };
 use crate::voxel::{
-    BitGrid3D, CpuBudget, EdtScratch, HeightMap2D, MemoryEstimate, MeshBvh,
-    PartOrientationMask, PartVoxelConfig, XyRotationStep, ZRotationStep,
+    BitGrid3D, CpuBudget, EdtScratch, MemoryEstimate, MeshBvh,
+    PartVoxelConfig, XyRotationStep, ZRotationStep,
     adaptive_part_half_clearance_mm, auto_fit_resolution_mm, build_part_orientation_catalog,
     dilate_clearance_mask, estimate_voxel_memory_bytes, estimated_orientation_count,
     generate_candidate_rotations, is_cancelled, rotation_from_transform,
@@ -524,171 +527,11 @@ type CatalogKey = (PartId, u8, [u32; 9]);
 pub const MAX_BLBF_PORTFOLIOS: usize = 6;
 
 #[derive(Clone, Copy)]
-struct ContactSurfaceWord {
+struct SparseWord {
     iz: u16,
     iy: u16,
     wx: u16,
     mw: u64,
-}
-
-/// Sparse exposed-surface representation of a clearance mask for exact, O(surface) contact scoring.
-#[derive(Clone)]
-struct ContactSurfaceMask {
-    nx: usize,
-    ny: usize,
-    nz: usize,
-    below: Vec<ContactSurfaceWord>,
-    ym: Vec<ContactSurfaceWord>,
-    yp: Vec<ContactSurfaceWord>,
-    max_score: f32,
-}
-
-impl ContactSurfaceMask {
-    fn from_grid(mask: &BitGrid3D) -> Self {
-        let mut below = Vec::new();
-        let mut ym = Vec::new();
-        let mut yp = Vec::new();
-        let mut max_surface = 0_u32;
-
-        for iz in 0..mask.nz {
-            let z_off = iz * mask.ny;
-            for iy in 0..mask.ny {
-                let row = (z_off + iy) * mask.words_x;
-                for wx in 0..mask.words_x {
-                    let mw = mask.words[row + wx];
-                    if mw == 0 {
-                        continue;
-                    }
-                    let below_bits = if iz == 0 {
-                        mw
-                    } else {
-                        mw & !mask.words[((iz - 1) * mask.ny + iy) * mask.words_x + wx]
-                    };
-                    if below_bits != 0 {
-                        below.push(ContactSurfaceWord {
-                            iz: iz as u16,
-                            iy: iy as u16,
-                            wx: wx as u16,
-                            mw: below_bits,
-                        });
-                        max_surface = max_surface.saturating_add(below_bits.count_ones() * 2);
-                    }
-                    let ym_bits = if iy == 0 {
-                        mw
-                    } else {
-                        mw & !mask.words[(z_off + (iy - 1)) * mask.words_x + wx]
-                    };
-                    if ym_bits != 0 {
-                        ym.push(ContactSurfaceWord {
-                            iz: iz as u16,
-                            iy: iy as u16,
-                            wx: wx as u16,
-                            mw: ym_bits,
-                        });
-                        max_surface = max_surface.saturating_add(ym_bits.count_ones());
-                    }
-                    let yp_bits = if iy + 1 >= mask.ny {
-                        mw
-                    } else {
-                        mw & !mask.words[(z_off + (iy + 1)) * mask.words_x + wx]
-                    };
-                    if yp_bits != 0 {
-                        yp.push(ContactSurfaceWord {
-                            iz: iz as u16,
-                            iy: iy as u16,
-                            wx: wx as u16,
-                            mw: yp_bits,
-                        });
-                        max_surface = max_surface.saturating_add(yp_bits.count_ones());
-                    }
-                }
-            }
-        }
-
-        let wall_max = (mask.ny * mask.nz + mask.nx * mask.nz) as u32;
-        Self {
-            nx: mask.nx,
-            ny: mask.ny,
-            nz: mask.nz,
-            below,
-            ym,
-            yp,
-            max_score: (wall_max.saturating_add(max_surface)) as f32,
-        }
-    }
-
-    fn score_at(&self, tray: &BitGrid3D, ox: usize, oy: usize, oz: usize) -> u32 {
-        if ox + self.nx > tray.nx || oy + self.ny > tray.ny || oz + self.nz > tray.nz {
-            return 0;
-        }
-        let mut score = 0_u32;
-        if ox == 0 || ox + self.nx == tray.nx {
-            score += (self.ny * self.nz) as u32;
-        }
-        if oy == 0 || oy + self.ny == tray.ny {
-            score += (self.nx * self.nz) as u32;
-        }
-
-        let word_off = ox >> 6;
-        let bit_shift = (ox & 63) as u32;
-        let t_ny = tray.ny;
-        let t_wx = tray.words_x;
-        let words = &tray.words;
-
-        for w in &self.below {
-            let z = oz + usize::from(w.iz);
-            if z == 0 {
-                score += w.mw.count_ones() * 2;
-            } else {
-                let y = oy + usize::from(w.iy);
-                let wx = usize::from(w.wx);
-                let idx = ((z - 1) * t_ny + y) * t_wx + word_off + wx;
-                score += (words[idx] & (w.mw << bit_shift)).count_ones() * 2;
-                if bit_shift != 0 {
-                    let hi = w.mw >> (64 - bit_shift);
-                    if hi != 0 && word_off + wx + 1 < t_wx {
-                        score += (words[idx + 1] & hi).count_ones() * 2;
-                    }
-                }
-            }
-        }
-
-        for w in &self.ym {
-            let y = oy + usize::from(w.iy);
-            if y == 0 {
-                continue;
-            }
-            let z = oz + usize::from(w.iz);
-            let wx = usize::from(w.wx);
-            let idx = (z * t_ny + (y - 1)) * t_wx + word_off + wx;
-            score += (words[idx] & (w.mw << bit_shift)).count_ones();
-            if bit_shift != 0 {
-                let hi = w.mw >> (64 - bit_shift);
-                if hi != 0 && word_off + wx + 1 < t_wx {
-                    score += (words[idx + 1] & hi).count_ones();
-                }
-            }
-        }
-
-        for w in &self.yp {
-            let y = oy + usize::from(w.iy);
-            if y + 1 >= t_ny {
-                continue;
-            }
-            let z = oz + usize::from(w.iz);
-            let wx = usize::from(w.wx);
-            let idx = (z * t_ny + (y + 1)) * t_wx + word_off + wx;
-            score += (words[idx] & (w.mw << bit_shift)).count_ones();
-            if bit_shift != 0 {
-                let hi = w.mw >> (64 - bit_shift);
-                if hi != 0 && word_off + wx + 1 < t_wx {
-                    score += (words[idx + 1] & hi).count_ones();
-                }
-            }
-        }
-
-        score
-    }
 }
 
 /// Sparse list of non-zero 64-bit words of a `BitGrid3D` for O(occupied_words) overlap checks.
@@ -697,7 +540,7 @@ struct SparseBitMask {
     nx: usize,
     ny: usize,
     nz: usize,
-    words: Vec<ContactSurfaceWord>,
+    words: Vec<SparseWord>,
 }
 
 impl SparseBitMask {
@@ -710,7 +553,7 @@ impl SparseBitMask {
                 for wx in 0..mask.words_x {
                     let mw = mask.words[row + wx];
                     if mw != 0 {
-                        words.push(ContactSurfaceWord {
+                        words.push(SparseWord {
                             iz: iz as u16,
                             iy: iy as u16,
                             wx: wx as u16,
@@ -759,378 +602,215 @@ impl SparseBitMask {
     }
 }
 
+/// 2-level coarse 4ֳ—4ֳ—4 bitmask hierarchy alongside `tray_clearance`:
+/// - `any`: bit `(cx, cy, cz)` is 1 iff ANY fine voxel in the 4ֳ—4ֳ—4 block is 1 (fast accept).
+/// - `full`: bit `(cx, cy, cz)` is 1 iff ALL 64 fine voxels in the 4ֳ—4ֳ—4 block are 1 (fast reject + X-skip).
 #[derive(Clone)]
-struct CachedMaskEntry {
-    orient: PartOrientationMask,
-    tight_solid: VoxelAabb,
-    solid_vox: usize,
-    bottom_slice_vox: usize,
-    local_rot_wb: Aabb,
-    sparse_solid: SparseBitMask,
-    sparse_clearance: SparseBitMask,
-    contact_surface: ContactSurfaceMask,
-    bottom_z: Vec<u16>,
-    bottom_z_probes: Vec<(usize, usize, u16)>,
-    bottom_z_row_spans: Vec<(usize, usize, usize)>,
-    cavity_void: Option<CavityVoidInfo>,
-}
-
-fn compute_bottom_z_profile(
-    mask: &BitGrid3D,
-) -> (Vec<u16>, Vec<(usize, usize, u16)>, Vec<(usize, usize, usize)>) {
-    let mut bottom_z = vec![u16::MAX; mask.nx * mask.ny];
-    let mut row_spans = Vec::with_capacity(mask.ny);
-    for iy in 0..mask.ny {
-        let row_out = iy * mask.nx;
-        let mut x_lo = usize::MAX;
-        let mut x_hi = 0_usize;
-        for wx in 0..mask.words_x {
-            let base = wx * 64;
-            let valid_bits = (mask.nx.saturating_sub(base)).min(64);
-            let mut remaining = if valid_bits >= 64 {
-                !0_u64
-            } else {
-                (1_u64 << valid_bits) - 1
-            };
-            for iz in 0..mask.nz {
-                if remaining == 0 {
-                    break;
-                }
-                let hit = mask.words[(iz * mask.ny + iy) * mask.words_x + wx] & remaining;
-                let mut bits = hit;
-                let z_u16 = u16::try_from(iz).unwrap_or(u16::MAX - 1);
-                while bits != 0 {
-                    let b = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let ix = base + b;
-                    bottom_z[row_out + ix] = z_u16;
-                    x_lo = x_lo.min(ix);
-                    x_hi = x_hi.max(ix + 1);
-                }
-                remaining &= !hit;
-            }
-        }
-        if x_lo < x_hi {
-            row_spans.push((iy, x_lo, x_hi));
-        }
-    }
-    // Precompute up to 5 well-spaced occupied probe points (center + 4 quadrants) for O(1) quick-reject.
-    let mut probes = Vec::with_capacity(5);
-    let coords = [
-        (mask.nx / 2, mask.ny / 2),
-        (mask.nx / 4, mask.ny / 4),
-        ((mask.nx * 3) / 4, mask.ny / 4),
-        (mask.nx / 4, (mask.ny * 3) / 4),
-        ((mask.nx * 3) / 4, (mask.ny * 3) / 4),
-    ];
-    for (ix, iy) in coords {
-        if ix < mask.nx && iy < mask.ny {
-            let bz = bottom_z[iy * mask.nx + ix];
-            if bz != u16::MAX && !probes.iter().any(|&(px, py, _)| px == ix && py == iy) {
-                probes.push((ix, iy, bz));
-            }
-        }
-    }
-    (bottom_z, probes, row_spans)
-}
-
-/// Minimum remaining free voxels inside a cavity probe before it is pruned.
-const MIN_CAVITY_FREE_VOX: usize = 8;
-
-/// Precomputed interior pocket void bounds and empty voxel count in mask-local voxel coordinates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CavityVoidInfo {
-    void_aabb: VoxelAabb,
-    free_vox: usize,
-}
-
-/// Count solid `1` bits on a single Z slice `iz` of `mask`.
-fn count_slice_ones(mask: &BitGrid3D, iz: usize) -> usize {
-    if iz >= mask.nz {
-        return 0;
-    }
-    let z_off = iz * mask.ny;
-    let mut total = 0_usize;
-    for iy in 0..mask.ny {
-        let row = (z_off + iy) * mask.words_x;
-        for wx in 0..mask.words_x {
-            total += mask.words[row + wx].count_ones() as usize;
-        }
-    }
-    total
-}
-
-/// Detect genuine concave interior pockets/overhangs in `solid_mask` and return the tight
-/// interior void AABB and free-voxel count, or `None` for solid/convex/ribbed/gear parts.
-///
-/// An empty voxel inside `tight_solid` counts as interior pocket void if it is either:
-/// - enclosed between solid walls on >= 2 cardinal axes (cups, housings, tunnels in any orientation), or
-/// - beneath a `+Z` solid overhang and enclosed along X or Y (arches/bridges unreachable by 2D HeightMap).
-///
-/// Requires a minimum contiguous interior extent of at least `3×3×3` voxels and `>= 27` void voxels
-/// to reject thin grooves, ribs, and gear teeth.
-fn detect_cavity_void(solid_mask: &BitGrid3D, tight_solid: VoxelAabb) -> Option<CavityVoidInfo> {
-    let [s_lo, s_hi] = tight_solid;
-    let dx = s_hi[0].saturating_sub(s_lo[0]);
-    let dy = s_hi[1].saturating_sub(s_lo[1]);
-    let dz = s_hi[2].saturating_sub(s_lo[2]);
-    if dx < 3 || dy < 3 || dz < 3 {
-        return None;
-    }
-    let total = dx.checked_mul(dy).and_then(|v| v.checked_mul(dz))?;
-    if total > 32_000_000 {
-        return None;
-    }
-
-    // Bit flags per cell in `[s_lo, s_hi)`:
-    // bit 0: enclosed along X (first_x < ix < last_x)
-    // bit 1: enclosed along Y (first_y < iy < last_y)
-    // bit 2: enclosed along Z (first_z < iz < last_z)
-    // bit 3: has solid roof strictly above in +Z (iz < last_z)
-    let mut flags = vec![0_u8; total];
-    let stride_z = dx * dy;
-
-    // 1. X-spans (word-accelerated per row).
-    for iz_rel in 0..dz {
-        let iz = s_lo[2] + iz_rel;
-        let z_off = iz * solid_mask.ny;
-        let fz = iz_rel * stride_z;
-        for iy_rel in 0..dy {
-            let iy = s_lo[1] + iy_rel;
-            let row = (z_off + iy) * solid_mask.words_x;
-            let mut first_x: Option<usize> = None;
-            let mut last_x = 0_usize;
-            for wx in (s_lo[0] >> 6)..=((s_hi[0] - 1) >> 6) {
-                let w = solid_mask.words[row + wx];
-                if w == 0 {
-                    continue;
-                }
-                let x_first = wx * 64 + w.trailing_zeros() as usize;
-                let x_last = wx * 64 + (63 - w.leading_zeros() as usize);
-                if first_x.is_none() {
-                    first_x = Some(x_first);
-                }
-                last_x = x_last;
-            }
-            if let Some(fx) = first_x
-                && fx + 1 < last_x
-            {
-                let lo = (fx + 1).max(s_lo[0]) - s_lo[0];
-                let hi = last_x.min(s_hi[0]) - s_lo[0];
-                let frow = fz + iy_rel * dx;
-                for ix_rel in lo..hi {
-                    flags[frow + ix_rel] |= 1;
-                }
-            }
-        }
-    }
-
-    // 2. Y-spans.
-    for iz_rel in 0..dz {
-        let iz = s_lo[2] + iz_rel;
-        let fz = iz_rel * stride_z;
-        for ix_rel in 0..dx {
-            let ix = s_lo[0] + ix_rel;
-            let mut first_y: Option<usize> = None;
-            let mut last_y = 0_usize;
-            for iy_rel in 0..dy {
-                if solid_mask.get(ix, s_lo[1] + iy_rel, iz) {
-                    if first_y.is_none() {
-                        first_y = Some(iy_rel);
-                    }
-                    last_y = iy_rel;
-                }
-            }
-            if let Some(fy) = first_y
-                && fy + 1 < last_y
-            {
-                for iy_rel in (fy + 1)..last_y {
-                    flags[fz + iy_rel * dx + ix_rel] |= 2;
-                }
-            }
-        }
-    }
-
-    // 3. Z-spans & +Z overhang roof detection.
-    for iy_rel in 0..dy {
-        let iy = s_lo[1] + iy_rel;
-        for ix_rel in 0..dx {
-            let ix = s_lo[0] + ix_rel;
-            let mut first_z: Option<usize> = None;
-            let mut last_z = 0_usize;
-            for iz_rel in 0..dz {
-                if solid_mask.get(ix, iy, s_lo[2] + iz_rel) {
-                    if first_z.is_none() {
-                        first_z = Some(iz_rel);
-                    }
-                    last_z = iz_rel;
-                }
-            }
-            if let Some(fz_lo) = first_z {
-                for iz_rel in 0..last_z {
-                    let bit = if iz_rel > fz_lo { 4 | 8 } else { 8 };
-                    flags[iz_rel * stride_z + iy_rel * dx + ix_rel] |= bit;
-                }
-            }
-        }
-    }
-
-    // 4. Accumulate tight interior void AABB and free-voxel count.
-    let mut void_lo = [usize::MAX; 3];
-    let mut void_hi = [0_usize; 3];
-    let mut free_vox = 0_usize;
-    for iz_rel in 0..dz {
-        let iz = s_lo[2] + iz_rel;
-        let fz = iz_rel * stride_z;
-        for iy_rel in 0..dy {
-            let iy = s_lo[1] + iy_rel;
-            let frow = fz + iy_rel * dx;
-            for ix_rel in 0..dx {
-                let f = flags[frow + ix_rel];
-                let axis_votes = (f & 1) + ((f >> 1) & 1) + ((f >> 2) & 1);
-                let under_arch = (f & 8) != 0 && (f & 3) != 0;
-                if axis_votes < 2 && !under_arch {
-                    continue;
-                }
-                let ix = s_lo[0] + ix_rel;
-                if !solid_mask.get(ix, iy, iz) {
-                    free_vox += 1;
-                    void_lo[0] = void_lo[0].min(ix);
-                    void_lo[1] = void_lo[1].min(iy);
-                    void_lo[2] = void_lo[2].min(iz);
-                    void_hi[0] = void_hi[0].max(ix + 1);
-                    void_hi[1] = void_hi[1].max(iy + 1);
-                    void_hi[2] = void_hi[2].max(iz + 1);
-                }
-            }
-        }
-    }
-
-    if free_vox < 27 {
-        return None;
-    }
-    let vdx = void_hi[0].saturating_sub(void_lo[0]);
-    let vdy = void_hi[1].saturating_sub(void_lo[1]);
-    let vdz = void_hi[2].saturating_sub(void_lo[2]);
-    if vdx < 3 || vdy < 3 || vdz < 3 {
-        return None;
-    }
-    Some(CavityVoidInfo {
-        void_aabb: [void_lo, void_hi],
-        free_vox,
-    })
-}
-
-/// Count free (`0`) bits in `tray_clearance` inside `void_aabb`, returning total free voxels
-/// and per-Z-slice free counts for `iz in void_aabb[0][2]..void_aabb[1][2]`.
-fn count_free_voxels_in_aabb(
-    tray_clearance: &BitGrid3D,
-    void_aabb: VoxelAabb,
-    slice_free_out: &mut Vec<u32>,
-) -> usize {
-    let x0 = void_aabb[0][0].min(tray_clearance.nx);
-    let x1 = void_aabb[1][0].min(tray_clearance.nx);
-    let y0 = void_aabb[0][1].min(tray_clearance.ny);
-    let y1 = void_aabb[1][1].min(tray_clearance.ny);
-    let z0 = void_aabb[0][2].min(tray_clearance.nz);
-    let z1 = void_aabb[1][2].min(tray_clearance.nz);
-    slice_free_out.clear();
-    if x0 >= x1 || y0 >= y1 || z0 >= z1 {
-        return 0;
-    }
-    slice_free_out.reserve(z1 - z0);
-
-    let fw = x0 >> 6;
-    let lw = (x1 - 1) >> 6;
-    let first_bit = x0 & 63;
-    let last_bit_excl = ((x1 - 1) & 63) + 1;
-    let lower_mask = if first_bit == 0 {
-        !0_u64
-    } else {
-        !((1_u64 << first_bit) - 1)
-    };
-    let upper_mask = if last_bit_excl >= 64 {
-        !0_u64
-    } else {
-        (1_u64 << last_bit_excl) - 1
-    };
-
-    let mut total_free = 0_usize;
-    for iz in z0..z1 {
-        let z_off = iz * tray_clearance.ny;
-        let mut slice_free = 0_u32;
-        for iy in y0..y1 {
-            let row = (z_off + iy) * tray_clearance.words_x;
-            if fw == lw {
-                let mask = lower_mask & upper_mask;
-                slice_free += (!tray_clearance.words[row + fw] & mask).count_ones();
-            } else {
-                slice_free += (!tray_clearance.words[row + fw] & lower_mask).count_ones();
-                for wx in (fw + 1)..lw {
-                    slice_free += (!tray_clearance.words[row + wx]).count_ones();
-                }
-                slice_free += (!tray_clearance.words[row + lw] & upper_mask).count_ones();
-            }
-        }
-        slice_free_out.push(slice_free);
-        total_free += slice_free as usize;
-    }
-    total_free
+struct CoarseGrid3D {
+    any: BitGrid3D,
+    full: BitGrid3D,
 }
 
 #[inline]
-fn voxel_aabbs_overlap(a: VoxelAabb, b: VoxelAabb) -> bool {
-    a[0][0] < b[1][0]
-        && b[0][0] < a[1][0]
-        && a[0][1] < b[1][1]
-        && b[0][1] < a[1][1]
-        && a[0][2] < b[1][2]
-        && b[0][2] < a[1][2]
-}
-
-#[derive(Clone)]
-struct CavityProbe {
-    void_aabb: VoxelAabb,
-    free_vox: usize,
-    slice_free: Vec<u32>,
-}
-
-impl CavityProbe {
-    fn from_tray(
-        tray_clearance: &BitGrid3D,
-        void_aabb: VoxelAabb,
-        min_free_vox: usize,
-    ) -> Option<Self> {
-        let mut slice_free = Vec::new();
-        let free_vox = count_free_voxels_in_aabb(tray_clearance, void_aabb, &mut slice_free);
-        if free_vox < min_free_vox.max(MIN_CAVITY_FREE_VOX) {
-            return None;
+fn is_coarse_block_full(tray: &BitGrid3D, cx: usize, y0: usize, z0: usize) -> bool {
+    let x0 = cx << 2;
+    let wx = x0 >> 6;
+    let mask4 = 0xF_u64 << (x0 & 63);
+    let t_ny = tray.ny;
+    let t_wx = tray.words_x;
+    let words = &tray.words;
+    for dz in 0..4 {
+        let z_off = (z0 + dz) * t_ny;
+        for dy in 0..4 {
+            let idx = (z_off + y0 + dy) * t_wx + wx;
+            if (words[idx] & mask4) != mask4 {
+                return false;
+            }
         }
-        Some(Self {
-            void_aabb,
-            free_vox,
-            slice_free,
+    }
+    true
+}
+
+impl CoarseGrid3D {
+    fn new(fine_nx: usize, fine_ny: usize, fine_nz: usize, max_bytes: Option<usize>) -> Result<Self> {
+        let cnx = fine_nx.div_ceil(4);
+        let cny = fine_ny.div_ceil(4);
+        let cnz = fine_nz.div_ceil(4);
+        Ok(Self {
+            any: BitGrid3D::new(cnx, cny, cnz, max_bytes)?,
+            full: BitGrid3D::new(cnx, cny, cnz, max_bytes)?,
         })
     }
 
-    fn refresh(&mut self, tray_clearance: &BitGrid3D) {
-        self.free_vox = count_free_voxels_in_aabb(tray_clearance, self.void_aabb, &mut self.slice_free);
+    fn update_from_stamp(
+        &mut self,
+        tray_clearance: &BitGrid3D,
+        mask: &BitGrid3D,
+        ox: usize,
+        oy: usize,
+        oz: usize,
+    ) {
+        self.update_from_stamp_signed(tray_clearance, mask, ox as isize, oy as isize, oz as isize);
+    }
+
+    fn update_from_stamp_signed(
+        &mut self,
+        tray_clearance: &BitGrid3D,
+        mask: &BitGrid3D,
+        ox: isize,
+        oy: isize,
+        oz: isize,
+    ) {
+        let fnx = tray_clearance.nx;
+        let fny = tray_clearance.ny;
+        let fnz = tray_clearance.nz;
+        let mut cx_min = usize::MAX;
+        let mut cx_max = 0_usize;
+        let mut cy_min = usize::MAX;
+        let mut cy_max = 0_usize;
+        let mut cz_min = usize::MAX;
+        let mut cz_max = 0_usize;
+
+        for iz in 0..mask.nz {
+            let tz = oz + iz as isize;
+            if tz < 0 || (tz as usize) >= fnz {
+                continue;
+            }
+            let cz = (tz as usize) >> 2;
+            let mz_off = iz * mask.ny;
+            for iy in 0..mask.ny {
+                let ty = oy + iy as isize;
+                if ty < 0 || (ty as usize) >= fny {
+                    continue;
+                }
+                let cy = (ty as usize) >> 2;
+                let m_row = (mz_off + iy) * mask.words_x;
+                for wx in 0..mask.words_x {
+                    let mut w = mask.words[m_row + wx];
+                    if w == 0 {
+                        continue;
+                    }
+                    let base_x = wx * 64;
+                    while w != 0 {
+                        let b = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let tx = ox + (base_x + b) as isize;
+                        if tx < 0 || (tx as usize) >= fnx {
+                            continue;
+                        }
+                        let cx = (tx as usize) >> 2;
+                        self.any.set(cx, cy, cz);
+                        cx_min = cx_min.min(cx);
+                        cx_max = cx_max.max(cx);
+                        cy_min = cy_min.min(cy);
+                        cy_max = cy_max.max(cy);
+                        cz_min = cz_min.min(cz);
+                        cz_max = cz_max.max(cz);
+                    }
+                }
+            }
+        }
+
+        if cx_min > cx_max {
+            return;
+        }
+        let max_full_cx = fnx >> 2;
+        let max_full_cy = fny >> 2;
+        let max_full_cz = fnz >> 2;
+        if max_full_cx == 0 || max_full_cy == 0 || max_full_cz == 0 {
+            return;
+        }
+        let fx_end = cx_max.min(max_full_cx - 1);
+        let fy_end = cy_max.min(max_full_cy - 1);
+        let fz_end = cz_max.min(max_full_cz - 1);
+        for cz in cz_min..=fz_end {
+            let z0 = cz << 2;
+            for cy in cy_min..=fy_end {
+                let y0 = cy << 2;
+                for cx in cx_min..=fx_end {
+                    if self.full.get(cx, cy, cz) || !self.any.get(cx, cy, cz) {
+                        continue;
+                    }
+                    if is_coarse_block_full(tray_clearance, cx, y0, z0) {
+                        self.full.set(cx, cy, cz);
+                    }
+                }
+            }
+        }
     }
 }
 
-fn update_and_prune_cavity_probes(
-    probes: &mut Vec<CavityProbe>,
-    tray_clearance: &BitGrid3D,
-    stamp_aabb: VoxelAabb,
-    min_remaining_solid_vox: usize,
-) {
-    let threshold = min_remaining_solid_vox.max(MIN_CAVITY_FREE_VOX);
-    for probe in probes.iter_mut() {
-        if voxel_aabbs_overlap(probe.void_aabb, stamp_aabb) {
-            probe.refresh(tray_clearance);
+fn build_coarse_footprint(mask: &BitGrid3D, max_bytes: Option<usize>) -> Result<SparseBitMask> {
+    let cnx = mask.nx.saturating_add(3).div_ceil(4).max(1);
+    let cny = mask.ny.saturating_add(3).div_ceil(4).max(1);
+    let cnz = mask.nz.saturating_add(3).div_ceil(4).max(1);
+    let mut grid = BitGrid3D::new(cnx, cny, cnz, max_bytes)?;
+    for iz in 0..mask.nz {
+        let cz0 = iz >> 2;
+        let cz1 = (iz + 3) >> 2;
+        let mz_off = iz * mask.ny;
+        for iy in 0..mask.ny {
+            let cy0 = iy >> 2;
+            let cy1 = (iy + 3) >> 2;
+            let m_row = (mz_off + iy) * mask.words_x;
+            for wx in 0..mask.words_x {
+                let mut w = mask.words[m_row + wx];
+                if w == 0 {
+                    continue;
+                }
+                let base_x = wx * 64;
+                while w != 0 {
+                    let b = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let ix = base_x + b;
+                    let cx0 = ix >> 2;
+                    let cx1 = (ix + 3) >> 2;
+                    for cz in cz0..=cz1 {
+                        for cy in cy0..=cy1 {
+                            for cx in cx0..=cx1 {
+                                grid.set(cx, cy, cz);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    probes.retain(|p| p.free_vox >= threshold);
+    Ok(SparseBitMask::from_grid(&grid))
+}
+
+fn find_probe_voxel(mask: &BitGrid3D, tight_solid: VoxelAabb) -> Option<[usize; 3]> {
+    let cx = (tight_solid[0][0] + tight_solid[1][0]) / 2;
+    let cy = (tight_solid[0][1] + tight_solid[1][1]) / 2;
+    let cz = (tight_solid[0][2] + tight_solid[1][2]) / 2;
+    if mask.get(cx, cy, cz) {
+        return Some([cx, cy, cz]);
+    }
+    for iz in tight_solid[0][2]..tight_solid[1][2] {
+        for iy in tight_solid[0][1]..tight_solid[1][1] {
+            for ix in tight_solid[0][0]..tight_solid[1][0] {
+                if mask.get(ix, iy, iz) {
+                    return Some([ix, iy, iz]);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone)]
+struct CachedMaskEntry {
+    rotation: [[f32; 3]; 3],
+    grid_origin_mm: [f32; 3],
+    rotated_dims_mm: [f32; 3],
+    solid_mask: Arc<BitGrid3D>,
+    sparse_solid: Arc<SparsePartWords>,
+    clearance_mask: BitGrid3D,
+    tight_solid: VoxelAabb,
+    local_rot_wb: Aabb,
+    sparse_clearance: SparseBitMask,
+    coarse_footprint: SparseBitMask,
+    probe_voxel: Option<[usize; 3]>,
 }
 
 #[derive(Clone)]
@@ -1145,13 +825,7 @@ struct FixedObstacle {
 #[derive(Clone)]
 struct PlacedNeighbor {
     inst_id: InstanceId,
-    solid_aabb: VoxelAabb,
-    cavity_void: Option<VoxelAabb>,
-    mesh: Arc<TriMesh>,
-    bvh: Arc<MeshBvh>,
     transform: Transform3x4,
-    world_bounds: Aabb,
-    half_xy_z: (f32, f32),
 }
 
 struct InstanceOrderKey {
@@ -1163,7 +837,6 @@ struct InstanceOrderKey {
     min_orient_z: f32,
     area: f64,
     catalog_key: CatalogKey,
-    halves: (f32, f32),
 }
 
 struct PortfolioOutcome {
@@ -1292,34 +965,6 @@ fn collect_catalog_specs(
 
 fn should_stop(cancel: Option<&AtomicBool>, stop_and_apply: Option<&AtomicBool>) -> bool {
     is_cancelled(cancel) || is_cancelled(stop_and_apply)
-}
-
-fn update_hmap_from_signed(hmap: &mut HeightMap2D, mask: &BitGrid3D, ox: isize, oy: isize, oz: isize) {
-    let x_start = (-ox).max(0) as usize;
-    let x_end = ((hmap.nx as isize) - ox).clamp(0, mask.nx as isize) as usize;
-    let y_start = (-oy).max(0) as usize;
-    let y_end = ((hmap.ny as isize) - oy).clamp(0, mask.ny as isize) as usize;
-    if x_start >= x_end || y_start >= y_end {
-        return;
-    }
-    for iy in y_start..y_end {
-        let ty = (oy + iy as isize) as usize;
-        let row = ty * hmap.nx;
-        for ix in x_start..x_end {
-            let tx = (ox + ix as isize) as usize;
-            let mut top = 0_usize;
-            for iz in (0..mask.nz).rev() {
-                if oz + iz as isize >= 0 && mask.get(ix, iy, iz) {
-                    top = (oz + iz as isize + 1) as usize;
-                    break;
-                }
-            }
-            let h = u16::try_from(top).unwrap_or(u16::MAX);
-            if h > hmap.heights[row + tx] {
-                hmap.heights[row + tx] = h;
-            }
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1466,268 +1111,16 @@ fn place_overflow_strip(
     }
 }
 
-/// Maximum `PrefixSum3D` grid cells (`(nx+1)*(ny+1)*(nz+1)`) before skipping allocation (~32 MB).
-const MAX_PREFIX_SUM_CELLS: usize = 8_000_000;
-
-/// 3D summed-volume table over `tray_safe` enabling O(1) (8-lookup) empty-bbox slot queries
-/// anywhere in the build chamber — including underneath overcasting poles and overhangs.
-#[derive(Clone)]
-struct PrefixSum3D {
-    nx1: usize,
-    ny1: usize,
-    nz1: usize,
-    sums: Vec<u32>,
-}
-
-impl PrefixSum3D {
-    fn try_new(nx: usize, ny: usize, nz: usize) -> Option<Self> {
-        let nx1 = nx.checked_add(1)?;
-        let ny1 = ny.checked_add(1)?;
-        let nz1 = nz.checked_add(1)?;
-        let total = nx1.checked_mul(ny1)?.checked_mul(nz1)?;
-        if total > MAX_PREFIX_SUM_CELLS {
-            return None;
-        }
-        Some(Self {
-            nx1,
-            ny1,
-            nz1,
-            sums: vec![0_u32; total],
-        })
-    }
-
-    /// Rebuild the 3D prefix sum in-place from `grid` using 3 cache-friendly 1D passes.
-    fn rebuild_from_grid(&mut self, grid: &BitGrid3D) {
-        let nx = grid.nx.min(self.nx1 - 1);
-        let ny = grid.ny.min(self.ny1 - 1);
-        let nz = grid.nz.min(self.nz1 - 1);
-        let stride_y = self.nx1;
-        let stride_z = self.nx1 * self.ny1;
-        self.sums.fill(0);
-
-        // Pass 1: unpack bits and accumulate prefix sums along X.
-        for iz in 0..nz {
-            let gz_off = iz * grid.ny;
-            let pz_off = (iz + 1) * stride_z;
-            for iy in 0..ny {
-                let g_row = (gz_off + iy) * grid.words_x;
-                let p_row = pz_off + (iy + 1) * stride_y;
-                let mut run = 0_u32;
-                for wx in 0..grid.words_x {
-                    let w = grid.words[g_row + wx];
-                    let base_x = wx * 64;
-                    let end_x = (base_x + 64).min(nx);
-                    if w == 0 {
-                        if run != 0 {
-                            self.sums[(p_row + base_x + 1)..=(p_row + end_x)].fill(run);
-                        }
-                    } else {
-                        for ix in base_x..end_x {
-                            run += ((w >> (ix - base_x)) & 1) as u32;
-                            self.sums[p_row + ix + 1] = run;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pass 2: accumulate prefix sums along Y.
-        for iz in 1..=nz {
-            let pz_off = iz * stride_z;
-            for iy in 1..=ny {
-                let cur = pz_off + iy * stride_y;
-                let prev = cur - stride_y;
-                for ix in 1..=nx {
-                    self.sums[cur + ix] += self.sums[prev + ix];
-                }
-            }
-        }
-
-        // Pass 3: accumulate prefix sums along Z.
-        for iz in 1..=nz {
-            let cur_z = iz * stride_z;
-            let prev_z = cur_z - stride_z;
-            for k in 0..stride_z {
-                self.sums[cur_z + k] += self.sums[prev_z + k];
-            }
-        }
-    }
-
-    /// Exact count of occupied voxels inside `[x0..x1) × [y0..y1) × [z0..z1)` in O(1).
-    #[inline]
-    fn box_sum(&self, x0: usize, y0: usize, z0: usize, x1: usize, y1: usize, z1: usize) -> u32 {
-        let sy = self.nx1;
-        let sz = self.nx1 * self.ny1;
-        let z0o = z0 * sz;
-        let z1o = z1 * sz;
-        let y0o = y0 * sy;
-        let y1o = y1 * sy;
-        let s = &self.sums;
-        let a = s[z1o + y1o + x1]
-            .wrapping_sub(s[z0o + y1o + x1])
-            .wrapping_sub(s[z1o + y0o + x1])
-            .wrapping_sub(s[z1o + y1o + x0]);
-        let b = s[z0o + y0o + x1]
-            .wrapping_add(s[z0o + y1o + x0])
-            .wrapping_add(s[z1o + y0o + x0])
-            .wrapping_sub(s[z0o + y0o + x0]);
-        a.wrapping_add(b)
-    }
-}
-
-/// Separably box-dilate `solid_mask`'s tight solid region by `(rx, rx, rz)` voxels and stamp
-/// it into `tray_safe` at placement origin `(ox, oy, oz)`.
-///
-/// Box-dilation of radius `ceil(safe_r)` is a strict superset of the ellipsoidal dilation, so
-/// `!sparse_solid.overlaps_at(tray_safe, ...)` remains a 100% conservative proof of clearance
-/// against both fixed obstacles and all newly placed parts.
-fn stamp_box_dilated_into_safe(
-    tray_safe: &mut BitGrid3D,
-    solid_mask: &BitGrid3D,
-    tight_solid: VoxelAabb,
-    ox: usize,
-    oy: usize,
-    oz: usize,
-    rx: usize,
-    rz: usize,
-) {
-    let [s_lo, s_hi] = tight_solid;
-    let dx = s_hi[0].saturating_sub(s_lo[0]);
-    let dy = s_hi[1].saturating_sub(s_lo[1]);
-    let dz = s_hi[2].saturating_sub(s_lo[2]);
-    if dx == 0 || dy == 0 || dz == 0 {
-        return;
-    }
-    let nx = dx + 2 * rx;
-    let ny = dy + 2 * rx;
-    let nz = dz + 2 * rz;
-    let (Ok(mut buf_a), Ok(mut buf_b)) = (
-        BitGrid3D::new(nx, ny, nz, None),
-        BitGrid3D::new(nx, ny, nz, None),
-    ) else {
-        // Fallback: conservatively fill the bounding box in `tray_safe`.
-        let x0 = (ox + s_lo[0]).saturating_sub(rx).min(tray_safe.nx);
-        let x1 = (ox + s_hi[0] + rx).min(tray_safe.nx);
-        let y0 = (oy + s_lo[1]).saturating_sub(rx).min(tray_safe.ny);
-        let y1 = (oy + s_hi[1] + rx).min(tray_safe.ny);
-        let z0 = (oz + s_lo[2]).saturating_sub(rz).min(tray_safe.nz);
-        let z1 = (oz + s_hi[2] + rz).min(tray_safe.nz);
-        for iz in z0..z1 {
-            for iy in y0..y1 {
-                for ix in x0..x1 {
-                    tray_safe.set(ix, iy, iz);
-                }
-            }
-        }
-        return;
-    };
-
-    // Copy tight solid voxels into `buf_a` shifted by `(rx, rx, rz)`.
-    for iz_rel in 0..dz {
-        let sz = s_lo[2] + iz_rel;
-        for iy_rel in 0..dy {
-            let sy = s_lo[1] + iy_rel;
-            for ix_rel in 0..dx {
-                if solid_mask.get(s_lo[0] + ix_rel, sy, sz) {
-                    buf_a.set(rx + ix_rel, rx + iy_rel, rz + iz_rel);
-                }
-            }
-        }
-    }
-
-    // Pass 1: 1D dilation along X by `rx` into `buf_b`.
-    let words_x = buf_a.words_x;
-    for iz in rz..(rz + dz) {
-        let z_off = iz * ny;
-        for iy in rx..(rx + dy) {
-            let row = (z_off + iy) * words_x;
-            for wx in 0..words_x {
-                let w = buf_a.words[row + wx];
-                if w == 0 {
-                    continue;
-                }
-                let base_x = wx * 64;
-                let mut rem = w;
-                while rem != 0 {
-                    let b = rem.trailing_zeros() as usize;
-                    rem &= rem - 1;
-                    let x = base_x + b;
-                    let x_lo = x.saturating_sub(rx);
-                    let x_hi = (x + rx + 1).min(nx);
-                    let fw = x_lo >> 6;
-                    let lw = (x_hi - 1) >> 6;
-                    let fb = x_lo & 63;
-                    let lb = ((x_hi - 1) & 63) + 1;
-                    let lo_m = if fb == 0 { !0_u64 } else { !((1_u64 << fb) - 1) };
-                    let hi_m = if lb >= 64 { !0_u64 } else { (1_u64 << lb) - 1 };
-                    if fw == lw {
-                        buf_b.words[row + fw] |= lo_m & hi_m;
-                    } else {
-                        buf_b.words[row + fw] |= lo_m;
-                        for k in (fw + 1)..lw {
-                            buf_b.words[row + k] = !0_u64;
-                        }
-                        buf_b.words[row + lw] |= hi_m;
-                    }
-                }
-            }
-        }
-    }
-
-    // Pass 2: 1D dilation along Y by `rx` into `buf_a`.
-    buf_a.clear_all();
-    for iz in rz..(rz + dz) {
-        let z_off = iz * ny;
-        for iy in rx..(rx + dy) {
-            let src_row = (z_off + iy) * words_x;
-            let y_lo = iy.saturating_sub(rx);
-            let y_hi = (iy + rx + 1).min(ny);
-            for dst_y in y_lo..y_hi {
-                let dst_row = (z_off + dst_y) * words_x;
-                for wx in 0..words_x {
-                    buf_a.words[dst_row + wx] |= buf_b.words[src_row + wx];
-                }
-            }
-        }
-    }
-
-    // Pass 3: 1D dilation along Z by `rz` into `buf_b`.
-    buf_b.clear_all();
-    for iz in rz..(rz + dz) {
-        let src_z = iz * ny * words_x;
-        let z_lo = iz.saturating_sub(rz);
-        let z_hi = (iz + rz + 1).min(nz);
-        let slice_words = ny * words_x;
-        for dst_z in z_lo..z_hi {
-            let dst_base = dst_z * slice_words;
-            for k in 0..slice_words {
-                buf_b.words[dst_base + k] |= buf_a.words[src_z + k];
-            }
-        }
-    }
-
-    tray_safe.stamp_at_signed(
-        &buf_b,
-        (ox + s_lo[0]) as isize - rx as isize,
-        (oy + s_lo[1]) as isize - rx as isize,
-        (oz + s_lo[2]) as isize - rz as isize,
-    );
-}
-
 struct PlacementEnv<'a> {
     job: &'a BuildJob,
     cfg: &'a Nest3dConfig,
     base_items: &'a [InstanceOrderKey],
     catalogs: &'a HashMap<CatalogKey, Vec<CachedMaskEntry>>,
     bvh_map: &'a HashMap<PartId, Arc<MeshBvh>>,
-    fixed_obstacles: &'a [FixedObstacle],
-    fixed_voxel_aabbs: &'a [VoxelAabb],
-    fixed_cavity_probes: &'a [CavityProbe],
-    safe_rx: usize,
-    safe_rz: usize,
-    max_half_overall: f32,
+    fixed_tray_solids: &'a [TraySolidPart],
     nbz_exact: &'a Option<(Arc<TriMesh>, Arc<MeshBvh>, Transform3x4, Aabb, f32)>,
     interlock_cfg: InterlockConfig,
+    stage1_deadline: Option<Instant>,
     tray_world_origin: [f32; 3],
     tray_min: [f32; 3],
     tray_max: [f32; 3],
@@ -1741,7 +1134,6 @@ struct PlacementEnv<'a> {
     pitch: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
 struct PlaceItemOutcome {
     placed: Option<(Transform3x4, Aabb, usize)>,
     interlock_rejections: usize,
@@ -1755,17 +1147,11 @@ struct PlaceItemOutcome {
 fn place_single_item(
     env: &PlacementEnv<'_>,
     item_pos: usize,
-    placement_bias: u8,
-    min_remaining_solid_vox: usize,
     tray_clearance: &mut BitGrid3D,
+    coarse_tray: &mut CoarseGrid3D,
     tray_solid: &mut BitGrid3D,
-    tray_safe: &mut Option<BitGrid3D>,
-    prefix_safe: &mut Option<PrefixSum3D>,
-    hmap: &mut HeightMap2D,
     placed: &mut Vec<PlacedNeighbor>,
-    placed_voxel_aabbs: &mut Vec<VoxelAabb>,
-    cavity_probes: &mut Vec<CavityProbe>,
-    placed_x_order: &mut Vec<(f32, f32, usize)>,
+    placed_tray_solids: &mut Vec<TraySolidPart>,
     parallel_pool: Option<&rayon::ThreadPool>,
     cancel: Option<&AtomicBool>,
     stop_and_apply: Option<&AtomicBool>,
@@ -1797,7 +1183,7 @@ fn place_single_item(
     let orientation_count = catalog.len();
 
     struct BestCand {
-        score: f32,
+        z_top: usize,
         orient_idx: usize,
         origin: [usize; 3],
         tf: Transform3x4,
@@ -1807,41 +1193,14 @@ fn place_single_item(
 
     let eff_fixed_rot = env.cfg.effective_constraint(inst.constraint) == RotationConstraint::Fixed;
     let tray_clearance_ref: &BitGrid3D = tray_clearance;
+    let coarse_tray_ref: &CoarseGrid3D = coarse_tray;
     let tray_solid_ref: &BitGrid3D = tray_solid;
-    let tray_safe_ref: Option<&BitGrid3D> = tray_safe.as_ref();
-    let prefix_safe_ref: Option<&PrefixSum3D> = prefix_safe.as_ref();
-    let hmap_ref: &HeightMap2D = hmap;
-    let placed_ref: &[PlacedNeighbor] = placed;
-    let placed_voxel_aabbs_ref: &[VoxelAabb] = placed_voxel_aabbs;
-    let cavity_probes_ref: &[CavityProbe] = cavity_probes;
-    let placed_x_order_ref: &[(f32, f32, usize)] = placed_x_order;
+    let placed_tray_solids_ref: &[TraySolidPart] = placed_tray_solids;
 
     let probe_indices: Vec<usize> = (0..catalog.len()).collect();
-
     let shared_best_z_top = AtomicUsize::new(usize::MAX);
-    let shared_best_score_bits = AtomicUsize::new(f32::INFINITY.to_bits() as usize);
-
-    let update_shared_bounds = |z_top: usize, score: f32| {
-        shared_best_z_top.fetch_min(z_top, Ordering::Relaxed);
-        let new_bits = score.to_bits() as usize;
-        let mut cur = shared_best_score_bits.load(Ordering::Relaxed);
-        while score < f32::from_bits(cur as u32) {
-            match shared_best_score_bits.compare_exchange_weak(
-                cur,
-                new_bits,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-    };
-
-    struct EvalCounters {
-        candidates_tested: u64,
-        collision_checks: u64,
-    }
+    let shared_best_oz = AtomicUsize::new(usize::MAX);
+    let deadline_hit = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
 
     struct OrientEvalOutcome {
         best: Option<BestCand>,
@@ -1862,13 +1221,12 @@ fn place_single_item(
         let Some(entry) = catalog.get(orient_idx) else {
             return empty_orient;
         };
-        if should_stop(cancel, stop_and_apply) {
+        if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
             return OrientEvalOutcome {
                 stopped: true,
                 ..empty_orient
             };
         }
-        let orient = &entry.orient;
         let s_lo = entry.tight_solid[0];
         let s_hi = entry.tight_solid[1];
         let solid_dx = s_hi[0].saturating_sub(s_lo[0]);
@@ -1883,24 +1241,19 @@ fn place_single_item(
         let oz_min = (env.tray_pad[2] as isize - s_lo[2] as isize).max(0) as usize;
         let ox_max = (env.tray_pad[0] + env.usable_nx)
             .saturating_sub(s_hi[0])
-            .min(env.tray_nx.saturating_sub(orient.clearance_mask.nx));
+            .min(env.tray_nx.saturating_sub(entry.clearance_mask.nx));
         let oy_max = (env.tray_pad[1] + env.usable_ny)
             .saturating_sub(s_hi[1])
-            .min(env.tray_ny.saturating_sub(orient.clearance_mask.ny));
+            .min(env.tray_ny.saturating_sub(entry.clearance_mask.ny));
         let oz_max = (env.tray_pad[2] + env.usable_nz)
             .saturating_sub(s_hi[2])
-            .min(env.tray_nz.saturating_sub(orient.clearance_mask.nz));
+            .min(env.tray_nz.saturating_sub(entry.clearance_mask.nz));
         if ox_min > ox_max || oy_min > oy_max || oz_min > oz_max {
             return empty_orient;
         }
 
         let cur_shared_z = shared_best_z_top.load(Ordering::Relaxed);
-        let max_allowed_z_vox = if cur_shared_z < usize::MAX {
-            oz_max.min((cur_shared_z + 1).saturating_sub(s_hi[2]))
-        } else {
-            oz_max
-        };
-        if oz_min > max_allowed_z_vox {
+        if cur_shared_z < usize::MAX && oz_min + s_hi[2] > cur_shared_z {
             return empty_orient;
         }
 
@@ -1911,989 +1264,153 @@ fn place_single_item(
                 [inst.transform[2][0], inst.transform[2][1], inst.transform[2][2]],
             ]
         } else {
-            orient.rotation
+            entry.rotation
         };
         let local_rot_wb = entry.local_rot_wb;
-        let contact_w = if placement_bias % 5 == 4 { 0.60 } else { 0.25 };
-        let max_contact_bonus = contact_w * entry.contact_surface.max_score;
+        const BEPS: f32 = 1e-3;
 
-        // Early orient-level optimistic Z-bound check against shared best score.
-        let shared_score = f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32);
-        let min_possible_orient_score =
-            100.0 * ((oz_min + s_hi[2]) as f32) + 15.0 * (oz_min as f32) - max_contact_bonus;
-        if min_possible_orient_score >= shared_score {
-            return empty_orient;
-        }
-
-        let area = (ox_max - ox_min + 1).saturating_mul(oy_max - oy_min + 1);
-        let stride = if area > 90_000 {
-            5
-        } else if area > 60_000 {
-            4
-        } else if area > 30_000 {
-            3
-        } else if area > 10_000 {
-            2
-        } else {
-            1
-        };
-
-        #[derive(Clone, Copy)]
-        struct LayerCand {
-            score: f32,
-            ox: usize,
-            oy: usize,
-            oz: usize,
-            tf: Transform3x4,
-            wb: Aabb,
-        }
-
-        const LAYER_TOP_K: usize = 24;
-        let mut top_k: Vec<LayerCand> = Vec::with_capacity(LAYER_TOP_K + 1);
-        let mut coarse_seeds: Vec<(usize, usize)> = Vec::with_capacity(4);
         let mut local_best: Option<BestCand> = None;
         let mut local_interlock_rej = 0_usize;
         let mut local_stopped = false;
-        let mut counters = EvalCounters {
-            candidates_tested: 0,
-            collision_checks: 0,
-        };
+        let mut candidates_tested = 0_u64;
+        let mut collision_checks = 0_u64;
 
-        let eval_voxel_cand = |ox: usize,
-                               oy: usize,
-                               oz: usize,
-                               cutoff: f32,
-                               skip_overlap_check: bool,
-                               counters: &mut EvalCounters|
-         -> Option<LayerCand> {
-            counters.candidates_tested += 1;
+        'oz_loop: for oz in oz_min..=oz_max {
+            if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
+                local_stopped = true;
+                break;
+            }
             let z_top = oz + s_hi[2];
-            let base_z_score = 100.0 * (z_top as f32) + 15.0 * (oz as f32);
-            if base_z_score - max_contact_bonus >= cutoff {
-                return None;
+            let cur_best_z = shared_best_z_top.load(Ordering::Relaxed);
+            if cur_best_z < usize::MAX && z_top > cur_best_z {
+                break;
+            }
+            if z_top == cur_best_z && oz > shared_best_oz.load(Ordering::Relaxed) {
+                break;
             }
 
-            let tx = env.tray_world_origin[0] + (ox as f32) * env.pitch - orient.grid_origin_mm[0];
-            let ty = env.tray_world_origin[1] + (oy as f32) * env.pitch - orient.grid_origin_mm[1];
-            let mut tz = env.tray_world_origin[2] + (oz as f32) * env.pitch - orient.grid_origin_mm[2];
-
-            const BEPS: f32 = 1e-3;
-            if tx + local_rot_wb[0][0] < env.tray_min[0] - BEPS
-                || tx + local_rot_wb[1][0] > env.tray_max[0] + BEPS
-                || ty + local_rot_wb[0][1] < env.tray_min[1] - BEPS
-                || ty + local_rot_wb[1][1] > env.tray_max[1] + BEPS
-            {
-                return None;
-            }
+            let mut tz = env.tray_world_origin[2] + (oz as f32) * env.pitch - entry.grid_origin_mm[2];
             let min_wz = tz + local_rot_wb[0][2];
             if min_wz < env.tray_min[2] {
                 tz += env.tray_min[2] - min_wz;
             }
             if tz + local_rot_wb[1][2] > env.tray_max[2] + BEPS {
-                return None;
-            }
-
-            // Voxel overlap check FIRST (before contact & thermal/slice scoring).
-            if !skip_overlap_check {
-                counters.collision_checks += 1;
-                let above_hmap = oz >= hmap_ref.max_height_in_rect(
-                    ox,
-                    oy,
-                    orient.clearance_mask.nx,
-                    orient.clearance_mask.ny,
-                );
-                if !above_hmap && entry.sparse_clearance.overlaps_at(tray_clearance_ref, ox, oy, oz) {
-                    return None;
-                }
-            }
-
-            let contact = entry.contact_surface.score_at(tray_clearance_ref, ox, oy, oz) as f32;
-            let xy_tie = match placement_bias % 5 {
-                1 => (env.tray_nx.saturating_sub(ox) + oy) as f32,
-                2 => (ox + env.tray_ny.saturating_sub(oy)) as f32,
-                3 => (env.tray_nx.saturating_sub(ox) + env.tray_ny.saturating_sub(oy)) as f32,
-                4 => 0.0,
-                _ => (ox + oy) as f32,
-            };
-            let score = base_z_score - contact_w * contact + 0.02 * xy_tie;
-
-            if score >= cutoff {
-                return None;
-            }
-
-            let wb = [
-                [
-                    tx + local_rot_wb[0][0],
-                    ty + local_rot_wb[0][1],
-                    tz + local_rot_wb[0][2],
-                ],
-                [
-                    tx + local_rot_wb[1][0],
-                    ty + local_rot_wb[1][1],
-                    tz + local_rot_wb[1][2],
-                ],
-            ];
-            let tf = [
-                [rot[0][0], rot[0][1], rot[0][2], tx],
-                [rot[1][0], rot[1][1], rot[1][2], ty],
-                [rot[2][0], rot[2][1], rot[2][2], tz],
-            ];
-            Some(LayerCand {
-                score,
-                ox,
-                oy,
-                oz,
-                tf,
-                wb,
-            })
-        };
-
-        let insert_top_k = |list: &mut Vec<LayerCand>, cand: LayerCand| {
-            if list.iter().any(|c| c.ox == cand.ox && c.oy == cand.oy && c.oz == cand.oz) {
-                return;
-            }
-            let pos = list.partition_point(|c| c.score <= cand.score);
-            if pos < LAYER_TOP_K {
-                list.insert(pos, cand);
-                if list.len() > LAYER_TOP_K {
-                    list.pop();
-                }
-            }
-        };
-
-        let item_max_half = item.halves.0.max(item.halves.1);
-        let max_pair_pad = item_max_half + env.max_half_overall + 1e-2;
-
-        let mut bvh_candidates: Vec<(usize, bool, usize)> = Vec::with_capacity(16);
-        let mut validate_exact = |cand: &LayerCand,
-                                  skip_interlock: bool,
-                                  voxel_aligned: bool,
-                                  counters: &mut EvalCounters|
-         -> bool {
-            if let Some((nbz_mesh, nbz_bvh, nbz_tf, nbz_wb, nbz_cl)) = env.nbz_exact {
-                counters.collision_checks += 1;
-                if nbz_violated(&proto.mesh, &bvh, &cand.tf, cand.wb, nbz_mesh, nbz_bvh, nbz_tf, *nbz_wb, *nbz_cl) {
-                    return false;
-                }
-            }
-            let x_lo = cand.wb[0][0] - max_pair_pad;
-            let x_hi = cand.wb[1][0] + max_pair_pad;
-            let y_lo = cand.wb[0][1] - max_pair_pad;
-            let y_hi = cand.wb[1][1] + max_pair_pad;
-            let z_lo = cand.wb[0][2] - max_pair_pad;
-            let z_hi = cand.wb[1][2] + max_pair_pad;
-
-            // Fast O(voxels) conservative clearance proof against ALL fixed AND placed parts:
-            // if `entry.sparse_solid` doesn't touch `tray_safe` (dilated by full clearance +
-            // voxel diagonal), every obstacle is mathematically guaranteed clear without
-            // running any exact MeshBvh queries.
-            let skip_all_bvh = voxel_aligned
-                && tray_safe_ref.is_some_and(|safe_grid| {
-                    !entry.sparse_solid.overlaps_at(safe_grid, cand.ox, cand.oy, cand.oz)
-                });
-            if !skip_all_bvh {
-                bvh_candidates.clear();
-                for (fx_idx, fx) in env.fixed_obstacles.iter().enumerate() {
-                    if fx.world_bounds[0][0] > x_hi {
-                        break;
-                    }
-                    if fx.world_bounds[1][0] < x_lo
-                        || fx.world_bounds[1][1] < y_lo
-                        || fx.world_bounds[0][1] > y_hi
-                        || fx.world_bounds[1][2] < z_lo
-                        || fx.world_bounds[0][2] > z_hi
-                    {
-                        continue;
-                    }
-                    bvh_candidates.push((fx.mesh.indices.len(), true, fx_idx));
-                }
-                for &(pl_min_x, pl_max_x, pl_idx) in placed_x_order_ref.iter() {
-                    if pl_min_x > x_hi {
-                        break;
-                    }
-                    if pl_max_x < x_lo {
-                        continue;
-                    }
-                    let pl = &placed_ref[pl_idx];
-                    if pl.world_bounds[1][1] < y_lo
-                        || pl.world_bounds[0][1] > y_hi
-                        || pl.world_bounds[1][2] < z_lo
-                        || pl.world_bounds[0][2] > z_hi
-                    {
-                        continue;
-                    }
-                    bvh_candidates.push((pl.mesh.indices.len(), false, pl_idx));
-                }
-                // Test lowest-triangle-count obstacles first so cheap meshes reject collisions
-                // immediately before touching 20k-triangle Sinterboxes or buckets.
-                if bvh_candidates.len() > 1 {
-                    bvh_candidates.sort_unstable_by_key(|&(tris, _, _)| tris);
-                }
-                for &(_, is_fixed, idx) in &bvh_candidates {
-                    counters.collision_checks += 1;
-                    let violates = if is_fixed {
-                        let fx = &env.fixed_obstacles[idx];
-                        pair_violates_clearance(
-                            &proto.mesh,
-                            &bvh,
-                            &cand.tf,
-                            cand.wb,
-                            item.halves,
-                            &fx.mesh,
-                            &fx.bvh,
-                            &fx.transform,
-                            fx.world_bounds,
-                            fx.half_xy_z,
-                        )
-                    } else {
-                        let pl = &placed_ref[idx];
-                        pair_violates_clearance(
-                            &proto.mesh,
-                            &bvh,
-                            &cand.tf,
-                            cand.wb,
-                            item.halves,
-                            &pl.mesh,
-                            &pl.bvh,
-                            &pl.transform,
-                            pl.world_bounds,
-                            pl.half_xy_z,
-                        )
-                    };
-                    if violates {
-                        return false;
-                    }
-                }
-            }
-            if env.cfg.prevent_interlocking && !skip_interlock {
-                counters.collision_checks += 1;
-                if !can_part_escape_tray_with_bounds(
-                    tray_solid_ref,
-                    &orient.solid_mask,
-                    [s_lo, s_hi],
-                    [cand.ox, cand.oy, cand.oz],
-                    placed_voxel_aabbs_ref,
-                    &env.interlock_cfg,
-                    cancel,
-                )
-                .unwrap_or(false)
-                {
-                    local_interlock_rej += 1;
-                    return false;
-                }
-            }
-            true
-        };
-
-        // 1. Fast 2D HeightMap Drop (always runs first — exact for all non-cavity placements).
-        let cm_nx = orient.clearance_mask.nx;
-        let bz_prof = &entry.bottom_z;
-        let bz_probes = &entry.bottom_z_probes;
-        let bz_row_spans = &entry.bottom_z_row_spans;
-        let h_nx = hmap_ref.nx;
-        let h_slice = &hmap_ref.heights;
-        let max_lift_vox =
-            (((item.halves.1 + env.max_half_overall) / env.pitch).ceil() as usize).clamp(1, 4);
-
-        let tight_oz_cap = |cutoff: f32, oz_limit: usize| -> Option<usize> {
-            if !cutoff.is_finite() {
-                return Some(oz_limit);
-            }
-            let rhs = cutoff + max_contact_bonus - 100.0 * (s_hi[2] as f32);
-            if rhs < 0.0 {
-                return None;
-            }
-            let cap = (rhs / 115.0).floor() as usize;
-            if cap < oz_min {
-                None
-            } else {
-                Some(oz_limit.min(cap))
-            }
-        };
-
-        let drop_oz_at = |ox: usize, oy: usize, oz_cap: usize, counters: &mut EvalCounters| -> Option<(usize, bool)> {
-            counters.collision_checks += 1;
-            // O(1) 5-point quick-reject before scanning active footprint spans.
-            let mut drop_oz = oz_min;
-            for &(px, py, bz) in bz_probes {
-                let h = h_slice[(oy + py) * h_nx + (ox + px)];
-                let req = usize::from(h.saturating_sub(bz));
-                if req > drop_oz {
-                    drop_oz = req;
-                    if drop_oz > oz_cap {
-                        return None;
-                    }
-                }
-            }
-            let mut hit_saturated = false;
-            for &(iy, x_lo, x_hi) in bz_row_spans {
-                let h_row = (oy + iy) * h_nx + ox;
-                let b_row = iy * cm_nx;
-                for ix in x_lo..x_hi {
-                    let bz = bz_prof[b_row + ix];
-                    if bz == u16::MAX {
-                        continue;
-                    }
-                    let h = h_slice[h_row + ix];
-                    if h == u16::MAX {
-                        hit_saturated = true;
-                    }
-                    let req = usize::from(h.saturating_sub(bz));
-                    if req > drop_oz {
-                        drop_oz = req;
-                        if drop_oz > oz_cap {
-                            return None;
-                        }
-                    }
-                }
-            }
-            Some((drop_oz, !hit_saturated))
-        };
-
-        let mut cur_score_limit = f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32);
-        top_k.clear();
-
-        let accept_cand = |cand: &LayerCand,
-                           local_best: &mut Option<BestCand>,
-                           cur_score_limit: &mut f32| {
-            let solid_aabb = [
-                [cand.ox + s_lo[0], cand.oy + s_lo[1], cand.oz + s_lo[2]],
-                [cand.ox + s_hi[0], cand.oy + s_hi[1], cand.oz + s_hi[2]],
-            ];
-            let z_top = cand.oz + s_hi[2];
-            update_shared_bounds(z_top, cand.score);
-            *cur_score_limit = cur_score_limit.min(cand.score);
-            *local_best = Some(BestCand {
-                score: cand.score,
-                orient_idx,
-                origin: [cand.ox, cand.oy, cand.oz],
-                tf: cand.tf,
-                wb: cand.wb,
-                solid_aabb,
-            });
-        };
-
-        // 0. Tier-0 O(1) 3D BBox Empty-Slot Fast-Pass via `prefix_safe`:
-        // Scans Z bottom-up in O(1) per `(ox, oy)` (8 integer ops) to find the lowest-Z 100%
-        // empty rectangular slot anywhere in the 3D chamber — including directly underneath
-        // overcasting poles and overhangs that blind the top-down 2D HeightMap.
-        if let Some(ps) = prefix_safe_ref {
-            let mut bbox_oz_hi = tight_oz_cap(cur_score_limit, max_allowed_z_vox).unwrap_or(0);
-            if oz_min <= bbox_oz_hi {
-                let mut oz = oz_min;
-                while oz <= bbox_oz_hi {
-                    if should_stop(cancel, stop_and_apply) {
-                        local_stopped = true;
-                        break;
-                    }
-                    cur_score_limit = cur_score_limit
-                        .min(f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32));
-                    let Some(new_cap) = tight_oz_cap(cur_score_limit, max_allowed_z_vox) else {
-                        break;
-                    };
-                    bbox_oz_hi = bbox_oz_hi.min(new_cap);
-                    if oz > bbox_oz_hi {
-                        break;
-                    }
-                    let z0 = oz + s_lo[2];
-                    let z1 = oz + s_hi[2];
-                    top_k.clear();
-                    let mut oy = oy_min;
-                    while oy <= oy_max {
-                        let y0 = oy + s_lo[1];
-                        let y1 = oy + s_hi[1];
-                        let mut ox = ox_min;
-                        while ox <= ox_max {
-                            let x0 = ox + s_lo[0];
-                            let x1 = ox + s_hi[0];
-                            if ps.box_sum(x0, y0, z0, x1, y1, z1) == 0 {
-                                let cutoff = if top_k.len() == LAYER_TOP_K {
-                                    cur_score_limit.min(top_k[LAYER_TOP_K - 1].score)
-                                } else {
-                                    cur_score_limit
-                                };
-                                if let Some(cand) =
-                                    eval_voxel_cand(ox, oy, oz, cutoff, true, &mut counters)
-                                {
-                                    insert_top_k(&mut top_k, cand);
-                                }
-                            }
-                            ox += stride;
-                        }
-                        oy += stride;
-                    }
-                    if !top_k.is_empty() {
-                        // Validate up to 8 best-scoring bbox-clear candidates on this lowest Z layer.
-                        // `validate_exact` skips ALL MeshBvh checks (guaranteed clear in `tray_safe`),
-                        // checking only NBZ + horizontal/vertical escape (interlock).
-                        for cand in top_k.iter().take(8) {
-                            if should_stop(cancel, stop_and_apply) {
-                                local_stopped = true;
-                                break;
-                            }
-                            cur_score_limit = cur_score_limit.min(f32::from_bits(
-                                shared_best_score_bits.load(Ordering::Relaxed) as u32,
-                            ));
-                            if cand.score >= cur_score_limit {
-                                break;
-                            }
-                            if validate_exact(cand, false, true, &mut counters) {
-                                accept_cand(cand, &mut local_best, &mut cur_score_limit);
-                                break;
-                            }
-                        }
-                        if local_best.is_some() || local_stopped {
-                            break;
-                        }
-                    }
-                    oz += 1;
-                }
-            }
-        }
-
-        // Collect 2D HeightMap candidates in a single fast pass. Once we see a `tray_safe`-clear
-        // candidate at `min_safe_oz` (guaranteed clear of all fixed & placed parts), dynamically
-        // tighten `oz_cap` to `min_safe_oz + 2` so stacked higher-Z cells are skipped immediately.
-        let mut hmap_cands: Vec<(LayerCand, bool, bool)> = Vec::new();
-        let mut min_safe_oz = usize::MAX;
-        let mut oy = oy_min;
-        while oy <= oy_max {
-            if should_stop(cancel, stop_and_apply) {
-                local_stopped = true;
                 break;
             }
-            cur_score_limit = cur_score_limit
-                .min(f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32));
-            let Some(base_oz_cap) = tight_oz_cap(cur_score_limit, max_allowed_z_vox) else {
-                break;
-            };
-            let oz_cap = if min_safe_oz < usize::MAX {
-                base_oz_cap.min(min_safe_oz.saturating_add(2))
-            } else {
-                base_oz_cap
-            };
-            let mut ox = ox_min;
-            while ox <= ox_max {
-                if let Some((drop_oz, skip_overlap)) =
-                    drop_oz_at(ox, oy, oz_cap, &mut counters)
-                    && let Some(cand) =
-                        eval_voxel_cand(ox, oy, drop_oz, cur_score_limit, skip_overlap, &mut counters)
+
+            for oy in oy_min..=oy_max {
+                let ty = env.tray_world_origin[1] + (oy as f32) * env.pitch - entry.grid_origin_mm[1];
+                if ty + local_rot_wb[0][1] < env.tray_min[1] - BEPS
+                    || ty + local_rot_wb[1][1] > env.tray_max[1] + BEPS
                 {
-                    let is_safe = tray_safe_ref.is_some_and(|safe_grid| {
-                        !entry.sparse_solid.overlaps_at(safe_grid, cand.ox, cand.oy, cand.oz)
-                    });
-                    if is_safe && drop_oz < min_safe_oz {
-                        min_safe_oz = drop_oz;
-                    }
-                    hmap_cands.push((cand, skip_overlap, is_safe));
+                    continue;
                 }
-                ox += stride;
-            }
-            oy += stride;
-        }
 
-        if !local_stopped && !hmap_cands.is_empty() {
-            hmap_cands.sort_by(|a, b| a.0.score.total_cmp(&b.0.score));
-
-            // Fast-path Pass 0: if a `tray_safe`-clear candidate exists at the lowest `oz` level
-            // (`oz <= min_cand_oz + 1`), validate it first in microseconds (zero MeshBvh calls!)
-            // so we get an immediate floor placement with identical `max_z` without burning
-            // seconds on wall-hugging BVH rejects.
-            let min_cand_oz = hmap_cands[0].0.oz;
-            if min_safe_oz <= min_cand_oz + 1 {
-                for &(ref cand, skip_interlock, is_safe) in &hmap_cands {
-                    if !is_safe {
+                let mut ox = ox_min;
+                while ox <= ox_max {
+                    let tx = env.tray_world_origin[0] + (ox as f32) * env.pitch - entry.grid_origin_mm[0];
+                    if tx + local_rot_wb[0][0] < env.tray_min[0] - BEPS
+                        || tx + local_rot_wb[1][0] > env.tray_max[0] + BEPS
+                    {
+                        ox += 1;
                         continue;
                     }
-                    if cand.oz > min_cand_oz + 1 {
-                        break;
-                    }
-                    if should_stop(cancel, stop_and_apply) {
-                        local_stopped = true;
-                        break;
-                    }
-                    cur_score_limit = cur_score_limit
-                        .min(f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32));
-                    if cand.score >= cur_score_limit {
-                        break;
-                    }
-                    if validate_exact(cand, skip_interlock, true, &mut counters) {
-                        accept_cand(cand, &mut local_best, &mut cur_score_limit);
-                        break;
-                    }
-                }
-            }
 
-            // Pass 1: if no `tray_safe`-clear floor placement was found (e.g. tight corridor or
-            // dense bed), validate in strictly optimal score order; stop at the first valid hit.
-            if !local_stopped && local_best.is_none() {
-                const SEQ_EXACT_BUDGET: usize = 24;
-                const SPREAD_EXACT_BUDGET: usize = 32;
-                let seq_end = hmap_cands.len().min(SEQ_EXACT_BUDGET);
-                for &(ref cand, skip_interlock, _) in &hmap_cands[..seq_end] {
-                    if should_stop(cancel, stop_and_apply) {
-                        local_stopped = true;
-                        break;
-                    }
-                    cur_score_limit = cur_score_limit
-                        .min(f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32));
-                    if cand.score >= cur_score_limit
-                        || local_best.as_ref().is_some_and(|b| cand.score >= b.score)
-                    {
-                        break;
-                    }
-                    if validate_exact(cand, skip_interlock, true, &mut counters) {
-                        accept_cand(cand, &mut local_best, &mut cur_score_limit);
-                        break;
-                    }
-                }
-                if !local_stopped && local_best.is_none() && hmap_cands.len() > seq_end {
-                    let rem = hmap_cands.len() - seq_end;
-                    let spread_step = (rem / SPREAD_EXACT_BUDGET).max(1);
-                    let mut idx = seq_end;
-                    while idx < hmap_cands.len() {
-                        if should_stop(cancel, stop_and_apply) {
-                            local_stopped = true;
-                            break;
-                        }
-                        cur_score_limit = cur_score_limit
-                            .min(f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32));
-                        let (ref cand, skip_interlock, _) = hmap_cands[idx];
-                        if cand.score >= cur_score_limit {
-                            break;
-                        }
-                        if validate_exact(cand, skip_interlock, true, &mut counters) {
-                            accept_cand(cand, &mut local_best, &mut cur_score_limit);
-                            break;
-                        }
-                        idx += spread_step;
-                    }
-                }
-            }
+                    candidates_tested += 1;
+                    collision_checks += 1;
 
-            // Pass 2a: at coarse resolution (>= 2 mm), try half-voxel XY nudges on top candidates
-            // only if no orientation has placed the part yet.
-            let any_orient_placed =
-                f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32).is_finite();
-            if !local_stopped && local_best.is_none() && !any_orient_placed && env.pitch >= 2.0 {
-                let half_p = 0.5 * env.pitch;
-                let nudges = [
-                    (half_p, 0.0_f32),
-                    (-half_p, 0.0),
-                    (0.0, half_p),
-                    (0.0, -half_p),
-                ];
-                'nudge_outer: for &(ref cand, _, _) in hmap_cands.iter().take(8) {
-                    if should_stop(cancel, stop_and_apply) {
-                        local_stopped = true;
-                        break;
-                    }
-                    cur_score_limit = cur_score_limit
-                        .min(f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32));
-                    if cand.score >= cur_score_limit {
-                        break;
-                    }
-                    for &(dx, dy) in &nudges {
-                        let wb = [
-                            [cand.wb[0][0] + dx, cand.wb[0][1] + dy, cand.wb[0][2]],
-                            [cand.wb[1][0] + dx, cand.wb[1][1] + dy, cand.wb[1][2]],
-                        ];
-                        if wb[0][0] < env.tray_min[0]
-                            || wb[1][0] > env.tray_max[0]
-                            || wb[0][1] < env.tray_min[1]
-                            || wb[1][1] > env.tray_max[1]
-                            || wb[0][2] < env.tray_min[2]
-                            || wb[1][2] > env.tray_max[2]
-                        {
+                    // Fast reject: if a guaranteed-set probe voxel lands in a 100%-full 4x4x4 coarse block,
+                    // jump `ox` directly past the occupied coarse block.
+                    if let Some([px, py, pz]) = entry.probe_voxel {
+                        let gx = ox + px;
+                        let gy = oy + py;
+                        let gz = oz + pz;
+                        if coarse_tray_ref.full.get(gx >> 2, gy >> 2, gz >> 2) {
+                            ox += 4 - (gx & 3);
                             continue;
                         }
-                        let mut tf = cand.tf;
-                        tf[0][3] += dx;
-                        tf[1][3] += dy;
-                        let nudged = LayerCand {
-                            score: cand.score,
-                            ox: cand.ox,
-                            oy: cand.oy,
-                            oz: cand.oz,
-                            tf,
-                            wb,
-                        };
-                        if validate_exact(&nudged, false, false, &mut counters) {
-                            accept_cand(&nudged, &mut local_best, &mut cur_score_limit);
-                            break 'nudge_outer;
-                        }
-                    }
-                }
-            }
-
-            // Pass 2b: if still unplaced across all orientations, try small Z-lifts on top 6 candidates.
-            let any_orient_placed =
-                f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32).is_finite();
-            if !local_stopped && local_best.is_none() && !any_orient_placed {
-                'lift_outer: for &(ref cand, _, _) in hmap_cands.iter().take(6) {
-                    if should_stop(cancel, stop_and_apply) {
-                        local_stopped = true;
-                        break;
-                    }
-                    for dz in 1..=max_lift_vox {
-                        let lifted_oz = cand.oz + dz;
-                        if lifted_oz > max_allowed_z_vox {
-                            break;
-                        }
-                        cur_score_limit = cur_score_limit
-                            .min(f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32));
-                        let cutoff = local_best
-                            .as_ref()
-                            .map_or(cur_score_limit, |b| cur_score_limit.min(b.score));
-                        if let Some(lifted) =
-                            eval_voxel_cand(cand.ox, cand.oy, lifted_oz, cutoff, true, &mut counters)
-                            && validate_exact(&lifted, false, true, &mut counters)
-                        {
-                            accept_cand(&lifted, &mut local_best, &mut cur_score_limit);
-                            break 'lift_outer;
-                        }
-                    }
-                }
-            }
-        }
-
-        if !local_stopped && stride > 1 && (local_best.is_some() || !hmap_cands.is_empty()) {
-            coarse_seeds.clear();
-            if let Some(ref b) = local_best {
-                coarse_seeds.push((b.origin[0], b.origin[1]));
-            }
-            for &(ref c, _, _) in hmap_cands.iter().take(4) {
-                if !coarse_seeds.contains(&(c.ox, c.oy)) {
-                    coarse_seeds.push((c.ox, c.oy));
-                }
-            }
-            let mut refine_cands: Vec<(LayerCand, bool)> = Vec::new();
-            for &(sx, sy) in &coarse_seeds {
-                let r_x0 = sx.saturating_sub(stride - 1).max(ox_min);
-                let r_x1 = (sx + stride - 1).min(ox_max);
-                let r_y0 = sy.saturating_sub(stride - 1).max(oy_min);
-                let r_y1 = (sy + stride - 1).min(oy_max);
-                for ry in r_y0..=r_y1 {
-                    for rx in r_x0..=r_x1 {
-                        if rx == sx && ry == sy {
-                            continue;
-                        }
-                        let cutoff = local_best
-                            .as_ref()
-                            .map_or(cur_score_limit, |b| cur_score_limit.min(b.score));
-                        if let Some(oz_cap) = tight_oz_cap(cutoff, max_allowed_z_vox)
-                            && let Some((drop_oz, skip_overlap)) =
-                                drop_oz_at(rx, ry, oz_cap, &mut counters)
-                            && let Some(cand) = eval_voxel_cand(
-                                rx,
-                                ry,
-                                drop_oz,
-                                cutoff,
-                                skip_overlap,
-                                &mut counters,
-                            )
-                        {
-                            refine_cands.push((cand, skip_overlap));
-                        }
-                    }
-                }
-            }
-            refine_cands.sort_by(|a, b| a.0.score.total_cmp(&b.0.score));
-            for &(ref cand, skip_interlock) in refine_cands.iter().take(24) {
-                if should_stop(cancel, stop_and_apply) {
-                    local_stopped = true;
-                    break;
-                }
-                if local_best.as_ref().is_some_and(|b| cand.score >= b.score) {
-                    break;
-                }
-                if validate_exact(cand, skip_interlock, true, &mut counters) {
-                    accept_cand(cand, &mut local_best, &mut cur_score_limit);
-                    break;
-                }
-            }
-        }
-
-        // 2. Targeted local 3D cavity probes ONLY inside interior pockets large enough to contain
-        // this candidate's XY footprint & solid volume when `allow_open_cavities` is on.
-        if !local_stopped && env.cfg.allow_open_cavities && !cavity_probes_ref.is_empty() {
-            const MAX_CAVITY_EXACT_PER_ORIENT: usize = 128;
-            const MAX_CAVITY_EXACT_PER_PROBE: usize = 48;
-            const MAX_CAVITY_EXACT_PER_LAYER: usize = 12;
-            let mut orient_cavity_exact = 0_usize;
-            for probe in cavity_probes_ref {
-                if should_stop(cancel, stop_and_apply) {
-                    local_stopped = true;
-                    break;
-                }
-                if orient_cavity_exact >= MAX_CAVITY_EXACT_PER_ORIENT {
-                    break;
-                }
-                cur_score_limit = cur_score_limit
-                    .min(f32::from_bits(shared_best_score_bits.load(Ordering::Relaxed) as u32));
-                let mut probe_exact = 0_usize;
-                // O(1) remaining-volume pre-check.
-                if entry.solid_vox > probe.free_vox {
-                    continue;
-                }
-                let [p_lo, p_hi] = probe.void_aabb;
-                let p_dx = p_hi[0].saturating_sub(p_lo[0]);
-                let p_dy = p_hi[1].saturating_sub(p_lo[1]);
-                // Candidate's solid XY span must fit inside the interior pocket's XY span.
-                if solid_dx > p_dx || solid_dy > p_dy {
-                    continue;
-                }
-                let px_lo = (p_lo[0] as isize - s_lo[0] as isize).max(ox_min as isize) as usize;
-                let px_hi = p_hi[0].saturating_sub(s_hi[0]).min(ox_max);
-                let py_lo = (p_lo[1] as isize - s_lo[1] as isize).max(oy_min as isize) as usize;
-                let py_hi = p_hi[1].saturating_sub(s_hi[1]).min(oy_max);
-                let pz_lo = oz_min.max((p_lo[2] as isize - s_lo[2] as isize).max(0) as usize);
-                let cur_limit = local_best
-                    .as_ref()
-                    .map_or(cur_score_limit, |b| cur_score_limit.min(b.score));
-                let Some(oz_cap) = tight_oz_cap(cur_limit, max_allowed_z_vox) else {
-                    break;
-                };
-                let pz_hi = oz_cap.min(p_hi[2].saturating_sub(s_lo[2]));
-                if px_lo > px_hi || py_lo > py_hi || pz_lo > pz_hi {
-                    continue;
-                }
-                let probe_area = (px_hi - px_lo + 1).saturating_mul(py_hi - py_lo + 1);
-                let p_stride = if probe_area > 4_000 {
-                    4
-                } else if probe_area > 1_600 {
-                    3
-                } else if probe_area > 400 {
-                    2
-                } else {
-                    1
-                };
-                let z_span = pz_hi.saturating_sub(pz_lo);
-                let z_stride = if z_span >= 10 {
-                    3
-                } else if z_span >= 4 {
-                    2
-                } else {
-                    1
-                };
-                let mut probe_found_oz: Option<usize> = None;
-
-                // Helper that scans a single Z layer `oz`, returning `(any_collision_free, found_valid)`.
-                let mut scan_layer = |oz: usize,
-                                      local_best: &mut Option<BestCand>,
-                                      cur_score_limit: &mut f32,
-                                      probe_found_oz: &mut Option<usize>,
-                                      probe_exact: &mut usize,
-                                      orient_cavity_exact: &mut usize,
-                                      local_stopped: &mut bool,
-                                      top_k: &mut Vec<LayerCand>,
-                                      counters: &mut EvalCounters|
-                 -> (bool, bool) {
-                    // O(1) per-Z-slice occupancy skip: if the pocket slice where the candidate's
-                    // bottom rests has fewer free voxels than the candidate's bottom slice, skip.
-                    let z_bot = oz + s_lo[2];
-                    if z_bot >= p_lo[2] && z_bot < p_hi[2] {
-                        let slice_idx = z_bot - p_lo[2];
-                        if let Some(&free_in_slice) = probe.slice_free.get(slice_idx)
-                            && (free_in_slice as usize) < entry.bottom_slice_vox
-                        {
-                            return (false, false);
-                        }
                     }
 
-                    let z_top = oz + s_hi[2];
-                    let best_sc = local_best
-                        .as_ref()
-                        .map_or(*cur_score_limit, |b| cur_score_limit.min(b.score));
-                    if 100.0 * (z_top as f32) + 15.0 * (oz as f32) - max_contact_bonus >= best_sc {
-                        return (false, false);
-                    }
-
-                    top_k.clear();
-                    let mut any_free = false;
-                    let mut oy = py_lo;
-                    while oy <= py_hi {
-                        let mut ox = px_lo;
-                        while ox <= px_hi {
-                            counters.collision_checks += 1;
-                            if !entry.sparse_clearance.overlaps_at(tray_clearance_ref, ox, oy, oz) {
-                                any_free = true;
-                                let cutoff = if top_k.len() == LAYER_TOP_K {
-                                    best_sc.min(top_k[LAYER_TOP_K - 1].score)
-                                } else {
-                                    best_sc
-                                };
-                                if let Some(cand) =
-                                    eval_voxel_cand(ox, oy, oz, cutoff, true, counters)
-                                {
-                                    insert_top_k(top_k, cand);
-                                }
-                            }
-                            ox += p_stride;
-                        }
-                        oy += p_stride;
-                    }
-
-                    let mut found_valid = false;
-                    // Test best-scoring (highest-contact) candidates first; if wall-hugging corners
-                    // fail exact clearance at coarse pitch, also test the most-centered candidate
-                    // (`top_k.last()`, lowest contact) before abandoning this Z layer.
-                    let n_layer = top_k.len();
-                    let head = n_layer.min(MAX_CAVITY_EXACT_PER_LAYER.saturating_sub(1));
-                    let mut layer_indices: [usize; MAX_CAVITY_EXACT_PER_LAYER] = [0; MAX_CAVITY_EXACT_PER_LAYER];
-                    let mut idx_count = 0_usize;
-                    for i in 0..head {
-                        layer_indices[idx_count] = i;
-                        idx_count += 1;
-                    }
-                    if n_layer > head {
-                        layer_indices[idx_count] = n_layer - 1;
-                        idx_count += 1;
-                    }
-                    for &ci in &layer_indices[..idx_count] {
-                        let cand = &top_k[ci];
-                        if should_stop(cancel, stop_and_apply) {
-                            *local_stopped = true;
-                            break;
-                        }
-                        if *probe_exact >= MAX_CAVITY_EXACT_PER_PROBE
-                            || *orient_cavity_exact >= MAX_CAVITY_EXACT_PER_ORIENT
-                        {
-                            break;
-                        }
-                        *cur_score_limit = cur_score_limit.min(f32::from_bits(
-                            shared_best_score_bits.load(Ordering::Relaxed) as u32,
-                        ));
-                        if cand.score >= *cur_score_limit
-                            || local_best.as_ref().is_some_and(|b| cand.score >= b.score)
-                        {
-                            break;
-                        }
-                        *probe_exact += 1;
-                        *orient_cavity_exact += 1;
-                        if validate_exact(cand, false, true, counters) {
-                            let solid_aabb = [
-                                [cand.ox + s_lo[0], cand.oy + s_lo[1], cand.oz + s_lo[2]],
-                                [cand.ox + s_hi[0], cand.oy + s_hi[1], cand.oz + s_hi[2]],
-                            ];
-                            update_shared_bounds(z_top, cand.score);
-                            *cur_score_limit = cur_score_limit.min(cand.score);
-                            *local_best = Some(BestCand {
-                                score: cand.score,
-                                orient_idx,
-                                origin: [cand.ox, cand.oy, cand.oz],
-                                tf: cand.tf,
-                                wb: cand.wb,
-                                solid_aabb,
-                            });
-                            *probe_found_oz =
-                                Some(probe_found_oz.map_or(oz, |prev| prev.min(oz)));
-                            found_valid = true;
-                            break;
-                        }
-                    }
-                    (any_free, found_valid)
-                };
-
-                // Coarse-to-fine Z stepping: step by `z_stride`, and upon hitting any collision-free
-                // layer, refine downward at stride 1 to settle onto the exact pocket floor.
-                let mut oz = pz_lo;
-                let mut checked_hi = false;
-                loop {
-                    if oz > pz_hi {
-                        if !checked_hi && probe_found_oz.is_none() && z_stride > 1 {
-                            oz = pz_hi;
-                            checked_hi = true;
-                        } else {
-                            break;
-                        }
-                    }
-                    if oz == pz_hi {
-                        checked_hi = true;
-                    }
-                    if should_stop(cancel, stop_and_apply) {
-                        local_stopped = true;
-                        break;
-                    }
-                    if let Some(foz) = probe_found_oz
-                        && oz > foz + 1
-                    {
-                        break;
-                    }
-                    if let Some(ref b) = local_best
-                        && oz > b.origin[2] + 2
-                    {
-                        break;
-                    }
-                    let z_top = oz + s_hi[2];
-                    let best_sc = local_best
-                        .as_ref()
-                        .map_or(cur_score_limit, |b| cur_score_limit.min(b.score));
-                    if 100.0 * (z_top as f32) + 15.0 * (oz as f32) - max_contact_bonus >= best_sc {
-                        break;
-                    }
-
-                    if probe_exact >= MAX_CAVITY_EXACT_PER_PROBE
-                        || orient_cavity_exact >= MAX_CAVITY_EXACT_PER_ORIENT
-                    {
-                        break;
-                    }
-
-                    let (any_free, found_valid) = scan_layer(
-                        oz,
-                        &mut local_best,
-                        &mut cur_score_limit,
-                        &mut probe_found_oz,
-                        &mut probe_exact,
-                        &mut orient_cavity_exact,
-                        &mut local_stopped,
-                        &mut top_k,
-                        &mut counters,
+                    // 2-level coarse-to-fine overlap test:
+                    // If coarse_footprint misses coarse_tray.any, fine overlap is impossible.
+                    let coarse_hit = entry.coarse_footprint.overlaps_at(
+                        &coarse_tray_ref.any,
+                        ox >> 2,
+                        oy >> 2,
+                        oz >> 2,
                     );
-                    if local_stopped {
-                        break;
+                    if coarse_hit && entry.sparse_clearance.overlaps_at(tray_clearance_ref, ox, oy, oz) {
+                        ox += 1;
+                        continue;
                     }
 
-                    if (any_free || found_valid) && z_stride > 1 && oz > pz_lo {
-                        let refine_lo = oz.saturating_sub(z_stride - 1).max(pz_lo);
-                        for r_oz in refine_lo..oz {
-                            if should_stop(cancel, stop_and_apply) {
-                                local_stopped = true;
-                                break;
-                            }
-                            if probe_exact >= MAX_CAVITY_EXACT_PER_PROBE
-                                || orient_cavity_exact >= MAX_CAVITY_EXACT_PER_ORIENT
-                            {
-                                break;
-                            }
-                            let (_, r_valid) = scan_layer(
-                                r_oz,
-                                &mut local_best,
-                                &mut cur_score_limit,
-                                &mut probe_found_oz,
-                                &mut probe_exact,
-                                &mut orient_cavity_exact,
-                                &mut local_stopped,
-                                &mut top_k,
-                                &mut counters,
-                            );
-                            if r_valid || local_stopped {
-                                // `r_oz` is the lowest valid layer in this refined span; settle here.
-                                break;
-                            }
-                        }
-                        if local_stopped {
-                            break;
+                    let wb = [
+                        [
+                            tx + local_rot_wb[0][0],
+                            ty + local_rot_wb[0][1],
+                            tz + local_rot_wb[0][2],
+                        ],
+                        [
+                            tx + local_rot_wb[1][0],
+                            ty + local_rot_wb[1][1],
+                            tz + local_rot_wb[1][2],
+                        ],
+                    ];
+                    let tf = [
+                        [rot[0][0], rot[0][1], rot[0][2], tx],
+                        [rot[1][0], rot[1][1], rot[1][2], ty],
+                        [rot[2][0], rot[2][1], rot[2][2], tz],
+                    ];
+
+                    if let Some((nbz_mesh, nbz_bvh, nbz_tf, nbz_wb, nbz_cl)) = env.nbz_exact {
+                        collision_checks += 1;
+                        if nbz_violated(&proto.mesh, &bvh, &tf, wb, nbz_mesh, nbz_bvh, nbz_tf, *nbz_wb, *nbz_cl) {
+                            ox += 1;
+                            continue;
                         }
                     }
 
-                    if probe_found_oz.is_some() {
-                        break;
+                    if env.cfg.prevent_interlocking {
+                        collision_checks += 1;
+                        if !can_candidate_peel_with_cluster(
+                            tray_solid_ref,
+                            &entry.solid_mask,
+                            &entry.sparse_solid,
+                            [s_lo, s_hi],
+                            [ox, oy, oz],
+                            placed_tray_solids_ref,
+                            &env.interlock_cfg,
+                            env.cfg.max_memory_bytes,
+                            cancel,
+                        )
+                        .unwrap_or(false)
+                        {
+                            local_interlock_rej += 1;
+                            ox += 1;
+                            continue;
+                        }
                     }
-                    oz = oz.saturating_add(z_stride);
-                }
-                if local_stopped {
-                    break;
+
+                    // First-Fit win for this orientation!
+                    let prev_z = shared_best_z_top.fetch_min(z_top, Ordering::Relaxed);
+                    if z_top < prev_z {
+                        shared_best_oz.store(oz, Ordering::Relaxed);
+                    } else if z_top == prev_z {
+                        shared_best_oz.fetch_min(oz, Ordering::Relaxed);
+                    }
+                    let solid_aabb = [
+                        [ox + s_lo[0], oy + s_lo[1], oz + s_lo[2]],
+                        [ox + s_hi[0], oy + s_hi[1], oz + s_hi[2]],
+                    ];
+                    local_best = Some(BestCand {
+                        z_top,
+                        orient_idx,
+                        origin: [ox, oy, oz],
+                        tf,
+                        wb,
+                        solid_aabb,
+                    });
+                    break 'oz_loop;
                 }
             }
         }
@@ -2902,8 +1419,8 @@ fn place_single_item(
             best: local_best,
             interlock_rej: local_interlock_rej,
             stopped: local_stopped,
-            candidates_tested: counters.candidates_tested,
-            collision_checks: counters.collision_checks,
+            candidates_tested,
+            collision_checks,
         }
     };
 
@@ -2929,8 +1446,8 @@ fn place_single_item(
             let replaces = match &best {
                 None => true,
                 Some(cur) => {
-                    cand.score < cur.score
-                        || ((cand.score - cur.score).abs() <= 1e-6 && cand.orient_idx < cur.orient_idx)
+                    (cand.z_top, cand.origin[2], cand.origin[1], cand.origin[0], cand.orient_idx)
+                        < (cur.z_top, cur.origin[2], cur.origin[1], cur.origin[0], cur.orient_idx)
                 }
             };
             if replaces {
@@ -2942,71 +1459,19 @@ fn place_single_item(
     if let Some(winner) = best {
         let entry = &catalog[winner.orient_idx];
         let [ox, oy, oz] = winner.origin;
-        tray_clearance.stamp_at(&entry.orient.clearance_mask, ox, oy, oz);
-        tray_solid.stamp_at(&entry.orient.solid_mask, ox, oy, oz);
-        if let Some(safe_grid) = tray_safe.as_mut() {
-            stamp_box_dilated_into_safe(
-                safe_grid,
-                &entry.orient.solid_mask,
-                entry.tight_solid,
-                ox,
-                oy,
-                oz,
-                env.safe_rx,
-                env.safe_rz,
-            );
-            if let Some(ps) = prefix_safe.as_mut() {
-                ps.rebuild_from_grid(safe_grid);
-            }
-        }
-        hmap.update_from_stamp(&entry.orient.clearance_mask, ox, oy, oz);
-        placed_voxel_aabbs.push(winner.solid_aabb);
-        let stamp_aabb: VoxelAabb = [
-            [ox, oy, oz],
-            [
-                (ox + entry.orient.clearance_mask.nx).min(tray_clearance.nx),
-                (oy + entry.orient.clearance_mask.ny).min(tray_clearance.ny),
-                (oz + entry.orient.clearance_mask.nz).min(tray_clearance.nz),
-            ],
-        ];
-        update_and_prune_cavity_probes(
-            cavity_probes,
-            tray_clearance,
-            stamp_aabb,
-            min_remaining_solid_vox,
-        );
-        let placed_void = entry.cavity_void.map(|cv| {
-            [
-                [
-                    (ox + cv.void_aabb[0][0]).min(tray_clearance.nx),
-                    (oy + cv.void_aabb[0][1]).min(tray_clearance.ny),
-                    (oz + cv.void_aabb[0][2]).min(tray_clearance.nz),
-                ],
-                [
-                    (ox + cv.void_aabb[1][0]).min(tray_clearance.nx),
-                    (oy + cv.void_aabb[1][1]).min(tray_clearance.ny),
-                    (oz + cv.void_aabb[1][2]).min(tray_clearance.nz),
-                ],
-            ]
+        tray_clearance.stamp_at(&entry.clearance_mask, ox, oy, oz);
+        coarse_tray.update_from_stamp(tray_clearance, &entry.clearance_mask, ox, oy, oz);
+        tray_solid.stamp_at(&entry.solid_mask, ox, oy, oz);
+        placed_tray_solids.push(TraySolidPart {
+            solid: Arc::clone(&entry.solid_mask),
+            sparse: Arc::clone(&entry.sparse_solid),
+            origin: [ox as isize, oy as isize, oz as isize],
+            tight: entry.tight_solid,
+            world_aabb: winner.solid_aabb,
         });
-        if let Some(shifted_void) = placed_void
-            && let Some(probe) =
-                CavityProbe::from_tray(tray_clearance, shifted_void, min_remaining_solid_vox)
-        {
-            cavity_probes.push(probe);
-        }
-        let new_pl_idx = placed.len();
-        let x_pos = placed_x_order.partition_point(|e| e.0 <= winner.wb[0][0]);
-        placed_x_order.insert(x_pos, (winner.wb[0][0], winner.wb[1][0], new_pl_idx));
         placed.push(PlacedNeighbor {
             inst_id: inst.id,
-            solid_aabb: winner.solid_aabb,
-            cavity_void: placed_void,
-            mesh: Arc::clone(&proto.mesh),
-            bvh,
             transform: winner.tf,
-            world_bounds: winner.wb,
-            half_xy_z: item.halves,
         });
         PlaceItemOutcome {
             placed: Some((winner.tf, winner.wb, winner.orient_idx)),
@@ -3026,30 +1491,6 @@ fn place_single_item(
             collision_checks,
         }
     }
-}
-
-fn rebuild_aux_vectors(
-    env: &PlacementEnv<'_>,
-    placed: &[PlacedNeighbor],
-    tray_clearance: &BitGrid3D,
-    min_solid_vox: usize,
-) -> (Vec<VoxelAabb>, Vec<CavityProbe>, Vec<(f32, f32, usize)>) {
-    let mut aabbs = Vec::with_capacity(env.fixed_voxel_aabbs.len() + placed.len());
-    aabbs.extend_from_slice(env.fixed_voxel_aabbs);
-    let mut probes = Vec::with_capacity(env.fixed_cavity_probes.len() + placed.len());
-    probes.extend(env.fixed_cavity_probes.iter().cloned());
-    let mut x_order = Vec::with_capacity(placed.len());
-    for (idx, pl) in placed.iter().enumerate() {
-        aabbs.push(pl.solid_aabb);
-        if let Some(void_aabb) = pl.cavity_void
-            && let Some(probe) = CavityProbe::from_tray(tray_clearance, void_aabb, min_solid_vox)
-        {
-            probes.push(probe);
-        }
-        x_order.push((pl.world_bounds[0][0], pl.world_bounds[1][0], idx));
-    }
-    x_order.sort_by(|a, b| a.0.total_cmp(&b.0));
-    (aabbs, probes, x_order)
 }
 
 /// Run 3D auto-nesting with cooperative cancellation, early stop-and-apply, and live progress updates.
@@ -3175,7 +1616,7 @@ pub fn nest_3d_with_callbacks(
         && est.total_bytes > limit
     {
         return Err(NestCraftError::InvalidInput(format!(
-            "estimated RAM ({:.1} MB) exceeds limit ({:.1} MB) — increase resolution_mm or limit",
+            "estimated RAM ({:.1} MB) exceeds limit ({:.1} MB) ג€” increase resolution_mm or limit",
             est.total_bytes as f64 / (1024.0 * 1024.0),
             limit as f64 / (1024.0 * 1024.0)
         )));
@@ -3217,12 +1658,12 @@ pub fn nest_3d_with_callbacks(
     let catalog_specs = collect_catalog_specs(job, cfg, &scope.movable_indices);
 
     let max_pad_xy = if max_half_xy > 0.0 {
-        (max_half_xy / pitch + 0.35).ceil() as usize + 3
+        (max_half_xy / pitch + 0.8660254).ceil() as usize + 3
     } else {
         3
     };
     let max_pad_z = if max_half_z > 0.0 {
-        (max_half_z / pitch + 0.35).ceil() as usize + 3
+        (max_half_z / pitch + 0.8660254).ceil() as usize + 3
     } else {
         3
     };
@@ -3277,8 +1718,16 @@ pub fn nest_3d_with_callbacks(
         );
         let voxel_cfg = PartVoxelConfig {
             resolution_mm: pitch,
-            half_clearance_xy_mm: halves.0,
-            half_clearance_z_mm: halves.1,
+            half_clearance_xy_mm: if halves.0 > 0.0 {
+                halves.0 + 0.5160254 * pitch
+            } else {
+                0.0
+            },
+            half_clearance_z_mm: if halves.1 > 0.0 {
+                halves.1 + 0.5160254 * pitch
+            } else {
+                0.0
+            },
             fill_open_cavities: !cfg.allow_open_cavities,
             coarse_prune_pitch_mm: (pitch * 3.0).clamp(2.5, 5.0),
             max_memory_bytes: cfg.max_memory_bytes,
@@ -3295,34 +1744,31 @@ pub fn nest_3d_with_callbacks(
                     [r[2][0], r[2][1], r[2][2], 0.0],
                 ];
                 let local_rot_wb = aabb_of_rotated_mesh(mesh, &zero_tf);
-                let cm = &orient.clearance_mask;
-                let sparse_solid = SparseBitMask::from_grid(&orient.solid_mask);
-                let sparse_clearance = SparseBitMask::from_grid(cm);
-                let contact_surface = ContactSurfaceMask::from_grid(cm);
-                let (bottom_z, bottom_z_probes, bottom_z_row_spans) = compute_bottom_z_profile(cm);
-                let solid_vox = orient.solid_mask.count_ones();
-                let bottom_slice_vox = count_slice_ones(&orient.solid_mask, tight_solid[0][2]);
-                let cavity_void = detect_cavity_void(&orient.solid_mask, tight_solid);
+                let sparse_clearance = SparseBitMask::from_grid(&orient.clearance_mask);
+                let coarse_footprint =
+                    build_coarse_footprint(&orient.clearance_mask, cfg.max_memory_bytes).ok()?;
+                let probe_voxel = find_probe_voxel(&orient.clearance_mask, tight_solid);
+                let sparse_solid = Arc::new(SparsePartWords::from_grid(&orient.solid_mask));
+                let solid_mask = Arc::new(orient.solid_mask);
                 Some(CachedMaskEntry {
-                    orient,
-                    tight_solid,
-                    solid_vox,
-                    bottom_slice_vox,
-                    local_rot_wb,
+                    rotation: orient.rotation,
+                    grid_origin_mm: orient.grid_origin_mm,
+                    rotated_dims_mm: orient.rotated_dims_mm,
+                    solid_mask,
                     sparse_solid,
+                    clearance_mask: orient.clearance_mask,
+                    tight_solid,
+                    local_rot_wb,
                     sparse_clearance,
-                    contact_surface,
-                    bottom_z,
-                    bottom_z_probes,
-                    bottom_z_row_spans,
-                    cavity_void,
+                    coarse_footprint,
+                    probe_voxel,
                 })
             })
             .collect::<Vec<_>>();
         let catalog_work_ms = cat_item_t0.elapsed().as_secs_f64() * 1000.0;
         let voxel_count = entries
             .first()
-            .map_or(0, |e| e.orient.solid_mask.count_ones());
+            .map_or(0, |e| e.solid_mask.count_ones());
         let cat_prof = Nest3dCatalogProfile {
             part_id: ckey.0,
             orientation_count: entries.len(),
@@ -3396,21 +1842,19 @@ pub fn nest_3d_with_callbacks(
 
     // Build reusable base tray stamped with all static obstacles (fixed instances + NoBuildZone).
     let mut base_tray_clearance = BitGrid3D::new(tray_nx, tray_ny, tray_nz, cfg.max_memory_bytes)?;
+    let mut base_coarse_tray = CoarseGrid3D::new(tray_nx, tray_ny, tray_nz, cfg.max_memory_bytes)?;
     let mut base_tray_solid = BitGrid3D::new(tray_nx, tray_ny, tray_nz, cfg.max_memory_bytes)?;
-    let mut base_hmap = HeightMap2D::new(tray_nx, tray_ny, cfg.max_memory_bytes)?;
     let mut fixed_obstacles = Vec::with_capacity(scope.fixed_indices.len());
-    let mut fixed_voxel_aabbs: Vec<VoxelAabb> = Vec::with_capacity(scope.fixed_indices.len() + 1);
-    let mut fixed_cavity_voids: Vec<VoxelAabb> = Vec::new();
-    let mut fixed_cavity_probes: Vec<CavityProbe> = Vec::new();
+    let mut fixed_tray_solids: Vec<TraySolidPart> = Vec::with_capacity(scope.fixed_indices.len());
 
     // Deduplicate and parallelize fixed-obstacle voxelization + EDT dilation.
     type FixedProtoKey = (PartId, [u32; 9], u32, u32);
     struct FixedMaskData {
-        solid: BitGrid3D,
+        solid: Arc<BitGrid3D>,
+        sparse_solid: Arc<SparsePartWords>,
         clear: BitGrid3D,
         origin_mm: [f32; 3],
         tight: Option<VoxelAabb>,
-        cavity_void: Option<CavityVoidInfo>,
     }
     let mut fixed_proto_specs: Vec<(FixedProtoKey, Arc<TriMesh>, [[f32; 3]; 3], (f32, f32))> =
         Vec::new();
@@ -3439,8 +1883,8 @@ pub fn nest_3d_with_callbacks(
         if is_cancelled(cancel) {
             return Err(NestCraftError::InvalidInput("3D nesting cancelled".to_owned()));
         }
-        let rxy_vox = if *hx > 0.0 { *hx / pitch + 0.35 } else { 0.0 };
-        let rz_vox = if *hz > 0.0 { *hz / pitch + 0.35 } else { 0.0 };
+        let rxy_vox = if *hx > 0.0 { *hx / pitch + 0.8660254 } else { 0.0 };
+        let rz_vox = if *hz > 0.0 { *hz / pitch + 0.8660254 } else { 0.0 };
         let pad_f = [rxy_vox.ceil() as usize, rxy_vox.ceil() as usize, rz_vox.ceil() as usize];
         let (solid, origin_mm, _) =
             voxelize_mesh_flood_fill(mesh, rot, pitch, pad_f, false, cfg.max_memory_bytes, cancel)?;
@@ -3453,15 +1897,15 @@ pub fn nest_3d_with_callbacks(
             cancel,
         )?;
         let tight = tight_solid_bounds(&solid);
-        let cavity_void = tight.and_then(|t| detect_cavity_void(&solid, t));
+        let sparse_solid = Arc::new(SparsePartWords::from_grid(&solid));
         Ok((
             *fkey,
             FixedMaskData {
-                solid,
+                solid: Arc::new(solid),
+                sparse_solid,
                 clear,
                 origin_mm,
                 tight,
-                cavity_void,
             },
         ))
     };
@@ -3506,7 +1950,7 @@ pub fn nest_3d_with_callbacks(
 
             base_tray_solid.stamp_at_signed(&fmask.solid, ox, oy, oz);
             base_tray_clearance.stamp_at_signed(&fmask.clear, ox, oy, oz);
-            update_hmap_from_signed(&mut base_hmap, &fmask.clear, ox, oy, oz);
+            base_coarse_tray.update_from_stamp_signed(&base_tray_clearance, &fmask.clear, ox, oy, oz);
 
             if let Some(tight) = fmask.tight {
                 let clipped_lo = [
@@ -3523,23 +1967,13 @@ pub fn nest_3d_with_callbacks(
                     && clipped_lo[1] < clipped_hi[1]
                     && clipped_lo[2] < clipped_hi[2]
                 {
-                    let va = [clipped_lo, clipped_hi];
-                    fixed_voxel_aabbs.push(va);
-                    if let Some(cv) = fmask.cavity_void {
-                        let v_lo = [
-                            (ox + cv.void_aabb[0][0] as isize).clamp(0, tray_nx as isize) as usize,
-                            (oy + cv.void_aabb[0][1] as isize).clamp(0, tray_ny as isize) as usize,
-                            (oz + cv.void_aabb[0][2] as isize).clamp(0, tray_nz as isize) as usize,
-                        ];
-                        let v_hi = [
-                            (ox + cv.void_aabb[1][0] as isize).clamp(0, tray_nx as isize) as usize,
-                            (oy + cv.void_aabb[1][1] as isize).clamp(0, tray_ny as isize) as usize,
-                            (oz + cv.void_aabb[1][2] as isize).clamp(0, tray_nz as isize) as usize,
-                        ];
-                        if v_lo[0] < v_hi[0] && v_lo[1] < v_hi[1] && v_lo[2] < v_hi[2] {
-                            fixed_cavity_voids.push([v_lo, v_hi]);
-                        }
-                    }
+                    fixed_tray_solids.push(TraySolidPart {
+                        solid: Arc::clone(&fmask.solid),
+                        sparse: Arc::clone(&fmask.sparse_solid),
+                        origin: [ox, oy, oz],
+                        tight,
+                        world_aabb: [clipped_lo, clipped_hi],
+                    });
                 }
             }
         }
@@ -3552,40 +1986,8 @@ pub fn nest_3d_with_callbacks(
         });
     }
     drop(fixed_mask_map);
-    let global_min_movable_vox = catalogs
-        .values()
-        .flat_map(|cat| cat.iter().map(|e| e.solid_vox))
-        .min()
-        .unwrap_or(MIN_CAVITY_FREE_VOX);
-    for void_aabb in fixed_cavity_voids {
-        if let Some(probe) =
-            CavityProbe::from_tray(&base_tray_clearance, void_aabb, global_min_movable_vox)
-        {
-            fixed_cavity_probes.push(probe);
-        }
-    }
     fixed_obstacles.sort_by(|a, b| a.world_bounds[0][0].total_cmp(&b.world_bounds[0][0]));
     let mut edt_scratch = EdtScratch::default();
-    // Conservative dilated obstacle grid: any voxel-aligned candidate whose `sparse_solid`
-    // misses `tray_safe` is mathematically guaranteed clear of all fixed and placed obstacles
-    // without running expensive MeshBvh queries.
-    let safe_rxy = (2.0 * max_half_xy) / pitch + 1.75;
-    let safe_rz_f = (2.0 * max_half_z) / pitch + 1.75;
-    let safe_rx = safe_rxy.ceil() as usize;
-    let safe_rz = safe_rz_f.ceil() as usize;
-    let mut base_tray_safe: Option<BitGrid3D> = if !fixed_obstacles.is_empty() {
-        dilate_clearance_mask(
-            &base_tray_solid,
-            safe_rxy,
-            safe_rz_f,
-            &mut edt_scratch,
-            cfg.max_memory_bytes,
-            cancel,
-        )
-        .ok()
-    } else {
-        BitGrid3D::new(tray_nx, tray_ny, tray_nz, cfg.max_memory_bytes).ok()
-    };
 
     let nbz_exact: Option<(Arc<TriMesh>, Arc<MeshBvh>, Transform3x4, Aabb, f32)> =
         if cfg.avoid_no_build_zone
@@ -3622,12 +2024,11 @@ pub fn nest_3d_with_callbacks(
             let ox = ((nbz_tf[0][3] + origin_n[0] - tray_world_origin[0]) / pitch).round() as isize;
             let oy = ((nbz_tf[1][3] + origin_n[1] - tray_world_origin[1]) / pitch).round() as isize;
             let oz = ((nbz_tf[2][3] + origin_n[2] - tray_world_origin[2]) / pitch).round() as isize;
-            base_tray_solid.stamp_at_signed(&solid_n, ox, oy, oz);
+            // No-Build Zone is a keep-out region for placement, NOT a physical printed part:
+            // stamp it into `base_tray_clearance` only (never `base_tray_solid`) so it does not
+            // falsely block depowdering escape paths during interlocking checks.
             base_tray_clearance.stamp_at_signed(&clear_n, ox, oy, oz);
-            if let Some(safe_grid) = base_tray_safe.as_mut() {
-                safe_grid.stamp_at_signed(&clear_n, ox, oy, oz);
-            }
-            update_hmap_from_signed(&mut base_hmap, &clear_n, ox, oy, oz);
+            base_coarse_tray.update_from_stamp_signed(&base_tray_clearance, &clear_n, ox, oy, oz);
             Some((
                 Arc::clone(&zone.mesh),
                 nbz_bvh,
@@ -3656,7 +2057,7 @@ pub fn nest_3d_with_callbacks(
         let min_orient_z = catalogs
             .get(&catalog_key)
             .and_then(|cat| cat.first())
-            .map_or(dims[2], |e| e.orient.rotated_dims_mm[2]);
+            .map_or(dims[2], |e| e.rotated_dims_mm[2]);
         base_items.push(InstanceOrderKey {
             idx,
             id: inst.id,
@@ -3666,7 +2067,6 @@ pub fn nest_3d_with_callbacks(
             min_orient_z,
             area: proto.mesh.surface_area_mm2,
             catalog_key,
-            halves: cfg.part_half_clearance_xy_z(proto.mesh.volume_mm3),
         });
     }
 
@@ -3744,23 +2144,26 @@ pub fn nest_3d_with_callbacks(
         .map(|f| f.world_bounds[1][2])
         .fold(0.0_f32, f32::max);
 
+    let stage1_deadline = if cfg.time_limit_secs.is_finite() && cfg.time_limit_secs > 0.0 {
+        let secs = clamp_finite(cfg.time_limit_secs, 20.0, 0.5, 3600.0);
+        Some(t0 + Duration::from_secs_f32(secs))
+    } else {
+        None
+    };
+
     let env = PlacementEnv {
         job,
         cfg,
         base_items: &base_items,
         catalogs: &catalogs,
         bvh_map: &bvh_map,
-        fixed_obstacles: &fixed_obstacles,
-        fixed_voxel_aabbs: &fixed_voxel_aabbs,
-        fixed_cavity_probes: &fixed_cavity_probes,
-        safe_rx,
-        safe_rz,
-        max_half_overall: max_half_xy.max(max_half_z),
+        fixed_tray_solids: &fixed_tray_solids,
         nbz_exact: &nbz_exact,
         interlock_cfg: InterlockConfig {
-            max_bfs_states: 256,
+            max_bfs_states: 1024,
             use_diagonals: true,
         },
+        stage1_deadline,
         tray_world_origin,
         tray_min,
         tray_max,
@@ -3816,36 +2219,12 @@ pub fn nest_3d_with_callbacks(
     let stage1_steps_done = AtomicUsize::new(0);
     let done_portfolios = AtomicUsize::new(0);
 
-    let base_prefix_safe: Option<PrefixSum3D> = base_tray_safe.as_ref().and_then(|safe_grid| {
-        let mut ps = PrefixSum3D::try_new(tray_nx, tray_ny, tray_nz)?;
-        ps.rebuild_from_grid(safe_grid);
-        Some(ps)
-    });
-
     let run_portfolio = |(portfolio_idx, perm): (usize, &Vec<usize>)| -> Result<PortfolioOutcome> {
         let mut tray_clearance = base_tray_clearance.clone();
+        let mut coarse_tray = base_coarse_tray.clone();
         let mut tray_solid = base_tray_solid.clone();
-        let mut tray_safe = base_tray_safe.clone();
-        let mut prefix_safe = base_prefix_safe.clone();
-        let mut hmap = base_hmap.clone();
         let mut placed: Vec<PlacedNeighbor> = Vec::with_capacity(perm.len());
-        // Precompute minimum solid voxel count among remaining items `perm[step_idx + 1..]`
-        // so filled cavity probes are pruned as soon as no remaining part can fit.
-        let item_min_vox: Vec<usize> = perm
-            .iter()
-            .map(|&item_pos| {
-                env.catalogs
-                    .get(&env.base_items[item_pos].catalog_key)
-                    .and_then(|cat| cat.iter().map(|e| e.solid_vox).min())
-                    .unwrap_or(MIN_CAVITY_FREE_VOX)
-            })
-            .collect();
-        let mut suffix_min_vox = vec![usize::MAX; perm.len() + 1];
-        for i in (0..perm.len()).rev() {
-            suffix_min_vox[i] = suffix_min_vox[i + 1].min(item_min_vox[i]);
-        }
-        let (mut placed_voxel_aabbs, mut placed_xy_centers, mut placed_x_order) =
-            rebuild_aux_vectors(&env, &placed, &tray_clearance, suffix_min_vox[0]);
+        let mut placed_tray_solids = env.fixed_tray_solids.to_vec();
 
         let mut transforms_out: Vec<(usize, Transform3x4)> = Vec::with_capacity(perm.len());
         let mut overflow_items: Vec<usize> = Vec::new();
@@ -3857,7 +2236,9 @@ pub fn nest_3d_with_callbacks(
 
         for (step_idx, &item_pos) in perm.iter().enumerate() {
             let done_now = stage1_steps_done.fetch_add(1, Ordering::Relaxed) + 1;
-            if should_stop(cancel, stop_and_apply) {
+            if should_stop(cancel, stop_and_apply)
+                || env.stage1_deadline.is_some_and(|d| Instant::now() >= d)
+            {
                 stopped = true;
                 overflow_items.extend_from_slice(&perm[step_idx..]);
                 break;
@@ -3867,22 +2248,15 @@ pub fn nest_3d_with_callbacks(
             } else {
                 None
             };
-            let min_remaining_vox = suffix_min_vox[step_idx + 1];
             let inst_t0 = Instant::now();
             let outcome = place_single_item(
                 &env,
                 item_pos,
-                0,
-                min_remaining_vox,
                 &mut tray_clearance,
+                &mut coarse_tray,
                 &mut tray_solid,
-                &mut tray_safe,
-                &mut prefix_safe,
-                &mut hmap,
                 &mut placed,
-                &mut placed_voxel_aabbs,
-                &mut placed_xy_centers,
-                &mut placed_x_order,
+                &mut placed_tray_solids,
                 item_pool,
                 cancel,
                 stop_and_apply,
@@ -4087,8 +2461,8 @@ pub fn nest_3d_with_callbacks(
 
     // Release voxel structures immediately (staged memory release before Stage 3 / exact gate).
     drop(base_tray_clearance);
+    drop(base_coarse_tray);
     drop(base_tray_solid);
-    drop(base_hmap);
     drop(catalogs);
 
     if is_cancelled(cancel) {
@@ -4532,7 +2906,7 @@ mod tests {
         if let Some(inst) = job.instances.iter_mut().find(|i| i.id == locked_id) {
             inst.locked = true;
         }
-        // Hidden part outside chamber — must stay completely ignored & untouched.
+        // Hidden part outside chamber ג€” must stay completely ignored & untouched.
         let hidden_tf = transform_from_translation_euler_deg([50.0, 50.0, 0.0], [0.0, 0.0, 0.0]);
         let hidden_id = job.add_instance(pid, hidden_tf).expect("hidden");
         if let Some(inst) = job.instances.iter_mut().find(|i| i.id == hidden_id) {
@@ -4750,7 +3124,7 @@ mod tests {
         let init_rot = rotation_from_transform(&init_tf);
         let iid = job.add_instance(pid, init_tf).expect("inst");
 
-        // 0° XY + 0° Z locks rotation even when part constraint is Free.
+        // 0ֲ° XY + 0ֲ° Z locks rotation even when part constraint is Free.
         let mut cfg = Nest3dConfig::from_job(&job);
         cfg.resolution_mm = 2.0;
         cfg.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
@@ -4772,7 +3146,7 @@ mod tests {
             }
         }
 
-        // 0° XY + 45° Z keeps local Z axis upright ([0, 0, 1]).
+        // 0ֲ° XY + 45ֲ° Z keeps local Z axis upright ([0, 0, 1]).
         let mut job_z = BuildJob::new(MachineProfile::custom("ZOnlyTray", [120.0, 120.0, 120.0]));
         let pid_z = job_z.add_part("Tall", box_mesh([0.0, 0.0, 0.0], [16.0, 10.0, 24.0]));
         let iid_z = job_z.add_instance(pid_z, IDENTITY_TRANSFORM).expect("inst");
@@ -5175,88 +3549,6 @@ mod tests {
     }
 
     #[test]
-    fn cavity_detection_filters_false_positives_and_tracks_interior_void_and_pruning() {
-        // 1. Hollow cup (12x12x10 with 2-voxel walls, open +Z) -> interior 8x8x8 = 512 void voxels.
-        let mut cup = BitGrid3D::new(14, 14, 12, None).expect("cup grid");
-        for iz in 1..11 {
-            for iy in 1..13 {
-                for ix in 1..13 {
-                    let wall = iz < 3 || ix < 3 || ix >= 11 || iy < 3 || iy >= 11;
-                    if wall {
-                        cup.set(ix, iy, iz);
-                    }
-                }
-            }
-        }
-        let cup_tight = tight_solid_bounds(&cup).expect("cup tight");
-        let cup_void = detect_cavity_void(&cup, cup_tight).expect("cup must detect cavity");
-        assert_eq!(cup_void.void_aabb, [[3, 3, 3], [11, 11, 11]]);
-        assert_eq!(cup_void.free_vox, 8 * 8 * 8);
-
-        // 2. Arch (legs on -X/+X, roof on +Z, open -Y/+Y/-Z) -> interior under roof detected.
-        let mut arch = BitGrid3D::new(14, 10, 10, None).expect("arch grid");
-        for iz in 0..8 {
-            for iy in 1..9 {
-                for ix in 1..13 {
-                    let solid = iz >= 6 || ix < 3 || ix >= 11;
-                    if solid {
-                        arch.set(ix, iy, iz);
-                    }
-                }
-            }
-        }
-        let arch_tight = tight_solid_bounds(&arch).expect("arch tight");
-        let arch_void = detect_cavity_void(&arch, arch_tight).expect("arch must detect overhang void");
-        assert_eq!(arch_void.void_aabb, [[3, 1, 0], [11, 9, 6]]);
-        assert_eq!(arch_void.free_vox, 8 * 8 * 6);
-
-        // 3. Ribbed plate (open +Z with ribs along X, no Y enclosure and no +Z roof) -> NOT a cavity!
-        let mut ribbed = BitGrid3D::new(16, 12, 8, None).expect("ribbed grid");
-        for iz in 0..6 {
-            for iy in 1..11 {
-                for ix in 1..15 {
-                    let is_base = iz < 2;
-                    let is_rib = ix % 4 == 1;
-                    if is_base || is_rib {
-                        ribbed.set(ix, iy, iz);
-                    }
-                }
-            }
-        }
-        let ribbed_tight = tight_solid_bounds(&ribbed).expect("ribbed tight");
-        assert!(
-            detect_cavity_void(&ribbed, ribbed_tight).is_none(),
-            "ribbed plate without overhang or 2-axis enclosure must not create a cavity probe"
-        );
-
-        // 4. Probe free-voxel recounting, per-slice counts, and pruning when pocket fills up.
-        let mut probes = vec![
-            CavityProbe::from_tray(&cup, cup_void.void_aabb, 16).expect("initial probe"),
-        ];
-        assert_eq!(probes[0].free_vox, 512);
-        assert_eq!(probes[0].slice_free.len(), 8);
-        assert!(probes[0].slice_free.iter().all(|&c| c == 64));
-
-        // Fill bottom 7 layers of the pocket -> 64 free voxels left (above threshold 16).
-        for iz in 3..10 {
-            for iy in 3..11 {
-                for ix in 3..11 {
-                    cup.set(ix, iy, iz);
-                }
-            }
-        }
-        update_and_prune_cavity_probes(&mut probes, &cup, [[3, 3, 3], [11, 11, 10]], 16);
-        assert_eq!(probes.len(), 1);
-        assert_eq!(probes[0].free_vox, 64);
-        assert_eq!(probes[0].slice_free[0], 0);
-        assert_eq!(probes[0].slice_free[7], 64);
-
-        // If next remaining part needs 100 voxels, probe is pruned immediately.
-        update_and_prune_cavity_probes(&mut probes, &cup, [[3, 3, 3], [11, 11, 10]], 100);
-        assert!(probes.is_empty(), "probe must be pruned once free_vox < min_remaining_solid_vox");
-    }
-
-    #[test]
     fn flipped_cup_nests_inner_part_onto_bed_floor_via_cavity_probe() {
         // Upside-down open cup (roof at +Z, open at -Z) locked on the bed floor:
         // 2D HeightMap cannot drop into it because the roof blocks +Z, so 3D cavity probing
@@ -5339,32 +3631,59 @@ mod tests {
 
     #[test]
     fn prefix_sum_3d_matches_brute_force_and_places_under_overcasting_pole() {
-        // 1. Exactness of PrefixSum3D::box_sum against brute-force bit counting.
-        let mut g = BitGrid3D::new(10, 9, 8, None).expect("grid");
-        for &(x, y, z) in &[(0, 0, 0), (3, 4, 2), (9, 8, 7), (5, 2, 6), (4, 4, 4)] {
-            g.set(x, y, z);
+        // 1. Exactness of CoarseGrid3D (`any` and `full`) against brute-force 4x4x4 block checks,
+        // and conservative `build_coarse_footprint` / `SparseBitMask` equivalence.
+        let mut g = BitGrid3D::new(12, 10, 9, None).expect("grid");
+        let mut coarse = CoarseGrid3D::new(g.nx, g.ny, g.nz, None).expect("coarse");
+
+        let mut stamp_a = BitGrid3D::new(4, 4, 4, None).expect("stamp_a");
+        for z in 0..4 {
+            for y in 0..4 {
+                for x in 0..4 {
+                    stamp_a.set(x, y, z);
+                }
+            }
         }
-        let mut ps = PrefixSum3D::try_new(g.nx, g.ny, g.nz).expect("ps");
-        ps.rebuild_from_grid(&g);
-        for z0 in 0..g.nz {
-            for z1 in (z0 + 1)..=g.nz {
-                for y0 in [0, 2, 4] {
-                    for y1 in [5, g.ny] {
-                        for x0 in [0, 3] {
-                            for x1 in [6, g.nx] {
-                                let mut brute = 0_u32;
-                                for z in z0..z1 {
-                                    for y in y0..y1 {
-                                        for x in x0..x1 {
-                                            if g.get(x, y, z) {
-                                                brute += 1;
-                                            }
-                                        }
-                                    }
+        g.stamp_at(&stamp_a, 4, 4, 4);
+        coarse.update_from_stamp(&g, &stamp_a, 4, 4, 4);
+
+        let mut stamp_b = BitGrid3D::new(3, 3, 3, None).expect("stamp_b");
+        stamp_b.set(0, 0, 0);
+        stamp_b.set(2, 1, 2);
+        g.stamp_at(&stamp_b, 0, 1, 0);
+        coarse.update_from_stamp(&g, &stamp_b, 0, 1, 0);
+
+        for cz in 0..coarse.any.nz {
+            for cy in 0..coarse.any.ny {
+                for cx in 0..coarse.any.nx {
+                    let mut any_set = false;
+                    let mut all_set = (cx * 4 + 4 <= g.nx) && (cy * 4 + 4 <= g.ny) && (cz * 4 + 4 <= g.nz);
+                    for z in (cz * 4)..((cz * 4 + 4).min(g.nz)) {
+                        for y in (cy * 4)..((cy * 4 + 4).min(g.ny)) {
+                            for x in (cx * 4)..((cx * 4 + 4).min(g.nx)) {
+                                if g.get(x, y, z) {
+                                    any_set = true;
+                                } else {
+                                    all_set = false;
                                 }
-                                assert_eq!(ps.box_sum(x0, y0, z0, x1, y1, z1), brute);
                             }
                         }
+                    }
+                    assert_eq!(coarse.any.get(cx, cy, cz), any_set);
+                    assert_eq!(coarse.full.get(cx, cy, cz), all_set);
+                }
+            }
+        }
+
+        let probe_fp = build_coarse_footprint(&stamp_b, None).expect("footprint");
+        let probe_sparse = SparseBitMask::from_grid(&stamp_b);
+        for oz in 0..=(g.nz - stamp_b.nz) {
+            for oy in 0..=(g.ny - stamp_b.ny) {
+                for ox in 0..=(g.nx - stamp_b.nx) {
+                    let coarse_hit = probe_fp.overlaps_at(&coarse.any, ox >> 2, oy >> 2, oz >> 2);
+                    let fine_hit = probe_sparse.overlaps_at(&g, ox, oy, oz);
+                    if !coarse_hit {
+                        assert!(!fine_hit, "coarse miss must guarantee fine miss at ({ox},{oy},{oz})");
                     }
                 }
             }
@@ -5407,5 +3726,109 @@ mod tests {
             box_wb[1][2] <= 22.0 + 1e-2,
             "part must slide underneath overcasting pole onto bed floor: {box_wb:?}"
         );
+    }
+
+    #[test]
+    fn nest_3d_allows_pocket_under_fixed_lid_via_cluster_peeling() {
+        // Open-top cup on the floor (X/Y=[10..60], Z=[0..32], inner cavity [15..55, 15..55, 5..32])
+        // with a fixed lid hovering right over its mouth (Z=[38..46]).
+        // A cube placed inside the cup cannot escape while the lid is frozen,
+        // but top-down sequential peeling lifts the lid first (+Z) and then the cube (+Z).
+        let mut job = BuildJob::new(MachineProfile::custom("LidCupTray", [70.0, 70.0, 52.0]));
+        job.wall_margin_mm = 2.0;
+        job.clearance_mm = 2.0;
+
+        let cup_pid = job.add_part("OpenCup", open_cup_mesh([50.0, 50.0, 32.0], 5.0));
+        let cup_id = job
+            .add_instance(cup_pid, transform_from_translation_euler_deg([10.0, 10.0, 0.0], [0.0; 3]))
+            .expect("cup");
+        let lid_pid = job.add_part("FixedLid", box_mesh([0.0, 0.0, 0.0], [54.0, 54.0, 8.0]));
+        let lid_id = job
+            .add_instance(lid_pid, transform_from_translation_euler_deg([8.0, 8.0, 38.0], [0.0; 3]))
+            .expect("lid");
+        for inst in &mut job.instances {
+            if inst.id == cup_id || inst.id == lid_id {
+                inst.locked = true;
+                inst.constraint = RotationConstraint::Fixed;
+            }
+        }
+
+        let inner_pid = job.add_part("InnerCube", box_mesh([0.0, 0.0, 0.0], [12.0, 12.0, 10.0]));
+        let inner_id = job
+            .add_instance(inner_pid, transform_from_translation_euler_deg([90.0, 0.0, 0.0], [0.0; 3]))
+            .expect("inner");
+        if let Some(inst) = job.instances.iter_mut().find(|i| i.id == inner_id) {
+            inst.constraint = RotationConstraint::Fixed;
+        }
+
+        let mut cfg = Nest3dConfig::from_job(&job);
+        cfg.resolution_mm = 2.0;
+        cfg.allow_open_cavities = true;
+        cfg.prevent_interlocking = true;
+        cfg.gravity_settle_after = false;
+        cfg.max_z_limit_mm = Some(34.0);
+        let res = nest_3d(&mut job, &cfg, None).expect("lid-cup nest");
+        assert_eq!(res.placed_count, 1, "cube must nest inside cup under fixed lid via cluster peeling");
+        assert_eq!(res.overflow_count, 0);
+
+        let report = crate::interlock::detect_interlocking(
+            &job,
+            2.0,
+            &InterlockConfig::default(),
+            None,
+            None,
+        )
+        .expect("interlock report");
+        assert!(
+            report.trapped_ids.is_empty(),
+            "placed build must be peelable without interlocking: {:?}",
+            report.trapped_ids
+        );
+    }
+
+    #[test]
+    fn nest_3d_no_build_zone_does_not_block_interlock_escape() {
+        // Open-top cup on the floor with a NoBuildZone hovering over its mouth (Z=[38..46]).
+        // The NBZ is a keep-out region for placement, NOT a physical printed part, so it must
+        // not falsely reject the pocket inside the cup as interlocked.
+        let mut job = BuildJob::new(MachineProfile::custom("NbzCupTray", [70.0, 70.0, 52.0]));
+        job.wall_margin_mm = 2.0;
+        job.clearance_mm = 2.0;
+
+        let cup_pid = job.add_part("OpenCup", open_cup_mesh([50.0, 50.0, 32.0], 5.0));
+        let cup_id = job
+            .add_instance(cup_pid, transform_from_translation_euler_deg([10.0, 10.0, 0.0], [0.0; 3]))
+            .expect("cup");
+        if let Some(inst) = job.instances.iter_mut().find(|i| i.id == cup_id) {
+            inst.locked = true;
+            inst.constraint = RotationConstraint::Fixed;
+        }
+
+        let mut nbz = crate::model::NoBuildZone::new(
+            "OverheadNBZ",
+            box_mesh([0.0, 0.0, 0.0], [54.0, 54.0, 8.0]),
+        );
+        nbz.position = [8.0, 8.0, 38.0];
+        nbz.clearance_mm = 1.0;
+        job.no_build_zone = Some(nbz);
+
+        let inner_pid = job.add_part("InnerCube", box_mesh([0.0, 0.0, 0.0], [12.0, 12.0, 10.0]));
+        let inner_id = job
+            .add_instance(inner_pid, transform_from_translation_euler_deg([90.0, 0.0, 0.0], [0.0; 3]))
+            .expect("inner");
+        if let Some(inst) = job.instances.iter_mut().find(|i| i.id == inner_id) {
+            inst.constraint = RotationConstraint::Fixed;
+        }
+
+        let mut cfg = Nest3dConfig::from_job(&job);
+        cfg.resolution_mm = 2.0;
+        cfg.allow_open_cavities = true;
+        cfg.prevent_interlocking = true;
+        cfg.avoid_no_build_zone = true;
+        cfg.gravity_settle_after = false;
+        cfg.max_z_limit_mm = Some(34.0);
+        let res = nest_3d(&mut job, &cfg, None).expect("nbz-cup nest");
+        assert_eq!(res.placed_count, 1, "NBZ above cup must not block depowdering escape check");
+        assert_eq!(res.overflow_count, 0);
     }
 }

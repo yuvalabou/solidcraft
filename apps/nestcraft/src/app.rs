@@ -2234,6 +2234,106 @@ impl NestCraftApp {
         }
     }
 
+    /// Move selected unlocked part(s) into a tidy strip outside the build bed (+X side),
+    /// preserving each part's current rotation and avoiding existing off-bed parts.
+    pub(crate) fn put_aside_selected(&mut self) {
+        let mut sel_ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
+        if sel_ids.is_empty()
+            && let Some(sel) = self.selected
+        {
+            sel_ids.push(sel);
+        }
+        if sel_ids.is_empty() {
+            return;
+        }
+        sel_ids.sort_by_key(|id| id.0);
+        let sel_lookup: HashSet<InstanceId> = sel_ids.iter().copied().collect();
+
+        let movable_ids: Vec<InstanceId> = sel_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.job
+                    .instances
+                    .iter()
+                    .find(|i| i.id == *id)
+                    .is_some_and(|i| !i.locked)
+            })
+            .collect();
+        if movable_ids.is_empty() {
+            self.status = "Selected part(s) are locked".to_owned();
+            return;
+        }
+
+        let ([_bx0, by0], [bx1, by1]) = self.job.bed_xy_bounds();
+        let min_z = self.job.min_z_mm.max(0.0);
+        let gap = self.job.clearance_mm.max(2.0);
+        let max_row_y = by1.max(by0 + 100.0);
+
+        let mut ox = bx1 + 15.0;
+        for inst in &self.job.instances {
+            if sel_lookup.contains(&inst.id) || !self.job.is_instance_visible(inst) {
+                continue;
+            }
+            let Some(proto) = self.job.part(inst.part_id) else {
+                continue;
+            };
+            let wb = inst.mesh_world_bounds(&proto.mesh);
+            if wb[1][0] > bx1 && wb[0][1] < max_row_y && wb[1][1] > by0 {
+                ox = ox.max(wb[1][0] + gap);
+            }
+        }
+
+        let mut placements: Vec<(InstanceId, [f32; 3])> = Vec::with_capacity(movable_ids.len());
+        let mut oy = by0;
+        let mut col_w = 0.0_f32;
+        for &id in &movable_ids {
+            let Some(inst) = self.job.instances.iter().find(|i| i.id == id) else {
+                continue;
+            };
+            let Some(proto) = self.job.part(inst.part_id) else {
+                continue;
+            };
+            let wb = inst.mesh_world_bounds(&proto.mesh);
+            let dx = (wb[1][0] - wb[0][0]).max(0.1);
+            let dy = (wb[1][1] - wb[0][1]).max(0.1);
+            if oy > by0 && oy + dy > max_row_y {
+                oy = by0;
+                ox += col_w + gap;
+                col_w = 0.0;
+            }
+            let delta = [ox - wb[0][0], oy - wb[0][1], min_z - wb[0][2]];
+            placements.push((id, delta));
+            oy += dy + gap;
+            col_w = col_w.max(dx);
+        }
+
+        if placements.is_empty() {
+            return;
+        }
+
+        self.push_undo();
+        let mut moved = 0_usize;
+        for (id, delta) in placements {
+            if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == id) {
+                inst.transform[0][3] += delta[0];
+                inst.transform[1][3] += delta[1];
+                inst.transform[2][3] += delta[2];
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            self.mark_dirty();
+            self.status = if moved == 1 {
+                "Put aside 1 part outside bed".to_owned()
+            } else {
+                format!("Put aside {moved} parts outside bed")
+            };
+        } else {
+            self.undo_stack.pop();
+        }
+    }
+
     pub(crate) fn start_align_face_mode(&mut self, target: InstanceId) {
         self.clear_align_face_mode();
         self.align_face_target = Some(target);

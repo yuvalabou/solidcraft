@@ -22,6 +22,7 @@ pub(super) enum TreeAction {
     Duplicate(InstanceId),
     DropToFloor(InstanceId),
     CenterXy(InstanceId),
+    PutAside(InstanceId),
     ExportParts(InstanceId),
     DeleteInstance(InstanceId),
     SetInstanceGroup(InstanceId, Option<GroupId>),
@@ -742,6 +743,10 @@ fn draw_instance_context_menu(
         }
         if ui.button("Center XY").clicked() {
             actions.push(TreeAction::CenterXy(inst.id));
+            ui.close();
+        }
+        if ui.button("Put Aside").clicked() {
+            actions.push(TreeAction::PutAside(inst.id));
             ui.close();
         }
         ui.separator();
