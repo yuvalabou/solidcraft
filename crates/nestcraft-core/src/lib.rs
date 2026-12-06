@@ -9,11 +9,13 @@
     clippy::unreachable
 )]
 
+pub mod boolean;
 pub mod cleaning_sheet;
 pub mod collision;
 pub mod compact;
 pub mod interlock;
 pub mod io;
+pub mod label;
 pub mod manifold;
 pub mod model;
 pub mod nest2d;
@@ -24,6 +26,7 @@ pub mod report;
 pub mod report_pdf;
 pub mod sinterbox;
 pub mod slice;
+pub mod text_mesh;
 pub mod thermal;
 pub mod voxel;
 

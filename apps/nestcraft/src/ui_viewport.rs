@@ -85,23 +85,25 @@ impl NestCraftApp {
                     })
                     .all(|i| i.constraint == RotationConstraint::ZOnly);
             let inspecting_errors = self.error_inspect.is_some();
-            let gizmo = if !inspecting_errors && self.rotate_gizmo_open && self.align_face_target.is_none() && !self.zoom_rect_mode {
+            let label_studio = self.label_ui.open;
+            let isolated_view = inspecting_errors || label_studio;
+            let gizmo = if !isolated_view && self.rotate_gizmo_open && self.align_face_target.is_none() && !self.zoom_rect_mode {
                 viewport::project_rotation_gizmo(&self.job, &self.selected_set, &self.camera, rect, z_only_gizmo)
             } else {
                 None
             };
-            let centerpoints = if inspecting_errors {
+            let centerpoints = if isolated_view {
                 Vec::new()
             } else {
                 viewport::selected_centerpoints(&self.job, &self.selected_set, &self.camera, rect)
             };
-            let rot_handle = if inspecting_errors {
+            let rot_handle = if isolated_view {
                 None
             } else {
                 viewport::selected_rotation_handle(&self.job, &self.selected_set, &self.camera, rect)
             };
             let pointer_hover = resp.hover_pos().filter(|_| {
-                !inspecting_errors && !over_compass && !over_view_bar && self.align_face_target.is_none() && !self.zoom_rect_mode
+                !isolated_view && !over_compass && !over_view_bar && self.align_face_target.is_none() && !self.zoom_rect_mode
             });
             let hovered_rot = rot_handle.filter(|(p, _)| pointer_hover.is_some_and(|hp| hp.distance(*p) <= 12.0));
             let hovered_ring_axis: Option<usize> = if hovered_rot.is_none()
@@ -177,6 +179,7 @@ impl NestCraftApp {
 
             let editing_locked = self.is_nest3d_running();
             if !editing_locked
+                && !isolated_view
                 && !over_compass
                 && !over_view_bar
                 && self.compass_drag.at.is_none()
@@ -468,13 +471,32 @@ impl NestCraftApp {
                 }
             }
 
+            let label_picking = self.label_ui.open && self.label_ui.placement_mode_idx == 1;
+            let label_active_iid = self.label_ui.active_target().map(|(id, _)| id);
+            let over_label_hud = resp.hover_pos().is_some_and(|p| {
+                self.label_ui.hud_rect.is_some_and(|r| r.contains(p))
+            });
+            if label_picking
+                && !over_compass
+                && !over_view_bar
+                && !over_label_hud
+                && resp.hovered()
+            {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
             if !over_compass
                 && !over_view_bar
+                && !over_label_hud
                 && self.compass_drag.at.is_none()
-                && self.align_face_target.is_some()
+                && (self.align_face_target.is_some() || label_picking)
                 && let Some(pos) = resp.hover_pos()
             {
-                if let Some(pick) = viewport::pick_face(&self.job, &self.camera, rect, pos, self.align_face_target) {
+                let filter = if label_picking {
+                    label_active_iid
+                } else {
+                    self.align_face_target
+                };
+                if let Some(pick) = viewport::pick_face(&self.job, &self.camera, rect, pos, filter) {
                     if self.hovered_face != Some((pick.instance_id, pick.tri_index)) {
                         let hl = viewport::build_face_highlight_scene(&pick, t);
                         if let Ok(mut guard) = self.hl_slot.lock() {
@@ -490,17 +512,42 @@ impl NestCraftApp {
                     self.hl_key = self.hl_key.wrapping_add(1).max(1);
                     self.hovered_face = None;
                 }
+            } else if self.hovered_face.is_some() && self.align_face_target.is_none() && !label_picking {
+                if let Ok(mut guard) = self.hl_slot.lock() {
+                    *guard = Some(GpuScene::default());
+                }
+                self.hl_key = self.hl_key.wrapping_add(1).max(1);
+                self.hovered_face = None;
             }
 
+            let primary_click = resp.clicked_by(egui::PointerButton::Primary)
+                || (label_picking && resp.drag_stopped_by(egui::PointerButton::Primary));
             if !editing_locked
                 && !over_compass
                 && !over_view_bar
+                && !over_label_hud
                 && self.compass_drag.at.is_none()
-                && resp.clicked_by(egui::PointerButton::Primary)
+                && primary_click
                 && let Some(pos) = resp.interact_pointer_pos()
             {
                 self.viewport_ctx_menu = None;
-                if let Some(target_id) = self.align_face_target {
+                if label_picking {
+                    if let Some(pick) = viewport::pick_face(&self.job, &self.camera, rect, pos, label_active_iid) {
+                        self.label_ui.picked_world_point = Some(pick.world_point);
+                        self.label_ui.picked_world_normal = Some(pick.world_normal);
+                        self.label_ui.picked_face_center = Some(pick.face_center);
+                        self.label_ui.picked_instance_id = Some(pick.instance_id);
+                        self.label_ui.offset_uv_mm = [0.0, 0.0];
+                        self.label_ui.show_preview = true;
+                        self.mark_dirty();
+                        self.status = format!(
+                            "Picked label surface at ({:.1}, {:.1}, {:.1}) mm",
+                            pick.world_point[0], pick.world_point[1], pick.world_point[2]
+                        );
+                    }
+                } else if isolated_view {
+                    // Isolated viewport (Part Repair / Label Studio): ignore build-chamber part selection clicks.
+                } else if let Some(target_id) = self.align_face_target {
                     if let Some(pick) = viewport::pick_face(&self.job, &self.camera, rect, pos, Some(target_id)) {
                         self.push_undo();
                         self.job.align_instance_face_to_neg_z(pick.instance_id, pick.local_normal);
@@ -530,6 +577,7 @@ impl NestCraftApp {
             }
 
             if !editing_locked
+                && !isolated_view
                 && !over_compass
                 && !over_view_bar
                 && self.compass_drag.at.is_none()
@@ -715,11 +763,12 @@ impl NestCraftApp {
                     self.viewport_ctx_menu = None;
                     self.push_undo();
                     let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
-                    for id in ids {
-                        self.job.drop_instance_to_floor(id);
+                    if self.job.drop_instances_to_floor_as_group(&ids) {
+                        self.mark_dirty();
+                        self.status = "Dropped selection to Min Z".to_owned();
+                    } else {
+                        self.undo_stack.pop();
                     }
-                    self.mark_dirty();
-                    self.status = "Dropped selection to Min Z".to_owned();
                 } else if center_xy {
                     self.viewport_ctx_menu = None;
                     if let Some(sel) = self.selected {
@@ -1030,7 +1079,7 @@ impl NestCraftApp {
             }
 
             let faulty_ids = self.faulty_placed_instance_ids();
-            if self.error_inspect.is_none() && !faulty_ids.is_empty() && rect.width() >= 180.0 && rect.height() >= 120.0 {
+            if !isolated_view && !faulty_ids.is_empty() && rect.width() >= 180.0 && rect.height() >= 120.0 {
                 let badge_max_rect = egui::Rect::from_min_max(
                     rect.right_bottom() - egui::vec2(220.0, 52.0),
                     rect.right_bottom() - egui::vec2(12.0, 12.0),
@@ -1247,6 +1296,134 @@ impl NestCraftApp {
                 }
             } else {
                 self.error_hud_rect = None;
+            }
+
+            if self.label_ui.open
+                && let Some((active_iid, batch_idx)) = self.label_ui.active_target()
+            {
+                let total = self.label_ui.target_instance_ids.len();
+                let part_name = self
+                    .job
+                    .instances
+                    .iter()
+                    .find(|i| i.id == active_iid)
+                    .and_then(|i| self.job.part(i.part_id))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Part".to_owned());
+                let is_subtract = self.label_ui.operation_idx != 0;
+                let hud_max_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 12.0, rect.top() + 12.0),
+                    egui::pos2((rect.right() - 120.0).max(rect.left() + 240.0), rect.top() + 92.0),
+                );
+                let mut do_frame = false;
+                let mut do_prev = false;
+                let mut do_next = false;
+                let mut do_exit = false;
+
+                let hud_resp = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(hud_max_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(t.panel.gamma_multiply(0.95))
+                            .stroke(egui::Stroke::new(
+                                1.25,
+                                if is_subtract { t.error } else { t.accent },
+                            ))
+                            .corner_radius(t.radius_sm)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("Part Labels: {part_name}"))
+                                                .small()
+                                                .strong()
+                                                .color(t.form_ink),
+                                        );
+                                        if total > 1 {
+                                            ui.separator();
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Part {}/{}",
+                                                    batch_idx + 1,
+                                                    total
+                                                ))
+                                                .small()
+                                                .color(t.text_dim),
+                                            );
+                                        }
+                                        ui.separator();
+                                        let mode_txt = if is_subtract {
+                                            "● Subtract (Engrave)"
+                                        } else {
+                                            "● Extrude (Emboss)"
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(mode_txt)
+                                                .small()
+                                                .color(if is_subtract { t.error } else { t.accent }),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .small_button("Frame Part")
+                                            .backing_on_hover_text("Frame camera on the isolated part")
+                                            .clicked()
+                                        {
+                                            do_frame = true;
+                                        }
+                                        if total > 1 {
+                                            if ui
+                                                .small_button("◀ Prev")
+                                                .backing_on_hover_text("Preview previous part in batch")
+                                                .clicked()
+                                            {
+                                                do_prev = true;
+                                            }
+                                            if ui
+                                                .small_button("Next ▶")
+                                                .backing_on_hover_text("Preview next part in batch")
+                                                .clicked()
+                                            {
+                                                do_next = true;
+                                            }
+                                        }
+                                        if ui
+                                            .small_button("Exit (Esc)")
+                                            .backing_on_hover_text("Return to build chamber view")
+                                            .clicked()
+                                        {
+                                            do_exit = true;
+                                        }
+                                    });
+                                });
+                            })
+                            .response
+                    },
+                );
+                self.label_ui.hud_rect = Some(hud_resp.inner.rect);
+
+                if do_frame {
+                    self.frame_active_label_part();
+                }
+                if do_prev && total > 1 {
+                    self.label_ui.active_preview_idx = (batch_idx + total - 1) % total;
+                    self.frame_active_label_part();
+                    self.mark_dirty();
+                }
+                if do_next && total > 1 {
+                    self.label_ui.active_preview_idx = (batch_idx + 1) % total;
+                    self.frame_active_label_part();
+                    self.mark_dirty();
+                }
+                if do_exit {
+                    self.close_labels_studio();
+                }
+            } else {
+                self.label_ui.hud_rect = None;
             }
         });
     }

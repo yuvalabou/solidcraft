@@ -465,19 +465,20 @@ impl NestCraftApp {
                                 {
                                     self.repair_selected_parts();
                                 }
+                                if icon_label_button(ui, "Labels", "sls_emboss_id", !self.selected_set.is_empty(), self.label_ui.open)
+                                    .backing_on_hover_text("Add extruded or subtracted 3D text labels & running serial numbers")
+                                    .clicked()
+                                {
+                                    self.open_labels_dialog();
+                                }
 
                                 StageBar::separator(ui);
 
-                                const PLACEHOLDERS: [(&str, &str, &str); 5] = [
+                                const PLACEHOLDERS: [(&str, &str, &str); 4] = [
                                     (
                                         "Shell",
                                         "mesh_body",
                                         "Hollow selected part with configurable wall thickness & drain holes (coming soon)",
-                                    ),
-                                    (
-                                        "Labels",
-                                        "sls_duplicate",
-                                        "Add embossed or engraved part labels & serial numbers (coming soon)",
                                     ),
                                     (
                                         "Boolean",

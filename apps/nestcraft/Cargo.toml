@@ -12,6 +12,7 @@ default-run = "nestcraft"
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "links", "clipboard"] }
 egui = { workspace = true }
 egui-wgpu = { workspace = true }
+fontdb = { workspace = true }
 nestcraft-core = { path = "../../crates/nestcraft-core" }
 rfd = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

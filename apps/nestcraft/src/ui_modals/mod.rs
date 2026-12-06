@@ -3,6 +3,7 @@
 mod cleaning_sheet;
 mod failed_print;
 mod gravity_settle;
+pub(crate) mod labels;
 mod library;
 mod nest2d;
 mod nest3d;

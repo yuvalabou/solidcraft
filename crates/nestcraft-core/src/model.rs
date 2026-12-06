@@ -1375,6 +1375,35 @@ impl BuildJob {
         true
     }
 
+    /// Drop a group of instances together as a rigid unit so the lowest world Z across the
+    /// entire group rests at `self.min_z_mm`, preserving relative Z offsets between parts.
+    pub fn drop_instances_to_floor_as_group(&mut self, ids: &[InstanceId]) -> bool {
+        let mut min_z = f32::INFINITY;
+        let mut valid_ids = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let Some(inst) = self.instances.iter().find(|i| i.id == id) else {
+                continue;
+            };
+            let Some(proto) = self.part(inst.part_id) else {
+                continue;
+            };
+            let wb = inst.mesh_world_bounds(&proto.mesh);
+            min_z = min_z.min(wb[0][2]);
+            valid_ids.push(id);
+        }
+        if valid_ids.is_empty() || !min_z.is_finite() {
+            return false;
+        }
+        let floor_z = self.min_z_mm.max(0.0);
+        let dz = floor_z - min_z;
+        for id in valid_ids {
+            if let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) {
+                inst.transform[2][3] += dz;
+            }
+        }
+        true
+    }
+
     /// Center an instance horizontally at the bed center without changing Z or rotation.
     pub fn center_instance_xy(&mut self, id: InstanceId) -> bool {
         let Some(part_id) = self.instances.iter().find(|i| i.id == id).map(|i| i.part_id) else {

@@ -119,6 +119,7 @@ impl eframe::App for NestCraftApp {
         self.draw_move_modal(&ctx);
         self.draw_scale_modal(&ctx);
         self.draw_sinterbox_modal(&ctx);
+        self.draw_labels_modal(&ctx);
         self.draw_color_picker_modal(&ctx);
         self.draw_export_stl_modal(&ctx);
         self.draw_report_modal(&ctx);

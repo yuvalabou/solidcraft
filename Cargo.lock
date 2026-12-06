@@ -4033,6 +4033,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui-wgpu",
+ "fontdb",
  "nestcraft-core",
  "rfd",
  "serde",

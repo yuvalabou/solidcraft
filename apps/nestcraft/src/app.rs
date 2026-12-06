@@ -332,6 +332,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) sinterbox_transparent: bool,
     pub(crate) sinterbox_single_copies: usize,
     pub(crate) sinterbox_single_gap: f32,
+    pub(crate) label_ui: crate::ui_modals::labels::LabelUiState,
     pub(crate) color_picker_open: bool,
     pub(crate) color_picker_rgb: [u8; 3],
     pub(crate) color_picker_undo_pushed: bool,
@@ -1062,6 +1063,7 @@ impl NestCraftApp {
             sinterbox_transparent: true,
             sinterbox_single_copies: 1,
             sinterbox_single_gap: custom_clearance,
+            label_ui: crate::ui_modals::labels::LabelUiState::default(),
             color_picker_open: false,
             color_picker_rgb: [220, 220, 220],
             color_picker_undo_pushed: false,
@@ -1518,6 +1520,9 @@ impl NestCraftApp {
         self.drag_state = None;
         self.rotate_drag = None;
         self.clear_align_face_mode();
+        if self.label_ui.open {
+            self.close_labels_studio();
+        }
         self.zoom_rect_mode = false;
         self.zoom_rect = None;
 
@@ -2506,6 +2511,7 @@ impl NestCraftApp {
             || self.move_dialog_open
             || self.scale_dialog_open
             || self.sinterbox_dialog_open
+            || self.label_ui.open
             || self.color_picker_open
             || self.export_stl_dialog_open
             || self.report_dialog_open
@@ -2612,11 +2618,7 @@ impl NestCraftApp {
                 let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
                 if !ids.is_empty() {
                     self.push_undo();
-                    let mut dropped = false;
-                    for id in ids {
-                        dropped |= self.job.drop_instance_to_floor(id);
-                    }
-                    if dropped {
+                    if self.job.drop_instances_to_floor_as_group(&ids) {
                         self.mark_dirty();
                         self.status = "Dropped selection to Min Z".to_owned();
                     } else {
@@ -4357,6 +4359,41 @@ impl NestCraftApp {
                 &tokens,
                 &mut self.scene_cache,
                 insp.xray_edges,
+            )
+        } else if self.label_ui.open
+            && let Some((active_iid, batch_idx)) = self.label_ui.active_target()
+            && let Some(inst) = self.job.instances.iter().find(|i| i.id == active_iid).cloned()
+            && let Some(proto) = self.job.part(inst.part_id).cloned()
+        {
+            let (font_bytes_owned, font_index) = {
+                let (bytes, idx) = self.label_ui.active_font_bytes();
+                (bytes.map(|b| b.to_vec()), idx)
+            };
+            let cfg = self.label_ui.build_config(font_index);
+            let preview_mesh = if self.label_ui.show_preview {
+                let resolved = cfg.template.resolve(batch_idx, &proto.name, active_iid);
+                nestcraft_core::label::build_label_preview_mesh_world(
+                    &self.job,
+                    active_iid,
+                    &resolved,
+                    &cfg,
+                    font_bytes_owned.as_deref(),
+                )
+            } else {
+                None
+            };
+            let is_subtract = matches!(
+                cfg.operation,
+                nestcraft_core::label::LabelOperation::Subtract
+            );
+            viewport::build_label_studio_scene(
+                &proto,
+                inst.transform,
+                inst.color,
+                preview_mesh.as_ref(),
+                is_subtract,
+                &tokens,
+                &mut self.scene_cache,
             )
         } else {
             viewport::build_gpu_scene_with_exclude(

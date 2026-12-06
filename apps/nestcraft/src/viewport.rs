@@ -492,6 +492,78 @@ fn aabb_diag([lo, hi]: Aabb) -> f32 {
 }
 
 /// Frame `camera` cleanly onto world-space bounding box `[lo, hi]`.
+/// Build an isolated 3D scene for the Part Text Labeling viewport (similar to Part Repair):
+/// shows only the active target part, its bounding wireframe, a global XYZ triad, and the live
+/// 3D multiline text preview mesh right on the part surface.
+pub fn build_label_studio_scene(
+    proto: &PartPrototype,
+    transform: Transform3x4,
+    part_color: Option<[u8; 3]>,
+    preview_text_mesh: Option<&TriMesh>,
+    is_subtract: bool,
+    tokens: &Tokens,
+    cache: &mut SceneCache,
+) -> GpuScene {
+    let mut scene = GpuScene::with_palette(Palette::default());
+
+    let fill_rgba = part_color
+        .map(|[r, g, b]| [r, g, b, 255])
+        .unwrap_or([186, 196, 210, 255]);
+    let part_col = scene.color(fill_rgba);
+    let box_col = scene.color(tokens.grid_major.to_array());
+
+    let tris = cache.part_tris(proto.id, &proto.mesh);
+    let mut part_mesh = InstancedMesh {
+        key: u64::from(proto.id.0),
+        tris,
+        instances: Vec::new(),
+        look: InstanceLook::Opaque,
+        levels: Vec::new(),
+        closed: false,
+        edges: None,
+    };
+    part_mesh.place(transform, part_col);
+    scene.instanced.push(part_mesh);
+
+    let wb = proto.mesh.world_bounds(&transform);
+    draw_box_wireframe(&mut scene, wb[0], wb[1], box_col, 1.0);
+
+    // Draw a crisp global XYZ axis triad at the min corner so global axis directions are clear.
+    let diag = aabb_diag(wb).max(10.0);
+    let axis_len = (diag * 0.22).clamp(6.0, 45.0);
+    let o = wb[0];
+    let ax_x = scene.color(tokens.axis_x.to_array());
+    let ax_y = scene.color(tokens.axis_y.to_array());
+    let ax_z = scene.color(tokens.axis_z.to_array());
+    scene.line(o, [o[0] + axis_len, o[1], o[2]], ax_x, 2.5, false);
+    scene.line(o, [o[0], o[1] + axis_len, o[2]], ax_y, 2.5, false);
+    scene.line(o, [o[0], o[1], o[2] + axis_len], ax_z, 2.5, false);
+
+    // Render live 3D multiline text preview mesh right on the part surface.
+    if let Some(text_mesh) = preview_text_mesh {
+        let preview_rgba = if is_subtract {
+            [238, 72, 72, 255]
+        } else {
+            tokens.accent.to_array()
+        };
+        let preview_col = scene.color(preview_rgba);
+        let text_tris = mesh_to_shared_tris(text_mesh);
+        let mut preview_inst = InstancedMesh {
+            key: 0x4C41_4245_4C50_5256,
+            tris: text_tris,
+            instances: Vec::new(),
+            look: InstanceLook::Opaque,
+            levels: Vec::new(),
+            closed: false,
+            edges: None,
+        };
+        preview_inst.place(IDENTITY_TRANSFORM, preview_col);
+        scene.instanced.push(preview_inst);
+    }
+
+    scene
+}
+
 pub fn frame_camera_on_bounds(camera: &mut Camera, [lo, hi]: Aabb, margin: f64) {
     let center = [
         f64::from(lo[0] + hi[0]) * 0.5,
@@ -834,6 +906,8 @@ pub struct FacePick {
     pub local_normal: [f32; 3],
     pub world_tris: Vec<[[f32; 3]; 3]>,
     pub world_normal: [f32; 3],
+    pub world_point: [f32; 3],
+    pub face_center: [f32; 3],
 }
 
 /// Pick the closest triangle under `pointer` (optionally restricted to `filter_instance`)
@@ -872,9 +946,16 @@ pub fn pick_face(
         }
     }
 
-    let (_, inst_id, hit_tri) = best?;
+    let (hit_t, inst_id, hit_tri) = best?;
     let inst = job.instances.iter().find(|i| i.id == inst_id)?;
     let proto = job.part(inst.part_id)?;
+    let (local_origin, local_dir) = inverse_transform_ray(&inst.transform, ray_origin, ray_dir);
+    let local_hit = [
+        local_origin[0] + local_dir[0] * hit_t,
+        local_origin[1] + local_dir[1] * hit_t,
+        local_origin[2] + local_dir[2] * hit_t,
+    ];
+    let world_point = transform_point(&inst.transform, local_hit);
     let local_n = proto.mesh.tri_normals.get(hit_tri).copied().unwrap_or([0.0, 0.0, 1.0]);
     let hit_v0 = proto.mesh.positions[proto.mesh.indices[hit_tri][0] as usize];
     let hit_d = local_n[0] * hit_v0[0] + local_n[1] * hit_v0[1] + local_n[2] * hit_v0[2];
@@ -911,12 +992,38 @@ pub fn pick_face(
         m[1][0] * local_n[0] + m[1][1] * local_n[1] + m[1][2] * local_n[2],
         m[2][0] * local_n[0] + m[2][1] * local_n[1] + m[2][2] * local_n[2],
     ];
+    let mut sum_area = 0.0_f64;
+    let mut sum_pos = [0.0_f64; 3];
+    for &[a, b, c] in &world_tris {
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cx = f64::from(e1[1] * e2[2] - e1[2] * e2[1]);
+        let cy = f64::from(e1[2] * e2[0] - e1[0] * e2[2]);
+        let cz = f64::from(e1[0] * e2[1] - e1[1] * e2[0]);
+        let area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+        sum_area += area;
+        sum_pos[0] += area * f64::from(a[0] + b[0] + c[0]) / 3.0;
+        sum_pos[1] += area * f64::from(a[1] + b[1] + c[1]) / 3.0;
+        sum_pos[2] += area * f64::from(a[2] + b[2] + c[2]) / 3.0;
+    }
+    let face_center = if sum_area > 1e-9 {
+        [
+            (sum_pos[0] / sum_area) as f32,
+            (sum_pos[1] / sum_area) as f32,
+            (sum_pos[2] / sum_area) as f32,
+        ]
+    } else {
+        world_point
+    };
+
     Some(FacePick {
         instance_id: inst_id,
         tri_index: hit_tri,
         local_normal: local_n,
         world_tris,
         world_normal: wn,
+        world_point,
+        face_center,
     })
 }
 

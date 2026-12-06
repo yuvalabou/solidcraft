@@ -2150,3 +2150,40 @@ use solidcraft_viewport::StandardView;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn labels_studio_multiplies_single_part_with_serials_and_invalidates_scene_cache() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let iid = app.job.instances[0].id;
+        let orig_pid = app.job.instances[0].part_id;
+        app.select_instance(Some(iid));
+        app.sync_scene_if_dirty();
+        assert!(app.scene_cache.parts.contains_key(&orig_pid));
+
+        app.open_labels_dialog();
+        assert!(app.label_ui.open);
+        app.label_ui.single_copies = 4;
+        app.label_ui.template_pattern = "SN-{serial:03}".to_owned();
+        app.label_ui.operation_idx = 0; // Extrude
+        app.apply_labels_to_selected(&[iid]);
+
+        assert_eq!(app.job.instances.len(), 4, "must multiply into 4 instances");
+        assert_eq!(app.label_ui.target_instance_ids.len(), 4);
+        assert!(!app.label_ui.show_preview);
+        let mut pids = HashSet::new();
+        for inst in &app.job.instances {
+            pids.insert(inst.part_id);
+            assert!(
+                !app.scene_cache.parts.contains_key(&inst.part_id),
+                "stale scene_cache entry remained for {:?}",
+                inst.part_id
+            );
+        }
+        assert_eq!(pids.len(), 4, "each serial copy must have its own PartPrototype");
+
+        app.close_labels_studio();
+        assert!(!app.label_ui.open);
+        assert!(app.undo(), "single undo must revert multiply + labeling");
+        assert_eq!(app.job.instances.len(), 1);
+    }
