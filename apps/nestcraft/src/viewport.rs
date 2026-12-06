@@ -1153,13 +1153,35 @@ pub fn append_interlock_highlight(
     }
 }
 
-/// Build a combined depth-tested highlight [`GpuScene`] for active collision and interlock overlays.
+/// Append depth-tested shallow-angle stair-stepping face highlights into an existing highlight [`GpuScene`].
+pub fn append_stair_highlight(scene: &mut GpuScene, rep: &nestcraft_core::stair::StairReport) {
+    if rep.faces.is_empty() {
+        return;
+    }
+    let mut palette = [PaletteIndex(0); nestcraft_core::stair::STAIR_BANDS];
+    for (idx, slot) in palette.iter_mut().enumerate() {
+        let rgba = nestcraft_core::stair::stair_rgba(nestcraft_core::stair::band_severity(idx));
+        *slot = scene.color(rgba);
+    }
+    for face in &rep.faces {
+        let col = palette[(face.band as usize).min(palette.len() - 1)];
+        for v in face.verts {
+            scene.tri(v, face.normal, col);
+        }
+    }
+}
+
+/// Build a combined depth-tested highlight [`GpuScene`] for active stair, collision, and interlock overlays.
 pub fn build_analysis_highlight_scene(
     job: &BuildJob,
     collision_rep: Option<&nestcraft_core::collision::CollisionReport>,
     interlock_rep: Option<&nestcraft_core::interlock::InterlockReport>,
+    stair_rep: Option<&nestcraft_core::stair::StairReport>,
 ) -> GpuScene {
     let mut scene = GpuScene::with_palette(Palette::default());
+    if let Some(rep) = stair_rep {
+        append_stair_highlight(&mut scene, rep);
+    }
     if let Some(rep) = collision_rep {
         append_collision_highlight(&mut scene, rep);
     }
@@ -1809,7 +1831,7 @@ mod tests {
             .expect("b");
 
         let rep = nestcraft_core::collision::detect_collisions(&job, None, 3.0);
-        let hl = build_analysis_highlight_scene(&job, Some(&rep), None);
+        let hl = build_analysis_highlight_scene(&job, Some(&rep), None, None);
         assert!(hl.xray.is_empty(), "collision highlight should not use xray");
         assert!(hl.overlay.is_empty(), "collision highlight should not draw un-occluded overlay lines");
         assert!(!hl.trans.is_empty(), "expected depth-tested translucent yellow overlap quads");
@@ -1831,9 +1853,67 @@ mod tests {
             peeling_order: Vec::new(),
             checked_components: 1,
         };
-        let combined = build_analysis_highlight_scene(&job, Some(&rep), Some(&irep));
+        let combined = build_analysis_highlight_scene(&job, Some(&rep), Some(&irep), None);
         assert!(combined.xray.is_empty(), "analysis highlight must stay depth-tested");
         assert!(!combined.lines.is_empty(), "expected wireframe and cluster link lines");
+    }
+
+    #[test]
+    fn stair_highlight_emits_depth_tested_tris_only_for_shallow_faces() {
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        let cube = TriMesh::from_indexed(
+            vec![
+                [0.0, 0.0, 0.0],
+                [20.0, 0.0, 0.0],
+                [20.0, 20.0, 0.0],
+                [0.0, 20.0, 0.0],
+                [0.0, 0.0, 20.0],
+                [20.0, 0.0, 20.0],
+                [20.0, 20.0, 20.0],
+                [0.0, 20.0, 20.0],
+            ],
+            vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [2, 3, 7],
+                [2, 7, 6],
+                [0, 4, 7],
+                [0, 7, 3],
+                [1, 2, 6],
+                [1, 6, 5],
+            ],
+        )
+        .expect("valid cube");
+        let pid = job.add_part("cube", Arc::new(cube));
+        let iid = job
+            .add_instance(pid, nestcraft_core::model::IDENTITY_TRANSFORM)
+            .expect("inst");
+
+        let flat_rep = nestcraft_core::stair::analyze_stair_stepping(
+            &job,
+            nestcraft_core::stair::StairConfig::default(),
+            None,
+        );
+        let flat_hl = build_analysis_highlight_scene(&job, None, None, Some(&flat_rep));
+        assert!(flat_hl.tris.is_empty(), "axis-aligned cube should emit no stair tris");
+
+        if let Some(inst) = job.instances.iter_mut().find(|i| i.id == iid) {
+            inst.transform =
+                nestcraft_core::model::transform_from_translation_euler_deg([0.0, 0.0, 10.0], [12.0, 0.0, 0.0]);
+        }
+        let tilted_rep = nestcraft_core::stair::analyze_stair_stepping(
+            &job,
+            nestcraft_core::stair::StairConfig::default(),
+            None,
+        );
+        let tilted_hl = build_analysis_highlight_scene(&job, None, None, Some(&tilted_rep));
+        assert!(tilted_hl.xray.is_empty(), "stair highlight must stay depth-tested");
+        assert!(tilted_hl.overlay.is_empty(), "stair highlight must not draw xray overlay");
+        assert!(!tilted_hl.tris.is_empty(), "tilted cube should emit depth-tested stair tris");
     }
 
     #[test]

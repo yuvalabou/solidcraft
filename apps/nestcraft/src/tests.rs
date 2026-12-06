@@ -1999,6 +1999,42 @@ use solidcraft_viewport::StandardView;
     }
 
     #[test]
+    fn stair_highlight_toggles_updates_on_tilt_and_clears_overlay() {
+        let mut app = NestCraftApp::new();
+        let cube = std::sync::Arc::new(nestcraft_core::primitives::box_mesh(20.0, 20.0, 20.0).expect("cube"));
+        let pid = app.job.add_part("Cube", cube);
+        let iid = app
+            .job
+            .add_instance(pid, nestcraft_core::model::IDENTITY_TRANSFORM)
+            .expect("inst");
+
+        // Axis-aligned cube has no shallow stair-stepping faces.
+        app.toggle_stair_highlight();
+        assert!(app.stair_highlight_open);
+        let rep = app.stair_report.as_ref().expect("stair report");
+        assert_eq!(rep.total_stair_tris, 0);
+        assert!(!app.collision_overlay_nonempty);
+
+        // Tilting the cube by 12 degrees exposes top and bottom shallow faces.
+        if let Some(inst) = app.job.instances.iter_mut().find(|i| i.id == iid) {
+            inst.transform =
+                nestcraft_core::model::transform_from_translation_euler_deg([0.0, 0.0, 10.0], [12.0, 0.0, 0.0]);
+        }
+        app.mark_dirty();
+        let rep = app.stair_report.as_ref().expect("updated stair report");
+        assert_eq!(rep.total_stair_tris, 4);
+        assert_eq!(rep.affected_part_count, 1);
+        assert!(app.collision_overlay_nonempty);
+
+        // Toggling off clears the report and overlay.
+        app.toggle_stair_highlight();
+        assert!(!app.stair_highlight_open);
+        assert!(app.stair_report.is_none());
+        assert!(!app.collision_overlay_nonempty);
+        assert_eq!(app.status, "Stair Highlight disabled");
+    }
+
+    #[test]
     fn library_parametric_shapes_add_to_chamber_with_undo() {
         let mut app = NestCraftApp::new();
         assert!(app.job.instances.is_empty());

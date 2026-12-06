@@ -13,7 +13,7 @@ use solidcraft_ui_kit::view_compass::{self, Compass, ViewAction, ViewAxes};
 use solidcraft_ui_kit::icon_label_button;
 use solidcraft_viewport::vec::Vec3Ops as _;
 use solidcraft_viewport_egui::{ViewportCallback, paint_background};
-use solidcraft_viewport_gpu::view::{Frame, GpuScene};
+use solidcraft_viewport_gpu::view::Frame;
 
 
 impl NestCraftApp {
@@ -346,6 +346,9 @@ impl NestCraftApp {
                     if self.collision_check_active && d_angle.abs() > 1e-5 {
                         self.update_live_drag_collision();
                     }
+                    if self.stair_highlight_open && d_angle.abs() > 1e-5 {
+                        self.refresh_stair_highlight();
+                    }
                 } else if let Some(bs) = &mut self.box_select {
                     bs.current = pos;
                 } else if let Some(dz) = self.drag_zone {
@@ -406,6 +409,9 @@ impl NestCraftApp {
                         }
                         if self.collision_check_active && resp.drag_delta().length_sq() > 0.01 {
                             self.update_live_drag_collision();
+                        }
+                        if self.stair_highlight_open && resp.drag_delta().length_sq() > 0.01 {
+                            self.refresh_stair_highlight();
                         }
                     }
                 }
@@ -506,18 +512,14 @@ impl NestCraftApp {
                         self.hovered_face = Some((pick.instance_id, pick.tri_index));
                     }
                 } else if self.hovered_face.is_some() {
-                    if let Ok(mut guard) = self.hl_slot.lock() {
-                        *guard = Some(GpuScene::default());
-                    }
-                    self.hl_key = self.hl_key.wrapping_add(1).max(1);
                     self.hovered_face = None;
+                    self.collision_overlay_nonempty = true;
+                    self.rebuild_analysis_overlay();
                 }
             } else if self.hovered_face.is_some() && self.align_face_target.is_none() && !label_picking {
-                if let Ok(mut guard) = self.hl_slot.lock() {
-                    *guard = Some(GpuScene::default());
-                }
-                self.hl_key = self.hl_key.wrapping_add(1).max(1);
                 self.hovered_face = None;
+                self.collision_overlay_nonempty = true;
+                self.rebuild_analysis_overlay();
             }
 
             let primary_click = resp.clicked_by(egui::PointerButton::Primary)

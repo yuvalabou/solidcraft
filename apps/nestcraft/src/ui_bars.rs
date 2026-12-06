@@ -583,12 +583,22 @@ impl NestCraftApp {
                                 self.toggle_interlock_check();
                             }
 
-                            const PLACEHOLDERS: [(&str, &str, &str); 5] = [
-                                (
-                                    "Stair Highlight",
-                                    "sls_orient_lock",
-                                    "Highlight shallow-angle faces prone to layer stair-stepping (coming soon)",
-                                ),
+                            if icon_label_button(
+                                ui,
+                                "Stair Highlight",
+                                "sls_stair_highlight",
+                                true,
+                                self.stair_highlight_open,
+                            )
+                            .backing_on_hover_text(
+                                "Highlight shallow-angle faces prone to SLS layer stair-stepping",
+                            )
+                            .clicked()
+                            {
+                                self.toggle_stair_highlight();
+                            }
+
+                            const PLACEHOLDERS: [(&str, &str, &str); 4] = [
                                 (
                                     "Measure",
                                     "resize",

@@ -378,6 +378,10 @@ pub(crate) struct NestCraftApp {
     pub(crate) interlock_check_active: bool,
     pub(crate) interlock_report: Option<nestcraft_core::interlock::InterlockReport>,
     pub(crate) interlock_dirty: bool,
+    pub(crate) stair_highlight_open: bool,
+    pub(crate) stair_config: nestcraft_core::stair::StairConfig,
+    pub(crate) stair_selected_only: bool,
+    pub(crate) stair_report: Option<nestcraft_core::stair::StairReport>,
     pub(crate) export_stl_selected_only: bool,
     pub(crate) export_stl_prefix: String,
     pub(crate) export_stl_suffix: String,
@@ -1109,6 +1113,10 @@ impl NestCraftApp {
             interlock_check_active: false,
             interlock_report: None,
             interlock_dirty: false,
+            stair_highlight_open: false,
+            stair_config: nestcraft_core::stair::StairConfig::default(),
+            stair_selected_only: false,
+            stair_report: None,
             export_stl_selected_only: false,
             export_stl_prefix: String::new(),
             export_stl_suffix: String::new(),
@@ -2826,6 +2834,9 @@ impl NestCraftApp {
         if self.interlock_check_active {
             self.refresh_interlock_check();
         }
+        if self.stair_highlight_open {
+            self.refresh_stair_highlight();
+        }
     }
 
     pub(crate) fn rebuild_analysis_overlay(&mut self) {
@@ -2837,6 +2848,10 @@ impl NestCraftApp {
             .interlock_check_active
             .then_some(self.interlock_report.as_ref())
             .flatten();
+        let st = self
+            .stair_highlight_open
+            .then_some(self.stair_report.as_ref())
+            .flatten();
         let col_empty = col.is_none_or(|rep| {
             rep.colliding_ids.is_empty()
                 && rep.overlap_voxels.is_empty()
@@ -2845,11 +2860,12 @@ impl NestCraftApp {
                 && rep.contacts.is_empty()
         });
         let il_empty = il.is_none_or(|rep| rep.trapped_ids.is_empty());
-        let is_empty = col_empty && il_empty;
+        let st_empty = st.is_none_or(|rep| rep.faces.is_empty());
+        let is_empty = col_empty && il_empty && st_empty;
         if is_empty && !self.collision_overlay_nonempty {
             return;
         }
-        let hl = viewport::build_analysis_highlight_scene(&self.job, col, il);
+        let hl = viewport::build_analysis_highlight_scene(&self.job, col, il, st);
         if let Ok(mut guard) = self.hl_slot.lock() {
             *guard = Some(hl);
         }
@@ -3709,6 +3725,35 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn refresh_stair_highlight(&mut self) {
+        let filter = self.stair_selected_only.then_some(&self.selected_set);
+        let rep = nestcraft_core::stair::analyze_stair_stepping(&self.job, self.stair_config, filter);
+        self.status = if rep.total_stair_tris == 0 {
+            format!(
+                "Stair Highlight: No shallow faces ({:.1}°–{:.0}°)",
+                rep.config.min_angle_deg, rep.config.max_angle_deg
+            )
+        } else {
+            format!(
+                "Stair Highlight: {:.1}% area ({} part(s), max step {:.2} mm)",
+                rep.stair_area_pct, rep.affected_part_count, rep.max_step_width_mm
+            )
+        };
+        self.stair_report = Some(rep);
+        self.rebuild_analysis_overlay();
+    }
+
+    pub(crate) fn toggle_stair_highlight(&mut self) {
+        self.stair_highlight_open = !self.stair_highlight_open;
+        if self.stair_highlight_open {
+            self.refresh_stair_highlight();
+        } else {
+            self.stair_report = None;
+            self.rebuild_analysis_overlay();
+            self.status = "Stair Highlight disabled".to_owned();
+        }
+    }
+
     pub(crate) fn import_no_build_zone_stl(&mut self, path: &Path) {
         if !slot_supports_no_build_zone(self.active_machine_slot) {
             self.status = "Selected machine does not use a No-Build Zone".to_owned();
@@ -3955,6 +4000,7 @@ impl NestCraftApp {
         self.slice_dist_cache = None;
         self.slice_dist_dirty = false;
         self.thermal_report = None;
+        self.stair_report = None;
         self.camera = self.default_camera_for_job();
         self.mark_dirty();
         self.status = format!("Opened bed {path_display}");

@@ -642,4 +642,233 @@ impl NestCraftApp {
             self.scene_dirty = true;
         }
     }
+
+    pub(crate) fn draw_stair_highlight_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
+        if !self.stair_highlight_open {
+            return;
+        }
+        if self.stair_report.is_none() {
+            self.refresh_stair_highlight();
+        }
+
+        let side_c = Container::new(ctx, Surface::Panel);
+        let panel = side_c
+            .edge("sls_stair_highlight_panel", Edge::Right)
+            .default_size(250.0)
+            .min_size(210.0)
+            .max_size(520.0)
+            .resizable(true);
+        let frame = side_c
+            .edge_frame(t.panel)
+            .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_10 as i8));
+
+        let mut close_now = false;
+        let mut config_changed = false;
+        let mut select_part: Option<nestcraft_core::model::InstanceId> = None;
+
+        side_c.show_edge(ui, panel, frame, |ui| {
+            scope(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Stair Highlight").strong().color(t.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if button(ui, "×", Button::Small)
+                            .backing_on_hover_text("Close Stair Highlight")
+                            .clicked()
+                        {
+                            close_now = true;
+                        }
+                    });
+                });
+
+                row(ui, "Max Angle", |ui| {
+                    let min_allowed = (self.stair_config.min_angle_deg + 0.5).max(5.0);
+                    let resp = ui.add(
+                        egui::Slider::new(&mut self.stair_config.max_angle_deg, min_allowed..=45.0)
+                            .step_by(0.5)
+                            .suffix("°"),
+                    );
+                    if resp.changed() {
+                        config_changed = true;
+                    }
+                });
+
+                row(ui, "Flat Cutoff", |ui| {
+                    let max_allowed = (self.stair_config.max_angle_deg - 0.5).clamp(0.5, 5.0);
+                    let resp = ui.add(
+                        egui::Slider::new(&mut self.stair_config.min_angle_deg, 0.2..=max_allowed)
+                            .step_by(0.1)
+                            .suffix("°"),
+                    );
+                    if resp.changed() {
+                        config_changed = true;
+                    }
+                });
+
+                const LAYER_PRESETS: [f32; 4] = [0.06, 0.10, 0.12, 0.15];
+                const LAYER_LABELS: [&str; 4] = ["0.06", "0.10", "0.12", "0.15"];
+                let mut layer_idx = LAYER_PRESETS
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        (*a - self.stair_config.layer_thickness_mm)
+                            .abs()
+                            .total_cmp(&(*b - self.stair_config.layer_thickness_mm).abs())
+                    })
+                    .map_or(1, |(i, _)| i);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Layer (mm)").small().color(t.text_dim));
+                    if ui
+                        .push_id("sls_stair_layer_seg", |ui| {
+                            segmented(
+                                ui,
+                                &mut layer_idx,
+                                &LAYER_LABELS,
+                                Segments {
+                                    dense: true,
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .inner
+                    {
+                        self.stair_config.layer_thickness_mm = LAYER_PRESETS[layer_idx];
+                        config_changed = true;
+                    }
+                });
+
+                let mut dir_idx = match self.stair_config.direction {
+                    nestcraft_core::stair::StairDirection::Both => 0,
+                    nestcraft_core::stair::StairDirection::Upskin => 1,
+                    nestcraft_core::stair::StairDirection::Downskin => 2,
+                };
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Surfaces").small().color(t.text_dim));
+                    if ui
+                        .push_id("sls_stair_dir_seg", |ui| {
+                            segmented(
+                                ui,
+                                &mut dir_idx,
+                                &["Both", "Upskin", "Downskin"],
+                                Segments {
+                                    dense: true,
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .inner
+                    {
+                        self.stair_config.direction = match dir_idx {
+                            1 => nestcraft_core::stair::StairDirection::Upskin,
+                            2 => nestcraft_core::stair::StairDirection::Downskin,
+                            _ => nestcraft_core::stair::StairDirection::Both,
+                        };
+                        config_changed = true;
+                    }
+                });
+
+                if checkbox_row(
+                    ui,
+                    "sls_stair_selected_only",
+                    "Selected parts only",
+                    self.stair_selected_only,
+                ) {
+                    self.stair_selected_only = !self.stair_selected_only;
+                    config_changed = true;
+                }
+
+                ui.separator();
+
+                if let Some(rep) = &self.stair_report {
+                    value_row(
+                        ui,
+                        "Affected Area",
+                        &format!("{:.1} mm² ({:.1}%)", rep.total_stair_area_mm2, rep.stair_area_pct),
+                    );
+                    if let Some(worst) = rep.worst_angle_deg {
+                        value_row(ui, "Shallowest", &format!("{worst:.1}°"));
+                        value_row(ui, "Max Step Width", &format!("{:.2} mm", rep.max_step_width_mm));
+                    } else {
+                        value_row(ui, "Shallowest", "—");
+                        value_row(ui, "Max Step Width", "0.00 mm");
+                    }
+
+                    if rep.max_step_width_mm >= 0.50 {
+                        status_line(
+                            ui,
+                            &format!(
+                                "{} part(s) with pronounced stair-stepping (>= 0.50 mm step)",
+                                rep.affected_part_count
+                            ),
+                            StatusTone::Warning,
+                        );
+                    }
+
+                    // Compact 3-stop severity legend
+                    ui.horizontal(|ui| {
+                        for (label, sev) in [("Mild", 0.0_f32), ("Moderate", 0.5), ("Severe", 1.0)] {
+                            let [r, g, b, _] = nestcraft_core::stair::stair_rgba(sev);
+                            let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            ui.painter().rect_filled(dot, 2.0, egui::Color32::from_rgb(r, g, b));
+                            ui.label(egui::RichText::new(label).small().color(t.text_dim));
+                        }
+                    });
+
+                    ui.separator();
+                    if rep.parts.is_empty() {
+                        status_line(ui, "No visible parts to analyze.", StatusTone::Dim);
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sls_stair_parts_scroll")
+                            .show(ui, |ui| {
+                                for p in &rep.parts {
+                                    let sev = p.worst_angle_deg.map_or(0.0, |a| {
+                                        let span = (rep.config.max_angle_deg - rep.config.min_angle_deg).max(1e-3);
+                                        ((rep.config.max_angle_deg - a) / span).clamp(0.0, 1.0)
+                                    });
+                                    let swatch = if p.stair_tri_count == 0 {
+                                        t.text_dim
+                                    } else {
+                                        let [r, g, b, _] = nestcraft_core::stair::stair_rgba(sev);
+                                        egui::Color32::from_rgb(r, g, b)
+                                    };
+                                    let resp = ui.horizontal(|ui| {
+                                        let (dot, _) =
+                                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                                        ui.painter().rect_filled(dot, 2.0, swatch);
+                                        let is_sel = self.selected_set.contains(&p.instance_id);
+                                        let lbl = if let Some(wa) = p.worst_angle_deg {
+                                            format!("{} — {:.1}% (min {:.1}°)", p.name, p.stair_area_pct, wa)
+                                        } else {
+                                            format!("{} — clean", p.name)
+                                        };
+                                        ui.selectable_label(is_sel, lbl)
+                                    });
+                                    if resp.inner.clicked() {
+                                        select_part = Some(p.instance_id);
+                                    }
+                                }
+                            });
+                    }
+                }
+            });
+        });
+
+        if close_now {
+            self.toggle_stair_highlight();
+        } else if config_changed {
+            self.stair_config = self.stair_config.sanitized();
+            self.refresh_stair_highlight();
+        } else if let Some(iid) = select_part {
+            self.selected_set.clear();
+            self.selected_set.insert(iid);
+            self.selected = Some(iid);
+            self.selection_anchor = Some(iid);
+            self.scene_dirty = true;
+            if self.stair_selected_only {
+                self.refresh_stair_highlight();
+            }
+        }
+    }
 }
