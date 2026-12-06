@@ -1,0 +1,89 @@
+use super::*;
+use crate::model::transform_from_translation_euler_deg;
+
+#[test]
+fn roundtrips_job_through_threemf() {
+    let mesh = Arc::new(
+        TriMesh::from_indexed(
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+            vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+        )
+        .expect("valid tetra"),
+    );
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("tetra", mesh);
+    let xf = transform_from_translation_euler_deg([25.0, 30.0, 0.0], [0.0, 0.0, 90.0]);
+    job.add_instance(pid, xf).expect("instance added");
+
+    let bytes = write_threemf(&job).expect("3mf written");
+    let reloaded = read_threemf_into_job(&bytes, MachineProfile::FormigaP110).expect("3mf read");
+    assert_eq!(reloaded.parts.len(), 1);
+    assert_eq!(reloaded.instances.len(), 1);
+    let t = reloaded.instances[0].translation();
+    assert!((t[0] - 25.0).abs() < 1e-4);
+    assert!((t[1] - 30.0).abs() < 1e-4);
+}
+
+#[test]
+fn rejects_invalid_3mf_zip() {
+    assert!(read_threemf(b"not a zip").is_err());
+}
+
+fn zip_single_model(model_xml: &str) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("3D/3dmodel.model", opts).expect("start model");
+        zip.write_all(model_xml.as_bytes()).expect("write model");
+        zip.finish().expect("finish zip");
+    }
+    buf.into_inner()
+}
+
+#[test]
+fn rejects_cyclic_3mf_components() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+<object id="1" type="model"><components><component objectid="2"/></components></object>
+<object id="2" type="model"><components><component objectid="1"/></components></object>
+  </resources>
+  <build><item objectid="1"/></build>
+</model>"#;
+    let bytes = zip_single_model(xml);
+    let err = read_threemf(&bytes).expect_err("cyclic 3MF must be rejected");
+    assert!(err.to_string().contains("cyclic"));
+}
+
+#[test]
+fn allows_shared_dag_3mf_components() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+<object id="2" name="leaf" type="model">
+  <mesh>
+    <vertices>
+      <vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/>
+      <vertex x="0" y="10" z="0"/><vertex x="0" y="0" z="10"/>
+    </vertices>
+    <triangles>
+      <triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/>
+      <triangle v1="1" v2="2" v3="3"/><triangle v1="2" v2="0" v3="3"/>
+    </triangles>
+  </mesh>
+</object>
+<object id="1" type="model">
+  <components>
+    <component objectid="2" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+    <component objectid="2" transform="1 0 0 0 1 0 0 0 1 20 0 0"/>
+  </components>
+</object>
+  </resources>
+  <build><item objectid="1"/></build>
+</model>"#;
+    let bytes = zip_single_model(xml);
+    let items = read_threemf(&bytes).expect("shared DAG components should succeed");
+    assert_eq!(items.len(), 2);
+    assert!((items[1].transform[0][3] - 20.0).abs() < 1e-4);
+}

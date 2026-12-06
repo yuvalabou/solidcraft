@@ -1,0 +1,354 @@
+use super::*;
+use nestcraft_core::model::IDENTITY_TRANSFORM;
+use solidcraft_viewport_gpu::view::INSTANCE_SIZE;
+
+#[test]
+fn builds_instanced_scene_for_duplicate_parts() {
+    let mesh = Arc::new(
+        TriMesh::from_indexed(
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+            vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+        )
+        .expect("valid mesh"),
+    );
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("bracket", mesh);
+    let i1 = job.add_instance(pid, IDENTITY_TRANSFORM).expect("i1");
+    let _ = job.duplicate_instance(i1, 3).expect("duplicated");
+
+    let mut cache = SceneCache::default();
+    let selected = HashSet::from([i1]);
+    let scene = build_gpu_scene(&job, &selected, &Tokens::get(), &mut cache);
+    assert_eq!(scene.instanced.len(), 1);
+    assert_eq!(scene.instanced[0].instances.len(), 4 * INSTANCE_SIZE);
+    assert!(!scene.lines.is_empty());
+}
+
+#[test]
+fn drag_splits_moving_instance_and_caches_no_build_zone_tris() {
+    let mesh = Arc::new(
+        TriMesh::from_indexed(
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+            vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+        )
+        .expect("valid mesh"),
+    );
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("bracket", mesh.clone());
+    let i1 = job.add_instance(pid, IDENTITY_TRANSFORM).expect("i1");
+    let i2 = job.add_instance(pid, IDENTITY_TRANSFORM).expect("i2");
+    job.no_build_zone = Some(nestcraft_core::model::NoBuildZone::new("nbz", mesh));
+
+    let mut cache = SceneCache::default();
+    let selected = HashSet::from([i1]);
+    let tokens = Tokens::get();
+    let exclude = DragExclude::Instances(vec![i1]);
+    let static_scene = build_gpu_scene_with_exclude(
+        &job,
+        &selected,
+        &tokens,
+        &mut cache,
+        Some(&exclude),
+    );
+    let moving_scene = build_moving_scene(&job, &selected, &tokens, &mut cache, &exclude);
+    assert_eq!(static_scene.instanced.len(), 2); // i2 + no_build_zone
+    assert_eq!(static_scene.instanced[0].instances.len(), INSTANCE_SIZE);
+    assert_eq!(moving_scene.instanced.len(), 1);
+    assert_eq!(moving_scene.instanced[0].instances.len(), INSTANCE_SIZE);
+    assert!(Arc::ptr_eq(&static_scene.instanced[0].tris, &moving_scene.instanced[0].tris));
+
+    let second_static = build_gpu_scene(&job, &selected, &tokens, &mut cache);
+    let nbz_a = static_scene.instanced.iter().find(|m| m.key == u64::MAX).expect("nbz a");
+    let nbz_b = second_static.instanced.iter().find(|m| m.key == u64::MAX).expect("nbz b");
+    assert!(Arc::ptr_eq(&nbz_a.tris, &nbz_b.tris));
+    let _ = i2;
+}
+
+#[test]
+fn transparent_instance_uses_faded_look_separate_from_opaque_siblings() {
+    let mesh = Arc::new(
+        TriMesh::from_indexed(
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+            vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+        )
+        .expect("valid mesh"),
+    );
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("bracket", mesh);
+    let i1 = job.add_instance(pid, IDENTITY_TRANSFORM).expect("i1");
+    let i2 = job.add_instance(pid, IDENTITY_TRANSFORM).expect("i2");
+    assert!(job.set_instance_transparent(i2, true));
+
+    let mut cache = SceneCache::default();
+    let scene = build_gpu_scene(&job, &HashSet::from([i1]), &Tokens::get(), &mut cache);
+    assert_eq!(scene.instanced.len(), 2);
+    assert!(scene.instanced.iter().any(|m| m.look == InstanceLook::Opaque));
+    assert!(scene.instanced.iter().any(|m| m.look == InstanceLook::Faded));
+    assert!(Arc::ptr_eq(&scene.instanced[0].tris, &scene.instanced[1].tris));
+}
+
+#[test]
+fn ray_picks_centered_instance() {
+    let mesh = Arc::new(
+        TriMesh::from_indexed(
+            vec![
+                [-10.0, -10.0, 0.0],
+                [10.0, -10.0, 0.0],
+                [10.0, 10.0, 0.0],
+                [-10.0, 10.0, 0.0],
+                [-10.0, -10.0, 20.0],
+                [10.0, -10.0, 20.0],
+                [10.0, 10.0, 20.0],
+                [-10.0, 10.0, 20.0],
+            ],
+            vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        )
+        .expect("valid box"),
+    );
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("box", mesh);
+    let iid = job.add_instance_centered_on_floor(pid).expect("placed");
+
+    let mut cam = default_camera(&job.machine);
+    cam.target = [100.0, 125.0, 10.0].into();
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let picked = pick_instance(&job, &cam, rect, rect.center());
+    assert_eq!(picked, Some(iid));
+}
+
+#[test]
+fn ray_misses_empty_aabb_corner_of_tetrahedron() {
+    let mesh = Arc::new(
+        TriMesh::from_indexed(
+            vec![[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 20.0]],
+            vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+        )
+        .expect("valid tet"),
+    );
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("tet", mesh);
+    let _iid = job.add_instance_centered_on_floor(pid).expect("placed");
+
+    // Top-down camera looking at the empty (18, 18, 18) corner of the tet's AABB.
+    let cam = Camera {
+        target: [108.0, 133.0, 10.0].into(),
+        yaw: 0.0,
+        pitch: 1.54,
+        roll: 0.0,
+        distance: 100.0,
+        fov: 0.5,
+        up: UpAxis::Z,
+        frame: None,
+    };
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    assert_eq!(pick_instance(&job, &cam, rect, rect.center()), None);
+}
+
+#[test]
+fn box_select_finds_visible_instance_in_screen_rect() {
+    let mesh = Arc::new(
+        TriMesh::from_indexed(
+            vec![
+                [-10.0, -10.0, 0.0],
+                [10.0, -10.0, 0.0],
+                [10.0, 10.0, 0.0],
+                [-10.0, 10.0, 0.0],
+                [-10.0, -10.0, 20.0],
+                [10.0, -10.0, 20.0],
+                [10.0, 10.0, 20.0],
+                [-10.0, 10.0, 20.0],
+            ],
+            vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        )
+        .expect("valid box"),
+    );
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("box", mesh);
+    let iid = job.add_instance_centered_on_floor(pid).expect("placed");
+
+    let cam = default_camera(&job.machine);
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    assert_eq!(instances_in_screen_rect(&job, &cam, rect, rect), vec![iid]);
+    let empty = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(5.0, 5.0));
+    assert!(instances_in_screen_rect(&job, &cam, rect, empty).is_empty());
+
+    let selected = HashSet::from([iid]);
+    let centers = selected_centerpoints(&job, &selected, &cam, rect);
+    assert_eq!(centers.len(), 1);
+    assert!(centers[0].valid);
+    assert!(rect.contains(centers[0].screen_pos));
+    assert!(selected_rotation_handle(&job, &selected, &cam, rect).is_some());
+
+    assert!(selected_centerpoints(&job, &HashSet::new(), &cam, rect).is_empty());
+    assert!(selected_rotation_handle(&job, &HashSet::new(), &cam, rect).is_none());
+}
+
+#[test]
+fn collision_highlight_uses_depth_tested_yellow_geometry_without_xray() {
+    let cube = Arc::new(
+        TriMesh::from_indexed(
+            vec![
+                [0.0, 0.0, 0.0],
+                [20.0, 0.0, 0.0],
+                [20.0, 20.0, 0.0],
+                [0.0, 20.0, 0.0],
+                [0.0, 0.0, 20.0],
+                [20.0, 0.0, 20.0],
+                [20.0, 20.0, 20.0],
+                [0.0, 20.0, 20.0],
+            ],
+            vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        )
+        .expect("valid cube"),
+    );
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("cube", cube);
+    let _a = job.add_instance(pid, nestcraft_core::model::IDENTITY_TRANSFORM).expect("a");
+    let _b = job
+        .add_instance(pid, [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
+        .expect("b");
+
+    let rep = nestcraft_core::collision::detect_collisions(&job, None, 3.0);
+    let hl = build_analysis_highlight_scene(&job, Some(&rep), None, None, None);
+    assert!(hl.xray.is_empty(), "collision highlight should not use xray");
+    assert!(hl.overlay.is_empty(), "collision highlight should not draw un-occluded overlay lines");
+    assert!(!hl.trans.is_empty(), "expected depth-tested translucent yellow overlap quads");
+    assert!(!hl.lines.is_empty(), "expected depth-tested seam/contact lines");
+
+    let mut cache = SceneCache {
+        collision_ids: rep.colliding_ids.clone(),
+        ..Default::default()
+    };
+    let scene = build_gpu_scene_with_exclude(&job, &HashSet::new(), &Tokens::get(), &mut cache, None);
+    assert!(
+        scene.instanced.iter().all(|m| m.look == InstanceLook::Opaque),
+        "colliding non-transparent parts should stay opaque"
+    );
+
+    let irep = nestcraft_core::interlock::InterlockReport {
+        trapped_ids: rep.colliding_ids.clone(),
+        trapped_clusters: vec![job.instances.iter().map(|i| i.id).collect()],
+        peeling_order: Vec::new(),
+        checked_components: 1,
+    };
+    let combined = build_analysis_highlight_scene(&job, Some(&rep), Some(&irep), None, None);
+    assert!(combined.xray.is_empty(), "analysis highlight must stay depth-tested");
+    assert!(!combined.lines.is_empty(), "expected wireframe and cluster link lines");
+}
+
+#[test]
+fn stair_highlight_emits_depth_tested_tris_only_for_shallow_faces() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let cube = TriMesh::from_indexed(
+        vec![
+            [0.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [20.0, 20.0, 0.0],
+            [0.0, 20.0, 0.0],
+            [0.0, 0.0, 20.0],
+            [20.0, 0.0, 20.0],
+            [20.0, 20.0, 20.0],
+            [0.0, 20.0, 20.0],
+        ],
+        vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 3, 7],
+            [2, 7, 6],
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
+        ],
+    )
+    .expect("valid cube");
+    let pid = job.add_part("cube", Arc::new(cube));
+    let iid = job
+        .add_instance(pid, nestcraft_core::model::IDENTITY_TRANSFORM)
+        .expect("inst");
+
+    let flat_rep = nestcraft_core::stair::analyze_stair_stepping(
+        &job,
+        nestcraft_core::stair::StairConfig::default(),
+        None,
+    );
+    let flat_hl = build_analysis_highlight_scene(&job, None, None, Some(&flat_rep), None);
+    assert!(flat_hl.tris.is_empty(), "axis-aligned cube should emit no stair tris");
+
+    if let Some(inst) = job.instances.iter_mut().find(|i| i.id == iid) {
+        inst.transform =
+            nestcraft_core::model::transform_from_translation_euler_deg([0.0, 0.0, 10.0], [12.0, 0.0, 0.0]);
+    }
+    let tilted_rep = nestcraft_core::stair::analyze_stair_stepping(
+        &job,
+        nestcraft_core::stair::StairConfig::default(),
+        None,
+    );
+    let tilted_hl = build_analysis_highlight_scene(&job, None, None, Some(&tilted_rep), None);
+    assert!(tilted_hl.xray.is_empty(), "stair highlight must stay depth-tested");
+    assert!(tilted_hl.overlay.is_empty(), "stair highlight must not draw xray overlay");
+    assert!(!tilted_hl.tris.is_empty(), "tilted cube should emit depth-tested stair tris");
+}
+
+#[test]
+fn mesh_to_shared_tris_uses_exact_vertex_normals_without_flat_derivatives() {
+    let mesh = TriMesh::from_indexed(
+        vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+        vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+    )
+    .expect("valid tet");
+
+    let tris = mesh_to_shared_tris(&mesh);
+    assert!(!tris.flat, "must keep vertex normals instead of flat derivative reconstruction");
+    for (tri_i, corners) in tris.corners().enumerate() {
+        let expected = mesh.tri_normals[tri_i];
+        for (_, n) in corners {
+            for k in 0..3 {
+                assert!((n[k] - expected[k]).abs() < 1e-6);
+            }
+        }
+    }
+}

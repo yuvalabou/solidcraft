@@ -1,0 +1,145 @@
+use super::*;
+use crate::model::{
+    MachineProfile, TriMesh, transform_from_translation_euler_deg,
+};
+use std::sync::Arc;
+
+fn box_mesh(dx: f32, dy: f32, dz: f32) -> Arc<TriMesh> {
+    let positions = vec![
+        [0.0, 0.0, 0.0],
+        [dx, 0.0, 0.0],
+        [dx, dy, 0.0],
+        [0.0, dy, 0.0],
+        [0.0, 0.0, dz],
+        [dx, 0.0, dz],
+        [dx, dy, dz],
+        [0.0, dy, dz],
+    ];
+    let indices = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+    ];
+    Arc::new(TriMesh::from_indexed(positions, indices).expect("box"))
+}
+
+#[test]
+fn base64_matches_rfc4648_vectors() {
+    assert_eq!(encode_base64(b""), "");
+    assert_eq!(encode_base64(b"f"), "Zg==");
+    assert_eq!(encode_base64(b"fo"), "Zm8=");
+    assert_eq!(encode_base64(b"foo"), "Zm9v");
+    assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    assert_eq!(encode_base64(b"\x89PNG\r\n\x1a\n"), "iVBORw0KGgo=");
+}
+
+#[test]
+fn collect_groups_identical_parts_and_respects_scope() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let p_big = job.add_part("Housing", box_mesh(40.0, 30.0, 20.0));
+    let p_small = job.add_part("Clip", box_mesh(10.0, 10.0, 5.0));
+
+    let tr_in_1 = transform_from_translation_euler_deg([10.0, 10.0, 0.0], [0.0, 0.0, 0.0]);
+    let tr_in_2 = transform_from_translation_euler_deg([60.0, 10.0, 0.0], [0.0, 0.0, 90.0]);
+    let tr_in_3 = transform_from_translation_euler_deg([10.0, 60.0, 0.0], [0.0, 0.0, 0.0]);
+    let tr_oob = transform_from_translation_euler_deg([400.0, 10.0, 0.0], [0.0, 0.0, 0.0]);
+
+    let id1 = job.add_instance(p_small, tr_in_1).expect("id1");
+    let id2 = job.add_instance(p_small, tr_in_2).expect("id2");
+    let id3 = job.add_instance(p_big, tr_in_3).expect("id3");
+    let _id4 = job.add_instance(p_small, tr_oob).expect("id4");
+    job.set_instance_color(id2, Some([255, 0, 0]));
+
+    // Selected scope: id1 + id3
+    let mut selected = HashSet::new();
+    selected.insert(id1);
+    selected.insert(id3);
+    let sheet_sel = CleaningSheet::collect(
+        &job,
+        &selected,
+        "MyBed".to_owned(),
+        CleaningSheetConfig::default(),
+    );
+    assert_eq!(sheet_sel.total_instances, 2);
+    assert_eq!(sheet_sel.items.len(), 2);
+    // Default SizeDesc puts Housing first
+    assert_eq!(sheet_sel.items[0].name, "Housing");
+    assert_eq!(sheet_sel.items[1].name, "Clip");
+
+    // AllVisible + grouped: id1 & id4 share (part_id, group, color=None), id2 has red color
+    let sheet_all = CleaningSheet::collect(
+        &job,
+        &selected,
+        "".to_owned(),
+        CleaningSheetConfig {
+            scope: CleaningSheetScope::AllVisible,
+            sort: CleaningSheetSort::QtyDesc,
+            ..Default::default()
+        },
+    );
+    assert_eq!(sheet_all.job_title, "Untitled Bed");
+    assert_eq!(sheet_all.total_instances, 4);
+    assert_eq!(sheet_all.items.len(), 3);
+    assert_eq!(sheet_all.items[0].qty, 2);
+    assert_eq!(sheet_all.items[0].name, "Clip");
+
+    // InsideMachine excludes id4 (oob)
+    let sheet_in = CleaningSheet::collect(
+        &job,
+        &selected,
+        "Job".to_owned(),
+        CleaningSheetConfig {
+            scope: CleaningSheetScope::InsideMachine,
+            group_identical: false,
+            sort: CleaningSheetSort::NameAsc,
+            ..Default::default()
+        },
+    );
+    assert_eq!(sheet_in.total_instances, 3);
+    assert_eq!(sheet_in.items.len(), 3);
+    assert!(sheet_in.items.iter().all(|it| it.qty == 1));
+}
+
+#[test]
+fn to_html_contains_a4_css_escaped_fields_and_embedded_png() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Bracket <A&B>", box_mesh(20.0, 10.0, 15.0));
+    let tr = transform_from_translation_euler_deg([10.0, 10.0, 0.0], [0.0, 0.0, 0.0]);
+    let id1 = job.add_instance(pid, tr).expect("id1");
+    let id2 = job.add_instance(pid, tr).expect("id2");
+    let id3 = job.add_instance(pid, tr).expect("id3");
+
+    let mut selected = HashSet::new();
+    selected.insert(id1);
+    selected.insert(id2);
+    selected.insert(id3);
+
+    let mut sheet = CleaningSheet::collect(
+        &job,
+        &selected,
+        "Batch <42>".to_owned(),
+        CleaningSheetConfig {
+            page_orientation: CleaningSheetOrientation::Landscape,
+            ..Default::default()
+        },
+    );
+    sheet.items[0].thumb_primary_png = b"\x89PNG\r\n\x1a\n".to_vec();
+
+    let html = sheet.to_html();
+    assert!(html.contains("@page { size: A4 landscape; margin: 10mm; }"));
+    assert!(html.contains("Batch &lt;42&gt;"));
+    assert!(html.contains("Bracket &lt;A&amp;B&gt;"));
+    assert!(html.contains("data:image/png;base64,iVBORw0KGgo="));
+    assert!(html.contains("&times;3"));
+    assert!(html.contains("card-grid"));
+    assert!(html.contains("parts-table"));
+}

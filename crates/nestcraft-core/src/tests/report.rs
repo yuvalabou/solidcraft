@@ -1,0 +1,443 @@
+use super::*;
+use crate::model::TriMesh;
+use std::sync::Arc;
+
+fn unit_cube_mesh() -> Arc<TriMesh> {
+    let positions = vec![
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ];
+    let indices = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+    ];
+    Arc::new(TriMesh::from_indexed(positions, indices).expect("cube"))
+}
+
+#[test]
+fn pentaho_sample_pdf_math_matches_reference() {
+    // Reproduces tools/quoting_editor/sample.pdf:
+    // Formiga P110 (250x200), PA2200, 10 parts, Outbox 118.7 x 194.5 x 34.0 mm, Density 12.73%
+    let cfg = QuotingConfig::default();
+    let mat = *material_by_id("pa2200");
+    let v_parts_cm3 = 0.1273 * (250.0 * 200.0 * 34.0 / 1000.0); // 216.41 cm³
+    let p = compute_pentaho_pricing(
+        10,
+        [118.7, 194.5, 34.0],
+        v_parts_cm3,
+        [250.0, 200.0],
+        mat,
+        &cfg,
+    );
+
+    assert!((p.platform_density_pct - 12.73).abs() < 0.02);
+    assert!((p.handling_cost - 659.0).abs() < 0.1);
+    assert!((p.printing_build_cost - 820.0).abs() < 0.1);
+    assert!((p.printing_parts_cost - 378.7).abs() < 0.5);
+    assert!((p.platform_weight_kg - 0.91).abs() < 0.05);
+    assert!((p.material_build_cost - 103.9).abs() < 3.0);
+    assert!((p.total_build_cost - (p.handling_cost + p.printing_build_cost + p.material_build_cost)).abs() < 1e-6);
+    assert!((p.margin_build_price - p.total_build_cost * 1.2).abs() < 1e-6);
+    assert!((p.margin_parts_price - p.total_parts_cost * 1.3).abs() < 1e-6);
+    assert!((p.per_part_price - (p.margin_parts_price / 10.0)).abs() < 1e-6);
+}
+
+#[test]
+fn report_excludes_out_of_bounds_parts_and_uses_material() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    job.material_id = "fs3300".to_owned();
+    let pid = job.add_part("Cube", unit_cube_mesh());
+    let tr_in = [[1.0, 0.0, 0.0, 20.0], [0.0, 1.0, 0.0, 20.0], [0.0, 0.0, 1.0, 0.0]];
+    let tr_out = [[1.0, 0.0, 0.0, 500.0], [0.0, 1.0, 0.0, 20.0], [0.0, 0.0, 1.0, 0.0]];
+    job.add_instance(pid, tr_in).expect("in");
+    job.add_instance(pid, tr_out).expect("out");
+
+    let rep = BuildReport::generate(&job);
+    assert_eq!(rep.included_parts.len(), 1);
+    assert_eq!(rep.excluded_oob_count, 1);
+    assert_eq!(rep.material.id, "fs3300");
+    assert!(rep.margin_build_price > rep.total_build_cost);
+    assert!(rep.per_part_price >= rep.config.part_min_price);
+    assert!(rep.to_html().contains("FS3300PA"));
+    assert!(rep.to_csv().contains("Excluded Out-of-Bounds,1"));
+}
+
+#[test]
+fn handling_respects_cap_and_min_floor() {
+    let cfg = QuotingConfig::default();
+    let mat = *material_by_id("pa2200");
+    let p_600 = compute_pentaho_pricing(600, [100.0, 100.0, 50.0], 100.0, [250.0, 200.0], mat, &cfg);
+    // At cap=500: 200 * 500^-0.482 = 10.01 -> rounded 10.0 -> 600 * 10.0 = 6000.0
+    assert!((p_600.handling_cost - 6000.0).abs() < 1.0);
+}
+
+#[test]
+fn format_money_and_timestamp_work() {
+    assert_eq!(format_money_1dp(1581.4), "1,581.4");
+    assert_eq!(format_money_1dp(659.0), "659.0");
+    assert_eq!(format_money_1dp(140.86), "140.9");
+    assert_eq!(format_utc_timestamp(0), "1970-01-01 00:00");
+}
+
+#[test]
+fn quoting_config_round_trip_serde() {
+    let cfg = QuotingConfig {
+        company_name: "Hirsh Prototypes".to_owned(),
+        logo_png_path: Some("C:/logos/hirsh.png".to_owned()),
+        part_margin: 1.35,
+        ..QuotingConfig::default()
+    };
+    let json = serde_json::to_string(&cfg).expect("serialize");
+    let parsed: QuotingConfig = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(cfg, parsed);
+}
+
+#[test]
+fn part_finishing_and_inserts_flow_to_quote_nestc_and_cleaning_sheet() {
+    use crate::cleaning_sheet::{CleaningSheet, CleaningSheetConfig, CleaningSheetScope};
+    use crate::io::nestc::{read_nestc, write_nestc};
+    use crate::model::{PartQuotingParams, ThreadedInsertSpec};
+    use std::collections::HashSet;
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Enclosure", unit_cube_mesh());
+    if let Some(proto) = job.part_mut(pid) {
+        proto.quoting = PartQuotingParams {
+            amt_blast: true,
+            dye_dipping: true,
+            dye_color: "Black".to_owned(),
+            paint_coating: false,
+            paint_spec: String::new(),
+            inserts: vec![ThreadedInsertSpec::from_catalog("m3", 4)],
+            shop_notes: "Mask boss faces before dye".to_owned(),
+        };
+    }
+    job.add_instance(
+        pid,
+        [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]],
+    )
+    .expect("inst1");
+    job.add_instance(
+        pid,
+        [[1.0, 0.0, 0.0, 40.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]],
+    )
+    .expect("inst2");
+
+    // Round-trip through .nestc archive.
+    let buf = write_nestc(&job).expect("write nestc");
+    let reloaded = read_nestc(&buf).expect("read nestc");
+    let reloaded_proto = reloaded.part(pid).expect("proto");
+    assert!(reloaded_proto.quoting.amt_blast);
+    assert_eq!(reloaded_proto.quoting.dye_color, "Black");
+    assert_eq!(reloaded_proto.quoting.total_inserts_per_part(), 4);
+
+    // Quote report includes finishing + inserts and aggregates procurement across 2 instances.
+    let rep = BuildReport::generate(&reloaded);
+    assert!(rep.finishing_total_cost > 0.0);
+    // 2 instances * 4 M3 inserts * (0.90 + 1.80) = 21.60 ILS
+    assert!((rep.inserts_total_cost - 21.60).abs() < 1e-6);
+    assert_eq!(rep.total_inserts, 8);
+    assert_eq!(rep.insert_procurement, vec![("M3".to_owned(), 8)]);
+    let html = rep.to_html();
+    assert!(html.contains("Add-ons:"));
+    assert!(html.contains("Total Inserts:"));
+    assert!(html.contains("8 total inserts"));
+    assert!(html.contains("8&times; M3"));
+    let csv = rep.to_csv();
+    assert!(csv.contains("Total Inserts,8"));
+    assert!(csv.contains("AMT BLAST"));
+    let pdf = rep.to_pdf().expect("pdf with addons");
+    assert!(pdf.starts_with(b"%PDF-"));
+
+    // Cleaning sheet prints finishing badges & shop notes.
+    let sheet = CleaningSheet::collect(
+        &reloaded,
+        &HashSet::new(),
+        "Enclosure Batch".to_owned(),
+        CleaningSheetConfig {
+            scope: CleaningSheetScope::AllVisible,
+            ..Default::default()
+        },
+    );
+    let cs_html = sheet.to_html();
+    assert!(cs_html.contains("AMT BLAST"));
+    assert!(cs_html.contains("Dye: Black"));
+    assert!(cs_html.contains("4x M3"));
+    assert!(cs_html.contains("Mask boss faces before dye"));
+}
+
+#[test]
+fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
+    use crate::model::{PartQuotingParams, ThreadedInsertSpec};
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+
+    // Part A: 3 instances, no finishing -> 1 consolidated line (qty 3).
+    let p_plain = job.add_part("Bracket", unit_cube_mesh());
+    for i in 0..3 {
+        job.add_instance(
+            p_plain,
+            [
+                [1.0, 0.0, 0.0, 10.0 + (i as f32) * 20.0],
+                [0.0, 1.0, 0.0, 10.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        )
+        .expect("plain inst");
+    }
+
+    // Part B: 2 instances, 1 finishing option -> 1 consolidated line (qty 2).
+    let p_single = job.add_part("Cap", unit_cube_mesh());
+    if let Some(proto) = job.part_mut(p_single) {
+        proto.quoting.amt_blast = true;
+    }
+    for i in 0..2 {
+        job.add_instance(
+            p_single,
+            [
+                [1.0, 0.0, 0.0, 10.0 + (i as f32) * 20.0],
+                [0.0, 1.0, 0.0, 40.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        )
+        .expect("single inst");
+    }
+
+    // Part C: 4 instances, 3 options (AMT BLAST + Dye: Black + 2x M3) -> 1 base line + 3 addon lines (each qty 4).
+    let p_multi = job.add_part("Enclosure", unit_cube_mesh());
+    if let Some(proto) = job.part_mut(p_multi) {
+        proto.quoting = PartQuotingParams {
+            amt_blast: true,
+            dye_dipping: true,
+            dye_color: "Black".to_owned(),
+            paint_coating: false,
+            paint_spec: String::new(),
+            inserts: vec![ThreadedInsertSpec::from_catalog("m3", 2)],
+            shop_notes: String::new(),
+        };
+    }
+    for i in 0..4 {
+        job.add_instance(
+            p_multi,
+            [
+                [1.0, 0.0, 0.0, 10.0 + (i as f32) * 20.0],
+                [0.0, 1.0, 0.0, 70.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        )
+        .expect("multi inst");
+    }
+
+    let rep = BuildReport::generate(&job);
+    // 9 total instances on platform, consolidated into 1 + (1 + 1) + (1 + 3) = 7 quote lines.
+    assert_eq!(rep.included_parts.len(), 9);
+    assert_eq!(rep.quote_lines.len(), 7);
+
+    // Part A: Bracket, qty 3, single line.
+    assert_eq!(rep.quote_lines[0].kind, QuoteLineKind::Part);
+    assert_eq!(rep.quote_lines[0].name, "Bracket");
+    assert_eq!(rep.quote_lines[0].qty, 3);
+    assert!(rep.quote_lines[0].finishing_label.is_empty());
+    assert!(
+        (rep.quote_lines[0].line_total - rep.quote_lines[0].unit_price * 3.0).abs() < 1e-9
+    );
+
+    // Part B: Cap, qty 2, base line + AMT BLAST add-on line.
+    assert_eq!(rep.quote_lines[1].kind, QuoteLineKind::Part);
+    assert_eq!(rep.quote_lines[1].name, "Cap");
+    assert_eq!(rep.quote_lines[1].qty, 2);
+    assert_eq!(rep.quote_lines[1].finishing_label, "Base Print");
+
+    assert_eq!(rep.quote_lines[2].kind, QuoteLineKind::Addon);
+    assert_eq!(rep.quote_lines[2].name, "Cap");
+    assert_eq!(rep.quote_lines[2].qty, 2);
+    assert_eq!(rep.quote_lines[2].finishing_label, "AMT BLAST");
+    assert!(rep.quote_lines[2].unit_price > 0.0);
+    assert!(
+        (rep.quote_lines[2].line_total - rep.quote_lines[2].unit_price * 2.0).abs() < 1e-9
+    );
+
+    // Part C: Enclosure, qty 4, base line + 3 split option lines.
+    assert_eq!(rep.quote_lines[3].kind, QuoteLineKind::Part);
+    assert_eq!(rep.quote_lines[3].name, "Enclosure");
+    assert_eq!(rep.quote_lines[3].qty, 4);
+    assert_eq!(rep.quote_lines[3].finishing_label, "Base Print");
+
+    let addon_labels: Vec<&str> = rep.quote_lines[4..7]
+        .iter()
+        .map(|l| {
+            assert_eq!(l.kind, QuoteLineKind::Addon);
+            assert_eq!(l.name, "Enclosure");
+            assert_eq!(l.qty, 4);
+            assert!((l.line_total - l.unit_price * 4.0).abs() < 1e-9);
+            l.finishing_label.as_str()
+        })
+        .collect();
+    assert_eq!(addon_labels, vec!["AMT BLAST", "Dye: Black", "2x M3"]);
+
+    // Aggregated post-process breakdown combines AMT BLAST across Cap (2) + Enclosure (4) = 6 parts.
+    assert_eq!(rep.post_process_breakdown.len(), 3);
+    assert_eq!(rep.post_process_breakdown[0].label, "AMT BLAST");
+    assert_eq!(rep.post_process_breakdown[0].part_qty, 6);
+    assert_eq!(rep.post_process_breakdown[1].label, "Dye: Black");
+    assert_eq!(rep.post_process_breakdown[1].part_qty, 4);
+    assert_eq!(rep.post_process_breakdown[2].label, "Inserts: M3");
+    assert_eq!(rep.post_process_breakdown[2].part_qty, 4);
+
+    // HTML prints parts table (no `no-print` class on `.parts-appendix`) and post-process breakdown.
+    let html = rep.to_html();
+    assert!(!html.contains("parts-appendix no-print"));
+    assert!(html.contains("<section class=\"parts-appendix\">"));
+    assert!(html.contains("<th class=\"num\">Qty</th>"));
+    assert!(html.contains("class=\"addon-row\""));
+    assert!(html.contains("Base Print"));
+    assert!(html.contains("Dye: Black"));
+    assert!(html.contains("Post-Processing Price Breakdown"));
+    assert!(html.contains("Inserts: M3"));
+
+    let csv = rep.to_csv();
+    assert!(csv.contains("Qty,Line Type,Part,"));
+    assert!(csv.contains("3,Part,Bracket,"));
+    assert!(csv.contains("2,Part,Cap,"));
+    assert!(csv.contains("2,Option,Cap,,,,,,AMT BLAST,"));
+    assert!(csv.contains("4,Part,Enclosure,"));
+    assert!(csv.contains("4,Option,Enclosure,,,,,,AMT BLAST,"));
+    assert!(csv.contains("4,Option,Enclosure,,,,,,Dye: Black,"));
+    assert!(csv.contains("4,Option,Enclosure,,,,,,2x M3,"));
+    assert!(csv.contains("Post-Process,Parts,Base Cost,Quoted Price"));
+    assert!(csv.contains("AMT BLAST,6,"));
+}
+
+fn box_mesh(dx: f32, dy: f32, dz: f32) -> Arc<TriMesh> {
+    let positions = vec![
+        [0.0, 0.0, 0.0],
+        [dx, 0.0, 0.0],
+        [dx, dy, 0.0],
+        [0.0, dy, 0.0],
+        [0.0, 0.0, dz],
+        [dx, 0.0, dz],
+        [dx, dy, dz],
+        [0.0, dy, dz],
+    ];
+    let indices = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+    ];
+    Arc::new(TriMesh::from_indexed(positions, indices).expect("box"))
+}
+
+#[test]
+fn mixed_size_parts_allocate_base_price_proportionally_and_reconcile() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let p_big = job.add_part("Housing", box_mesh(80.0, 80.0, 60.0));
+    let p_small = job.add_part("Clip", box_mesh(10.0, 10.0, 10.0));
+
+    job.add_instance(
+        p_big,
+        [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]],
+    )
+    .expect("big");
+    for i in 0..4 {
+        job.add_instance(
+            p_small,
+            [
+                [1.0, 0.0, 0.0, 110.0 + (i as f32) * 20.0],
+                [0.0, 1.0, 0.0, 10.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        )
+        .expect("small");
+    }
+
+    let rep = BuildReport::generate(&job);
+    assert_eq!(rep.quote_lines.len(), 2);
+    let big_line = &rep.quote_lines[0];
+    let small_line = &rep.quote_lines[1];
+    assert_eq!(big_line.name, "Housing");
+    assert_eq!(small_line.name, "Clip");
+
+    // Housing (384 cm3) must be substantially more expensive than a tiny 1 cm3 clip.
+    assert!(
+        big_line.unit_price > small_line.unit_price * 2.5,
+        "expected Housing ({:.2}) >> Clip ({:.2})",
+        big_line.unit_price,
+        small_line.unit_price
+    );
+
+    // Because neither part hits the 30 ILS floor (N=5 handling alone > 30 ILS),
+    // the sum of Parts Table line totals must reconcile exactly with Page 1 margin_parts_price.
+    let table_total: f64 = rep.quote_lines.iter().map(|l| l.line_total).sum();
+    assert!(
+        (table_total - rep.margin_parts_price).abs() < 1e-6,
+        "table_total={table_total:.4} vs margin_parts_price={:.4}",
+        rep.margin_parts_price
+    );
+}
+
+#[test]
+fn identical_parts_preserve_equal_unit_pricing() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Bracket", box_mesh(30.0, 30.0, 30.0));
+    for i in 0..5 {
+        job.add_instance(
+            pid,
+            [
+                [1.0, 0.0, 0.0, 10.0 + (i as f32) * 40.0],
+                [0.0, 1.0, 0.0, 10.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        )
+        .expect("inst");
+    }
+
+    let rep = BuildReport::generate(&job);
+    assert_eq!(rep.quote_lines.len(), 1);
+    assert!(
+        (rep.quote_lines[0].unit_price - rep.per_part_price).abs() < 1e-6,
+        "identical batch should match flat per_part_price"
+    );
+}
+
+#[test]
+fn zero_volume_and_degenerate_parts_fall_back_safely() {
+    let mat = *material_by_id("pa2200");
+    let costs = allocate_part_base_unit_costs(
+        &[(2, [0.0, 0.0, 0.0], 0.0), (2, [f32::NAN, 0.0, 0.0], f64::NAN)],
+        100.0,
+        80.0,
+        120.0,
+        mat,
+    );
+    assert_eq!(costs.len(), 2);
+    // Falls back cleanly to equal 1/4 share: (100 + 80 + 120) / 4 = 75.0
+    for &c in &costs {
+        assert!(c.is_finite());
+        assert!((c - 75.0).abs() < 1e-9);
+    }
+}

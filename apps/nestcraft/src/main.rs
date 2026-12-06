@@ -17,6 +17,7 @@ mod icons;
 mod library;
 mod report_views;
 #[cfg(test)]
+#[path = "tests/app.rs"]
 mod tests;
 mod ui_bars;
 mod ui_build_panel;
