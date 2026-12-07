@@ -126,6 +126,14 @@ impl NestCraftApp {
                             {
                                 self.open_report_dialog();
                             }
+                            if icon_label_button(ui, "Quoting DB", "settings", true, self.quoting_db_dialog_open)
+                                .backing_on_hover_text(
+                                    "Configure persistent quoting rates, inserts, materials, machines, formulas & quantity decay",
+                                )
+                                .clicked()
+                            {
+                                self.open_quoting_db_dialog();
+                            }
                             if icon_label_button(
                                 ui,
                                 "Cleaning Sheet",

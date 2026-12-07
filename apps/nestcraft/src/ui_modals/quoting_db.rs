@@ -1,0 +1,1295 @@
+use super::centered_modal_window;
+use crate::app::*;
+use nestcraft_core::formula::{FormulaTemplate, validate_formula};
+use nestcraft_core::model::{InsertCatalogItem, PartQuotingParams, ThreadedInsertSpec, default_insert_catalog};
+use nestcraft_core::report::{
+    MachinePricingEntry, MaterialEntry, QtyDecayConfig, QtyDecayMode, QtyDecayTier,
+    SamplePartQuoteInput, compute_sample_part_quote, default_machine_pricings, default_materials,
+    default_post_processes, format_money_1dp,
+};
+use solidcraft_theme::Tokens;
+use solidcraft_ui_kit::{Button, Segments, StatusTone, button, segmented, status_line};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum QuotingDbTab {
+    #[default]
+    PostProcessing,
+    Inserts,
+    Materials,
+    Machines,
+    DecayAndFormulas,
+    General,
+}
+
+impl QuotingDbTab {
+    const ALL: [Self; 6] = [
+        Self::PostProcessing,
+        Self::Inserts,
+        Self::Materials,
+        Self::Machines,
+        Self::DecayAndFormulas,
+        Self::General,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::PostProcessing => "Post-Processing",
+            Self::Inserts => "Inserts",
+            Self::Materials => "Materials",
+            Self::Machines => "Machines",
+            Self::DecayAndFormulas => "Qty Decay & Formulas",
+            Self::General => "General",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct QuotingDbUiState {
+    pub tab: QuotingDbTab,
+    pub insert_filter: String,
+    pub sample_part_id: Option<u32>,
+    pub sample_qty: usize,
+    pub sample_override_quoting: Option<PartQuotingParams>,
+    pub sample_test_insert_key: String,
+    pub sample_test_insert_qty: u32,
+}
+
+impl Default for QuotingDbUiState {
+    fn default() -> Self {
+        Self {
+            tab: QuotingDbTab::PostProcessing,
+            insert_filter: String::new(),
+            sample_part_id: None,
+            sample_qty: 1,
+            sample_override_quoting: None,
+            sample_test_insert_key: "m3".to_owned(),
+            sample_test_insert_qty: 0,
+        }
+    }
+}
+
+impl NestCraftApp {
+    pub(crate) fn open_quoting_db_dialog(&mut self) {
+        // Sync sample preview to currently selected part if available.
+        if let Some(sel_id) = self.selected
+            && let Some(inst) = self.job.instance(sel_id)
+        {
+            self.quoting_db_ui.sample_part_id = Some(inst.part_id.0);
+            self.quoting_db_ui.sample_override_quoting = None;
+            let count = self
+                .job
+                .instances
+                .iter()
+                .filter(|i| i.part_id == inst.part_id)
+                .count()
+                .max(1);
+            self.quoting_db_ui.sample_qty = count;
+        } else if let Some(first) = self.job.parts.first() {
+            self.quoting_db_ui.sample_part_id = Some(first.id.0);
+            self.quoting_db_ui.sample_override_quoting = None;
+            let count = self
+                .job
+                .instances
+                .iter()
+                .filter(|i| i.part_id == first.id)
+                .count()
+                .max(1);
+            self.quoting_db_ui.sample_qty = count;
+        }
+        self.quoting_db_dialog_open = true;
+    }
+
+    pub(crate) fn draw_quoting_db_modal(&mut self, ctx: &egui::Context) {
+        if !self.quoting_db_dialog_open {
+            return;
+        }
+
+        let mut open = self.quoting_db_dialog_open;
+        let mut changed = false;
+        let mut close_now = false;
+        let t = Tokens::get();
+        let cur = self.quoting_config.currency_code.clone();
+
+        centered_modal_window(ctx, "Quoting Database & Pricing Rules", &mut open)
+            .resizable(false)
+            .fixed_size([1100.0, 640.0])
+            .show(ctx, |ui| {
+                // Top tab bar
+                let mut tab_idx = QuotingDbTab::ALL
+                    .iter()
+                    .position(|&x| x == self.quoting_db_ui.tab)
+                    .unwrap_or(0);
+                let tab_labels: Vec<&str> = QuotingDbTab::ALL.iter().map(|t| t.label()).collect();
+                if segmented(ui, &mut tab_idx, &tab_labels, Segments::default())
+                    && let Some(&next) = QuotingDbTab::ALL.get(tab_idx)
+                {
+                    self.quoting_db_ui.tab = next;
+                }
+                ui.add_space(6.0);
+                ui.separator();
+
+                // Fixed asymmetric split: 750px tables on the left, 310px live preview on the right.
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(750.0, 500.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            egui::ScrollArea::both()
+                                .id_salt("quoting_db_left_scroll")
+                                .max_width(750.0)
+                                .max_height(500.0)
+                                .show(ui, |ui| {
+                                    match self.quoting_db_ui.tab {
+                                        QuotingDbTab::PostProcessing => {
+                                            changed |= self.draw_quoting_db_post_processing(ui, &cur);
+                                        }
+                                        QuotingDbTab::Inserts => {
+                                            changed |= self.draw_quoting_db_inserts(ui, &cur);
+                                        }
+                                        QuotingDbTab::Materials => {
+                                            changed |= self.draw_quoting_db_materials(ui, &cur);
+                                        }
+                                        QuotingDbTab::Machines => {
+                                            changed |= self.draw_quoting_db_machines(ui, &cur);
+                                        }
+                                        QuotingDbTab::DecayAndFormulas => {
+                                            changed |= self.draw_quoting_db_decay(ui, &cur);
+                                        }
+                                        QuotingDbTab::General => {
+                                            changed |= self.draw_quoting_db_general(ui);
+                                        }
+                                    }
+                                });
+                        },
+                    );
+
+                    ui.separator();
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(310.0, 500.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("quoting_db_preview_scroll")
+                                .max_width(310.0)
+                                .max_height(500.0)
+                                .show(ui, |ui| {
+                                    self.draw_quoting_db_live_preview(ui, &cur, &t);
+                                });
+                        },
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    status_line(
+                        ui,
+                        "All changes save automatically to quoting.json and update live quotes.",
+                        StatusTone::Dim,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if button(ui, "Close", Button::Primary).clicked() {
+                            close_now = true;
+                        }
+                    });
+                });
+            });
+
+        if changed {
+            self.quoting_config.sync_flat_fees_from_post_processes();
+            self.quoting_config = self.quoting_config.sanitized();
+            self.persist_quoting_config();
+            if self.report_dialog_open {
+                self.regenerate_report_preview();
+            }
+        }
+        if close_now {
+            open = false;
+        }
+        self.quoting_db_dialog_open = open;
+    }
+
+    fn draw_quoting_db_post_processing(&mut self, ui: &mut egui::Ui, cur: &str) -> bool {
+        let mut changed = false;
+        let t = Tokens::get();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Post-Processing & Finishing Options").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button(ui, "Reset Defaults", Button::Small).clicked() {
+                    self.quoting_config.post_processes = default_post_processes();
+                    self.quoting_config.paint_finish_surcharges = Default::default();
+                    changed = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        egui::Grid::new("quoting_db_pp_grid")
+            .striped(true)
+            .num_columns(7)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("On").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Option").small().color(t.text_dim));
+                ui.label(egui::RichText::new(format!("Base ({cur})")).small().color(t.text_dim));
+                ui.label(egui::RichText::new(format!("Area ({cur}/cm²)"))
+                    .small()
+                    .color(t.text_dim));
+                ui.label(egui::RichText::new(format!("Min ({cur})")).small().color(t.text_dim));
+                ui.label(egui::RichText::new("Decay").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Formula Template").small().color(t.text_dim));
+                ui.end_row();
+
+                for (idx, pp) in self.quoting_config.post_processes.iter_mut().enumerate() {
+                    if ui.checkbox(&mut pp.enabled, "").changed() {
+                        changed = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [165.0, 22.0],
+                            egui::TextEdit::singleline(&mut pp.label).desired_width(165.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut pp.base_fee)
+                                .speed(0.5)
+                                .range(0.0..=10_000.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut pp.area_rate)
+                                .speed(0.01)
+                                .range(0.0..=1_000.0)
+                                .max_decimals(3),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut pp.min_fee)
+                                .speed(0.5)
+                                .range(0.0..=10_000.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui.checkbox(&mut pp.qty_decay_enabled, "").changed() {
+                        changed = true;
+                    }
+                    egui::ComboBox::from_id_salt(("pp_formula", idx))
+                        .selected_text(pp.formula.label())
+                        .width(195.0)
+                        .show_ui(ui, |ui| {
+                            for preset in FormulaTemplate::all_presets() {
+                                let selected = std::mem::discriminant(&pp.formula)
+                                    == std::mem::discriminant(&preset);
+                                if ui.selectable_label(selected, preset.label()).clicked() {
+                                    pp.formula = preset;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    ui.end_row();
+
+                    if let FormulaTemplate::Custom(expr) = &mut pp.formula {
+                        ui.label("");
+                        ui.label(egui::RichText::new("Expr:").small().color(t.text_dim));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(expr)
+                                    .hint_text("e.g. base + area * rate")
+                                    .desired_width(180.0),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        match validate_formula(expr) {
+                            Ok(()) => {
+                                ui.label(egui::RichText::new("Valid").small().color(t.accent));
+                            }
+                            Err(err) => {
+                                ui.label(egui::RichText::new(err).small().color(t.error));
+                            }
+                        }
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.end_row();
+                    }
+                }
+            });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Paint Finish Surcharges").strong());
+        ui.horizontal(|ui| {
+            ui.label("Shiny:");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.quoting_config.paint_finish_surcharges.shiny_surcharge)
+                        .speed(0.5)
+                        .range(0.0..=5_000.0)
+                        .suffix(format!(" {cur}")),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label("Matt:");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.quoting_config.paint_finish_surcharges.matt_surcharge)
+                        .speed(0.5)
+                        .range(0.0..=5_000.0)
+                        .suffix(format!(" {cur}")),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label("Silk Matt:");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.quoting_config.paint_finish_surcharges.silk_matt_surcharge)
+                        .speed(0.5)
+                        .range(0.0..=5_000.0)
+                        .suffix(format!(" {cur}")),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        changed
+    }
+
+    fn draw_quoting_db_inserts(&mut self, ui: &mut egui::Ui, cur: &str) -> bool {
+        let mut changed = false;
+        let t = Tokens::get();
+
+        ui.horizontal(|ui| {
+            ui.label("Filter:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.quoting_db_ui.insert_filter)
+                    .hint_text("M3, UNC...")
+                    .desired_width(130.0),
+            );
+            if button(ui, "+ Add Insert", Button::Small).clicked() {
+                let n = self.quoting_config.inserts.len() + 1;
+                self.quoting_config.inserts.push(InsertCatalogItem {
+                    id: format!("custom_{n}"),
+                    thread: format!("Custom {n}"),
+                    name: format!("Custom Insert {n}"),
+                    unit_hw_cost: 2.0,
+                    unit_labor_cost: 3.0,
+                    enabled: true,
+                    qty_decay_enabled: false,
+                });
+                changed = true;
+            }
+            if button(ui, "Reset Defaults", Button::Small).clicked() {
+                self.quoting_config.inserts = default_insert_catalog();
+                changed = true;
+            }
+        });
+        ui.add_space(4.0);
+
+        let filter = self.quoting_db_ui.insert_filter.trim().to_ascii_lowercase();
+        let can_remove = self.quoting_config.inserts.len() > 1;
+        let mut remove_idx: Option<usize> = None;
+
+        egui::Grid::new("quoting_db_inserts_grid")
+            .striped(true)
+            .num_columns(8)
+            .spacing([8.0, 5.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("On").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Thread").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Display Name").small().color(t.text_dim));
+                ui.label(egui::RichText::new(format!("HW ({cur})")).small().color(t.text_dim));
+                ui.label(egui::RichText::new(format!("Labor ({cur})")).small().color(t.text_dim));
+                ui.label(egui::RichText::new("Total").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Decay").small().color(t.text_dim));
+                ui.label("");
+                ui.end_row();
+
+                for (idx, item) in self.quoting_config.inserts.iter_mut().enumerate() {
+                    if !filter.is_empty()
+                        && !item.thread.to_ascii_lowercase().contains(&filter)
+                        && !item.name.to_ascii_lowercase().contains(&filter)
+                    {
+                        continue;
+                    }
+                    if ui.checkbox(&mut item.enabled, "").changed() {
+                        changed = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [92.0, 22.0],
+                            egui::TextEdit::singleline(&mut item.thread).desired_width(92.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [195.0, 22.0],
+                            egui::TextEdit::singleline(&mut item.name).desired_width(195.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut item.unit_hw_cost)
+                                .speed(0.1)
+                                .range(0.0..=5_000.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut item.unit_labor_cost)
+                                .speed(0.1)
+                                .range(0.0..=5_000.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(format_money_1dp(item.unit_hw_cost + item.unit_labor_cost));
+                    if ui.checkbox(&mut item.qty_decay_enabled, "").changed() {
+                        changed = true;
+                    }
+                    if can_remove && button(ui, "×", Button::Small).clicked() {
+                        remove_idx = Some(idx);
+                    } else if !can_remove {
+                        ui.label("");
+                    }
+                    ui.end_row();
+                }
+            });
+
+        if let Some(idx) = remove_idx
+            && idx < self.quoting_config.inserts.len()
+        {
+            self.quoting_config.inserts.remove(idx);
+            changed = true;
+        }
+        changed
+    }
+
+    fn draw_quoting_db_materials(&mut self, ui: &mut egui::Ui, cur: &str) -> bool {
+        let mut changed = false;
+        let t = Tokens::get();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("SLS Powder Materials").strong());
+            if button(ui, "+ Add Material", Button::Small).clicked() {
+                let n = self.quoting_config.materials.len() + 1;
+                self.quoting_config.materials.push(MaterialEntry {
+                    id: format!("mat_{n}"),
+                    short_code: format!("MAT{n}"),
+                    name: format!("Custom Material {n}"),
+                    bulk_density_g_cm3: 0.45,
+                    sintered_density_g_cm3: 0.93,
+                    powder_price_per_kg: 220.0,
+                    recovery_rate: 0.50,
+                    enabled: true,
+                });
+                changed = true;
+            }
+            if button(ui, "Reset Defaults", Button::Small).clicked() {
+                self.quoting_config.materials = default_materials();
+                changed = true;
+            }
+        });
+        ui.add_space(4.0);
+
+        let can_remove = self.quoting_config.materials.len() > 1;
+        let mut remove_idx: Option<usize> = None;
+        egui::Grid::new("quoting_db_materials_grid")
+            .striped(true)
+            .num_columns(8)
+            .spacing([8.0, 5.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("On").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Code").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Name").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Bulk g/cm³").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Sint g/cm³").small().color(t.text_dim));
+                ui.label(egui::RichText::new(format!("{cur}/kg")).small().color(t.text_dim));
+                ui.label(egui::RichText::new("Refresh").small().color(t.text_dim));
+                ui.label("");
+                ui.end_row();
+
+                for (idx, mat) in self.quoting_config.materials.iter_mut().enumerate() {
+                    if ui.checkbox(&mut mat.enabled, "").changed() {
+                        changed = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [76.0, 22.0],
+                            egui::TextEdit::singleline(&mut mat.short_code).desired_width(76.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [185.0, 22.0],
+                            egui::TextEdit::singleline(&mut mat.name).desired_width(185.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut mat.bulk_density_g_cm3)
+                                .speed(0.01)
+                                .range(0.05..=10.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut mat.sintered_density_g_cm3)
+                                .speed(0.01)
+                                .range(0.05..=25.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut mat.powder_price_per_kg)
+                                .speed(1.0)
+                                .range(0.0..=50_000.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut mat.recovery_rate)
+                                .speed(0.01)
+                                .range(0.0..=1.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if can_remove && button(ui, "×", Button::Small).clicked() {
+                        remove_idx = Some(idx);
+                    } else if !can_remove {
+                        ui.label("");
+                    }
+                    ui.end_row();
+                }
+            });
+
+        if let Some(idx) = remove_idx
+            && idx < self.quoting_config.materials.len()
+        {
+            self.quoting_config.materials.remove(idx);
+            changed = true;
+        }
+        changed
+    }
+
+    fn draw_quoting_db_machines(&mut self, ui: &mut egui::Ui, cur: &str) -> bool {
+        let mut changed = false;
+        let t = Tokens::get();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Machine Rate & Margin Presets").strong());
+            if button(ui, "+ Add Machine", Button::Small).clicked() {
+                let n = self.quoting_config.machines.len() + 1;
+                self.quoting_config.machines.push(MachinePricingEntry {
+                    name: format!("Custom Machine {n}"),
+                    ..Default::default()
+                });
+                changed = true;
+            }
+            if button(ui, "Reset Defaults", Button::Small).clicked() {
+                self.quoting_config.machines = default_machine_pricings();
+                changed = true;
+            }
+        });
+        ui.add_space(4.0);
+
+        let can_remove = self.quoting_config.machines.len() > 1;
+        let mut apply_idx: Option<usize> = None;
+        let mut remove_idx: Option<usize> = None;
+
+        egui::Grid::new("quoting_db_machines_grid")
+            .striped(true)
+            .num_columns(10)
+            .spacing([6.0, 5.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("Machine").small().color(t.text_dim));
+                ui.label(egui::RichText::new(format!("{cur}/h")).small().color(t.text_dim));
+                ui.label(egui::RichText::new("mm/h").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Setup h").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Pillow").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Build ×").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Part ×").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Min").small().color(t.text_dim));
+                ui.label("");
+                ui.label("");
+                ui.end_row();
+
+                for (idx, m) in self.quoting_config.machines.iter_mut().enumerate() {
+                    if ui
+                        .add_sized(
+                            [145.0, 22.0],
+                            egui::TextEdit::singleline(&mut m.name).desired_width(145.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(egui::DragValue::new(&mut m.machine_cost_per_hr).speed(1.0).range(0.0..=50_000.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(egui::DragValue::new(&mut m.build_rate_mm_per_hr).speed(0.5).range(0.5..=500.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(egui::DragValue::new(&mut m.setup_hrs).speed(0.1).range(0.0..=48.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(egui::DragValue::new(&mut m.pillow_z_mm).speed(0.5).range(0.0..=200.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(egui::DragValue::new(&mut m.build_margin).speed(0.05).range(1.0..=20.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(egui::DragValue::new(&mut m.part_margin).speed(0.05).range(1.0..=20.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(egui::DragValue::new(&mut m.part_min_price).speed(1.0).range(0.0..=10_000.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if button(ui, "Apply", Button::Small).clicked() {
+                        apply_idx = Some(idx);
+                    }
+                    if can_remove && button(ui, "×", Button::Small).clicked() {
+                        remove_idx = Some(idx);
+                    } else if !can_remove {
+                        ui.label("");
+                    }
+                    ui.end_row();
+                }
+            });
+
+        if let Some(idx) = apply_idx
+            && let Some(m) = self.quoting_config.machines.get(idx).cloned()
+        {
+            self.quoting_config.machine_cost_per_hr = m.machine_cost_per_hr;
+            self.quoting_config.build_rate_mm_per_hr = m.build_rate_mm_per_hr;
+            self.quoting_config.setup_hrs = m.setup_hrs;
+            self.quoting_config.pillow_z_mm = m.pillow_z_mm;
+            self.quoting_config.build_margin = m.build_margin;
+            self.quoting_config.part_margin = m.part_margin;
+            self.quoting_config.part_min_price = m.part_min_price;
+            changed = true;
+        }
+        if let Some(idx) = remove_idx
+            && idx < self.quoting_config.machines.len()
+        {
+            self.quoting_config.machines.remove(idx);
+            changed = true;
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Active Machine Override").strong());
+        egui::Grid::new("quoting_db_active_machine")
+            .num_columns(4)
+            .spacing([10.0, 5.0])
+            .show(ui, |ui| {
+                ui.label("Machine Rate:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.quoting_config.machine_cost_per_hr)
+                            .speed(1.0)
+                            .range(0.0..=50_000.0)
+                            .suffix(format!(" {cur}/h")),
+                    )
+                    .changed();
+                ui.label("Build Rate:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.quoting_config.build_rate_mm_per_hr)
+                            .speed(0.5)
+                            .range(0.5..=500.0)
+                            .suffix(" mm/h"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Setup Hours:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.quoting_config.setup_hrs)
+                            .speed(0.1)
+                            .range(0.0..=48.0)
+                            .suffix(" h"),
+                    )
+                    .changed();
+                ui.label("Pillow Z:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.quoting_config.pillow_z_mm)
+                            .speed(0.5)
+                            .range(0.0..=200.0)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Build Margin:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.quoting_config.build_margin)
+                            .speed(0.05)
+                            .range(1.0..=20.0)
+                            .suffix("×"),
+                    )
+                    .changed();
+                ui.label("Parts Margin:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.quoting_config.part_margin)
+                            .speed(0.05)
+                            .range(1.0..=20.0)
+                            .suffix("×"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Min Part Price:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.quoting_config.part_min_price)
+                            .speed(1.0)
+                            .range(0.0..=10_000.0)
+                            .suffix(format!(" {cur}")),
+                    )
+                    .changed();
+                ui.label("");
+                ui.label("");
+                ui.end_row();
+            });
+
+        changed
+    }
+
+    fn draw_quoting_db_decay(&mut self, ui: &mut egui::Ui, cur: &str) -> bool {
+        let mut changed = false;
+        let t = Tokens::get();
+
+        ui.label(egui::RichText::new("Handling Power-Law Curve").strong());
+        egui::Grid::new("quoting_db_handling_grid")
+            .num_columns(4)
+            .spacing([10.0, 5.0])
+            .show(ui, |ui| {
+                ui.label("Coefficient:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.quoting_config.handling_coeff).speed(1.0).range(0.0..=100_000.0))
+                    .changed();
+                ui.label("Exponent:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.quoting_config.handling_exp).speed(0.01).range(-5.0..=5.0))
+                    .changed();
+                ui.end_row();
+
+                ui.label("Min / Part:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut self.quoting_config.handling_min_per_part)
+                            .speed(0.5)
+                            .range(0.0..=10_000.0)
+                            .suffix(format!(" {cur}")),
+                    )
+                    .changed();
+                ui.label("Cap Qty:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.quoting_config.handling_cap_qty).speed(5.0).range(1..=100_000))
+                    .changed();
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.separator();
+        changed |= draw_qty_decay_editor(
+            ui,
+            "part_qty_decay",
+            "Part Base Price Gradual Qty Decay",
+            &mut self.quoting_config.part_qty_decay,
+        );
+
+        ui.add_space(8.0);
+        ui.separator();
+        changed |= draw_qty_decay_editor(
+            ui,
+            "addon_qty_decay",
+            "Post-Processing & Inserts Gradual Qty Decay",
+            &mut self.quoting_config.addon_qty_decay,
+        );
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Custom Formula Variables & Functions").strong());
+        ui.label(
+            egui::RichText::new(
+                "Variables: base, rate, min_fee, area (cm²), volume (cm³), bbox_vol (cm³), x, y, z (mm), qty, build_qty, hw, labor\n\
+                 Functions: min(a,b), max(a,b), round(x), ceil(x), floor(x), abs(x), clamp(x,lo,hi)",
+            )
+            .small()
+            .color(t.text_dim),
+        );
+
+        changed
+    }
+
+    fn draw_quoting_db_general(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        egui::Grid::new("quoting_db_general_grid")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Currency Code:");
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut self.quoting_config.currency_code).desired_width(90.0))
+                    .changed();
+                ui.end_row();
+
+                ui.label("Company / Header:");
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut self.quoting_config.company_name).desired_width(220.0))
+                    .changed();
+                ui.end_row();
+
+                ui.label("Logo PNG:");
+                ui.horizontal(|ui| {
+                    if button(ui, "Choose...", Button::Small).clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PNG Image", &["png", "PNG"])
+                            .pick_file()
+                    {
+                        self.quoting_config.logo_png_path = Some(path.display().to_string());
+                        changed = true;
+                    }
+                    if self.quoting_config.logo_png_path.is_some()
+                        && button(ui, "Clear", Button::Small).clicked()
+                    {
+                        self.quoting_config.logo_png_path = None;
+                        changed = true;
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Parts Table:");
+                changed |= ui
+                    .checkbox(
+                        &mut self.quoting_config.include_parts_table,
+                        "Include itemized parts table in HTML/PDF quotes",
+                    )
+                    .changed();
+                ui.end_row();
+            });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if button(ui, "Export Quoting DB (JSON)...", Button::Small).clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Quoting DB JSON", &["json"])
+                    .set_file_name("quoting.json")
+                    .save_file()
+                && let Ok(json) = serde_json::to_string_pretty(&self.quoting_config)
+            {
+                let _ = std::fs::write(&path, json);
+                self.status = format!("Exported Quoting DB to {}", path.display());
+            }
+            if button(ui, "Import Quoting DB (JSON)...", Button::Small).clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Quoting DB JSON", &["json"])
+                    .pick_file()
+                && let Ok(bytes) = std::fs::read(&path)
+                && let Ok(loaded) = serde_json::from_slice::<nestcraft_core::report::QuotingConfig>(&bytes)
+            {
+                self.quoting_config = loaded.sanitized();
+                changed = true;
+                self.status = format!("Imported Quoting DB from {}", path.display());
+            }
+            if button(ui, "Reset Everything to Defaults", Button::Small).clicked() {
+                self.quoting_config = nestcraft_core::report::QuotingConfig::for_job(&self.job);
+                changed = true;
+            }
+        });
+
+        changed
+    }
+
+    fn draw_quoting_db_live_preview(&mut self, ui: &mut egui::Ui, cur: &str, t: &Tokens) {
+        ui.label(egui::RichText::new("Live Sample Part Preview").strong());
+        ui.add_space(4.0);
+
+        // Build source selector: any imported part prototype or built-in sample.
+        let selected_label = self
+            .quoting_db_ui
+            .sample_part_id
+            .and_then(|pid| self.job.parts.iter().find(|p| p.id.0 == pid))
+            .map(|p| format!("Imported: {}", p.name))
+            .unwrap_or_else(|| "Built-in Sample (50×40×30 mm)".to_owned());
+
+        egui::ComboBox::from_id_salt("quoting_db_sample_part_select")
+            .selected_text(selected_label)
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        self.quoting_db_ui.sample_part_id.is_none(),
+                        "Built-in Sample (50×40×30 mm)",
+                    )
+                    .clicked()
+                {
+                    self.quoting_db_ui.sample_part_id = None;
+                    self.quoting_db_ui.sample_override_quoting = None;
+                }
+                for p in &self.job.parts {
+                    let is_sel = self.quoting_db_ui.sample_part_id == Some(p.id.0);
+                    if ui
+                        .selectable_label(is_sel, format!("Imported: {}", p.name))
+                        .clicked()
+                    {
+                        self.quoting_db_ui.sample_part_id = Some(p.id.0);
+                        self.quoting_db_ui.sample_override_quoting = None;
+                    }
+                }
+            });
+
+        let base_input = if let Some(pid) = self.quoting_db_ui.sample_part_id
+            && let Some(proto) = self.job.parts.iter().find(|p| p.id.0 == pid)
+        {
+            let lb = proto.mesh.bounds;
+            SamplePartQuoteInput {
+                name: proto.name.clone(),
+                size_mm: [
+                    (lb[1][0] - lb[0][0]).max(0.1),
+                    (lb[1][1] - lb[0][1]).max(0.1),
+                    (lb[1][2] - lb[0][2]).max(0.1),
+                ],
+                volume_cm3: proto.mesh.volume_mm3 / 1_000.0,
+                area_cm2: proto.mesh.surface_area_mm2 / 100.0,
+                qty: self.quoting_db_ui.sample_qty.max(1),
+                quoting: self
+                    .quoting_db_ui
+                    .sample_override_quoting
+                    .clone()
+                    .unwrap_or_else(|| proto.quoting.clone()),
+            }
+        } else {
+            SamplePartQuoteInput {
+                qty: self.quoting_db_ui.sample_qty.max(1),
+                quoting: self
+                    .quoting_db_ui
+                    .sample_override_quoting
+                    .clone()
+                    .unwrap_or_default(),
+                ..Default::default()
+            }
+        };
+
+        ui.label(
+            egui::RichText::new(format!(
+                "{:.1}×{:.1}×{:.1} mm  |  {:.2} cm³  |  {:.1} cm²",
+                base_input.size_mm[0],
+                base_input.size_mm[1],
+                base_input.size_mm[2],
+                base_input.volume_cm3,
+                base_input.area_cm2
+            ))
+            .small()
+            .color(t.text_dim),
+        );
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Test Qty:");
+            let mut q = self.quoting_db_ui.sample_qty.max(1);
+            if ui
+                .add(egui::Slider::new(&mut q, 1..=500).logarithmic(true))
+                .changed()
+            {
+                self.quoting_db_ui.sample_qty = q;
+            }
+        });
+
+        // Quick option toggles in preview (stored in sample_override_quoting so we don't mutate the bed part).
+        let mut q_params = base_input.quoting.clone();
+        let mut q_edited = false;
+        ui.horizontal_wrapped(|ui| {
+            q_edited |= ui.checkbox(&mut q_params.amt_blast, "AMT").changed();
+            q_edited |= ui.checkbox(&mut q_params.dye_dipping, "Dye").changed();
+            q_edited |= ui.checkbox(&mut q_params.paint_coating, "Paint").changed();
+            q_edited |= ui.checkbox(&mut q_params.laser_marking, "Laser").changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Test Insert:");
+            egui::ComboBox::from_id_salt("quoting_db_sample_ins")
+                .selected_text(&self.quoting_db_ui.sample_test_insert_key)
+                .width(90.0)
+                .show_ui(ui, |ui| {
+                    for item in self.quoting_config.inserts.iter().filter(|i| i.enabled) {
+                        if ui
+                            .selectable_label(
+                                self.quoting_db_ui.sample_test_insert_key == item.thread,
+                                &item.thread,
+                            )
+                            .clicked()
+                        {
+                            self.quoting_db_ui.sample_test_insert_key = item.thread.clone();
+                            q_edited = true;
+                        }
+                    }
+                });
+            ui.label("×");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.quoting_db_ui.sample_test_insert_qty)
+                        .speed(0.2)
+                        .range(0..=100),
+                )
+                .changed()
+            {
+                q_edited = true;
+            }
+        });
+
+        if q_edited {
+            if self.quoting_db_ui.sample_test_insert_qty > 0 {
+                let mut spec = ThreadedInsertSpec::from_catalog(
+                    &self.quoting_db_ui.sample_test_insert_key,
+                    self.quoting_db_ui.sample_test_insert_qty,
+                );
+                spec.thread = self.quoting_db_ui.sample_test_insert_key.clone();
+                q_params.inserts = vec![spec];
+            } else if self.quoting_db_ui.sample_override_quoting.is_some() {
+                q_params.inserts.clear();
+            }
+            self.quoting_db_ui.sample_override_quoting = Some(q_params.clone());
+        }
+
+        let input = SamplePartQuoteInput {
+            qty: self.quoting_db_ui.sample_qty.max(1),
+            quoting: q_params,
+            ..base_input
+        };
+        let m_size = self.job.machine.size_mm();
+        let preview = compute_sample_part_quote(
+            &input,
+            [f64::from(m_size[0]), f64::from(m_size[1])],
+            &self.job.material_id,
+            &self.quoting_config,
+        );
+
+        ui.add_space(6.0);
+        ui.separator();
+        egui::Grid::new("quoting_db_live_breakdown")
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Handling / part:");
+                ui.label(format!("{} {cur}", format_money_1dp(preview.handling_per_part)));
+                ui.end_row();
+
+                ui.label("Material / part:");
+                ui.label(format!("{} {cur}", format_money_1dp(preview.material_per_part)));
+                ui.end_row();
+
+                ui.label("Printing / part:");
+                ui.label(format!("{} {cur}", format_money_1dp(preview.printing_per_part)));
+                ui.end_row();
+
+                ui.label("Qty Decay Mult:");
+                ui.label(format!("{:.3}×", preview.part_qty_decay_multiplier));
+                ui.end_row();
+
+                ui.label(egui::RichText::new("Base Print (Quoted):").strong());
+                ui.label(egui::RichText::new(format!("{} {cur}", format_money_1dp(preview.base_print_quoted))).strong());
+                ui.end_row();
+
+                for (label, cost, _) in &preview.addon_items {
+                    let quoted = cost * self.quoting_config.part_margin;
+                    ui.label(format!("  + {label}:"));
+                    ui.label(format!("{} {cur}", format_money_1dp(quoted)));
+                    ui.end_row();
+                }
+
+                ui.label(egui::RichText::new("Quoted Unit Price:").strong());
+                ui.label(
+                    egui::RichText::new(format!("{} {cur}", format_money_1dp(preview.unit_price)))
+                        .strong()
+                        .color(t.accent),
+                );
+                ui.end_row();
+
+                ui.label(egui::RichText::new(format!("Line Total ({}×):", input.qty)).strong());
+                ui.label(
+                    egui::RichText::new(format!("{} {cur}", format_money_1dp(preview.line_total)))
+                        .strong()
+                        .color(t.accent),
+                );
+                ui.end_row();
+            });
+    }
+}
+
+fn draw_qty_decay_editor(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: &str,
+    cfg: &mut QtyDecayConfig,
+) -> bool {
+    let mut changed = false;
+    let t = Tokens::get();
+    ui.label(egui::RichText::new(title).strong());
+    ui.horizontal(|ui| {
+        ui.label("Mode:");
+        egui::ComboBox::from_id_salt((id_salt, "mode"))
+            .selected_text(cfg.mode.label())
+            .width(170.0)
+            .show_ui(ui, |ui| {
+                for mode in QtyDecayMode::ALL {
+                    if ui.selectable_label(cfg.mode == mode, mode.label()).clicked() {
+                        cfg.mode = mode;
+                        changed = true;
+                    }
+                }
+            });
+    });
+
+    match cfg.mode {
+        QtyDecayMode::None => {}
+        QtyDecayMode::PowerLaw => {
+            ui.horizontal(|ui| {
+                ui.label("Exponent:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut cfg.power_exp).speed(0.01).range(-2.0..=0.0))
+                    .changed();
+                ui.label("Min Floor:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut cfg.min_multiplier).speed(0.01).range(0.05..=1.0))
+                    .changed();
+                ui.label("Cap Qty:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut cfg.cap_qty).speed(5.0).range(1..=100_000))
+                    .changed();
+            });
+        }
+        QtyDecayMode::Exponential => {
+            ui.horizontal(|ui| {
+                ui.label("Rate k:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut cfg.exp_rate).speed(0.005).range(0.0..=2.0))
+                    .changed();
+                ui.label("Min Floor:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut cfg.min_multiplier).speed(0.01).range(0.05..=1.0))
+                    .changed();
+                ui.label("Cap Qty:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut cfg.cap_qty).speed(5.0).range(1..=100_000))
+                    .changed();
+            });
+        }
+        QtyDecayMode::SteppedTiers => {
+            let can_remove = cfg.tiers.len() > 1;
+            let mut rem_idx: Option<usize> = None;
+            for (i, tier) in cfg.tiers.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label("Qty ≥");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut tier.min_qty).speed(1.0).range(1..=100_000))
+                        .changed();
+                    ui.label("Mult:");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut tier.multiplier).speed(0.01).range(0.05..=1.0))
+                        .changed();
+                    if can_remove && button(ui, "×", Button::Small).clicked() {
+                        rem_idx = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = rem_idx {
+                cfg.tiers.remove(i);
+                changed = true;
+            }
+            if button(ui, "+ Add Tier", Button::Small).clicked() {
+                cfg.tiers.push(QtyDecayTier::default());
+                changed = true;
+            }
+        }
+    }
+
+    if cfg.mode != QtyDecayMode::None {
+        let samples = [1usize, 5, 10, 25, 50, 100];
+        let preview_str: Vec<String> = samples
+            .iter()
+            .map(|&q| format!("{q}×:{:.0}%", cfg.multiplier_for_qty(q) * 100.0))
+            .collect();
+        ui.label(
+            egui::RichText::new(format!("Curve: {}", preview_str.join("  ")))
+                .small()
+                .color(t.text_dim),
+        );
+    }
+
+    changed
+}

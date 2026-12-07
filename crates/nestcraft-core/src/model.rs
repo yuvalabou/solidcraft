@@ -402,6 +402,60 @@ pub fn insert_catalog_entry(key: &str) -> &'static ThreadedInsertCatalogEntry {
         .unwrap_or(&THREADED_INSERT_CATALOG[3])
 }
 
+/// Editable, serializable threaded insert catalog item stored in `QuotingConfig`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InsertCatalogItem {
+    /// Stable catalog identifier (e.g. `"m3"`, `"unc_1_4_20"`).
+    pub id: String,
+    /// Short thread label (e.g. `"M3"`, `"1/4\"-20 UNC"`).
+    pub thread: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Hardware unit cost in configured currency.
+    pub unit_hw_cost: f64,
+    /// Heat-staking labor cost per insert in configured currency.
+    pub unit_labor_cost: f64,
+    /// Whether this insert option is shown in part selectors.
+    pub enabled: bool,
+    /// Whether quantity decay applies to this insert's unit cost.
+    pub qty_decay_enabled: bool,
+}
+
+impl Default for InsertCatalogItem {
+    fn default() -> Self {
+        Self {
+            id: "custom".to_owned(),
+            thread: "Custom".to_owned(),
+            name: "Custom Insert".to_owned(),
+            unit_hw_cost: 3.50,
+            unit_labor_cost: 5.50,
+            enabled: true,
+            qty_decay_enabled: false,
+        }
+    }
+}
+
+/// Build the default editable insert catalog from [`THREADED_INSERT_CATALOG`].
+pub fn default_insert_catalog() -> Vec<InsertCatalogItem> {
+    THREADED_INSERT_CATALOG
+        .iter()
+        .map(|e| InsertCatalogItem {
+            id: e.id.to_owned(),
+            thread: e.thread.to_owned(),
+            name: e.name.to_owned(),
+            unit_hw_cost: e.unit_hw_cost,
+            unit_labor_cost: e.unit_labor_cost,
+            enabled: true,
+            qty_decay_enabled: false,
+        })
+        .collect()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Threaded heat-set insert specification attached to a [`PartPrototype`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadedInsertSpec {
@@ -413,6 +467,9 @@ pub struct ThreadedInsertSpec {
     pub unit_hw_cost: f64,
     /// Installation labor cost per insert (in configured currency, default ILS).
     pub unit_labor_cost: f64,
+    /// When `true`, quoting resolves `unit_hw_cost` + `unit_labor_cost` live from the Quoting DB.
+    #[serde(default = "default_true")]
+    pub use_db_pricing: bool,
 }
 
 impl ThreadedInsertSpec {
@@ -424,6 +481,7 @@ impl ThreadedInsertSpec {
             qty_per_part,
             unit_hw_cost: entry.unit_hw_cost,
             unit_labor_cost: entry.unit_labor_cost,
+            use_db_pricing: true,
         }
     }
 

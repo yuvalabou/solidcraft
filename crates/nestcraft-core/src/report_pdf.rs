@@ -336,7 +336,7 @@ fn build_page_content(
     draw_text_right(&mut c, b"F1", fs, 298.0, 587.0, &rep.machine_name);
 
     draw_text_left(&mut c, b"F1", fs, 45.0, 562.0, "Material:");
-    draw_text_left(&mut c, b"F1", fs, 140.0, 562.0, rep.material.short_code);
+    draw_text_left(&mut c, b"F1", fs, 140.0, 562.0, &rep.material.short_code);
     draw_text_right(&mut c, b"F1", fs, 264.0, 562.0, &format!("{:.2}", rep.platform_weight_kg));
     draw_text_right(&mut c, b"F1", fs, 298.0, 562.0, "Kg");
 

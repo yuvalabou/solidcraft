@@ -11,6 +11,7 @@ mod nest2d;
 mod nest3d;
 pub(crate) mod nest3d_profiler;
 mod overlays;
+pub(crate) mod quoting_db;
 mod report;
 mod sinterbox;
 pub(crate) mod split;

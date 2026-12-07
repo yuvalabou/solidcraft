@@ -117,22 +117,22 @@ impl NestCraftApp {
                 });
             });
             if let Some(fixed_id) = slot_fixed_material_id(slot) {
-                let cur = nestcraft_core::report::material_by_id(fixed_id);
-                value_row(ui, "Material", cur.name)
+                let cur = self.quoting_config.material_entry_by_id(fixed_id);
+                value_row(ui, "Material", &cur.name)
                     .backing_on_hover_text("Fixed material for this machine");
             } else {
                 row(ui, "Default Material", |ui| {
-                    let cur = nestcraft_core::report::material_by_id(&self.custom_machine.material_id);
+                    let cur = self.quoting_config.material_entry_by_id(&self.custom_machine.material_id);
                     egui::ComboBox::from_id_salt("cfg_material_combo")
-                        .selected_text(cur.name)
+                        .selected_text(&cur.name)
                         .width(180.0)
                         .show_ui(ui, |ui| {
-                            for mat in nestcraft_core::report::SLS_MATERIALS {
+                            for mat in self.quoting_config.materials.iter().filter(|m| m.enabled) {
                                 if ui
-                                    .selectable_label(self.custom_machine.material_id == mat.id, mat.name)
+                                    .selectable_label(self.custom_machine.material_id == mat.id, &mat.name)
                                     .clicked()
                                 {
-                                    self.custom_machine.material_id = mat.id.to_owned();
+                                    self.custom_machine.material_id = mat.id.clone();
                                 }
                             }
                         });

@@ -595,3 +595,133 @@ fn paint_finishes_multicolor_laser_and_hebrew_text_flow_to_quote_and_nestc() {
     let pdf_text = String::from_utf8_lossy(&pdf_no_table);
     assert!(pdf_text.contains("/Count 1"));
 }
+
+#[test]
+fn formula_template_and_custom_expression_eval_and_fallback() {
+    use crate::formula::{FormulaContext, FormulaTemplate, eval_formula, validate_formula};
+
+    let ctx = FormulaContext {
+        base: 20.0,
+        rate: 0.5,
+        min_fee: 10.0,
+        area: 100.0,
+        volume: 30.0,
+        bbox_vol: 60.0,
+        x: 50.0,
+        y: 40.0,
+        z: 30.0,
+        qty: 5.0,
+        build_qty: 10.0,
+        hw: 1.0,
+        labor: 2.0,
+    };
+
+    assert!((FormulaTemplate::Standard.evaluate(&ctx) - 70.0).abs() < 1e-9);
+    assert!((FormulaTemplate::FlatPerPart.evaluate(&ctx) - 20.0).abs() < 1e-9);
+    assert!((FormulaTemplate::AreaOnly.evaluate(&ctx) - 50.0).abs() < 1e-9);
+    assert!((FormulaTemplate::VolumeBased.evaluate(&ctx) - 35.0).abs() < 1e-9);
+    assert!((FormulaTemplate::BoundingBoxVolume.evaluate(&ctx) - 50.0).abs() < 1e-9);
+
+    assert!(validate_formula("base + area * rate * 0.8").is_ok());
+    let custom_val = eval_formula("max(min_fee, base + volume * rate)", &ctx).expect("valid");
+    assert!((custom_val - 35.0).abs() < 1e-9);
+
+    // Hostile / invalid expression never panics and falls back to Standard.
+    assert!(validate_formula("1 / 0").is_err());
+    assert!(validate_formula("unknown_var + 1").is_err());
+    let fallback = FormulaTemplate::Custom("1 / 0".to_owned()).evaluate(&ctx);
+    assert!((fallback - 70.0).abs() < 1e-9);
+}
+
+#[test]
+fn qty_decay_modes_and_floor_clamping() {
+    let mut cfg = QtyDecayConfig {
+        mode: QtyDecayMode::PowerLaw,
+        power_exp: -0.2,
+        exp_rate: 0.05,
+        min_multiplier: 0.50,
+        cap_qty: 100,
+        tiers: vec![
+            QtyDecayTier { min_qty: 1, multiplier: 1.0 },
+            QtyDecayTier { min_qty: 10, multiplier: 0.85 },
+            QtyDecayTier { min_qty: 50, multiplier: 0.70 },
+        ],
+    };
+    assert!((cfg.multiplier_for_qty(1) - 1.0).abs() < 1e-9);
+    let m10 = cfg.multiplier_for_qty(10);
+    let m50 = cfg.multiplier_for_qty(50);
+    assert!(m10 < 1.0 && m50 < m10 && m50 >= 0.50);
+
+    cfg.mode = QtyDecayMode::Exponential;
+    let e10 = cfg.multiplier_for_qty(10);
+    let e100 = cfg.multiplier_for_qty(100);
+    assert!(e10 < 1.0 && e100 < e10 && e100 >= 0.50);
+
+    cfg.mode = QtyDecayMode::SteppedTiers;
+    assert!((cfg.multiplier_for_qty(5) - 1.0).abs() < 1e-9);
+    assert!((cfg.multiplier_for_qty(10) - 0.85).abs() < 1e-9);
+    assert!((cfg.multiplier_for_qty(50) - 0.70).abs() < 1e-9);
+}
+
+#[test]
+fn quoting_db_live_insert_material_and_sample_preview_update() {
+    use crate::model::ThreadedInsertSpec;
+
+    let mut cfg = QuotingConfig::default();
+    if let Some(m3) = cfg.inserts.iter_mut().find(|i| i.thread == "M3") {
+        m3.unit_hw_cost = 10.0;
+        m3.unit_labor_cost = 5.0;
+    }
+    if let Some(pp) = cfg.post_processes.iter_mut().find(|p| p.id == "amt_blast") {
+        pp.base_fee = 50.0;
+        pp.area_rate = 0.0;
+    }
+    cfg.part_qty_decay = QtyDecayConfig {
+        mode: QtyDecayMode::SteppedTiers,
+        tiers: vec![
+            QtyDecayTier { min_qty: 1, multiplier: 1.0 },
+            QtyDecayTier { min_qty: 20, multiplier: 0.75 },
+        ],
+        ..Default::default()
+    };
+
+    let mut quoting = PartQuotingParams::default();
+    quoting.amt_blast = true;
+    quoting.inserts.push(ThreadedInsertSpec::from_catalog("m3", 2));
+
+    let input_1 = SamplePartQuoteInput {
+        qty: 1,
+        quoting: quoting.clone(),
+        ..Default::default()
+    };
+    let input_20 = SamplePartQuoteInput {
+        qty: 20,
+        quoting,
+        ..Default::default()
+    };
+
+    let p1 = compute_sample_part_quote(&input_1, [200.0, 250.0], "pa2200", &cfg);
+    let p20 = compute_sample_part_quote(&input_20, [200.0, 250.0], "pa2200", &cfg);
+
+    // 50 (AMT) + 2 * (10 + 5) (M3) = 80 pre-margin; * 1.3 part_margin = 104.0
+    assert!((p1.addons_quoted_per_part - 104.0).abs() < 1e-6);
+    assert!((p1.part_qty_decay_multiplier - 1.0).abs() < 1e-9);
+    assert!((p20.part_qty_decay_multiplier - 0.75).abs() < 1e-9);
+    assert!(p20.unit_price < p1.unit_price);
+}
+
+#[test]
+fn legacy_quoting_json_deserializes_with_defaults() {
+    let legacy = r#"{"currency_code":"USD","amt_base_fee":42.0,"laser_base_fee":22.0}"#;
+    let cfg = serde_json::from_str::<QuotingConfig>(legacy)
+        .expect("legacy json")
+        .sanitized();
+    assert_eq!(cfg.currency_code, "USD");
+    assert!(!cfg.materials.is_empty());
+    assert!(!cfg.inserts.is_empty());
+    assert!(!cfg.machines.is_empty());
+    let amt = cfg.post_process_by_id("amt_blast").expect("amt_blast");
+    assert!((amt.base_fee - 42.0).abs() < 1e-9);
+    let laser = cfg.post_process_by_id("laser_marking").expect("laser");
+    assert!((laser.base_fee - 22.0).abs() < 1e-9);
+}

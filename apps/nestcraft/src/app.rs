@@ -542,6 +542,8 @@ pub(crate) struct NestCraftApp {
     pub(crate) export_stl: ExportStlDialogState,
     pub(crate) report_dialog_open: bool,
     pub(crate) report_preview: Option<nestcraft_core::report::BuildReport>,
+    pub(crate) quoting_db_dialog_open: bool,
+    pub(crate) quoting_db_ui: crate::ui_modals::quoting_db::QuotingDbUiState,
     pub(crate) quoting_config: nestcraft_core::report::QuotingConfig,
     pub(crate) cleaning_sheet_dialog_open: bool,
     pub(crate) cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig,
@@ -1168,6 +1170,8 @@ impl NestCraftApp {
             export_stl: ExportStlDialogState::default(),
             report_dialog_open: false,
             report_preview: None,
+            quoting_db_dialog_open: false,
+            quoting_db_ui: crate::ui_modals::quoting_db::QuotingDbUiState::default(),
             quoting_config,
             cleaning_sheet_dialog_open: false,
             cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig::default(),
@@ -2721,6 +2725,7 @@ impl NestCraftApp {
             || self.color_picker.open
             || self.export_stl.open
             || self.report_dialog_open
+            || self.quoting_db_dialog_open
             || self.cleaning_sheet_dialog_open
             || self.failed_print.open
             || self.nest2d_dialog_open

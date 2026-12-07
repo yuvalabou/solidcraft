@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::app::NestCraftApp;
 use nestcraft_core::model::{
-    BuildJob, InstanceId, PartId, RotationConstraint, THREADED_INSERT_CATALOG, ThreadedInsertSpec,
+    BuildJob, InstanceId, PartId, RotationConstraint, ThreadedInsertSpec,
 };
 use nestcraft_core::report::{compute_part_addons_cost, format_money_1dp};
 use solidcraft_theme::Tokens;
@@ -460,14 +460,15 @@ impl NestCraftApp {
                                         .selected_text(&ins.thread)
                                         .width(96.0)
                                         .show_ui(ui, |ui| {
-                                            for entry in THREADED_INSERT_CATALOG {
+                                            for entry in cfg_snapshot.inserts.iter().filter(|i| i.enabled) {
                                                 if ui
-                                                    .selectable_label(ins.thread == entry.thread, entry.name)
+                                                    .selectable_label(ins.thread == entry.thread, &entry.name)
                                                     .clicked()
                                                 {
-                                                    ins.thread = entry.thread.to_owned();
+                                                    ins.thread = entry.thread.clone();
                                                     ins.unit_hw_cost = entry.unit_hw_cost;
                                                     ins.unit_labor_cost = entry.unit_labor_cost;
+                                                    ins.use_db_pricing = true;
                                                     ins_changed = true;
                                                 }
                                             }

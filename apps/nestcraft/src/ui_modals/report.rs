@@ -44,7 +44,7 @@ impl NestCraftApp {
                         ));
                         ui.separator();
                         ui.label(egui::RichText::new("Material:").strong());
-                        ui.label(rep.material.name);
+                        ui.label(&rep.material.name);
                         ui.separator();
                         ui.label(egui::RichText::new(&rep.created_at).small().color(t.text_dim));
                     });
@@ -174,7 +174,7 @@ impl NestCraftApp {
                                 ui.end_row();
 
                                 ui.label("Platform Weight:");
-                                ui.label(rep.material.short_code);
+                                ui.label(&rep.material.short_code);
                                 ui.label(format!("{:.2}", rep.platform_weight_kg));
                                 ui.label("Kg");
                                 ui.end_row();
@@ -430,9 +430,14 @@ impl NestCraftApp {
                                 );
                             }
                             ui.add_space(4.0);
-                            if button(ui, "Reset Rates to Machine Preset", Button::Small).clicked() {
-                                reset_preset = true;
-                            }
+                            ui.horizontal(|ui| {
+                                if button(ui, "Reset Rates to Machine Preset", Button::Small).clicked() {
+                                    reset_preset = true;
+                                }
+                                if button(ui, "Open Quoting Database...", Button::Small).clicked() {
+                                    self.open_quoting_db_dialog();
+                                }
+                            });
                         });
 
                     if !rep.insert_procurement.is_empty() {

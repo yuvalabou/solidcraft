@@ -12,8 +12,12 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::cleaning_sheet::encode_base64;
+use crate::formula::{FormulaContext, FormulaTemplate};
 use crate::manifold;
-use crate::model::{Aabb, BedMetadata, BuildJob, MachineProfile, PartQuotingParams};
+use crate::model::{
+    Aabb, BedMetadata, BuildJob, InsertCatalogItem, MachineProfile, PaintFinish, PartQuotingParams,
+    default_insert_catalog,
+};
 
 /// SLS powder material properties (sourced from `quoting_editor/data/materials.js`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -155,6 +159,349 @@ pub fn machine_pricing_spec(machine: &MachineProfile) -> MachinePricingSpec {
     }
 }
 
+/// Editable, serializable SLS material entry stored in [`QuotingConfig`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaterialEntry {
+    pub id: String,
+    pub short_code: String,
+    pub name: String,
+    pub bulk_density_g_cm3: f64,
+    pub sintered_density_g_cm3: f64,
+    pub powder_price_per_kg: f64,
+    pub recovery_rate: f64,
+    pub enabled: bool,
+}
+
+impl Default for MaterialEntry {
+    fn default() -> Self {
+        Self {
+            id: "custom_mat".to_owned(),
+            short_code: "CUSTOM".to_owned(),
+            name: "Custom SLS Powder".to_owned(),
+            bulk_density_g_cm3: 0.45,
+            sintered_density_g_cm3: 0.93,
+            powder_price_per_kg: 220.0,
+            recovery_rate: 0.50,
+            enabled: true,
+        }
+    }
+}
+
+impl MaterialEntry {
+    /// Convert to a [`SlsMaterial`] snapshot (using static fallback strings if needed).
+    pub fn from_static(m: &SlsMaterial) -> Self {
+        Self {
+            id: m.id.to_owned(),
+            short_code: m.short_code.to_owned(),
+            name: m.name.to_owned(),
+            bulk_density_g_cm3: m.bulk_density_g_cm3,
+            sintered_density_g_cm3: m.sintered_density_g_cm3,
+            powder_price_per_kg: m.powder_price_per_kg,
+            recovery_rate: m.recovery_rate,
+            enabled: true,
+        }
+    }
+}
+
+/// Build the default editable material catalog from [`SLS_MATERIALS`].
+pub fn default_materials() -> Vec<MaterialEntry> {
+    SLS_MATERIALS.iter().map(MaterialEntry::from_static).collect()
+}
+
+/// Editable, serializable per-machine pricing entry stored in [`QuotingConfig`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachinePricingEntry {
+    pub name: String,
+    pub pillow_z_mm: f64,
+    pub machine_cost_per_hr: f64,
+    pub build_rate_mm_per_hr: f64,
+    pub setup_hrs: f64,
+    pub build_margin: f64,
+    pub part_margin: f64,
+    pub part_min_price: f64,
+}
+
+impl Default for MachinePricingEntry {
+    fn default() -> Self {
+        let spec = machine_pricing_spec(&MachineProfile::FormigaP110);
+        Self {
+            name: "Formiga P110".to_owned(),
+            pillow_z_mm: spec.pillow_z_mm,
+            machine_cost_per_hr: spec.machine_cost_per_hr,
+            build_rate_mm_per_hr: spec.build_rate_mm_per_hr,
+            setup_hrs: spec.setup_hrs,
+            build_margin: spec.build_margin,
+            part_margin: spec.part_margin,
+            part_min_price: spec.part_min_price,
+        }
+    }
+}
+
+/// Default per-machine pricing presets.
+pub fn default_machine_pricings() -> Vec<MachinePricingEntry> {
+    let p100 = MachineProfile::custom("Formiga P100", [200.0, 250.0, 330.0]);
+    [
+        &MachineProfile::FormigaP110,
+        &p100,
+        &MachineProfile::FarsoonHT403P,
+    ]
+    .into_iter()
+    .map(|m| {
+        let spec = machine_pricing_spec(m);
+        MachinePricingEntry {
+            name: m.name().to_owned(),
+            pillow_z_mm: spec.pillow_z_mm,
+            machine_cost_per_hr: spec.machine_cost_per_hr,
+            build_rate_mm_per_hr: spec.build_rate_mm_per_hr,
+            setup_hrs: spec.setup_hrs,
+            build_margin: spec.build_margin,
+            part_margin: spec.part_margin,
+            part_min_price: spec.part_min_price,
+        }
+    })
+    .collect()
+}
+
+/// Configurable post-processing / finishing option row in the Quoting Database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PostProcessOptionConfig {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub base_fee: f64,
+    pub area_rate: f64,
+    pub min_fee: f64,
+    pub formula: FormulaTemplate,
+    pub qty_decay_enabled: bool,
+}
+
+impl Default for PostProcessOptionConfig {
+    fn default() -> Self {
+        Self {
+            id: "custom".to_owned(),
+            label: "Custom Process".to_owned(),
+            enabled: true,
+            base_fee: 10.0,
+            area_rate: 0.10,
+            min_fee: 0.0,
+            formula: FormulaTemplate::Standard,
+            qty_decay_enabled: false,
+        }
+    }
+}
+
+/// Default built-in post-processing options (`amt_blast`, `dye_dipping`, `paint_coating`, `laser_marking`).
+pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
+    vec![
+        PostProcessOptionConfig {
+            id: "amt_blast".to_owned(),
+            label: "AMT BLAST".to_owned(),
+            enabled: true,
+            base_fee: 20.0,
+            area_rate: 0.12,
+            min_fee: 0.0,
+            formula: FormulaTemplate::Standard,
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "dye_dipping".to_owned(),
+            label: "Dye Dipping".to_owned(),
+            enabled: true,
+            base_fee: 10.0,
+            area_rate: 0.08,
+            min_fee: 0.0,
+            formula: FormulaTemplate::Standard,
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "paint_coating".to_owned(),
+            label: "Spray Paint / UV Coat".to_owned(),
+            enabled: true,
+            base_fee: 35.0,
+            area_rate: 0.25,
+            min_fee: 0.0,
+            formula: FormulaTemplate::Standard,
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "laser_marking".to_owned(),
+            label: "Laser Marking".to_owned(),
+            enabled: true,
+            base_fee: 15.0,
+            area_rate: 0.0,
+            min_fee: 0.0,
+            formula: FormulaTemplate::FlatPerPart,
+            qty_decay_enabled: false,
+        },
+    ]
+}
+
+/// Optional per-finish surcharge multipliers or flat fees for paint finishes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaintFinishSurcharges {
+    pub shiny_surcharge: f64,
+    pub matt_surcharge: f64,
+    pub silk_matt_surcharge: f64,
+}
+
+impl Default for PaintFinishSurcharges {
+    fn default() -> Self {
+        Self {
+            shiny_surcharge: 0.0,
+            matt_surcharge: 0.0,
+            silk_matt_surcharge: 0.0,
+        }
+    }
+}
+
+impl PaintFinishSurcharges {
+    pub fn for_finish(&self, finish: PaintFinish) -> f64 {
+        let v = match finish {
+            PaintFinish::Shiny => self.shiny_surcharge,
+            PaintFinish::Matt => self.matt_surcharge,
+            PaintFinish::SilkMatt => self.silk_matt_surcharge,
+        };
+        if v.is_finite() { v.max(0.0) } else { 0.0 }
+    }
+}
+
+/// Gradual quantity price decay curve mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum QtyDecayMode {
+    /// No quantity discount (always `1.0×`).
+    #[default]
+    None,
+    /// Smooth power-law curve: `max(min_multiplier, min(cap_qty, qty)^power_exp)`.
+    PowerLaw,
+    /// Smooth exponential decay: `min_multiplier + (1 - min_multiplier) * exp(-exp_rate * (qty - 1))`.
+    Exponential,
+    /// Stepped quantity break tiers.
+    SteppedTiers,
+}
+
+impl QtyDecayMode {
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::PowerLaw,
+        Self::Exponential,
+        Self::SteppedTiers,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None (1.00×)",
+            Self::PowerLaw => "Power-Law (smooth)",
+            Self::Exponential => "Exponential (smooth)",
+            Self::SteppedTiers => "Stepped Tiers",
+        }
+    }
+}
+
+/// Single quantity break tier for [`QtyDecayMode::SteppedTiers`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QtyDecayTier {
+    pub min_qty: usize,
+    pub multiplier: f64,
+}
+
+impl Default for QtyDecayTier {
+    fn default() -> Self {
+        Self {
+            min_qty: 10,
+            multiplier: 0.90,
+        }
+    }
+}
+
+/// Gradual quantity price decay configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QtyDecayConfig {
+    pub mode: QtyDecayMode,
+    /// Negative power-law exponent (e.g. `-0.12`).
+    pub power_exp: f64,
+    /// Exponential decay rate `k` (e.g. `0.025`).
+    pub exp_rate: f64,
+    /// Minimum multiplier floor (`0.10..=1.0`, e.g. `0.55`).
+    pub min_multiplier: f64,
+    /// Maximum quantity considered for power-law / exponential decay.
+    pub cap_qty: usize,
+    /// Quantity break tiers for [`QtyDecayMode::SteppedTiers`].
+    pub tiers: Vec<QtyDecayTier>,
+}
+
+impl Default for QtyDecayConfig {
+    fn default() -> Self {
+        Self {
+            mode: QtyDecayMode::None,
+            power_exp: -0.12,
+            exp_rate: 0.025,
+            min_multiplier: 0.55,
+            cap_qty: 500,
+            tiers: vec![
+                QtyDecayTier { min_qty: 1, multiplier: 1.00 },
+                QtyDecayTier { min_qty: 10, multiplier: 0.92 },
+                QtyDecayTier { min_qty: 25, multiplier: 0.85 },
+                QtyDecayTier { min_qty: 50, multiplier: 0.78 },
+                QtyDecayTier { min_qty: 100, multiplier: 0.70 },
+            ],
+        }
+    }
+}
+
+impl QtyDecayConfig {
+    /// Compute the multiplier in `[min_multiplier, 1.0]` for `qty`.
+    pub fn multiplier_for_qty(&self, qty: usize) -> f64 {
+        if qty <= 1 {
+            return 1.0;
+        }
+        let floor = if self.min_multiplier.is_finite() {
+            self.min_multiplier.clamp(0.05, 1.0)
+        } else {
+            0.55
+        };
+        let cap = self.cap_qty.max(1);
+        let q = qty.min(cap) as f64;
+        match self.mode {
+            QtyDecayMode::None => 1.0,
+            QtyDecayMode::PowerLaw => {
+                let exp = if self.power_exp.is_finite() {
+                    self.power_exp.clamp(-2.0, 0.0)
+                } else {
+                    -0.12
+                };
+                q.powf(exp).clamp(floor, 1.0)
+            }
+            QtyDecayMode::Exponential => {
+                let k = if self.exp_rate.is_finite() {
+                    self.exp_rate.clamp(0.0, 2.0)
+                } else {
+                    0.025
+                };
+                (floor + (1.0 - floor) * (-k * (q - 1.0)).exp()).clamp(floor, 1.0)
+            }
+            QtyDecayMode::SteppedTiers => {
+                let mut best = 1.0;
+                let mut best_min = 0usize;
+                for t in &self.tiers {
+                    if qty >= t.min_qty && t.min_qty >= best_min {
+                        best_min = t.min_qty;
+                        if t.multiplier.is_finite() {
+                            best = t.multiplier.clamp(0.05, 1.0);
+                        }
+                    }
+                }
+                best.max(floor)
+            }
+        }
+    }
+}
+
 /// Editable quoting configuration & persisted branding settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -203,6 +550,28 @@ pub struct QuotingConfig {
     pub laser_base_fee: f64,
     /// Include the itemized parts & post-processing table in exported HTML/PDF quotes (default `true`).
     pub include_parts_table: bool,
+    /// Editable SLS material catalog (replaces hardcoded `SLS_MATERIALS`).
+    #[serde(default)]
+    pub materials: Vec<MaterialEntry>,
+    /// Editable per-machine pricing presets (replaces hardcoded `machine_pricing_spec`).
+    #[serde(default)]
+    pub machines: Vec<MachinePricingEntry>,
+    /// Editable threaded insert catalog (replaces hardcoded `THREADED_INSERT_CATALOG`).
+    #[serde(default)]
+    pub inserts: Vec<InsertCatalogItem>,
+    /// Editable post-processing rules & formula templates.
+    #[serde(default)]
+    pub post_processes: Vec<PostProcessOptionConfig>,
+    /// Optional per-finish surcharges for Spray Paint / UV Coat.
+    pub paint_finish_surcharges: PaintFinishSurcharges,
+    /// Configurable dye color presets shown in UI.
+    pub dye_presets: Vec<String>,
+    /// Configurable paint color presets shown in UI.
+    pub paint_presets: Vec<String>,
+    /// Gradual quantity price decay applied to part unit base pricing.
+    pub part_qty_decay: QtyDecayConfig,
+    /// Gradual quantity price decay applied to post-processing / inserts when enabled per option.
+    pub addon_qty_decay: QtyDecayConfig,
 }
 
 impl Default for QuotingConfig {
@@ -231,6 +600,26 @@ impl Default for QuotingConfig {
             paint_area_rate: 0.25,
             laser_base_fee: 15.0,
             include_parts_table: true,
+            materials: default_materials(),
+            machines: default_machine_pricings(),
+            inserts: default_insert_catalog(),
+            post_processes: default_post_processes(),
+            paint_finish_surcharges: PaintFinishSurcharges::default(),
+            dye_presets: vec![
+                "Black".to_owned(),
+                "Grey".to_owned(),
+                "Blue".to_owned(),
+                "Red".to_owned(),
+            ],
+            paint_presets: vec![
+                "Black".to_owned(),
+                "White".to_owned(),
+                "Grey".to_owned(),
+                "Red".to_owned(),
+                "Blue".to_owned(),
+            ],
+            part_qty_decay: QtyDecayConfig::default(),
+            addon_qty_decay: QtyDecayConfig::default(),
         }
     }
 }
@@ -243,9 +632,54 @@ impl QuotingConfig {
         cfg
     }
 
-    /// Overwrite machine-dependent rate/margin fields with defaults for `machine`,
-    /// preserving branding (`company_name`, `logo_png_path`, `currency_code`).
+    /// Look up a material by `id` from `self.materials`, falling back to `PA2200` / first entry.
+    pub fn material_entry_by_id(&self, id: &str) -> MaterialEntry {
+        if let Some(m) = self.materials.iter().find(|m| m.id.eq_ignore_ascii_case(id)) {
+            return m.clone();
+        }
+        if let Some(m) = self.materials.first() {
+            return m.clone();
+        }
+        MaterialEntry::from_static(material_by_id(id))
+    }
+
+    /// Look up a post-processing option config by `id`.
+    pub fn post_process_by_id(&self, id: &str) -> Option<&PostProcessOptionConfig> {
+        self.post_processes.iter().find(|p| p.id == id)
+    }
+
+    /// Look up an insert catalog item by `id` or `thread`.
+    pub fn insert_item_by_key(&self, key: &str) -> Option<&InsertCatalogItem> {
+        self.inserts
+            .iter()
+            .find(|i| i.id.eq_ignore_ascii_case(key) || i.thread.eq_ignore_ascii_case(key))
+    }
+
+    /// Overwrite machine-dependent rate/margin fields with the persisted machine entry
+    /// (or built-in fallback), preserving branding and catalogs.
     pub fn apply_machine_defaults(&mut self, machine: &MachineProfile) {
+        let m_name = machine.name();
+        let m_lower = m_name.to_ascii_lowercase();
+        if let Some(entry) = self
+            .machines
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(m_name))
+            .or_else(|| {
+                self.machines.iter().find(|e| {
+                    let en = e.name.to_ascii_lowercase();
+                    (!en.is_empty() && m_lower.contains(&en)) || en.contains(&m_lower)
+                })
+            })
+        {
+            self.machine_cost_per_hr = entry.machine_cost_per_hr;
+            self.build_rate_mm_per_hr = entry.build_rate_mm_per_hr;
+            self.setup_hrs = entry.setup_hrs;
+            self.pillow_z_mm = entry.pillow_z_mm;
+            self.build_margin = entry.build_margin;
+            self.part_margin = entry.part_margin;
+            self.part_min_price = entry.part_min_price;
+            return;
+        }
         let spec = machine_pricing_spec(machine);
         self.machine_cost_per_hr = spec.machine_cost_per_hr;
         self.build_rate_mm_per_hr = spec.build_rate_mm_per_hr;
@@ -256,6 +690,25 @@ impl QuotingConfig {
         self.part_min_price = spec.part_min_price;
     }
 
+    /// Keep flat post-processing fee fields synchronized with `self.post_processes`.
+    pub fn sync_flat_fees_from_post_processes(&mut self) {
+        if let Some((b, r)) = self.post_process_by_id("amt_blast").map(|p| (p.base_fee, p.area_rate)) {
+            self.amt_base_fee = b;
+            self.amt_area_rate = r;
+        }
+        if let Some((b, r)) = self.post_process_by_id("dye_dipping").map(|p| (p.base_fee, p.area_rate)) {
+            self.dye_base_fee = b;
+            self.dye_area_rate = r;
+        }
+        if let Some((b, r)) = self.post_process_by_id("paint_coating").map(|p| (p.base_fee, p.area_rate)) {
+            self.paint_base_fee = b;
+            self.paint_area_rate = r;
+        }
+        if let Some(b) = self.post_process_by_id("laser_marking").map(|p| p.base_fee) {
+            self.laser_base_fee = b;
+        }
+    }
+
     /// Clamp all numeric parameters into safe, finite ranges.
     pub fn sanitized(&self) -> Self {
         let clamp = |v: f64, def: f64, lo: f64, hi: f64| {
@@ -263,6 +716,97 @@ impl QuotingConfig {
         };
         let currency = self.currency_code.trim();
         let company = self.company_name.trim();
+        let materials = if self.materials.is_empty() {
+            default_materials()
+        } else {
+            self.materials
+                .iter()
+                .map(|m| MaterialEntry {
+                    id: m.id.trim().to_owned(),
+                    short_code: m.short_code.trim().to_owned(),
+                    name: m.name.trim().to_owned(),
+                    bulk_density_g_cm3: clamp(m.bulk_density_g_cm3, 0.45, 0.05, 10.0),
+                    sintered_density_g_cm3: clamp(m.sintered_density_g_cm3, 0.93, 0.05, 25.0),
+                    powder_price_per_kg: clamp(m.powder_price_per_kg, 200.0, 0.0, 100_000.0),
+                    recovery_rate: clamp(m.recovery_rate, 0.50, 0.0, 1.0),
+                    enabled: m.enabled,
+                })
+                .collect()
+        };
+        let machines = if self.machines.is_empty() {
+            default_machine_pricings()
+        } else {
+            self.machines
+                .iter()
+                .map(|m| MachinePricingEntry {
+                    name: m.name.trim().to_owned(),
+                    pillow_z_mm: clamp(m.pillow_z_mm, 2.0, 0.0, 200.0),
+                    machine_cost_per_hr: clamp(m.machine_cost_per_hr, 200.0, 0.0, 100_000.0),
+                    build_rate_mm_per_hr: clamp(m.build_rate_mm_per_hr, 16.0, 0.5, 500.0),
+                    setup_hrs: clamp(m.setup_hrs, 2.0, 0.0, 100.0),
+                    build_margin: clamp(m.build_margin, 1.2, 1.0, 20.0),
+                    part_margin: clamp(m.part_margin, 1.3, 1.0, 20.0),
+                    part_min_price: clamp(m.part_min_price, 30.0, 0.0, 100_000.0),
+                })
+                .collect()
+        };
+        let inserts = if self.inserts.is_empty() {
+            default_insert_catalog()
+        } else {
+            self.inserts
+                .iter()
+                .map(|i| InsertCatalogItem {
+                    id: i.id.trim().to_owned(),
+                    thread: i.thread.trim().to_owned(),
+                    name: i.name.trim().to_owned(),
+                    unit_hw_cost: clamp(i.unit_hw_cost, 1.0, 0.0, 10_000.0),
+                    unit_labor_cost: clamp(i.unit_labor_cost, 2.0, 0.0, 10_000.0),
+                    enabled: i.enabled,
+                    qty_decay_enabled: i.qty_decay_enabled,
+                })
+                .collect()
+        };
+        let amt_base = clamp(self.amt_base_fee, 20.0, 0.0, 10_000.0);
+        let amt_area = clamp(self.amt_area_rate, 0.12, 0.0, 1_000.0);
+        let dye_base = clamp(self.dye_base_fee, 10.0, 0.0, 10_000.0);
+        let dye_area = clamp(self.dye_area_rate, 0.08, 0.0, 1_000.0);
+        let paint_base = clamp(self.paint_base_fee, 35.0, 0.0, 10_000.0);
+        let paint_area = clamp(self.paint_area_rate, 0.25, 0.0, 1_000.0);
+        let laser_base = clamp(self.laser_base_fee, 15.0, 0.0, 10_000.0);
+        let post_processes = if self.post_processes.is_empty() {
+            let mut defs = default_post_processes();
+            if let Some(p) = defs.iter_mut().find(|p| p.id == "amt_blast") {
+                p.base_fee = amt_base;
+                p.area_rate = amt_area;
+            }
+            if let Some(p) = defs.iter_mut().find(|p| p.id == "dye_dipping") {
+                p.base_fee = dye_base;
+                p.area_rate = dye_area;
+            }
+            if let Some(p) = defs.iter_mut().find(|p| p.id == "paint_coating") {
+                p.base_fee = paint_base;
+                p.area_rate = paint_area;
+            }
+            if let Some(p) = defs.iter_mut().find(|p| p.id == "laser_marking") {
+                p.base_fee = laser_base;
+            }
+            defs
+        } else {
+            self.post_processes
+                .iter()
+                .map(|p| PostProcessOptionConfig {
+                    id: p.id.trim().to_owned(),
+                    label: p.label.trim().to_owned(),
+                    enabled: p.enabled,
+                    base_fee: clamp(p.base_fee, 0.0, 0.0, 10_000.0),
+                    area_rate: clamp(p.area_rate, 0.0, 0.0, 1_000.0),
+                    min_fee: clamp(p.min_fee, 0.0, 0.0, 10_000.0),
+                    formula: p.formula.clone(),
+                    qty_decay_enabled: p.qty_decay_enabled,
+                })
+                .collect()
+        };
+
         Self {
             currency_code: if currency.is_empty() {
                 "ILS".to_owned()
@@ -286,14 +830,27 @@ impl QuotingConfig {
             handling_exp: clamp(self.handling_exp, -0.482, -5.0, 5.0),
             handling_min_per_part: clamp(self.handling_min_per_part, 10.0, 0.0, 100_000.0),
             handling_cap_qty: self.handling_cap_qty.clamp(1, 100_000),
-            amt_base_fee: clamp(self.amt_base_fee, 20.0, 0.0, 10_000.0),
-            amt_area_rate: clamp(self.amt_area_rate, 0.12, 0.0, 1_000.0),
-            dye_base_fee: clamp(self.dye_base_fee, 10.0, 0.0, 10_000.0),
-            dye_area_rate: clamp(self.dye_area_rate, 0.08, 0.0, 1_000.0),
-            paint_base_fee: clamp(self.paint_base_fee, 35.0, 0.0, 10_000.0),
-            paint_area_rate: clamp(self.paint_area_rate, 0.25, 0.0, 1_000.0),
-            laser_base_fee: clamp(self.laser_base_fee, 15.0, 0.0, 10_000.0),
+            amt_base_fee: amt_base,
+            amt_area_rate: amt_area,
+            dye_base_fee: dye_base,
+            dye_area_rate: dye_area,
+            paint_base_fee: paint_base,
+            paint_area_rate: paint_area,
+            laser_base_fee: laser_base,
             include_parts_table: self.include_parts_table,
+            materials,
+            machines,
+            inserts,
+            post_processes,
+            paint_finish_surcharges: PaintFinishSurcharges {
+                shiny_surcharge: clamp(self.paint_finish_surcharges.shiny_surcharge, 0.0, 0.0, 10_000.0),
+                matt_surcharge: clamp(self.paint_finish_surcharges.matt_surcharge, 0.0, 0.0, 10_000.0),
+                silk_matt_surcharge: clamp(self.paint_finish_surcharges.silk_matt_surcharge, 0.0, 0.0, 10_000.0),
+            },
+            dye_presets: self.dye_presets.clone(),
+            paint_presets: self.paint_presets.clone(),
+            part_qty_decay: self.part_qty_decay.clone(),
+            addon_qty_decay: self.addon_qty_decay.clone(),
         }
     }
 }
@@ -405,7 +962,7 @@ pub struct BuildReport {
     pub metadata: BedMetadata,
     pub machine_name: String,
     pub machine_size_mm: [f32; 3],
-    pub material: SlsMaterial,
+    pub material: MaterialEntry,
     pub config: QuotingConfig,
     pub included_parts: Vec<ReportPartRow>,
     /// Consolidated per-part quote lines (with post-process options itemized as add-on lines).
@@ -481,7 +1038,7 @@ impl BuildReport {
     /// Generate a report for all visible parts inside `job`'s machine using `config`.
     pub fn generate_with_config(job: &BuildJob, raw_config: &QuotingConfig) -> Self {
         let config = raw_config.sanitized();
-        let material = *material_by_id(&job.material_id);
+        let material = config.material_entry_by_id(&job.material_id);
         let machine_size_mm = job.machine.size_mm();
 
         let mut included_parts = Vec::new();
@@ -506,6 +1063,7 @@ impl BuildReport {
             area_cm2: f64,
             is_manifold: bool,
             finishing_badges: Vec<String>,
+            quoting: PartQuotingParams,
             addon_items: Vec<(String, f64, bool)>,
             fin_cost_per_part: f64,
             ins_cost_per_part: f64,
@@ -538,16 +1096,6 @@ impl BuildReport {
                 let vol_cm3 = proto.mesh.volume_mm3 / 1_000.0;
                 let area_cm2 = proto.mesh.surface_area_mm2 / 100.0;
                 let is_manifold = manifold::analyze_mesh(&proto.mesh).is_watertight_manifold();
-                let addon_items = compute_part_addon_items(area_cm2, &proto.quoting, &config);
-                let mut fin_cost_per_part = 0.0_f64;
-                let mut ins_cost_per_part = 0.0_f64;
-                for &(_, cost, is_insert) in &addon_items {
-                    if is_insert {
-                        ins_cost_per_part += cost;
-                    } else {
-                        fin_cost_per_part += cost;
-                    }
-                }
                 let lb = proto.mesh.bounds;
                 let new_idx = part_groups.len();
                 group_index.insert(inst.part_id.0, new_idx);
@@ -564,9 +1112,10 @@ impl BuildReport {
                     area_cm2,
                     is_manifold,
                     finishing_badges: proto.quoting.badges(),
-                    addon_items,
-                    fin_cost_per_part,
-                    ins_cost_per_part,
+                    quoting: proto.quoting.clone(),
+                    addon_items: Vec::new(),
+                    fin_cost_per_part: 0.0,
+                    ins_cost_per_part: 0.0,
                 });
                 new_idx
             };
@@ -577,11 +1126,7 @@ impl BuildReport {
             let vol_cm3 = group.volume_cm3;
             let area_cm2 = group.area_cm2;
             let is_manifold = group.is_manifold;
-            let fin_cost = group.fin_cost_per_part;
-            let ins_cost = group.ins_cost_per_part;
 
-            finishing_total_cost += fin_cost;
-            inserts_total_cost += ins_cost;
             for ins in &proto.quoting.inserts {
                 if ins.qty_per_part > 0 {
                     let key = if ins.thread.trim().is_empty() {
@@ -615,13 +1160,44 @@ impl BuildReport {
                 max_z_mm: wb[1][2],
                 is_manifold,
                 finishing_badges: group.finishing_badges.clone(),
-                addons_cost: fin_cost + ins_cost,
+                addons_cost: 0.0,
                 unit_price: 0.0,
             });
             included_part_group_indices.push(idx);
         }
 
         let n = included_parts.len();
+        for group in &mut part_groups {
+            let addon_items = compute_part_addon_items_with_context(
+                group.area_cm2,
+                group.volume_cm3,
+                group.size_mm,
+                group.qty,
+                n,
+                &group.quoting,
+                &config,
+            );
+            let mut fin_cost_per_part = 0.0_f64;
+            let mut ins_cost_per_part = 0.0_f64;
+            for &(_, cost, is_insert) in &addon_items {
+                if is_insert {
+                    ins_cost_per_part += cost;
+                } else {
+                    fin_cost_per_part += cost;
+                }
+            }
+            group.addon_items = addon_items;
+            group.fin_cost_per_part = fin_cost_per_part;
+            group.ins_cost_per_part = ins_cost_per_part;
+            let qf = group.qty as f64;
+            finishing_total_cost += fin_cost_per_part * qf;
+            inserts_total_cost += ins_cost_per_part * qf;
+        }
+        for (row, &g_idx) in included_parts.iter_mut().zip(&included_part_group_indices) {
+            if let Some(g) = part_groups.get(g_idx) {
+                row.addons_cost = g.fin_cost_per_part + g.ins_cost_per_part;
+            }
+        }
         let outbox_mm = if n == 0 {
             [0.0, 0.0, 0.0]
         } else {
@@ -632,12 +1208,12 @@ impl BuildReport {
             ]
         };
 
-        let pricing = compute_pentaho_pricing(
+        let pricing = compute_pentaho_pricing_entry(
             n,
             outbox_mm,
             total_part_volume_cm3,
             [f64::from(machine_size_mm[0]), f64::from(machine_size_mm[1])],
-            material,
+            &material,
             &config,
         );
 
@@ -660,16 +1236,19 @@ impl BuildReport {
             .iter()
             .map(|g| (g.qty, g.size_mm, g.volume_cm3))
             .collect();
-        let group_base_costs = allocate_part_base_unit_costs(
+        let group_base_costs = allocate_part_base_unit_costs_entry(
             &group_metrics,
             pricing.handling_cost,
             pricing.material_parts_cost,
             pricing.printing_parts_cost,
-            material,
+            &material,
         );
         for (row, &g_idx) in included_parts.iter_mut().zip(&included_part_group_indices) {
             let base_cost = group_base_costs.get(g_idx).copied().unwrap_or(0.0);
-            row.unit_price = ((base_cost + row.addons_cost) * config.part_margin)
+            let qty = part_groups.get(g_idx).map_or(1, |g| g.qty);
+            let decay_mult = config.part_qty_decay.multiplier_for_qty(qty);
+            row.unit_price = ((base_cost * config.part_margin) * decay_mult
+                + row.addons_cost * config.part_margin)
                 .max(config.part_min_price);
         }
 
@@ -681,7 +1260,8 @@ impl BuildReport {
         for (g_idx, group) in part_groups.into_iter().enumerate() {
             let qty_f = group.qty as f64;
             let base_cost = group_base_costs.get(g_idx).copied().unwrap_or(0.0);
-            let base_unit = (base_cost * config.part_margin).max(config.part_min_price);
+            let decay_mult = config.part_qty_decay.multiplier_for_qty(group.qty);
+            let base_unit = ((base_cost * config.part_margin) * decay_mult).max(config.part_min_price);
             if group.addon_items.is_empty() {
                 quote_lines.push(QuoteLineItem {
                     part_id: group.part_id,
@@ -792,7 +1372,7 @@ impl BuildReport {
             metadata: job.metadata.clone(),
             machine_name: job.machine.name().to_owned(),
             machine_size_mm,
-            material,
+            material: material.clone(),
             config,
             included_parts,
             quote_lines,
@@ -1218,7 +1798,7 @@ impl BuildReport {
 </body>\n\
 </html>\n",
             machine = escape_xml(&self.machine_name),
-            mat_code = escape_xml(self.material.short_code),
+            mat_code = escape_xml(&self.material.short_code),
             header_brand = header_brand,
             created_at = escape_xml(&self.created_at),
             meta_strip_html = meta_strip_html,
@@ -1271,7 +1851,7 @@ impl BuildReport {
             out,
             "Machine,{}\nMaterial,{}\nCurrency,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Inserts,{}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Price,{:.2}\n\nQty,Line Type,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Line Total,Manifold\n",
             csv_cell(&self.machine_name),
-            csv_cell(self.material.name),
+            csv_cell(&self.material.name),
             csv_cell(&self.config.currency_code),
             self.included_parts.len(),
             self.excluded_oob_count,
@@ -1366,12 +1946,66 @@ pub fn compute_part_addon_items(
     quoting: &PartQuotingParams,
     cfg: &QuotingConfig,
 ) -> Vec<(String, f64, bool)> {
+    compute_part_addon_items_with_context(area_cm2, 0.0, [0.0; 3], 1, 1, quoting, cfg)
+}
+
+/// Enumerate individual pre-margin finishing & insert add-on items `(label, cost_per_part, is_insert)`
+/// with full part geometry, quantity, formula evaluation, and quantity decay support.
+pub fn compute_part_addon_items_with_context(
+    area_cm2: f64,
+    volume_cm3: f64,
+    size_mm: [f32; 3],
+    part_qty: usize,
+    build_qty: usize,
+    quoting: &PartQuotingParams,
+    cfg: &QuotingConfig,
+) -> Vec<(String, f64, bool)> {
     let area = if area_cm2.is_finite() { area_cm2.max(0.0) } else { 0.0 };
+    let vol = if volume_cm3.is_finite() { volume_cm3.max(0.0) } else { 0.0 };
+    let dx = f64::from(size_mm[0]).max(0.0);
+    let dy = f64::from(size_mm[1]).max(0.0);
+    let dz = f64::from(size_mm[2]).max(0.0);
+    let bbox_vol = (dx * dy * dz) / 1_000.0;
+    let qty_f = part_qty.max(1) as f64;
+    let build_qty_f = build_qty.max(1) as f64;
+    let addon_decay = cfg.addon_qty_decay.multiplier_for_qty(part_qty.max(1));
+
+    let eval_pp = |id: &str, def_base: f64, def_rate: f64| -> f64 {
+        if let Some(pp) = cfg.post_process_by_id(id) {
+            if !pp.enabled {
+                return 0.0;
+            }
+            let ctx = FormulaContext {
+                base: pp.base_fee,
+                rate: pp.area_rate,
+                min_fee: pp.min_fee,
+                area,
+                volume: vol,
+                bbox_vol,
+                x: dx,
+                y: dy,
+                z: dz,
+                qty: qty_f,
+                build_qty: build_qty_f,
+                hw: 0.0,
+                labor: 0.0,
+            };
+            let raw = pp.formula.evaluate(&ctx);
+            if pp.qty_decay_enabled {
+                raw * addon_decay
+            } else {
+                raw
+            }
+        } else {
+            def_base + area * def_rate
+        }
+    };
+
     let mut items = Vec::new();
     if quoting.amt_blast {
         items.push((
             "AMT BLAST".to_owned(),
-            cfg.amt_base_fee + area * cfg.amt_area_rate,
+            eval_pp("amt_blast", cfg.amt_base_fee, cfg.amt_area_rate),
             false,
         ));
     }
@@ -1382,25 +2016,46 @@ pub fn compute_part_addon_items(
         } else {
             format!("Dye: {color}")
         };
-        items.push((label, cfg.dye_base_fee + area * cfg.dye_area_rate, false));
-    }
-    if quoting.paint_coating {
         items.push((
-            quoting.paint_label(),
-            cfg.paint_base_fee + area * cfg.paint_area_rate,
+            label,
+            eval_pp("dye_dipping", cfg.dye_base_fee, cfg.dye_area_rate),
             false,
         ));
     }
+    if quoting.paint_coating {
+        let mut cost = eval_pp("paint_coating", cfg.paint_base_fee, cfg.paint_area_rate);
+        for &finish in &quoting.paint_finishes {
+            cost += cfg.paint_finish_surcharges.for_finish(finish);
+        }
+        items.push((quoting.paint_label(), cost, false));
+    }
     if quoting.laser_marking {
-        items.push((quoting.laser_label(), cfg.laser_base_fee, false));
+        items.push((
+            quoting.laser_label(),
+            eval_pp("laser_marking", cfg.laser_base_fee, 0.0),
+            false,
+        ));
     }
     for ins in &quoting.inserts {
         if ins.qty_per_part > 0 {
             let thread = ins.thread.trim();
             let label = if thread.is_empty() { "Insert" } else { thread };
+            let (unit_cost, decay_on) = if ins.use_db_pricing {
+                if let Some(db_item) = cfg.insert_item_by_key(thread) {
+                    (
+                        db_item.unit_hw_cost.max(0.0) + db_item.unit_labor_cost.max(0.0),
+                        db_item.qty_decay_enabled,
+                    )
+                } else {
+                    (ins.unit_hw_cost.max(0.0) + ins.unit_labor_cost.max(0.0), false)
+                }
+            } else {
+                (ins.unit_hw_cost.max(0.0) + ins.unit_labor_cost.max(0.0), false)
+            };
+            let mult = if decay_on { addon_decay } else { 1.0 };
             items.push((
                 format!("{}x {label}", ins.qty_per_part),
-                ins.cost_per_part(),
+                f64::from(ins.qty_per_part) * unit_cost * mult,
                 true,
             ));
         }
@@ -1461,6 +2116,24 @@ pub fn allocate_part_base_unit_costs(
     material_parts_cost: f64,
     printing_parts_cost: f64,
     material: SlsMaterial,
+) -> Vec<f64> {
+    let entry = MaterialEntry::from_static(&material);
+    allocate_part_base_unit_costs_entry(
+        groups,
+        handling_cost,
+        material_parts_cost,
+        printing_parts_cost,
+        &entry,
+    )
+}
+
+/// Editable [`MaterialEntry`] variant of [`allocate_part_base_unit_costs`].
+pub fn allocate_part_base_unit_costs_entry(
+    groups: &[(usize, [f32; 3], f64)],
+    handling_cost: f64,
+    material_parts_cost: f64,
+    printing_parts_cost: f64,
+    material: &MaterialEntry,
 ) -> Vec<f64> {
     let total_qty: usize = groups.iter().map(|&(q, _, _)| q).sum();
     if total_qty == 0 {
@@ -1546,6 +2219,26 @@ pub fn compute_pentaho_pricing(
     total_part_volume_cm3: f64,
     bed_xy_mm: [f64; 2],
     material: SlsMaterial,
+    cfg: &QuotingConfig,
+) -> PentahoPricing {
+    let entry = MaterialEntry::from_static(&material);
+    compute_pentaho_pricing_entry(
+        part_count,
+        outbox_mm,
+        total_part_volume_cm3,
+        bed_xy_mm,
+        &entry,
+        cfg,
+    )
+}
+
+/// Editable [`MaterialEntry`] variant of [`compute_pentaho_pricing`].
+pub fn compute_pentaho_pricing_entry(
+    part_count: usize,
+    outbox_mm: [f64; 3],
+    total_part_volume_cm3: f64,
+    bed_xy_mm: [f64; 2],
+    material: &MaterialEntry,
     cfg: &QuotingConfig,
 ) -> PentahoPricing {
     if part_count == 0 {
@@ -1721,6 +2414,112 @@ pub(crate) fn csv_cell(s: &str) -> String {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_owned()
+    }
+}
+
+/// Input geometry & options for live single-part / sample quoting preview.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SamplePartQuoteInput {
+    pub name: String,
+    pub size_mm: [f32; 3],
+    pub volume_cm3: f64,
+    pub area_cm2: f64,
+    pub qty: usize,
+    pub quoting: PartQuotingParams,
+}
+
+impl Default for SamplePartQuoteInput {
+    fn default() -> Self {
+        Self {
+            name: "Sample Bracket".to_owned(),
+            size_mm: [50.0, 40.0, 30.0],
+            volume_cm3: 25.0,
+            area_cm2: 85.0,
+            qty: 1,
+            quoting: PartQuotingParams::default(),
+        }
+    }
+}
+
+/// Live breakdown returned by [`compute_sample_part_quote`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SamplePartQuotePreview {
+    pub handling_per_part: f64,
+    pub material_per_part: f64,
+    pub printing_per_part: f64,
+    pub base_print_quoted_before_decay: f64,
+    pub part_qty_decay_multiplier: f64,
+    pub base_print_quoted: f64,
+    pub addon_items: Vec<(String, f64, bool)>,
+    pub addons_quoted_per_part: f64,
+    pub unit_price: f64,
+    pub line_total: f64,
+}
+
+/// Compute a live quote breakdown for a single sample or imported part at `input.qty`.
+pub fn compute_sample_part_quote(
+    input: &SamplePartQuoteInput,
+    bed_xy_mm: [f64; 2],
+    material_id: &str,
+    raw_cfg: &QuotingConfig,
+) -> SamplePartQuotePreview {
+    let cfg = raw_cfg.sanitized();
+    let material = cfg.material_entry_by_id(material_id);
+    let qty = input.qty.max(1);
+    let qty_f = qty as f64;
+    let dx = f64::from(input.size_mm[0]).max(1.0);
+    let dy = f64::from(input.size_mm[1]).max(1.0);
+    let dz = f64::from(input.size_mm[2]).max(1.0);
+    // Estimate a realistic compact nesting footprint for `qty` copies on the bed.
+    let cols = (bed_xy_mm[0] / dx).floor().max(1.0);
+    let rows = (bed_xy_mm[1] / dy).floor().max(1.0);
+    let per_layer = (cols * rows).max(1.0);
+    let layers = (qty_f / per_layer).ceil().max(1.0);
+    let outbox_x = (qty_f.min(cols) * dx).min(bed_xy_mm[0].max(dx));
+    let outbox_y = (((qty_f / cols).ceil()).min(rows) * dy).min(bed_xy_mm[1].max(dy));
+    let outbox_z = layers * dz;
+
+    let pricing = compute_pentaho_pricing_entry(
+        qty,
+        [outbox_x, outbox_y, outbox_z],
+        input.volume_cm3.max(0.0) * qty_f,
+        bed_xy_mm,
+        &material,
+        &cfg,
+    );
+
+    let handling_per_part = pricing.handling_cost / qty_f;
+    let material_per_part = pricing.material_parts_cost / qty_f;
+    let printing_per_part = pricing.printing_parts_cost / qty_f;
+    let base_cost = handling_per_part + material_per_part + printing_per_part;
+    let base_before_decay = base_cost * cfg.part_margin;
+    let decay_mult = cfg.part_qty_decay.multiplier_for_qty(qty);
+    let base_print_quoted = (base_before_decay * decay_mult).max(cfg.part_min_price);
+
+    let addon_items = compute_part_addon_items_with_context(
+        input.area_cm2,
+        input.volume_cm3,
+        input.size_mm,
+        qty,
+        qty,
+        &input.quoting,
+        &cfg,
+    );
+    let addons_cost: f64 = addon_items.iter().map(|&(_, c, _)| c).sum();
+    let addons_quoted_per_part = addons_cost * cfg.part_margin;
+    let unit_price = (base_print_quoted + addons_quoted_per_part).max(cfg.part_min_price);
+
+    SamplePartQuotePreview {
+        handling_per_part,
+        material_per_part,
+        printing_per_part,
+        base_print_quoted_before_decay: base_before_decay,
+        part_qty_decay_multiplier: decay_mult,
+        base_print_quoted,
+        addon_items,
+        addons_quoted_per_part,
+        unit_price,
+        line_total: unit_price * qty_f,
     }
 }
 
