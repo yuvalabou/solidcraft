@@ -3260,7 +3260,6 @@ impl NestCraftApp {
             latest_instance_profile: None,
         };
         self.nest3d_profile = Some(nestcraft_core::nest3d::Nest3dProfile::default());
-        self.nest3d_profiler_open = true;
 
         let cancel_bg = Arc::clone(&cancel);
         let stop_bg = Arc::clone(&stop_and_apply);

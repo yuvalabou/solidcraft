@@ -85,18 +85,6 @@ impl NestCraftApp {
                 });
             });
 
-            if self.nest2d_config.target == nestcraft_core::nest2d::Nest2dTarget::ToPlatform {
-                row(ui, "Wall Margin", |ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut self.nest2d_config.wall_margin_mm)
-                            .range(0.0..=50.0)
-                            .speed(0.5)
-                            .suffix(" mm"),
-                    )
-                    .backing_on_hover_text("Keep-in margin from platform X/Y edges");
-                });
-            }
-
             row(ui, "Z Rotation", |ui| {
                 ui.push_id("nest2d_rot_seg", |ui| {
                     segmented_enum(

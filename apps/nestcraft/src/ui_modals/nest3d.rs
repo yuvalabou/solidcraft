@@ -22,7 +22,7 @@ impl NestCraftApp {
         let [_, _, machine_z] = self.job.machine.size_mm();
         let min_z_floor = self.nest3d_config.min_z_mm.max(0.0);
         let max_z_ceiling =
-            (machine_z - self.nest3d_config.wall_margin_mm.max(0.0)).max(min_z_floor + 1.0);
+            (machine_z - self.job.wall_margin_mm.max(0.0)).max(min_z_floor + 1.0);
         let has_selection = !self.selected_set.is_empty();
 
         let max_body_h = (ctx.content_rect().height() - 190.0).clamp(240.0, 560.0);
@@ -309,25 +309,13 @@ impl NestCraftApp {
                                     });
                                 });
 
-                                row(ui, "Margins", |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label("Wall");
-                                        ui.add(
-                                            egui::DragValue::new(
-                                                &mut self.nest3d_config.wall_margin_mm,
-                                            )
-                                            .range(0.0..=50.0)
+                                row(ui, "Min Z", |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.nest3d_config.min_z_mm)
+                                            .range(0.0..=100.0)
                                             .speed(0.5)
                                             .suffix(" mm"),
-                                        );
-                                        ui.label("Min Z");
-                                        ui.add(
-                                            egui::DragValue::new(&mut self.nest3d_config.min_z_mm)
-                                                .range(0.0..=100.0)
-                                                .speed(0.5)
-                                                .suffix(" mm"),
-                                        );
-                                    });
+                                    );
                                 });
 
                                 solidcraft_ui_kit::with_row_label_tooltip(
