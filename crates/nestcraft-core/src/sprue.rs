@@ -10,7 +10,7 @@ use rapier3d::glamx::{Mat3, Quat, Vec3};
 
 use crate::label::GlobalAxisSide;
 use crate::model::{
-    Aabb, BuildJob, GroupId, IDENTITY_TRANSFORM, InstanceId, PartId, Transform3x4, TriMesh,
+    Aabb, BuildJob, GroupId, IDENTITY_TRANSFORM, InstanceId, Transform3x4, TriMesh,
     clamp_finite, orthonormal_basis, transform_point,
 };
 use crate::text_mesh::{TextAlign, TextMeshOptions, build_text_mesh, measure_text_mm};
@@ -169,10 +169,6 @@ pub struct SprueMetrics {
     pub effective_spacing_mm: f32,
     /// Effective branch length from part surface to hub/spine surface (mm).
     pub effective_branch_length_mm: f32,
-    /// Resolved world-space anchor point on slot 0.
-    pub anchor_point: [f32; 3],
-    /// Resolved world-space outward branch direction on slot 0.
-    pub anchor_dir: [f32; 3],
 }
 
 /// Live preview payload used by both Sprue Studio rendering and final [`create_sprue_cluster`].
@@ -193,8 +189,6 @@ pub struct SpruePreview {
 pub struct SprueCreateResult {
     /// Auto-created `PartGroup` containing all part copies and the sprue mesh.
     pub group_id: GroupId,
-    /// Prototype ID of the generated sprue/spine mesh.
-    pub sprue_part_id: PartId,
     /// Instance ID of the generated sprue/spine mesh.
     pub sprue_instance_id: InstanceId,
     /// All part instance IDs in the cluster (including the original primary instance).
@@ -687,8 +681,6 @@ pub fn compute_sprue_preview(
         cluster_size_mm,
         effective_spacing_mm,
         effective_branch_length_mm,
-        anchor_point: anchor_pt,
-        anchor_dir: branch_dir,
     };
 
     Ok(SpruePreview {
@@ -777,7 +769,6 @@ pub fn create_sprue_cluster(
 
     Ok(SprueCreateResult {
         group_id: gid,
-        sprue_part_id: sprue_pid,
         sprue_instance_id: sprue_iid,
         part_instance_ids,
         lifted_z_mm: lift,

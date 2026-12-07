@@ -12,11 +12,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rapier3d::glamx::{DMat3, DVec3, Mat3, Vec3};
+use rapier3d::glamx::{DMat3, DVec3, Vec3};
 use rayon::prelude::*;
 
 use crate::model::{
-    BuildJob, InstanceId, PartId, Transform3x4, clamp_finite, orthonormal_basis,
+    BuildJob, InstanceId, PartId, Transform3x4, clamp_finite, linear_mat3, orthonormal_basis,
     orthonormal_basis_f64, transform_point,
 };
 use crate::stair::{SEVERITY_BANDS, severity_band, severity_rgba};
@@ -97,10 +97,6 @@ pub struct FeatureEdge {
     pub v1: usize,
     /// Owning instance.
     pub instance_id: InstanceId,
-    /// True if this edge belongs to only one triangle (open boundary).
-    pub is_boundary: bool,
-    /// Dihedral angle between adjacent triangles in degrees (`180` for boundary edges).
-    pub dihedral_deg: f32,
 }
 
 /// Precomputed world-space sharp feature vertices and edges for fast snapping and loop detection.
@@ -110,8 +106,6 @@ pub struct FeatureEdgeIndex {
     pub vertices: Vec<FeatureVertex>,
     /// Extracted sharp/boundary edges.
     pub edges: Vec<FeatureEdge>,
-    /// Dihedral crease threshold in degrees used to build this index.
-    pub crease_angle_deg: f32,
 }
 
 impl FeatureEdgeIndex {
@@ -209,12 +203,11 @@ impl FeatureEdgeIndex {
             };
 
             for ((wa, wb), (n0, n1_opt, count)) in edge_adj {
-                let (keep, is_boundary, dihedral_deg) = match n1_opt {
-                    None => (true, true, 180.0),
+                let keep = match n1_opt {
+                    None => true,
                     Some(n1) => {
                         let dot = Vec3::from_array(n0).dot(Vec3::from_array(n1)).clamp(-1.0, 1.0);
-                        let deg = dot.acos().to_degrees();
-                        (count != 2 || dot <= cos_thresh, count == 1, deg)
+                        count != 2 || dot <= cos_thresh
                     }
                 };
                 if !keep {
@@ -241,19 +234,13 @@ impl FeatureEdgeIndex {
                     v0,
                     v1,
                     instance_id: iid,
-                    is_boundary,
-                    dihedral_deg,
                 });
                 vertices[v0].edges.push(edge_idx);
                 vertices[v1].edges.push(edge_idx);
             }
         }
 
-        Self {
-            vertices,
-            edges,
-            crease_angle_deg: crease_deg,
-        }
+        Self { vertices, edges }
     }
 }
 
@@ -865,7 +852,7 @@ pub fn analyze_wall_thickness(
                 let a = transform_point(&tf, a_loc);
                 let b = transform_point(&tf, b_loc);
                 let c = transform_point(&tf, c_loc);
-                let area = tri_area_f64(a, b, c);
+                let area = crate::model::triangle_area(a, b, c);
                 if area <= 1e-10 {
                     return (0.0, None, None);
                 }
@@ -1305,48 +1292,16 @@ pub fn closest_points_segments(
     b0: [f32; 3],
     b1: [f32; 3],
 ) -> ([f32; 3], [f32; 3], f32) {
-    let a0 = Vec3::from_array(a0);
-    let a1 = Vec3::from_array(a1);
-    let b0 = Vec3::from_array(b0);
-    let b1 = Vec3::from_array(b1);
-    let d1 = a1 - a0;
-    let d2 = b1 - b0;
-    let r = a0 - b0;
-    let a = d1.length_squared();
-    let e = d2.length_squared();
-    let f = d2.dot(r);
-
-    let (s, t) = if a <= 1e-12 && e <= 1e-12 {
-        (0.0_f32, 0.0_f32)
-    } else if a <= 1e-12 {
-        (0.0, (f / e).clamp(0.0, 1.0))
-    } else {
-        let c = d1.dot(r);
-        if e <= 1e-12 {
-            ((-c / a).clamp(0.0, 1.0), 0.0)
-        } else {
-            let b = d1.dot(d2);
-            let denom = a * e - b * b;
-            let mut s = if denom.abs() > 1e-12 {
-                ((b * f - c * e) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let mut t = (b * s + f) / e;
-            if t < 0.0 {
-                t = 0.0;
-                s = (-c / a).clamp(0.0, 1.0);
-            } else if t > 1.0 {
-                t = 1.0;
-                s = ((b - c) / a).clamp(0.0, 1.0);
-            }
-            (s, t)
-        }
-    };
-
-    let ca = a0 + d1 * s;
-    let cb = b0 + d2 * t;
-    (ca.to_array(), cb.to_array(), ca.distance(cb))
+    use rapier3d::parry::query::ClosestPoints;
+    use rapier3d::parry::shape::Segment;
+    use rapier3d::prelude::Pose;
+    let sa = Segment::new(Vec3::from_array(a0), Vec3::from_array(a1));
+    let sb = Segment::new(Vec3::from_array(b0), Vec3::from_array(b1));
+    match rapier3d::parry::query::closest_points(&Pose::IDENTITY, &sa, &Pose::IDENTITY, &sb, f32::MAX) {
+        Ok(ClosestPoints::WithinMargin(pa, pb)) => (pa.into(), pb.into(), pa.distance(pb)),
+        Ok(ClosestPoints::Intersecting) => (a0, a0, 0.0),
+        _ => (a0, b0, Vec3::from_array(a0).distance(Vec3::from_array(b0))),
+    }
 }
 
 fn quantize_pos(p: [f32; 3]) -> [i64; 3] {
@@ -1361,7 +1316,7 @@ fn face_centroid(tris: &[[[f32; 3]; 3]]) -> [f32; 3] {
     let mut sum_area = 0.0_f64;
     let mut sum_pos = [0.0_f64; 3];
     for &[a, b, c] in tris {
-        let area = tri_area_f64(a, b, c);
+        let area = crate::model::triangle_area(a, b, c);
         sum_area += area;
         sum_pos[0] += area * f64::from(a[0] + b[0] + c[0]) / 3.0;
         sum_pos[1] += area * f64::from(a[1] + b[1] + c[1]) / 3.0;
@@ -1378,25 +1333,8 @@ fn face_centroid(tris: &[[[f32; 3]; 3]]) -> [f32; 3] {
     }
 }
 
-fn tri_area_f64(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f64 {
-    let e1 = [f64::from(b[0] - a[0]), f64::from(b[1] - a[1]), f64::from(b[2] - a[2])];
-    let e2 = [f64::from(c[0] - a[0]), f64::from(c[1] - a[1]), f64::from(c[2] - a[2])];
-    let cx = e1[1] * e2[2] - e1[2] * e2[1];
-    let cy = e1[2] * e2[0] - e1[0] * e2[2];
-    let cz = e1[0] * e2[1] - e1[1] * e2[0];
-    0.5 * (cx * cx + cy * cy + cz * cz).sqrt()
-}
-
-fn linear_mat3(m: &Transform3x4) -> Mat3 {
-    Mat3::from_cols(
-        Vec3::new(m[0][0], m[1][0], m[2][0]),
-        Vec3::new(m[0][1], m[1][1], m[2][1]),
-        Vec3::new(m[0][2], m[1][2], m[2][2]),
-    )
-}
-
 fn transform_scale_estimate(m: &Transform3x4) -> f32 {
-    let lin = linear_mat3(m);
+    let lin = crate::model::linear_mat3(m);
     lin.x_axis.length().min(lin.y_axis.length()).min(lin.z_axis.length())
 }
 

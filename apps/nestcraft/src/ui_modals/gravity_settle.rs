@@ -1,7 +1,7 @@
-use super::{centered_modal_window, segmented_enum};
+use super::centered_modal_window;
 use crate::app::*;
 use solidcraft_theme::Tokens;
-use solidcraft_ui_kit::{Button, Segments, button, checkbox_row, row, segmented};
+use solidcraft_ui_kit::{Button, button, checkbox_row, row};
 
 impl NestCraftApp {
     pub(crate) fn draw_gravity_settle_modal(&mut self, ctx: &egui::Context) {
@@ -34,53 +34,22 @@ impl NestCraftApp {
                     .max_height(max_body_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        row(ui, "Direction", |ui| {
-                            ui.push_id("gravity_settle_dir_seg", |ui| {
-                                segmented_enum(
-                                    ui,
-                                    &mut self.gravity_settle_config.direction,
-                                    &[
-                                        (SettleDirection::DownZ, "Down -Z"),
-                                        (
-                                            SettleDirection::DownZPlusInwardXY,
-                                            "Down -Z + Inward XY",
-                                        ),
-                                    ],
-                                    Segments {
-                                        dense: true,
-                                        ..Default::default()
-                                    },
-                                )
-                            });
-                        });
-
-                        row(ui, "Scope", |ui| {
-                            let mut scope_idx = usize::from(
-                                self.gravity_settle_config.selected_only && has_selection,
-                            );
-                            let labels = if has_selection {
-                                ["All Visible", "Selected Only"]
-                            } else {
-                                ["All Visible", "Selected (None)"]
-                            };
-                            if ui
-                                .push_id("gravity_settle_scope_seg", |ui| {
-                                    segmented(
-                                        ui,
-                                        &mut scope_idx,
-                                        &labels,
-                                        Segments {
-                                            dense: true,
-                                            ..Default::default()
-                                        },
-                                    )
-                                })
-                                .inner
-                            {
-                                self.gravity_settle_config.selected_only =
-                                    scope_idx == 1 && has_selection;
-                            }
-                        });
+                        super::dense_segmented_enum_row(
+                            ui,
+                            "gravity_settle_dir_seg",
+                            "Direction",
+                            &mut self.gravity_settle_config.direction,
+                            &[
+                                (SettleDirection::DownZ, "Down -Z"),
+                                (SettleDirection::DownZPlusInwardXY, "Down -Z + Inward XY"),
+                            ],
+                        );
+                        super::scope_segmented_row(
+                            ui,
+                            "gravity_settle_scope_seg",
+                            &mut self.gravity_settle_config.selected_only,
+                            has_selection,
+                        );
                         if solidcraft_ui_kit::with_row_label_tooltip(
                             ui,
                             "Never move or rotate parts already inside the raw machine build envelope",
@@ -97,25 +66,16 @@ impl NestCraftApp {
                                 !self.gravity_settle_config.keep_in_bounds_fixed;
                         }
 
-                        row(ui, "Clearance Mode", |ui| {
-                            ui.push_id("gravity_settle_cm_seg", |ui| {
-                                segmented_enum(
-                                    ui,
-                                    &mut self.gravity_settle_config.clearance_mode,
-                                    &[
-                                        (ClearanceMode::Fixed, "Fixed"),
-                                        (
-                                            ClearanceMode::AdaptiveByPartMass,
-                                            "Adaptive by Part Mass",
-                                        ),
-                                    ],
-                                    Segments {
-                                        dense: true,
-                                        ..Default::default()
-                                    },
-                                )
-                            });
-                        });
+                        super::dense_segmented_enum_row(
+                            ui,
+                            "gravity_settle_cm_seg",
+                            "Clearance Mode",
+                            &mut self.gravity_settle_config.clearance_mode,
+                            &[
+                                (ClearanceMode::Fixed, "Fixed"),
+                                (ClearanceMode::AdaptiveByPartMass, "Adaptive by Part Mass"),
+                            ],
+                        );
 
                         row(ui, "Min Distance", |ui| {
                             ui.horizontal(|ui| {
@@ -153,24 +113,16 @@ impl NestCraftApp {
                             });
                         });
 
-                        row(ui, "Z Distance", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.checkbox(
-                                    &mut self.gravity_settle_config.separate_z_distance,
-                                    "Separate Z",
-                                );
-                                if self.gravity_settle_config.separate_z_distance {
-                                    ui.add(
-                                        egui::DragValue::new(
-                                            &mut self.gravity_settle_config.min_z_distance_mm,
-                                        )
-                                        .range(0.0..=25.0)
-                                        .speed(0.25)
-                                        .suffix(" mm"),
-                                    );
-                                }
-                            });
-                        });
+                        super::optional_drag_row(
+                            ui,
+                            "Z Distance",
+                            "Separate Z",
+                            &mut self.gravity_settle_config.separate_z_distance,
+                            &mut self.gravity_settle_config.min_z_distance_mm,
+                            0.0..=25.0,
+                            0.25,
+                            " mm",
+                        );
 
                         row(ui, "Min Z", |ui| {
                             ui.add(
@@ -204,43 +156,28 @@ impl NestCraftApp {
                             });
                         });
 
-                        row(ui, "Micro-Tilt", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.checkbox(
-                                    &mut self.gravity_settle_config.allow_micro_rotations,
-                                    "Allow Micro-Rotations",
-                                );
-                                if self.gravity_settle_config.allow_micro_rotations {
-                                    ui.add(
-                                        egui::DragValue::new(
-                                            &mut self.gravity_settle_config.max_tilt_deg,
-                                        )
-                                        .range(0.5..=25.0)
-                                        .speed(0.5)
-                                        .suffix("°"),
-                                    );
-                                }
-                            });
-                        });
-
-                        if checkbox_row(
+                        super::optional_drag_row(
+                            ui,
+                            "Micro-Tilt",
+                            "Allow Micro-Rotations",
+                            &mut self.gravity_settle_config.allow_micro_rotations,
+                            &mut self.gravity_settle_config.max_tilt_deg,
+                            0.5..=25.0,
+                            0.5,
+                            "°",
+                        );
+                        super::toggle_row(
                             ui,
                             "gravity_settle_prevent_interlock",
                             "Prevent Interlocking (verify escape path after settle)",
-                            self.gravity_settle_config.prevent_interlocking,
-                        ) {
-                            self.gravity_settle_config.prevent_interlocking =
-                                !self.gravity_settle_config.prevent_interlocking;
-                        }
-                        if checkbox_row(
+                            &mut self.gravity_settle_config.prevent_interlocking,
+                        );
+                        super::toggle_row(
                             ui,
                             "gravity_settle_avoid_nbz",
                             "Avoid enabled No-Build Zone",
-                            self.gravity_settle_config.avoid_no_build_zone,
-                        ) {
-                            self.gravity_settle_config.avoid_no_build_zone =
-                                !self.gravity_settle_config.avoid_no_build_zone;
-                        }
+                            &mut self.gravity_settle_config.avoid_no_build_zone,
+                        );
 
                         row(ui, "Budget", |ui| {
                             ui.horizontal(|ui| {

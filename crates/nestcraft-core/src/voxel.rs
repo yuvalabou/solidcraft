@@ -408,113 +408,6 @@ fn split_shift(mw: u64, bit_shift: u32) -> (u64, u64) {
     }
 }
 
-/// For each X column in `[x_lo, x_hi)` of row `y`, call `emit(x, top_z + 1)` for columns that have
-/// at least one occupied voxel. Scans Z top-down 64 columns at a time.
-fn column_tops(grid: &BitGrid3D, y: usize, x_lo: usize, x_hi: usize, mut emit: impl FnMut(usize, usize)) {
-    if x_lo >= x_hi || y >= grid.ny {
-        return;
-    }
-    for wx in (x_lo >> 6)..=((x_hi - 1) >> 6) {
-        let base = wx * 64;
-        let mut remaining = bit_range_mask(x_lo.saturating_sub(base).min(64), x_hi.saturating_sub(base).min(64));
-        for z in (0..grid.nz).rev() {
-            if remaining == 0 {
-                break;
-            }
-            let hit = grid.words[(z * grid.ny + y) * grid.words_x + wx] & remaining;
-            let mut bits = hit;
-            while bits != 0 {
-                let b = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                emit(base + b, z + 1);
-            }
-            remaining &= !hit;
-        }
-    }
-}
-
-/// 2D XY heightmap (`heights[y * nx + x] = max_occupied_z + 1`, `0` = empty column).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeightMap2D {
-    pub nx: usize,
-    pub ny: usize,
-    pub heights: Vec<u16>,
-}
-
-impl HeightMap2D {
-    /// Allocate an empty heightmap.
-    pub fn new(nx: usize, ny: usize, max_bytes: Option<usize>) -> Result<Self> {
-        let nx = nx.max(1);
-        let ny = ny.max(1);
-        let len = nx
-            .checked_mul(ny)
-            .ok_or_else(|| NestCraftError::InvalidInput("heightmap size overflow".to_owned()))?;
-        let heights = try_alloc_zeroed::<u16>(len, max_bytes)?;
-        Ok(Self { nx, ny, heights })
-    }
-
-    /// Reset all column heights to `0`.
-    pub fn clear(&mut self) {
-        self.heights.fill(0);
-    }
-
-    /// Update column heights after stamping `mask` at `(ox, oy, oz)`.
-    pub fn update_from_stamp(&mut self, mask: &BitGrid3D, ox: usize, oy: usize, oz: usize) {
-        let x_end = mask.nx.min(self.nx.saturating_sub(ox));
-        let y_end = mask.ny.min(self.ny.saturating_sub(oy));
-        for iy in 0..y_end {
-            let row_off = (oy + iy) * self.nx + ox;
-            let heights = &mut self.heights;
-            column_tops(mask, iy, 0, x_end, |ix, top| {
-                let h = u16::try_from(oz + top).unwrap_or(u16::MAX);
-                if h > heights[row_off + ix] {
-                    heights[row_off + ix] = h;
-                }
-            });
-        }
-    }
-
-    /// Recompute exact column heights inside `[x0..x1, y0..y1]` from `grid` (fast localized Ruin-and-Recreate update).
-    pub fn rebuild_rect_from_grid(
-        &mut self,
-        grid: &BitGrid3D,
-        x0: usize,
-        y0: usize,
-        x1: usize,
-        y1: usize,
-    ) {
-        let x_lo = x0.min(self.nx).min(grid.nx);
-        let y_lo = y0.min(self.ny).min(grid.ny);
-        let x_hi = x1.min(self.nx).min(grid.nx);
-        let y_hi = y1.min(self.ny).min(grid.ny);
-        if x_lo >= x_hi || y_lo >= y_hi {
-            return;
-        }
-        for y in y_lo..y_hi {
-            let row = y * self.nx;
-            self.heights[row + x_lo..row + x_hi].fill(0);
-            let heights = &mut self.heights;
-            column_tops(grid, y, x_lo, x_hi, |x, top| {
-                heights[row + x] = u16::try_from(top).unwrap_or(u16::MAX);
-            });
-        }
-    }
-
-    /// Return the maximum column height inside rectangle `[ox..ox+w, oy..oy+d]`.
-    pub fn max_height_in_rect(&self, ox: usize, oy: usize, w: usize, d: usize) -> usize {
-        let x_end = ox.saturating_add(w).min(self.nx);
-        let y_end = oy.saturating_add(d).min(self.ny);
-        let mut best = 0_u16;
-        for y in oy..y_end {
-            let row = y * self.nx;
-            for x in ox..x_end {
-                best = best.max(self.heights[row + x]);
-            }
-        }
-        usize::from(best)
-    }
-}
-
 /// Reusable 3D inclusion-exclusion prefix sum (summed-volume table) over `u32` cell values.
 ///
 /// Shared by thermal density analysis and the nest3d coarse thermal grid.
@@ -2436,18 +2329,8 @@ fn bvh_pair_query(
     if na.is_leaf && nb.is_leaf {
         let a_start = na.left_or_first as usize;
         let a_end = a_start + na.count_or_right as usize;
-        let b_start = nb.left_or_first as usize;
-        let b_end = b_start + nb.count_or_right as usize;
         // Transform b's leaf triangles & AABBs once instead of once per a-triangle.
-        let mut tb_cache = [([[0.0_f32; 3]; 3], [[0.0_f32; 3]; 2]); BVH_LEAF_MAX_TRIS];
-        let nb_tris = (b_end - b_start).min(BVH_LEAF_MAX_TRIS);
-        for (slot, &tb_idx) in tb_cache.iter_mut().zip(&bvh_b.tri_order[b_start..b_start + nb_tris]) {
-            let ib = mesh_b.indices[tb_idx as usize];
-            let p0 = transform_point(tf_b, mesh_b.positions[ib[0] as usize]);
-            let p1 = transform_point(tf_b, mesh_b.positions[ib[1] as usize]);
-            let p2 = transform_point(tf_b, mesh_b.positions[ib[2] as usize]);
-            *slot = ([p0, p1, p2], tri_aabb(p0, p1, p2));
-        }
+        let (tb_cache, nb_tris) = load_leaf_tris(mesh_b, bvh_b, nb, Some(tf_b));
         for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
             let ia = mesh_a.indices[ta_idx as usize];
             let p0 = transform_point(tf_a, mesh_a.positions[ia[0] as usize]);
@@ -2503,6 +2386,27 @@ fn bvh_pair_query(
             );
         }
     }
+}
+
+fn load_leaf_tris(
+    mesh: &TriMesh,
+    bvh: &MeshBvh,
+    node: &BvhNode,
+    tf: Option<&Transform3x4>,
+) -> ([([[f32; 3]; 3], Aabb); BVH_LEAF_MAX_TRIS], usize) {
+    let mut cache = [([[0.0_f32; 3]; 3], [[0.0_f32; 3]; 2]); BVH_LEAF_MAX_TRIS];
+    let start = node.left_or_first as usize;
+    let count = (node.count_or_right as usize).min(BVH_LEAF_MAX_TRIS);
+    for (slot, &tri_idx) in cache.iter_mut().zip(&bvh.tri_order[start..start + count]) {
+        let i = mesh.indices[tri_idx as usize];
+        let xform = |idx: u32| {
+            let p = mesh.positions[idx as usize];
+            tf.map_or(p, |m| transform_point(m, p))
+        };
+        let (p0, p1, p2) = (xform(i[0]), xform(i[1]), xform(i[2]));
+        *slot = ([p0, p1, p2], tri_aabb(p0, p1, p2));
+    }
+    (cache, count)
 }
 
 #[inline]
@@ -2565,17 +2469,7 @@ fn bvh_clearance_violation_local_b_rec(
     if na.is_leaf && nb.is_leaf {
         let a_start = na.left_or_first as usize;
         let a_end = a_start + na.count_or_right as usize;
-        let b_start = nb.left_or_first as usize;
-        let b_end = b_start + nb.count_or_right as usize;
-        let mut tb_cache = [([[0.0_f32; 3]; 3], [[0.0_f32; 3]; 2]); BVH_LEAF_MAX_TRIS];
-        let nb_tris = (b_end - b_start).min(BVH_LEAF_MAX_TRIS);
-        for (slot, &tb_idx) in tb_cache.iter_mut().zip(&bvh_b.tri_order[b_start..b_start + nb_tris]) {
-            let ib = mesh_b.indices[tb_idx as usize];
-            let p0 = mesh_b.positions[ib[0] as usize];
-            let p1 = mesh_b.positions[ib[1] as usize];
-            let p2 = mesh_b.positions[ib[2] as usize];
-            *slot = ([p0, p1, p2], tri_aabb(p0, p1, p2));
-        }
+        let (tb_cache, nb_tris) = load_leaf_tris(mesh_b, bvh_b, nb, None);
         for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
             let ia = mesh_a.indices[ta_idx as usize];
             let p0 = transform_point(tf_a_in_b, mesh_a.positions[ia[0] as usize]);
@@ -2675,17 +2569,7 @@ fn bvh_clearance_violation_rec(
     if na.is_leaf && nb.is_leaf {
         let a_start = na.left_or_first as usize;
         let a_end = a_start + na.count_or_right as usize;
-        let b_start = nb.left_or_first as usize;
-        let b_end = b_start + nb.count_or_right as usize;
-        let mut tb_cache = [([[0.0_f32; 3]; 3], [[0.0_f32; 3]; 2]); BVH_LEAF_MAX_TRIS];
-        let nb_tris = (b_end - b_start).min(BVH_LEAF_MAX_TRIS);
-        for (slot, &tb_idx) in tb_cache.iter_mut().zip(&bvh_b.tri_order[b_start..b_start + nb_tris]) {
-            let ib = mesh_b.indices[tb_idx as usize];
-            let p0 = transform_point(tf_b, mesh_b.positions[ib[0] as usize]);
-            let p1 = transform_point(tf_b, mesh_b.positions[ib[1] as usize]);
-            let p2 = transform_point(tf_b, mesh_b.positions[ib[2] as usize]);
-            *slot = ([p0, p1, p2], tri_aabb(p0, p1, p2));
-        }
+        let (tb_cache, nb_tris) = load_leaf_tris(mesh_b, bvh_b, nb, Some(tf_b));
         for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
             let ia = mesh_a.indices[ta_idx as usize];
             let p0 = transform_point(tf_a, mesh_a.positions[ia[0] as usize]);
@@ -2842,17 +2726,7 @@ fn bvh_intersect_rec(
     if na.is_leaf && nb.is_leaf {
         let a_start = na.left_or_first as usize;
         let a_end = a_start + na.count_or_right as usize;
-        let b_start = nb.left_or_first as usize;
-        let b_end = b_start + nb.count_or_right as usize;
-        let mut tb_cache = [([[0.0_f32; 3]; 3], [[0.0_f32; 3]; 2]); BVH_LEAF_MAX_TRIS];
-        let nb_tris = (b_end - b_start).min(BVH_LEAF_MAX_TRIS);
-        for (slot, &tb_idx) in tb_cache.iter_mut().zip(&bvh_b.tri_order[b_start..b_start + nb_tris]) {
-            let ib = mesh_b.indices[tb_idx as usize];
-            let p0 = transform_point(tf_b, mesh_b.positions[ib[0] as usize]);
-            let p1 = transform_point(tf_b, mesh_b.positions[ib[1] as usize]);
-            let p2 = transform_point(tf_b, mesh_b.positions[ib[2] as usize]);
-            *slot = ([p0, p1, p2], tri_aabb(p0, p1, p2));
-        }
+        let (tb_cache, nb_tris) = load_leaf_tris(mesh_b, bvh_b, nb, Some(tf_b));
         for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
             let ia = mesh_a.indices[ta_idx as usize];
             let p0 = transform_point(tf_a, mesh_a.positions[ia[0] as usize]);

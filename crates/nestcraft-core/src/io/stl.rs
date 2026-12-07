@@ -41,21 +41,7 @@ pub fn write_binary_stl(mesh: &TriMesh, transform: Option<&Transform3x4>) -> Res
 }
 
 fn compute_unit_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<[f32; 3]> {
-    let ux = b[0] - a[0];
-    let uy = b[1] - a[1];
-    let uz = b[2] - a[2];
-    let vx = c[0] - a[0];
-    let vy = c[1] - a[1];
-    let vz = c[2] - a[2];
-    let nx = uy * vz - uz * vy;
-    let ny = uz * vx - ux * vz;
-    let nz = ux * vy - uy * vx;
-    let len = (nx * nx + ny * ny + nz * nz).sqrt();
-    if len > 1e-12 && len.is_finite() {
-        Some([nx / len, ny / len, nz / len])
-    } else {
-        None
-    }
+    crate::model::tri_unit_normal_f64(a, b, c).map(|n| [n[0] as f32, n[1] as f32, n[2] as f32])
 }
 
 /// Parse a binary or ASCII STL buffer into a [`TriMesh`].

@@ -1,8 +1,8 @@
-use super::{centered_modal_window, segmented_enum};
+use super::centered_modal_window;
 use crate::app::*;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::BackingTooltipExt as _;
-use solidcraft_ui_kit::{Button, Segments, button, checkbox_row, row, segmented};
+use solidcraft_ui_kit::{Button, button, row};
 
 impl NestCraftApp {
     pub(crate) fn draw_nest2d_modal(&mut self, ctx: &egui::Context) {
@@ -15,52 +15,25 @@ impl NestCraftApp {
         let t = Tokens::get();
 
         centered_modal_window(ctx, "2D Auto-Nest Configuration", &mut open).show(ctx, |ui| {
-            row(ui, "Target", |ui| {
-                ui.push_id("nest2d_target_seg", |ui| {
-                    segmented_enum(
-                        ui,
-                        &mut self.nest2d_config.target,
-                        &[
-                            (nestcraft_core::nest2d::Nest2dTarget::ToPlatform, "To Platform"),
-                            (
-                                nestcraft_core::nest2d::Nest2dTarget::InPlaceOutsidePlatform,
-                                "In Place (Outside)",
-                            ),
-                        ],
-                        Segments {
-                            dense: true,
-                            ..Default::default()
-                        },
-                    )
-                });
-            });
-
-            row(ui, "Scope", |ui| {
-                let mut scope_idx =
-                    usize::from(self.nest2d_config.selected_only && !self.selected_set.is_empty());
-                let labels = if self.selected_set.is_empty() {
-                    ["All Visible", "Selected (None)"]
-                } else {
-                    ["All Visible", "Selected Only"]
-                };
-                if ui
-                    .push_id("nest2d_scope_seg", |ui| {
-                        segmented(
-                            ui,
-                            &mut scope_idx,
-                            &labels,
-                            Segments {
-                                dense: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .inner
-                {
-                    self.nest2d_config.selected_only =
-                        scope_idx == 1 && !self.selected_set.is_empty();
-                }
-            });
+            super::dense_segmented_enum_row(
+                ui,
+                "nest2d_target_seg",
+                "Target",
+                &mut self.nest2d_config.target,
+                &[
+                    (nestcraft_core::nest2d::Nest2dTarget::ToPlatform, "To Platform"),
+                    (
+                        nestcraft_core::nest2d::Nest2dTarget::InPlaceOutsidePlatform,
+                        "In Place (Outside)",
+                    ),
+                ],
+            );
+            super::scope_segmented_row(
+                ui,
+                "nest2d_scope_seg",
+                &mut self.nest2d_config.selected_only,
+                !self.selected_set.is_empty(),
+            );
 
             row(ui, "Min Distance", |ui| {
                 ui.add(
@@ -85,45 +58,33 @@ impl NestCraftApp {
                 });
             });
 
-            row(ui, "Z Rotation", |ui| {
-                ui.push_id("nest2d_rot_seg", |ui| {
-                    segmented_enum(
-                        ui,
-                        &mut self.nest2d_config.rotation_step_deg,
-                        &[(0, "0°"), (90, "90°"), (45, "45°"), (15, "15°")],
-                        Segments {
-                            dense: true,
-                            ..Default::default()
-                        },
-                    )
-                });
-            });
+            super::dense_segmented_enum_row(
+                ui,
+                "nest2d_rot_seg",
+                "Z Rotation",
+                &mut self.nest2d_config.rotation_step_deg,
+                &[(0, "0°"), (90, "90°"), (45, "45°"), (15, "15°")],
+            );
 
-            if checkbox_row(
+            super::toggle_row(
                 ui,
                 "nest2d_use_min_bbox",
                 "Use Minimum X/Y Bounding Box (no interlocking)",
-                self.nest2d_config.use_min_bbox,
-            ) {
-                self.nest2d_config.use_min_bbox = !self.nest2d_config.use_min_bbox;
-            }
-            if checkbox_row(
+                &mut self.nest2d_config.use_min_bbox,
+            );
+            super::toggle_row(
                 ui,
                 "nest2d_drop_min_z",
                 "Drop nested parts to Min Z floor",
-                self.nest2d_config.drop_to_min_z,
-            ) {
-                self.nest2d_config.drop_to_min_z = !self.nest2d_config.drop_to_min_z;
-            }
-            if self.nest2d_config.target == nestcraft_core::nest2d::Nest2dTarget::ToPlatform
-                && checkbox_row(
+                &mut self.nest2d_config.drop_to_min_z,
+            );
+            if self.nest2d_config.target == nestcraft_core::nest2d::Nest2dTarget::ToPlatform {
+                super::toggle_row(
                     ui,
                     "nest2d_avoid_nbz",
                     "Avoid enabled No-Build Zone",
-                    self.nest2d_config.avoid_no_build_zone,
-                )
-            {
-                self.nest2d_config.avoid_no_build_zone = !self.nest2d_config.avoid_no_build_zone;
+                    &mut self.nest2d_config.avoid_no_build_zone,
+                );
             }
 
             if let Some(res) = &self.nest2d_last_result {

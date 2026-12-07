@@ -276,111 +276,17 @@ impl NestCraftApp {
                     egui::CollapsingHeader::new("Quoting Parameters & Branding")
                         .default_open(false)
                         .show(ui, |ui| {
-                            egui::Grid::new("quote_params_edit_grid")
+                            config_changed |= super::draw_active_machine_quoting_grid(
+                                ui,
+                                "quote_params_edit_grid",
+                                &mut self.quoting_config,
+                                &cur,
+                                true,
+                            );
+                            egui::Grid::new("quote_branding_edit_grid")
                                 .num_columns(4)
                                 .spacing([10.0, 5.0])
                                 .show(ui, |ui| {
-                                    ui.label("Machine Rate:");
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut self.quoting_config.machine_cost_per_hr)
-                                                .speed(1.0)
-                                                .range(0.0..=10_000.0)
-                                                .suffix(format!(" {cur}/h")),
-                                        )
-                                        .changed()
-                                    {
-                                        config_changed = true;
-                                    }
-                                    ui.label("Build Rate:");
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut self.quoting_config.build_rate_mm_per_hr)
-                                                .speed(0.5)
-                                                .range(1.0..=200.0)
-                                                .suffix(" mm/h"),
-                                        )
-                                        .changed()
-                                    {
-                                        config_changed = true;
-                                    }
-                                    ui.end_row();
-
-                                    ui.label("Setup Hours:");
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut self.quoting_config.setup_hrs)
-                                                .speed(0.1)
-                                                .range(0.0..=24.0)
-                                                .suffix(" h"),
-                                        )
-                                        .changed()
-                                    {
-                                        config_changed = true;
-                                    }
-                                    ui.label("Pillow Z:");
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut self.quoting_config.pillow_z_mm)
-                                                .speed(0.5)
-                                                .range(0.0..=100.0)
-                                                .suffix(" mm"),
-                                        )
-                                        .changed()
-                                    {
-                                        config_changed = true;
-                                    }
-                                    ui.end_row();
-
-                                    ui.label("Build Margin:");
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut self.quoting_config.build_margin)
-                                                .speed(0.05)
-                                                .range(1.0..=10.0)
-                                                .suffix("×"),
-                                        )
-                                        .changed()
-                                    {
-                                        config_changed = true;
-                                    }
-                                    ui.label("Parts Margin:");
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut self.quoting_config.part_margin)
-                                                .speed(0.05)
-                                                .range(1.0..=10.0)
-                                                .suffix("×"),
-                                        )
-                                        .changed()
-                                    {
-                                        config_changed = true;
-                                    }
-                                    ui.end_row();
-
-                                    ui.label("Min Part Price:");
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut self.quoting_config.part_min_price)
-                                                .speed(1.0)
-                                                .range(0.0..=5_000.0)
-                                                .suffix(format!(" {cur}")),
-                                        )
-                                        .changed()
-                                    {
-                                        config_changed = true;
-                                    }
-                                    ui.label("Currency:");
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut self.quoting_config.currency_code)
-                                                .desired_width(64.0),
-                                        )
-                                        .changed()
-                                    {
-                                        config_changed = true;
-                                    }
-                                    ui.end_row();
 
                                     ui.label("Header Title:");
                                     if ui
@@ -659,27 +565,42 @@ impl NestCraftApp {
             self.regenerate_report_preview();
         } else if refresh {
             self.regenerate_report_preview();
-        } else if export_pdf {
-            let default_name = format!(
-                "{}.pdf",
-                self.report_preview
-                    .as_ref()
-                    .map_or_else(|| "sls_quote".to_owned(), |r| r.default_export_stem())
-            );
+        } else if export_pdf || export_html || export_csv {
+            let stem = self
+                .report_preview
+                .as_ref()
+                .map_or_else(|| "sls_quote".to_owned(), |r| r.default_export_stem());
+            let (filter_name, ext, kind) = if export_pdf {
+                ("PDF Quote Sheet", "pdf", "PDF quote")
+            } else if export_html {
+                ("HTML Quote Sheet", "html", "HTML quote")
+            } else {
+                ("CSV Report", "csv", "CSV report")
+            };
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("PDF Quote Sheet", &["pdf"])
-                .set_file_name(&default_name)
+                .add_filter(filter_name, &[ext])
+                .set_file_name(format!("{stem}.{ext}"))
                 .save_file()
             {
-                let rep = self.build_export_report();
-                match rep
-                    .to_pdf()
-                    .map_err(|e| std::io::Error::other(e.to_string()))
+                let res = if export_pdf {
+                    self.build_export_report()
+                        .to_pdf()
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                } else if export_html {
+                    Ok(self.build_export_report().to_html().into_bytes())
+                } else {
+                    Ok(self
+                        .report_preview
+                        .as_ref()
+                        .map(|r| r.to_csv().into_bytes())
+                        .unwrap_or_default())
+                };
+                match res
                     .and_then(|bytes| std::fs::write(&path, bytes))
                     .and_then(|()| open_file_in_default_app(&path))
                 {
-                    Ok(()) => self.status = format!("Exported and opened PDF quote {}", path.display()),
-                    Err(e) => self.status = format!("PDF quote export failed: {e}"),
+                    Ok(()) => self.status = format!("Exported and opened {kind} {}", path.display()),
+                    Err(e) => self.status = format!("{kind} export failed: {e}"),
                 }
             }
         } else if open_html_now {
@@ -688,35 +609,6 @@ impl NestCraftApp {
             match std::fs::write(&path, rep.to_html()).and_then(|()| open_file_in_default_app(&path)) {
                 Ok(()) => self.status = format!("Opened A4 HTML quote {}", path.display()),
                 Err(e) => self.status = format!("Failed to open HTML quote: {e}"),
-            }
-        } else if export_html {
-            let default_name = format!(
-                "{}.html",
-                self.report_preview
-                    .as_ref()
-                    .map_or_else(|| "sls_quote".to_owned(), |r| r.default_export_stem())
-            );
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("HTML Quote Sheet", &["html"])
-                .set_file_name(&default_name)
-                .save_file()
-            {
-                let rep = self.build_export_report();
-                match std::fs::write(&path, rep.to_html()).and_then(|()| open_file_in_default_app(&path)) {
-                    Ok(()) => self.status = format!("Exported and opened HTML quote {}", path.display()),
-                    Err(e) => self.status = format!("HTML quote export failed: {e}"),
-                }
-            }
-        } else if export_csv
-            && let Some(rep) = &self.report_preview
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("CSV Report", &["csv"])
-                .set_file_name(format!("{}.csv", rep.default_export_stem()))
-                .save_file()
-        {
-            match std::fs::write(&path, rep.to_csv()).and_then(|()| open_file_in_default_app(&path)) {
-                Ok(()) => self.status = format!("Exported and opened CSV report {}", path.display()),
-                Err(e) => self.status = format!("CSV report export failed: {e}"),
             }
         }
 

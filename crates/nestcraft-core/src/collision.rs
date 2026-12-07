@@ -873,86 +873,23 @@ fn assemble_report(
 }
 
 fn invert_transform(tf: &Transform3x4) -> Option<Transform3x4> {
-    let m00 = tf[0][0] as f64;
-    let m01 = tf[0][1] as f64;
-    let m02 = tf[0][2] as f64;
-    let m10 = tf[1][0] as f64;
-    let m11 = tf[1][1] as f64;
-    let m12 = tf[1][2] as f64;
-    let m20 = tf[2][0] as f64;
-    let m21 = tf[2][1] as f64;
-    let m22 = tf[2][2] as f64;
-
-    let c00 = m11 * m22 - m12 * m21;
-    let c01 = m12 * m20 - m10 * m22;
-    let c02 = m10 * m21 - m11 * m20;
-    let det = m00 * c00 + m01 * c01 + m02 * c02;
+    use rapier3d::glamx::{DMat3, DVec3};
+    let m = DMat3::from_cols(
+        DVec3::new(tf[0][0] as f64, tf[1][0] as f64, tf[2][0] as f64),
+        DVec3::new(tf[0][1] as f64, tf[1][1] as f64, tf[2][1] as f64),
+        DVec3::new(tf[0][2] as f64, tf[1][2] as f64, tf[2][2] as f64),
+    );
+    let det = m.determinant();
     if !det.is_finite() || det.abs() <= 1e-12 {
         return None;
     }
-    let inv_det = 1.0 / det;
-    let r = [
-        [
-            c00 * inv_det,
-            (m02 * m21 - m01 * m22) * inv_det,
-            (m01 * m12 - m02 * m11) * inv_det,
-        ],
-        [
-            c01 * inv_det,
-            (m00 * m22 - m02 * m20) * inv_det,
-            (m02 * m10 - m00 * m12) * inv_det,
-        ],
-        [
-            c02 * inv_det,
-            (m01 * m20 - m00 * m21) * inv_det,
-            (m00 * m11 - m01 * m10) * inv_det,
-        ],
-    ];
-    let tx = tf[0][3] as f64;
-    let ty = tf[1][3] as f64;
-    let tz = tf[2][3] as f64;
+    let inv = m.inverse();
+    let t = inv * -DVec3::new(tf[0][3] as f64, tf[1][3] as f64, tf[2][3] as f64);
     Some([
-        [
-            r[0][0] as f32,
-            r[0][1] as f32,
-            r[0][2] as f32,
-            -(r[0][0] * tx + r[0][1] * ty + r[0][2] * tz) as f32,
-        ],
-        [
-            r[1][0] as f32,
-            r[1][1] as f32,
-            r[1][2] as f32,
-            -(r[1][0] * tx + r[1][1] * ty + r[1][2] * tz) as f32,
-        ],
-        [
-            r[2][0] as f32,
-            r[2][1] as f32,
-            r[2][2] as f32,
-            -(r[2][0] * tx + r[2][1] * ty + r[2][2] * tz) as f32,
-        ],
+        [inv.x_axis.x as f32, inv.y_axis.x as f32, inv.z_axis.x as f32, t.x as f32],
+        [inv.x_axis.y as f32, inv.y_axis.y as f32, inv.z_axis.y as f32, t.y as f32],
+        [inv.x_axis.z as f32, inv.y_axis.z as f32, inv.z_axis.z as f32, t.z as f32],
     ])
-}
-
-fn transform_aabb(tf: &Transform3x4, local: Aabb) -> Aabb {
-    let center = [
-        0.5 * (local[0][0] + local[1][0]),
-        0.5 * (local[0][1] + local[1][1]),
-        0.5 * (local[0][2] + local[1][2]),
-    ];
-    let half = [
-        0.5 * (local[1][0] - local[0][0]),
-        0.5 * (local[1][1] - local[0][1]),
-        0.5 * (local[1][2] - local[0][2]),
-    ];
-    let wc = transform_point(tf, center);
-    let mut wh = [0.0_f32; 3];
-    for r in 0..3 {
-        wh[r] = tf[r][0].abs() * half[0] + tf[r][1].abs() * half[1] + tf[r][2].abs() * half[2];
-    }
-    [
-        [wc[0] - wh[0], wc[1] - wh[1], wc[2] - wh[2]],
-        [wc[0] + wh[0], wc[1] + wh[1], wc[2] + wh[2]],
-    ]
 }
 
 fn collect_tris_in_box_bvh(
@@ -966,7 +903,7 @@ fn collect_tris_in_box_bvh(
     out.clear();
     scan.tri_indices.clear();
     if let Some(inv_tf) = invert_transform(tf) {
-        let local_box = transform_aabb(&inv_tf, world_box);
+        let local_box = crate::model::transform_aabb(world_box, &inv_tf);
         bvh.query_aabb(local_box, &mut scan.bvh_stack, &mut scan.tri_indices);
         for &ti in &scan.tri_indices {
             let tri = mesh.indices[ti as usize];
@@ -1301,7 +1238,7 @@ fn fill_scanline_mask(
     };
 
     if let Some(inv_tf) = invert_transform(tf) {
-        let local_slab = transform_aabb(&inv_tf, slab_world);
+        let local_slab = crate::model::transform_aabb(slab_world, &inv_tf);
         bvh.query_aabb(local_slab, &mut scan.bvh_stack, &mut scan.tri_indices);
         for &ti in &scan.tri_indices {
             push_tri(mesh.indices[ti as usize], &mut scan.slab_tris);

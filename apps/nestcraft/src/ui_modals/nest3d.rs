@@ -1,8 +1,8 @@
-use super::{centered_modal_window, segmented_enum};
+use super::centered_modal_window;
 use crate::app::*;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::BackingTooltipExt as _;
-use solidcraft_ui_kit::{Button, Segments, button, checkbox_row, row, segmented};
+use solidcraft_ui_kit::{Button, button, checkbox_row, row};
 
 impl NestCraftApp {
     pub(crate) fn draw_nest3d_modal(&mut self, ctx: &egui::Context) {
@@ -38,56 +38,27 @@ impl NestCraftApp {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         // Primary controls (compact tier)
-                        row(ui, "Preset", |ui| {
-                            let mut preset = self.nest3d_config.preset;
-                            if ui
-                                .push_id("nest3d_preset_seg", |ui| {
-                                    segmented_enum(
-                                        ui,
-                                        &mut preset,
-                                        &[
-                                            (Nest3dPreset::Fast, "Fast"),
-                                            (Nest3dPreset::Balanced, "Balanced"),
-                                            (Nest3dPreset::Refined, "Refined"),
-                                            (Nest3dPreset::Custom, "Custom"),
-                                        ],
-                                        Segments {
-                                            dense: true,
-                                            ..Default::default()
-                                        },
-                                    )
-                                })
-                                .inner
-                            {
-                                self.nest3d_config.apply_preset(preset);
-                            }
-                        });
-
-                        row(ui, "Scope", |ui| {
-                            let mut scope_idx =
-                                usize::from(self.nest3d_config.selected_only && has_selection);
-                            let labels = if has_selection {
-                                ["All Visible", "Selected Only"]
-                            } else {
-                                ["All Visible", "Selected (None)"]
-                            };
-                            if ui
-                                .push_id("nest3d_scope_seg", |ui| {
-                                    segmented(
-                                        ui,
-                                        &mut scope_idx,
-                                        &labels,
-                                        Segments {
-                                            dense: true,
-                                            ..Default::default()
-                                        },
-                                    )
-                                })
-                                .inner
-                            {
-                                self.nest3d_config.selected_only = scope_idx == 1 && has_selection;
-                            }
-                        });
+                        let mut preset = self.nest3d_config.preset;
+                        if super::dense_segmented_enum_row(
+                            ui,
+                            "nest3d_preset_seg",
+                            "Preset",
+                            &mut preset,
+                            &[
+                                (Nest3dPreset::Fast, "Fast"),
+                                (Nest3dPreset::Balanced, "Balanced"),
+                                (Nest3dPreset::Refined, "Refined"),
+                                (Nest3dPreset::Custom, "Custom"),
+                            ],
+                        ) {
+                            self.nest3d_config.apply_preset(preset);
+                        }
+                        super::scope_segmented_row(
+                            ui,
+                            "nest3d_scope_seg",
+                            &mut self.nest3d_config.selected_only,
+                            has_selection,
+                        );
                         if solidcraft_ui_kit::with_row_label_tooltip(
                             ui,
                             "Never move, rotate, or re-pack parts already inside the raw machine build envelope",
@@ -270,44 +241,26 @@ impl NestCraftApp {
                             .id_salt("nest3d_adv_hdr")
                             .default_open(self.nest3d_advanced_open)
                             .show(ui, |ui| {
-                                row(ui, "Clearance Mode", |ui| {
-                                    ui.push_id("nest3d_cl_mode", |ui| {
-                                        segmented_enum(
-                                            ui,
-                                            &mut self.nest3d_config.clearance_mode,
-                                            &[
-                                                (ClearanceMode::Fixed, "Fixed"),
-                                                (
-                                                    ClearanceMode::AdaptiveByPartMass,
-                                                    "Adaptive (Mass)",
-                                                ),
-                                            ],
-                                            Segments {
-                                                dense: true,
-                                                ..Default::default()
-                                            },
-                                        )
-                                    });
-                                });
-
-                                row(ui, "Separate Z Gap", |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.checkbox(
-                                            &mut self.nest3d_config.separate_z_distance,
-                                            "Enable",
-                                        );
-                                        if self.nest3d_config.separate_z_distance {
-                                            ui.add(
-                                                egui::DragValue::new(
-                                                    &mut self.nest3d_config.min_z_distance_mm,
-                                                )
-                                                .range(0.0..=25.0)
-                                                .speed(0.25)
-                                                .suffix(" mm"),
-                                            );
-                                        }
-                                    });
-                                });
+                                super::dense_segmented_enum_row(
+                                    ui,
+                                    "nest3d_cl_mode",
+                                    "Clearance Mode",
+                                    &mut self.nest3d_config.clearance_mode,
+                                    &[
+                                        (ClearanceMode::Fixed, "Fixed"),
+                                        (ClearanceMode::AdaptiveByPartMass, "Adaptive (Mass)"),
+                                    ],
+                                );
+                                super::optional_drag_row(
+                                    ui,
+                                    "Separate Z Gap",
+                                    "Enable",
+                                    &mut self.nest3d_config.separate_z_distance,
+                                    &mut self.nest3d_config.min_z_distance_mm,
+                                    0.0..=25.0,
+                                    0.25,
+                                    " mm",
+                                );
 
                                 row(ui, "Min Z", |ui| {
                                     ui.add(
@@ -322,19 +275,13 @@ impl NestCraftApp {
                                     ui,
                                     "Per-Part respects each part's rotation lock (capped by the XY/Z sliders); Override All applies the XY/Z sliders to all movable parts",
                                     |ui| {
-                                        row(ui, "Orientation", |ui| {
-                                            ui.push_id("nest3d_orient_free", |ui| {
-                                                segmented_enum(
-                                                    ui,
-                                                    &mut self.nest3d_config.respect_part_constraints,
-                                                    &[(true, "Per-Part"), (false, "Override All")],
-                                                    Segments {
-                                                        dense: true,
-                                                        ..Default::default()
-                                                    },
-                                                )
-                                            });
-                                        });
+                                        super::dense_segmented_enum_row(
+                                            ui,
+                                            "nest3d_orient_free",
+                                            "Orientation",
+                                            &mut self.nest3d_config.respect_part_constraints,
+                                            &[(true, "Per-Part"), (false, "Override All")],
+                                        );
                                     },
                                 );
 
@@ -388,84 +335,55 @@ impl NestCraftApp {
                                     });
                                 });
 
-                                if self.nest3d_config.xy_rotation_step != XyRotationStep::Locked0
-                                    && checkbox_row(
+                                if self.nest3d_config.xy_rotation_step != XyRotationStep::Locked0 {
+                                    super::toggle_row(
                                         ui,
                                         "nest3d_pca_align",
                                         "PCA / OBB Pre-Alignment",
-                                        self.nest3d_config.use_pca_prealign,
-                                    )
-                                {
-                                    self.nest3d_config.use_pca_prealign =
-                                        !self.nest3d_config.use_pca_prealign;
+                                        &mut self.nest3d_config.use_pca_prealign,
+                                    );
                                 }
-
-                                if checkbox_row(
+                                super::toggle_row(
                                     ui,
                                     "nest3d_open_cavities",
                                     "Allow Open-Cavity Nesting",
-                                    self.nest3d_config.allow_open_cavities,
-                                ) {
-                                    self.nest3d_config.allow_open_cavities =
-                                        !self.nest3d_config.allow_open_cavities;
-                                }
-                                if checkbox_row(
+                                    &mut self.nest3d_config.allow_open_cavities,
+                                );
+                                super::toggle_row(
                                     ui,
                                     "nest3d_avoid_nbz",
                                     "Avoid enabled No-Build Zone",
-                                    self.nest3d_config.avoid_no_build_zone,
-                                ) {
-                                    self.nest3d_config.avoid_no_build_zone =
-                                        !self.nest3d_config.avoid_no_build_zone;
-                                }
-
-                                if checkbox_row(
+                                    &mut self.nest3d_config.avoid_no_build_zone,
+                                );
+                                super::toggle_row(
                                     ui,
                                     "nest3d_gravity_after",
                                     "Gravity Settle After Nest",
-                                    self.nest3d_config.gravity_settle_after,
-                                ) {
-                                    self.nest3d_config.gravity_settle_after =
-                                        !self.nest3d_config.gravity_settle_after;
-                                }
+                                    &mut self.nest3d_config.gravity_settle_after,
+                                );
                                 if self.nest3d_config.gravity_settle_after {
-                                    row(ui, "Micro-Tilt", |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.checkbox(
-                                                &mut self.nest3d_config.allow_micro_rotations,
-                                                "Enable",
-                                            );
-                                            if self.nest3d_config.allow_micro_rotations {
-                                                ui.add(
-                                                    egui::DragValue::new(
-                                                        &mut self.nest3d_config.max_tilt_deg,
-                                                    )
-                                                    .range(0.0..=15.0)
-                                                    .speed(0.5)
-                                                    .suffix("°"),
-                                                );
-                                            }
-                                        });
-                                    });
+                                    super::optional_drag_row(
+                                        ui,
+                                        "Micro-Tilt",
+                                        "Enable",
+                                        &mut self.nest3d_config.allow_micro_rotations,
+                                        &mut self.nest3d_config.max_tilt_deg,
+                                        0.0..=15.0,
+                                        0.5,
+                                        "°",
+                                    );
                                 }
-
-                                row(ui, "CPU Threads", |ui| {
-                                    ui.push_id("nest3d_cpu_seg", |ui| {
-                                        segmented_enum(
-                                            ui,
-                                            &mut self.nest3d_config.cpu_budget,
-                                            &[
-                                                (CpuBudget::Quiet, "Quiet 50%"),
-                                                (CpuBudget::Balanced, "Balanced 75%"),
-                                                (CpuBudget::Max, "Max All-1"),
-                                            ],
-                                            Segments {
-                                                dense: true,
-                                                ..Default::default()
-                                            },
-                                        )
-                                    });
-                                });
+                                super::dense_segmented_enum_row(
+                                    ui,
+                                    "nest3d_cpu_seg",
+                                    "CPU Threads",
+                                    &mut self.nest3d_config.cpu_budget,
+                                    &[
+                                        (CpuBudget::Quiet, "Quiet 50%"),
+                                        (CpuBudget::Balanced, "Balanced 75%"),
+                                        (CpuBudget::Max, "Max All-1"),
+                                    ],
+                                );
                             });
                         self.nest3d_advanced_open = adv.body_returned.is_some();
                     });

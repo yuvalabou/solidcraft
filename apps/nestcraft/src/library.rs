@@ -300,55 +300,38 @@ impl NestCraftApp {
         }
     }
 
-    /// Build the currently configured parametric shape and save it permanently to the library.
-    pub(crate) fn save_current_parametric_to_library(&mut self) {
+    fn save_to_library(&mut self, op: impl FnOnce(&Path) -> Result<LibraryPartEntry, String>) {
         let Some(dir) = library_dir() else {
             self.library.last_error = Some("No local data directory available".to_owned());
             return;
         };
-        let shape = self.library.current_shape();
-        let name = self.library.effective_name();
-        match nestcraft_core::primitives::generate_primitive_mesh(&shape) {
-            Ok(mesh) => match save_mesh_to_library_dir(&dir, &name, &mesh) {
-                Ok(entry) => {
-                    self.library.last_error = None;
-                    self.status = format!("Saved {} to Library", entry.name);
-                    self.refresh_library_entries();
-                }
-                Err(err) => {
-                    self.library.last_error = Some(err);
-                }
-            },
-            Err(e) => {
-                self.library.last_error = Some(e.to_string());
-            }
-        }
-    }
-
-    /// Import an STL file into permanent library storage.
-    pub(crate) fn import_stl_to_library(&mut self, src_path: &Path) {
-        let Some(dir) = library_dir() else {
-            self.library.last_error = Some("No local data directory available".to_owned());
-            return;
-        };
-        match import_stl_to_library_dir(&dir, src_path) {
+        match op(&dir) {
             Ok(entry) => {
                 self.library.last_error = None;
                 self.status = format!("Saved {} to Library", entry.name);
                 self.refresh_library_entries();
             }
-            Err(err) => {
-                self.library.last_error = Some(err);
-            }
+            Err(err) => self.library.last_error = Some(err),
         }
+    }
+
+    /// Build the currently configured parametric shape and save it permanently to the library.
+    pub(crate) fn save_current_parametric_to_library(&mut self) {
+        let shape = self.library.current_shape();
+        let name = self.library.effective_name();
+        match nestcraft_core::primitives::generate_primitive_mesh(&shape) {
+            Ok(mesh) => self.save_to_library(|dir| save_mesh_to_library_dir(dir, &name, &mesh)),
+            Err(e) => self.library.last_error = Some(e.to_string()),
+        }
+    }
+
+    /// Import an STL file into permanent library storage.
+    pub(crate) fn import_stl_to_library(&mut self, src_path: &Path) {
+        self.save_to_library(|dir| import_stl_to_library_dir(dir, src_path));
     }
 
     /// Save the currently selected chamber part permanently to the library.
     pub(crate) fn save_selected_part_to_library(&mut self) {
-        let Some(dir) = library_dir() else {
-            self.library.last_error = Some("No local data directory available".to_owned());
-            return;
-        };
         let Some(inst_id) = self.selected else {
             return;
         };
@@ -358,18 +341,8 @@ impl NestCraftApp {
         let Some(part) = self.job.part(inst.part_id) else {
             return;
         };
-        let name = part.name.clone();
-        let mesh = part.mesh.clone();
-        match save_mesh_to_library_dir(&dir, &name, &mesh) {
-            Ok(entry) => {
-                self.library.last_error = None;
-                self.status = format!("Saved {} to Library", entry.name);
-                self.refresh_library_entries();
-            }
-            Err(err) => {
-                self.library.last_error = Some(err);
-            }
-        }
+        let (name, mesh) = (part.name.clone(), part.mesh.clone());
+        self.save_to_library(|dir| save_mesh_to_library_dir(dir, &name, &mesh));
     }
 
     /// Insert a saved library STL entry into the chamber.

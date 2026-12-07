@@ -1484,7 +1484,7 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         for slot in [0, 1, 2] {
             assert_eq!(presets[slot].size_mm, [195.0, 240.0, 300.0]);
             assert_eq!(presets[slot].wall_margin_mm, 10.0);
-            assert_eq!(presets[slot].bed_origin, BedOriginCfg::FrontLeft);
+            assert_eq!(presets[slot].bed_origin, nestcraft_core::model::BedOrigin::FrontLeft);
         }
         // P110 & P110 Velocis share NBZ directory; P100 has no NBZ.
         assert!(slot_supports_no_build_zone(0));
@@ -1509,8 +1509,8 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(presets[4].size_mm, [400.0, 400.0, 450.0]);
         assert_eq!(presets[3].wall_margin_mm, 17.0);
         assert_eq!(presets[4].wall_margin_mm, 17.0);
-        assert_eq!(presets[3].bed_origin, BedOriginCfg::Center);
-        assert_eq!(presets[4].bed_origin, BedOriginCfg::Center);
+        assert_eq!(presets[3].bed_origin, nestcraft_core::model::BedOrigin::Center);
+        assert_eq!(presets[4].bed_origin, nestcraft_core::model::BedOrigin::Center);
         assert_eq!(presets[3].material_id, "pa2200");
         assert_eq!(presets[4].material_id, "fs3300");
 

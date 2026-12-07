@@ -836,59 +836,26 @@ fn connect_occupied_components(n: [usize; 3], occupied: &mut [bool]) {
 fn eliminate_coarse_pinches(n: [usize; 3], occupied: &mut [bool]) {
     for _ in 0..8 {
         let mut changed = false;
-
-        // XY slices
-        for z in 0..n[2] {
-            for x in 0..n[0].saturating_sub(1) {
-                for y in 0..n[1].saturating_sub(1) {
-                    let a = occupied[c_idx(n, x, y, z)];
-                    let b = occupied[c_idx(n, x + 1, y, z)];
-                    let c = occupied[c_idx(n, x, y + 1, z)];
-                    let d = occupied[c_idx(n, x + 1, y + 1, z)];
-                    if a && d && !b && !c {
-                        occupied[c_idx(n, x + 1, y, z)] = true;
-                        changed = true;
-                    } else if b && c && !a && !d {
-                        occupied[c_idx(n, x, y, z)] = true;
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        // XZ slices
-        for y in 0..n[1] {
-            for x in 0..n[0].saturating_sub(1) {
-                for z in 0..n[2].saturating_sub(1) {
-                    let a = occupied[c_idx(n, x, y, z)];
-                    let b = occupied[c_idx(n, x + 1, y, z)];
-                    let c = occupied[c_idx(n, x, y, z + 1)];
-                    let d = occupied[c_idx(n, x + 1, y, z + 1)];
-                    if a && d && !b && !c {
-                        occupied[c_idx(n, x + 1, y, z)] = true;
-                        changed = true;
-                    } else if b && c && !a && !d {
-                        occupied[c_idx(n, x, y, z)] = true;
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        // YZ slices
-        for x in 0..n[0] {
-            for y in 0..n[1].saturating_sub(1) {
-                for z in 0..n[2].saturating_sub(1) {
-                    let a = occupied[c_idx(n, x, y, z)];
-                    let b = occupied[c_idx(n, x, y + 1, z)];
-                    let c = occupied[c_idx(n, x, y, z + 1)];
-                    let d = occupied[c_idx(n, x, y + 1, z + 1)];
-                    if a && d && !b && !c {
-                        occupied[c_idx(n, x, y + 1, z)] = true;
-                        changed = true;
-                    } else if b && c && !a && !d {
-                        occupied[c_idx(n, x, y, z)] = true;
-                        changed = true;
+        for (a0, a1, a2) in [(0, 1, 2), (0, 2, 1), (1, 2, 0)] {
+            for k in 0..n[a2] {
+                for i in 0..n[a0].saturating_sub(1) {
+                    for j in 0..n[a1].saturating_sub(1) {
+                        let cell = |di: usize, dj: usize| {
+                            let mut c = [0_usize; 3];
+                            c[a0] = i + di;
+                            c[a1] = j + dj;
+                            c[a2] = k;
+                            c_idx(n, c[0], c[1], c[2])
+                        };
+                        let (ia, ib, ic, id) = (cell(0, 0), cell(1, 0), cell(0, 1), cell(1, 1));
+                        let (a, b, c, d) = (occupied[ia], occupied[ib], occupied[ic], occupied[id]);
+                        if a && d && !b && !c {
+                            occupied[ib] = true;
+                            changed = true;
+                        } else if b && c && !a && !d {
+                            occupied[ia] = true;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1209,31 +1176,10 @@ fn apply_label_backing(plan: &GridPlan, label: &LabelLayout2D, solid: &mut [bool
     let [sx_max, sy_max, sz_max] = plan.sub_dims;
     let w = p.slice_sub_idx;
 
-    let (short_axis, short_min_mm, band_lo, band_hi, long_range, short_range) = if p.text_along_u {
-        (
-            p.v_axis,
-            p.v_min_mm,
-            label.v_min - 1.0,
-            label.v_max + 1.0,
-            p.u_sub_range,
-            p.v_sub_range,
-        )
+    let (long_axis, short_axis, band_lo, band_hi, long_range_ref, short_range_ref) = if p.text_along_u {
+        (p.u_axis, p.v_axis, label.v_min - 1.0, label.v_max + 1.0, p.u_sub_range, p.v_sub_range)
     } else {
-        (
-            p.u_axis,
-            p.u_min_mm,
-            label.u_min - 1.0,
-            label.u_max + 1.0,
-            p.v_sub_range,
-            p.u_sub_range,
-        )
-    };
-
-    let _ = short_min_mm;
-    let (long_axis, long_range_ref, short_range_ref) = if p.text_along_u {
-        (p.u_axis, long_range, short_range)
-    } else {
-        (p.v_axis, long_range, short_range)
+        (p.v_axis, p.u_axis, label.u_min - 1.0, label.u_max + 1.0, p.v_sub_range, p.u_sub_range)
     };
 
     for s_short in short_range_ref.0..=short_range_ref.1 {

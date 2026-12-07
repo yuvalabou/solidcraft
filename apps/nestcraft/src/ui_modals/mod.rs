@@ -20,22 +20,16 @@ pub(crate) mod sprue;
 mod transform;
 
 use nestcraft_core::label::GlobalAxisSide;
+use crate::app::distribute_compact_grid;
 use solidcraft_ui_kit::container::{Container, Surface};
-use solidcraft_ui_kit::{Button, Segments, button, row, segmented};
+use solidcraft_ui_kit::{Button, Segments, StatusTone, button, checkbox_row, row, segmented, status_line};
 
 pub(super) fn centered_modal_window<'a>(
     ctx: &egui::Context,
     title: impl Into<egui::WidgetText>,
     open: &'a mut bool,
 ) -> egui::Window<'a> {
-    Container::new(ctx, Surface::Window)
-        .window(title)
-        .open(open)
-        .collapsible(false)
-        .resizable(false)
-        .movable(true)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
+    centered_progress_window(ctx, title).open(open)
 }
 
 pub(crate) fn floating_tool_window<'a>(
@@ -165,6 +159,210 @@ pub(crate) fn copies_preset_row(
             }
         });
     });
+    changed
+}
+
+pub(super) fn dense_segmented_enum_row<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    row(ui, label, |ui| {
+        ui.push_id(id_salt, |ui| {
+            changed = segmented_enum(
+                ui,
+                value,
+                options,
+                Segments {
+                    dense: true,
+                    ..Default::default()
+                },
+            );
+        });
+    });
+    changed
+}
+
+pub(super) fn toggle_row(ui: &mut egui::Ui, id: &str, label: &str, val: &mut bool) -> bool {
+    if checkbox_row(ui, id, label, *val) {
+        *val = !*val;
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn scope_segmented_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    selected_only: &mut bool,
+    has_selection: bool,
+) {
+    let mut scope_idx = usize::from(*selected_only && has_selection);
+    let labels = if has_selection {
+        ["All Visible", "Selected Only"]
+    } else {
+        ["All Visible", "Selected (None)"]
+    };
+    row(ui, "Scope", |ui| {
+        ui.push_id(id_salt, |ui| {
+            segmented(ui, &mut scope_idx, &labels, Segments::default());
+        });
+    });
+    if has_selection {
+        *selected_only = scope_idx == 1;
+    } else {
+        *selected_only = false;
+    }
+}
+
+pub(super) fn single_copies_batch_controls(
+    ui: &mut egui::Ui,
+    copies: &mut usize,
+    gap_mm: &mut f32,
+    presets: &[usize],
+) {
+    let _ = copies_preset_row(ui, copies, presets);
+    if *copies > 1 {
+        let grid = distribute_compact_grid(*copies, [true, true, false]);
+        row(ui, "Part Gap", |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(gap_mm)
+                        .range(0.0..=50.0)
+                        .speed(0.25)
+                        .suffix(" mm"),
+                );
+                status_line(
+                    ui,
+                    &format!("Grid: {} × {} × {}", grid[0], grid[1], grid[2]),
+                    StatusTone::Dim,
+                );
+            });
+        });
+    }
+}
+
+pub(super) fn optional_drag_row(
+    ui: &mut egui::Ui,
+    row_label: &str,
+    check_label: &str,
+    enabled: &mut bool,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    speed: f64,
+    suffix: &str,
+) {
+    row(ui, row_label, |ui| {
+        ui.horizontal(|ui| {
+            ui.checkbox(enabled, check_label);
+            if *enabled {
+                ui.add(
+                    egui::DragValue::new(val)
+                        .range(range)
+                        .speed(speed)
+                        .suffix(suffix),
+                );
+            }
+        });
+    });
+}
+
+pub(super) fn draw_active_machine_quoting_grid(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    cfg: &mut nestcraft_core::report::QuotingConfig,
+    cur: &str,
+    show_currency: bool,
+) -> bool {
+    let mut changed = false;
+    egui::Grid::new(id_salt)
+        .num_columns(4)
+        .spacing([10.0, 5.0])
+        .show(ui, |ui| {
+            ui.label("Machine Rate:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut cfg.machine_cost_per_hr)
+                        .speed(1.0)
+                        .range(0.0..=50_000.0)
+                        .suffix(format!(" {cur}/h")),
+                )
+                .changed();
+            ui.label("Build Rate:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut cfg.build_rate_mm_per_hr)
+                        .speed(0.5)
+                        .range(0.5..=500.0)
+                        .suffix(" mm/h"),
+                )
+                .changed();
+            ui.end_row();
+
+            ui.label("Setup Hours:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut cfg.setup_hrs)
+                        .speed(0.1)
+                        .range(0.0..=48.0)
+                        .suffix(" h"),
+                )
+                .changed();
+            ui.label("Pillow Z:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut cfg.pillow_z_mm)
+                        .speed(0.5)
+                        .range(0.0..=200.0)
+                        .suffix(" mm"),
+                )
+                .changed();
+            ui.end_row();
+
+            ui.label("Build Margin:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut cfg.build_margin)
+                        .speed(0.05)
+                        .range(1.0..=20.0)
+                        .suffix("×"),
+                )
+                .changed();
+            ui.label("Parts Margin:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut cfg.part_margin)
+                        .speed(0.05)
+                        .range(1.0..=20.0)
+                        .suffix("×"),
+                )
+                .changed();
+            ui.end_row();
+
+            ui.label("Min Part Price:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut cfg.part_min_price)
+                        .speed(1.0)
+                        .range(0.0..=10_000.0)
+                        .suffix(format!(" {cur}")),
+                )
+                .changed();
+            if show_currency {
+                ui.label("Currency:");
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut cfg.currency_code).desired_width(64.0))
+                    .changed();
+            } else {
+                ui.label("");
+                ui.label("");
+            }
+            ui.end_row();
+        });
     changed
 }
 

@@ -159,7 +159,7 @@ impl NestCraftApp {
             self.custom_machine.wall_margin = d.wall_margin_mm;
             self.custom_machine.min_z = d.min_z_mm;
             self.custom_machine.clearance = d.clearance_mm;
-            self.custom_machine.bed_origin = d.bed_origin.into();
+            self.custom_machine.bed_origin = d.bed_origin;
             self.custom_machine.material_id = d.material_id.clone();
         } else if apply {
             let clean_machine = MachineProfile::custom(&self.custom_machine.name, self.custom_machine.size_mm);
@@ -169,7 +169,7 @@ impl NestCraftApp {
                 wall_margin_mm: self.custom_machine.wall_margin,
                 min_z_mm: self.custom_machine.min_z,
                 clearance_mm: self.custom_machine.clearance,
-                bed_origin: self.custom_machine.bed_origin.into(),
+                bed_origin: self.custom_machine.bed_origin,
                 material_id: slot_fixed_material_id(slot)
                     .map(str::to_owned)
                     .unwrap_or_else(|| self.custom_machine.material_id.clone()),

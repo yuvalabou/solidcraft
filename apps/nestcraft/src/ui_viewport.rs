@@ -772,13 +772,17 @@ impl NestCraftApp {
                     }
                 }
                 if let Some(rd) = &self.rotate_drag {
-                    let label = format!("{:+.1}° {}", rd.angle_rad.to_degrees(), axis_names[rd.axis.min(2)]);
-                    let badge_pos = rd.pivot_screen + egui::vec2(0.0, -24.0);
-                    let galley = p.layout_no_wrap(label, egui::FontId::monospace(12.0), t.text);
-                    let badge_rect = egui::Rect::from_center_size(badge_pos, galley.size() + egui::vec2(12.0, 6.0));
-                    p.rect_filled(badge_rect, 4.0, t.panel.gamma_multiply(0.92));
-                    p.rect_stroke(badge_rect, 4.0, egui::Stroke::new(1.0, axis_colors[rd.axis.min(2)]), egui::StrokeKind::Inside);
-                    p.galley(badge_rect.min + egui::vec2(6.0, 3.0), galley, t.text);
+                    draw_viewport_pill(
+                        &p,
+                        rd.pivot_screen + egui::vec2(0.0, -24.0),
+                        format!("{:+.1}° {}", rd.angle_rad.to_degrees(), axis_names[rd.axis.min(2)]),
+                        egui::FontId::monospace(12.0),
+                        t.panel.gamma_multiply(0.92),
+                        Some(egui::Stroke::new(1.0, axis_colors[rd.axis.min(2)])),
+                        t.text,
+                        egui::vec2(6.0, 3.0),
+                        4.0,
+                    );
                 }
             }
 
@@ -810,12 +814,17 @@ impl NestCraftApp {
                             snap.world_point,
                         );
                         let mid = egui::pos2(0.5 * (p0_sp.x + sp.x), 0.5 * (p0_sp.y + sp.y) - 14.0);
-                        let lbl = format!("{:.2} mm", live_m.distance_mm);
-                        let galley = p.layout_no_wrap(lbl, egui::FontId::monospace(11.0), t.text);
-                        let br = egui::Rect::from_center_size(mid, galley.size() + egui::vec2(10.0, 4.0));
-                        p.rect_filled(br, 3.0, t.panel.gamma_multiply(0.90));
-                        p.rect_stroke(br, 3.0, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-                        p.galley(br.min + egui::vec2(5.0, 2.0), galley, t.text);
+                        draw_viewport_pill(
+                            &p,
+                            mid,
+                            format!("{:.2} mm", live_m.distance_mm),
+                            egui::FontId::monospace(11.0),
+                            t.panel.gamma_multiply(0.90),
+                            Some(egui::Stroke::new(1.0, t.accent)),
+                            t.text,
+                            egui::vec2(5.0, 2.0),
+                            3.0,
+                        );
                     }
 
                     // Snap reticle shape by SnapKind
@@ -862,13 +871,18 @@ impl NestCraftApp {
                         egui::FontId::proportional(10.5),
                         snap_col,
                     );
-                    let tag_pos = sp + egui::vec2(10.0, -14.0);
-                    let tag_rect = egui::Rect::from_min_size(
-                        tag_pos - egui::vec2(3.0, 1.0),
-                        tag_galley.size() + egui::vec2(6.0, 2.0),
+                    let tag_center = sp + egui::vec2(10.0, -14.0) + tag_galley.size() * 0.5;
+                    draw_viewport_pill(
+                        &p,
+                        tag_center,
+                        snap.kind.label().to_owned(),
+                        egui::FontId::proportional(10.5),
+                        t.panel.gamma_multiply(0.86),
+                        None,
+                        snap_col,
+                        egui::vec2(3.0, 1.0),
+                        3.0,
                     );
-                    p.rect_filled(tag_rect, 3.0, t.panel.gamma_multiply(0.86));
-                    p.galley(tag_pos, tag_galley, snap_col);
                 }
 
                 // 2. Projected 2D dimension callout pills for all visible measurements
@@ -884,20 +898,18 @@ impl NestCraftApp {
                     };
                     let accent = entry.data.accent_color();
                     let is_sel = self.measure_ui.selected_measurement == Some(entry.id);
-                    let lbl = format!("#{} {}", entry.id, entry.data.badge_label());
-                    let galley = p.layout_no_wrap(lbl, egui::FontId::monospace(11.5), t.text);
-                    let badge_pos = sp + egui::vec2(0.0, -16.0);
-                    let badge_rect =
-                        egui::Rect::from_center_size(badge_pos, galley.size() + egui::vec2(12.0, 6.0));
-                    p.line_segment([sp, badge_rect.center_bottom()], egui::Stroke::new(1.0, accent.gamma_multiply(0.75)));
-                    p.rect_filled(badge_rect, 4.0, t.panel.gamma_multiply(0.94));
-                    p.rect_stroke(
-                        badge_rect,
+                    let badge_rect = draw_viewport_pill(
+                        &p,
+                        sp + egui::vec2(0.0, -16.0),
+                        format!("#{} {}", entry.id, entry.data.badge_label()),
+                        egui::FontId::monospace(11.5),
+                        t.panel.gamma_multiply(0.94),
+                        Some(egui::Stroke::new(if is_sel { 1.8 } else { 1.1 }, accent)),
+                        t.text,
+                        egui::vec2(6.0, 3.0),
                         4.0,
-                        egui::Stroke::new(if is_sel { 1.8 } else { 1.1 }, accent),
-                        egui::StrokeKind::Inside,
                     );
-                    p.galley(badge_rect.min + egui::vec2(6.0, 3.0), galley, t.text);
+                    p.line_segment([sp, badge_rect.center_bottom()], egui::Stroke::new(1.0, accent.gamma_multiply(0.75)));
                 }
             }
 
@@ -1505,4 +1517,26 @@ fn point_segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
     }
     let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
     p.distance(a + ab * t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_viewport_pill(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    text: String,
+    font: egui::FontId,
+    fill: egui::Color32,
+    border: Option<egui::Stroke>,
+    text_color: egui::Color32,
+    pad: egui::Vec2,
+    rounding: f32,
+) -> egui::Rect {
+    let galley = p.layout_no_wrap(text, font, text_color);
+    let rect = egui::Rect::from_center_size(center, galley.size() + pad * 2.0);
+    p.rect_filled(rect, rounding, fill);
+    if let Some(stroke) = border {
+        p.rect_stroke(rect, rounding, stroke, egui::StrokeKind::Inside);
+    }
+    p.galley(rect.min + pad, galley, text_color);
+    rect
 }

@@ -39,16 +39,6 @@ pub enum Nest3dPreset {
     Custom,
 }
 
-/// Search strategy / optimization depth for 3D auto-nesting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Nest3dOptimizerMode {
-    ConstructiveOnly,
-    RuinAndRecreate,
-    Genetic,
-    #[default]
-    HybridGaRuin,
-}
-
 /// How part-to-part clearance is computed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClearanceMode {
@@ -72,7 +62,6 @@ pub enum OrientationFreedom {
 pub enum Nest3dPhase {
     Preprocessing,
     Constructive,
-    Refining,
     Compacting,
     Verifying,
     Done,
@@ -96,7 +85,6 @@ pub struct Nest3dConfig {
     pub prevent_interlocking: bool,
     pub allow_open_cavities: bool,
     pub avoid_no_build_zone: bool,
-    pub optimizer_mode: Nest3dOptimizerMode,
     pub blbf_portfolios: usize,
     pub respect_part_constraints: bool,
     pub xy_rotation_step: XyRotationStep,
@@ -128,7 +116,6 @@ impl Default for Nest3dConfig {
             prevent_interlocking: true,
             allow_open_cavities: true,
             avoid_no_build_zone: true,
-            optimizer_mode: Nest3dOptimizerMode::HybridGaRuin,
             blbf_portfolios: 1,
             respect_part_constraints: true,
             xy_rotation_step: XyRotationStep::Deg90,
@@ -164,7 +151,6 @@ impl Nest3dConfig {
         match preset {
             Nest3dPreset::Fast => {
                 self.resolution_mm = 4.0;
-                self.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
                 self.xy_rotation_step = XyRotationStep::Deg90;
                 self.z_rotation_step = ZRotationStep::Deg90;
                 self.gravity_settle_after = false;
@@ -173,7 +159,6 @@ impl Nest3dConfig {
             }
             Nest3dPreset::Balanced => {
                 self.resolution_mm = 2.5;
-                self.optimizer_mode = Nest3dOptimizerMode::HybridGaRuin;
                 self.xy_rotation_step = XyRotationStep::Deg90;
                 self.z_rotation_step = ZRotationStep::Deg45;
                 self.gravity_settle_after = true;
@@ -182,7 +167,6 @@ impl Nest3dConfig {
             }
             Nest3dPreset::Refined => {
                 self.resolution_mm = 2.0;
-                self.optimizer_mode = Nest3dOptimizerMode::HybridGaRuin;
                 self.xy_rotation_step = XyRotationStep::Deg45;
                 self.z_rotation_step = ZRotationStep::Deg30;
                 self.gravity_settle_after = true;
@@ -364,7 +348,6 @@ pub struct Nest3dResult {
     pub packing_density_pct: f64,
     pub interlock_rejected_attempts: usize,
     pub exact_gate_repairs: usize,
-    pub stage2_iterations: usize,
     pub stopped_early: bool,
     pub elapsed_ms: u64,
     pub estimated_peak_bytes: usize,
@@ -1602,7 +1585,6 @@ pub fn nest_3d_with_callbacks(
             packing_density_pct: density,
             interlock_rejected_attempts: 0,
             exact_gate_repairs: 0,
-            stage2_iterations: 0,
             stopped_early: false,
             elapsed_ms: t0.elapsed().as_millis() as u64,
             estimated_peak_bytes: 0,
@@ -2735,7 +2717,6 @@ pub fn nest_3d_with_callbacks(
         packing_density_pct: final_density,
         interlock_rejected_attempts: total_interlock_rejections,
         exact_gate_repairs,
-        stage2_iterations: 0,
         stopped_early,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         estimated_peak_bytes: est.total_bytes,

@@ -1280,10 +1280,12 @@ fn pos_f64(positions: &[[f32; 3]], idx: u32) -> DVec3 {
 }
 
 fn tri_unit_normal_f64(positions: &[[f32; 3]], i0: u32, i1: u32, i2: u32) -> [f64; 3] {
-    let a = pos_f64(positions, i0);
-    let b = pos_f64(positions, i1);
-    let c = pos_f64(positions, i2);
-    (b - a).cross(c - a).normalize_or_zero().to_array()
+    let (a, b, c) = (
+        positions.get(i0 as usize).copied().unwrap_or([0.0; 3]),
+        positions.get(i1 as usize).copied().unwrap_or([0.0; 3]),
+        positions.get(i2 as usize).copied().unwrap_or([0.0; 3]),
+    );
+    crate::model::tri_unit_normal_f64(a, b, c).unwrap_or([0.0; 3])
 }
 
 fn tri_shape_quality(positions: &[[f32; 3]], i0: u32, i1: u32, i2: u32) -> f64 {
@@ -1304,10 +1306,12 @@ fn tri_shape_quality(positions: &[[f32; 3]], i0: u32, i1: u32, i2: u32) -> f64 {
 }
 
 fn signed_tetra_vol6_f64(positions: &[[f32; 3]], i0: u32, i1: u32, i2: u32) -> f64 {
-    let a = pos_f64(positions, i0);
-    let b = pos_f64(positions, i1);
-    let c = pos_f64(positions, i2);
-    a.dot(b.cross(c))
+    let (a, b, c) = (
+        positions.get(i0 as usize).copied().unwrap_or([0.0; 3]),
+        positions.get(i1 as usize).copied().unwrap_or([0.0; 3]),
+        positions.get(i2 as usize).copied().unwrap_or([0.0; 3]),
+    );
+    crate::model::signed_tetra_vol6(a, b, c)
 }
 
 fn newell_normal(positions: &[[f32; 3]], loop_verts: &[u32]) -> DVec3 {

@@ -126,7 +126,6 @@ fn constructive_3d_packs_multiple_parts_collision_free() {
 
     let mut cfg = Nest3dConfig::from_job(&job);
     cfg.resolution_mm = 2.0;
-    cfg.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
     let res = nest_3d(&mut job, &cfg, None).expect("nest3d ok");
 
     assert_eq!(res.placed_count, 8);
@@ -341,7 +340,6 @@ fn constructive_blbf_streams_live_transforms_during_placement() {
     }
     let mut cfg = Nest3dConfig::from_job(&job);
     cfg.resolution_mm = 2.0;
-    cfg.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
     cfg.gravity_settle_after = false;
 
     let live_events = Mutex::new(Vec::<usize>::new());
@@ -355,7 +353,6 @@ fn constructive_blbf_streams_live_transforms_during_placement() {
     };
     let res = nest_3d_with_callbacks(&mut job, &cfg, None, None, None, Some(&cb)).expect("nest");
     assert_eq!(res.placed_count, 4);
-    assert_eq!(res.stage2_iterations, 0);
     let counts = live_events.lock().expect("lock").clone();
     assert!(
         !counts.is_empty() && counts.iter().any(|&c| c > 0),
@@ -374,7 +371,6 @@ fn xy_and_z_zero_deg_sliders_lock_rotation_without_fixed_mode() {
     // 0ֲ° XY + 0ֲ° Z locks rotation even when part constraint is Free.
     let mut cfg = Nest3dConfig::from_job(&job);
     cfg.resolution_mm = 2.0;
-    cfg.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
     cfg.gravity_settle_after = false;
     cfg.xy_rotation_step = XyRotationStep::Locked0;
     cfg.z_rotation_step = ZRotationStep::Locked0;
@@ -399,7 +395,6 @@ fn xy_and_z_zero_deg_sliders_lock_rotation_without_fixed_mode() {
     let iid_z = job_z.add_instance(pid_z, IDENTITY_TRANSFORM).expect("inst");
     let mut cfg_z = Nest3dConfig::from_job(&job_z);
     cfg_z.resolution_mm = 2.0;
-    cfg_z.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
     cfg_z.gravity_settle_after = false;
     cfg_z.xy_rotation_step = XyRotationStep::Locked0;
     cfg_z.z_rotation_step = ZRotationStep::Deg45;
@@ -443,7 +438,6 @@ fn blbf_portfolios_defaults_to_one_clamps_and_controls_stage1_count() {
     let mut job_one = job.clone();
     let mut cfg_one = Nest3dConfig::from_job(&job_one);
     cfg_one.resolution_mm = 2.0;
-    cfg_one.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
     cfg_one.gravity_settle_after = false;
     let msgs_one = Mutex::new(Vec::<String>::new());
     let cb_one = |p: Nest3dProgress| {
@@ -490,7 +484,6 @@ fn zonly_instances_with_different_initial_yaws_share_catalog() {
     }
     let mut cfg = Nest3dConfig::from_job(&job);
     cfg.resolution_mm = 2.0;
-    cfg.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
     cfg.gravity_settle_after = false;
     cfg.z_rotation_step = ZRotationStep::Deg45;
 
@@ -524,7 +517,6 @@ fn drop_2d_matches_3d_scan_when_cavities_disabled() {
     let mut cfg = Nest3dConfig::from_job(&job);
     cfg.resolution_mm = 2.0;
     cfg.allow_open_cavities = false;
-    cfg.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
     cfg.gravity_settle_after = false;
 
     let res = nest_3d(&mut job, &cfg, None).expect("2d drop nest");
@@ -557,7 +549,6 @@ fn deferred_topk_catches_interlock_and_falls_back_cleanly() {
     ring_cfg.resolution_mm = 2.0;
     ring_cfg.allow_open_cavities = true;
     ring_cfg.prevent_interlocking = true;
-    ring_cfg.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
     ring_cfg.gravity_settle_after = false;
 
     let res = nest_3d(&mut ring_job, &ring_cfg, None).expect("deferred ring nest");
@@ -589,7 +580,6 @@ fn coarse_5mm_voxel_nesting_packs_multipart_collision_free() {
     let res = nest_3d(&mut job, &cfg, None).expect("coarse 5mm nest");
     assert_eq!(res.placed_count, 9);
     assert_eq!(res.overflow_count, 0);
-    assert_eq!(res.stage2_iterations, 0);
     for inst in &job.instances {
         assert!(job.is_instance_in_bounds(inst.id), "inst {} out of bounds", inst.id.0);
     }
@@ -636,7 +626,6 @@ fn bench_nest3d_40_parts() {
             let name = match w[0].0 {
                 Nest3dPhase::Preprocessing => "Preprocessing",
                 Nest3dPhase::Constructive => "Constructive",
-                Nest3dPhase::Refining => "Refining",
                 Nest3dPhase::Compacting => "Compacting",
                 Nest3dPhase::Verifying => "Verifying",
                 Nest3dPhase::Done => "Done",
@@ -644,16 +633,14 @@ fn bench_nest3d_40_parts() {
             *durations.entry(name).or_insert(0) += w[1].1.saturating_sub(w[0].1);
         }
         println!(
-            "BENCH allow_open_cavities={allow_open_cavities}: total={}ms | Pre={}ms Cons={}ms Ref={}ms Ver={}ms | placed={}/40 overflow={} max_z={:.1}mm s2_iters={} gate_repairs={}",
+            "BENCH allow_open_cavities={allow_open_cavities}: total={}ms | Pre={}ms Cons={}ms Ver={}ms | placed={}/40 overflow={} max_z={:.1}mm gate_repairs={}",
             res.elapsed_ms,
             durations.get("Preprocessing").copied().unwrap_or(0),
             durations.get("Constructive").copied().unwrap_or(0),
-            durations.get("Refining").copied().unwrap_or(0),
             durations.get("Verifying").copied().unwrap_or(0),
             res.placed_count,
             res.overflow_count,
             res.max_z_mm,
-            res.stage2_iterations,
             res.exact_gate_repairs,
         );
     }
@@ -690,7 +677,6 @@ fn bench_nest3d_40_parts() {
             let name = match w[0].0 {
                 Nest3dPhase::Preprocessing => "Pre",
                 Nest3dPhase::Constructive => "Cons",
-                Nest3dPhase::Refining => "Ref",
                 Nest3dPhase::Compacting => "Compact",
                 Nest3dPhase::Verifying => "Ver",
                 Nest3dPhase::Done => "Done",
@@ -698,16 +684,14 @@ fn bench_nest3d_40_parts() {
             *durations.entry(name).or_insert(0) += w[1].1.saturating_sub(w[0].1);
         }
         println!(
-            "REALISTIC res={res_mm}mm: total={}ms | Pre={}ms Cons={}ms Ref={}ms Compact={}ms Ver={}ms | placed={}/20 max_z={:.1}mm s2_iters={}",
+            "REALISTIC res={res_mm}mm: total={}ms | Pre={}ms Cons={}ms Compact={}ms Ver={}ms | placed={}/20 max_z={:.1}mm",
             res.elapsed_ms,
             durations.get("Pre").copied().unwrap_or(0),
             durations.get("Cons").copied().unwrap_or(0),
-            durations.get("Ref").copied().unwrap_or(0),
             durations.get("Compact").copied().unwrap_or(0),
             durations.get("Ver").copied().unwrap_or(0),
             res.placed_count,
             res.max_z_mm,
-            res.stage2_iterations,
         );
     }
 }
@@ -724,7 +708,6 @@ fn profiler_records_unique_catalog_parts_and_all_instances() {
 
     let mut cfg = Nest3dConfig::from_job(&job);
     cfg.resolution_mm = 2.5;
-    cfg.optimizer_mode = Nest3dOptimizerMode::ConstructiveOnly;
     cfg.gravity_settle_after = false;
 
     let streamed_catalogs = AtomicUsize::new(0);

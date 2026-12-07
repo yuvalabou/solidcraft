@@ -56,16 +56,6 @@ impl CutAxis {
             Self::Z => 2,
         }
     }
-
-    /// Short display label.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::X => "X",
-            Self::Y => "Y",
-            Self::Z => "Z",
-        }
-    }
 }
 
 /// Which half(s) of the cut to retain.
@@ -807,13 +797,8 @@ fn pick_unused_next(
     for &nb in &candidates {
         let p_nb = plane.project_2d(positions[nb as usize], u, v);
         let out_ang = (p_nb[1] - p_curr[1]).atan2(p_nb[0] - p_curr[0]);
-        let mut turn = out_ang - (in_ang + std::f32::consts::PI);
-        while turn <= 0.0 {
-            turn += TAU;
-        }
-        while turn > TAU {
-            turn -= TAU;
-        }
+        let turn = (out_ang - (in_ang + std::f32::consts::PI)).rem_euclid(TAU);
+        let turn = if turn == 0.0 { TAU } else { turn };
         if turn < best_turn {
             best_turn = turn;
             best = nb;

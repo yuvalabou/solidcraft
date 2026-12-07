@@ -281,10 +281,10 @@ pub fn generate_firewall_preview(job: &BuildJob, cfg: &FirewallConfig) -> Result
                         0.5 * (cmax[1] - cmin[1]),
                         0.5 * (cmax[2] - cmin[2]),
                     ];
-                    let local_center = inverse_transform_point(z_tf, center);
+                    let local_center = crate::model::inv_rigid_point(z_tf, center);
                     let mut hit = bvh.point_inside_3ray(&zone.mesh, local_center);
                     if !hit {
-                        for tri in world_tris.chunks_exact(3) {
+                        for tri in world_tris.as_chunks::<3>().0 {
                             if tri_overlaps_aabb(tri[0], tri[1], tri[2], center, half) {
                                 hit = true;
                                 break;
@@ -380,35 +380,8 @@ pub fn generate_firewall_preview(job: &BuildJob, cfg: &FirewallConfig) -> Result
                 iz1 = iz1.max(iz);
             }
 
-            // Expand U range symmetrically to meet min_cells_u.
-            let cur_u = iu1 - iu0 + 1;
-            if cur_u < min_cells_u {
-                let need = min_cells_u - cur_u;
-                let add_left = need / 2;
-                let add_right = need - add_left;
-                let new_u0 = iu0.saturating_sub(add_left);
-                let leftover_left = add_left - (iu0 - new_u0);
-                let new_u1 = (iu1 + add_right + leftover_left).min(nu - 1);
-                let leftover_right = (iu1 + add_right + leftover_left).saturating_sub(nu - 1);
-                let final_u0 = new_u0.saturating_sub(leftover_right);
-                iu0 = final_u0;
-                iu1 = new_u1;
-            }
-
-            // Expand Z range (preferring downward toward floor first, then upward) to meet min_cells_z.
-            let cur_z = iz1 - iz0 + 1;
-            if cur_z < min_cells_z {
-                let need = min_cells_z - cur_z;
-                let add_down = need / 2;
-                let add_up = need - add_down;
-                let new_z0 = iz0.saturating_sub(add_down);
-                let leftover_down = add_down - (iz0 - new_z0);
-                let new_z1 = (iz1 + add_up + leftover_down).min(nz - 1);
-                let leftover_up = (iz1 + add_up + leftover_down).saturating_sub(nz - 1);
-                let final_z0 = new_z0.saturating_sub(leftover_up);
-                iz0 = final_z0;
-                iz1 = new_z1;
-            }
+            (iu0, iu1) = expand_cell_range(iu0, iu1, min_cells_u, nu);
+            (iz0, iz1) = expand_cell_range(iz0, iz1, min_cells_z, nz);
 
             // Fill any new cells needed to guarantee the bounding rectangle reaches min_width × min_height
             // while preserving the stepped silhouette where parts are taller/wider and respecting NoBuildZone.
@@ -623,15 +596,19 @@ fn push_oriented_quad(
     }
 }
 
-fn inverse_transform_point(tf: &crate::model::Transform3x4, p: [f32; 3]) -> [f32; 3] {
-    let dx = p[0] - tf[0][3];
-    let dy = p[1] - tf[1][3];
-    let dz = p[2] - tf[2][3];
-    [
-        tf[0][0] * dx + tf[1][0] * dy + tf[2][0] * dz,
-        tf[0][1] * dx + tf[1][1] * dy + tf[2][1] * dz,
-        tf[0][2] * dx + tf[1][2] * dy + tf[2][2] * dz,
-    ]
+fn expand_cell_range(lo: usize, hi: usize, min_cells: usize, max_cells: usize) -> (usize, usize) {
+    let cur = hi - lo + 1;
+    if cur >= min_cells {
+        return (lo, hi);
+    }
+    let need = min_cells - cur;
+    let add_lo = need / 2;
+    let add_hi = need - add_lo;
+    let new_lo = lo.saturating_sub(add_lo);
+    let leftover_lo = add_lo - (lo - new_lo);
+    let new_hi = (hi + add_hi + leftover_lo).min(max_cells - 1);
+    let leftover_hi = (hi + add_hi + leftover_lo).saturating_sub(max_cells - 1);
+    (new_lo.saturating_sub(leftover_hi), new_hi)
 }
 
 #[cfg(test)]

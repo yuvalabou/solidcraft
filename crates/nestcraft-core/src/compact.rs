@@ -762,29 +762,20 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
     unique_part_ids.dedup();
 
     let mut bvh_map: HashMap<PartId, MeshBvh> = HashMap::with_capacity(unique_part_ids.len());
-    if unique_part_ids.len() > 1 {
-        let built: Result<Vec<(PartId, MeshBvh)>> = unique_part_ids
-            .par_iter()
-            .map(|&pid| {
-                if is_cancelled(cancel) {
-                    return Err(NestCraftError::InvalidInput("gravity settle cancelled".to_owned()));
-                }
-                let proto = job
-                    .part(pid)
-                    .ok_or_else(|| NestCraftError::InvalidInput("missing part prototype".to_owned()))?;
-                Ok((pid, MeshBvh::build(&proto.mesh)))
-            })
-            .collect();
-        for (pid, bvh) in built? {
-            bvh_map.insert(pid, bvh);
-        }
-    } else if let Some(&pid) = unique_part_ids.first() {
-        if is_cancelled(cancel) {
-            return Err(NestCraftError::InvalidInput("gravity settle cancelled".to_owned()));
-        }
-        if let Some(proto) = job.part(pid) {
-            bvh_map.insert(pid, MeshBvh::build(&proto.mesh));
-        }
+    let built: Result<Vec<(PartId, MeshBvh)>> = unique_part_ids
+        .par_iter()
+        .map(|&pid| {
+            if is_cancelled(cancel) {
+                return Err(NestCraftError::InvalidInput("gravity settle cancelled".to_owned()));
+            }
+            let proto = job
+                .part(pid)
+                .ok_or_else(|| NestCraftError::InvalidInput("missing part prototype".to_owned()))?;
+            Ok((pid, MeshBvh::build(&proto.mesh)))
+        })
+        .collect();
+    for (pid, bvh) in built? {
+        bvh_map.insert(pid, bvh);
     }
 
     // Collect unique collider shape jobs deterministically and build V-HACD / static shapes in parallel.
@@ -835,33 +826,21 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
     let shape_job_list: Vec<(ShapeCacheKey, &TriMesh, Quat)> =
         shape_jobs.into_iter().map(|(k, (m, r))| (k, m, r)).collect();
     let mut shape_cache: HashMap<ShapeCacheKey, SharedShape> = HashMap::with_capacity(shape_job_list.len());
-    if shape_job_list.len() > 1 {
-        let built: Result<Vec<(ShapeCacheKey, SharedShape)>> = shape_job_list
-            .par_iter()
-            .map(|&(key, mesh, pre_rot)| {
-                if is_cancelled(cancel) {
-                    return Err(NestCraftError::InvalidInput("gravity settle cancelled".to_owned()));
-                }
-                let shape = if key.is_static {
-                    build_static_shape(mesh, pre_rot, scale_xyz, cfg.vhacd_resolution, cfg.max_convex_hulls)
-                } else {
-                    build_vhacd_shape(mesh, pre_rot, scale_xyz, cfg.vhacd_resolution, cfg.max_convex_hulls)
-                };
-                Ok((key, shape))
-            })
-            .collect();
-        for (key, shape) in built? {
-            shape_cache.insert(key, shape);
-        }
-    } else if let Some(&(key, mesh, pre_rot)) = shape_job_list.first() {
-        if is_cancelled(cancel) {
-            return Err(NestCraftError::InvalidInput("gravity settle cancelled".to_owned()));
-        }
-        let shape = if key.is_static {
-            build_static_shape(mesh, pre_rot, scale_xyz, cfg.vhacd_resolution, cfg.max_convex_hulls)
-        } else {
-            build_vhacd_shape(mesh, pre_rot, scale_xyz, cfg.vhacd_resolution, cfg.max_convex_hulls)
-        };
+    let built: Result<Vec<(ShapeCacheKey, SharedShape)>> = shape_job_list
+        .par_iter()
+        .map(|&(key, mesh, pre_rot)| {
+            if is_cancelled(cancel) {
+                return Err(NestCraftError::InvalidInput("gravity settle cancelled".to_owned()));
+            }
+            let shape = if key.is_static {
+                build_static_shape(mesh, pre_rot, scale_xyz, cfg.vhacd_resolution, cfg.max_convex_hulls)
+            } else {
+                build_vhacd_shape(mesh, pre_rot, scale_xyz, cfg.vhacd_resolution, cfg.max_convex_hulls)
+            };
+            Ok((key, shape))
+        })
+        .collect();
+    for (key, shape) in built? {
         shape_cache.insert(key, shape);
     }
 

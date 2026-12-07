@@ -104,28 +104,8 @@ fn bitgrid3d_shift_overlap_stamp_and_unstamp_exact() {
     // Out of bounds returns overlap = true
     assert!(tray.overlaps_at(&mask, 80, 3, 2));
 
-    let mut hmap = HeightMap2D::new(140, 20, None).expect("hmap");
-    hmap.update_from_stamp(&mask, 61, 3, 2);
-    assert_eq!(hmap.max_height_in_rect(61, 3, 70, 5), 6);
-
     tray.unstamp_at(&mask, 61, 3, 2);
     assert_eq!(tray.count_ones(), 0);
-    hmap.rebuild_rect_from_grid(&tray, 0, 0, hmap.nx, hmap.ny);
-    assert_eq!(hmap.max_height_in_rect(0, 0, 140, 20), 0);
-
-    // Localized rect rebuild matches full rebuild after stamp + partial unstamp.
-    let mut mask_b = BitGrid3D::new(10, 4, 4, None).expect("mask_b");
-    mask_b.set(2, 1, 3);
-    tray.stamp_at(&mask, 61, 3, 2);
-    tray.stamp_at(&mask_b, 10, 2, 5);
-    hmap.rebuild_rect_from_grid(&tray, 0, 0, hmap.nx, hmap.ny);
-
-    tray.unstamp_at(&mask, 61, 3, 2);
-    let mut hmap_rect = hmap.clone();
-    hmap_rect.rebuild_rect_from_grid(&tray, 61, 3, 61 + mask.nx, 3 + mask.ny);
-    hmap.rebuild_rect_from_grid(&tray, 0, 0, hmap.nx, hmap.ny);
-    assert_eq!(hmap_rect, hmap);
-    assert_eq!(hmap_rect.max_height_in_rect(0, 0, 140, 20), 9);
 }
 
 #[test]

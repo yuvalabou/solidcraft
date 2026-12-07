@@ -251,37 +251,35 @@ fn draw_timing_bar_chart(
         }
         ProfilerViewMode::Placement => {
             let total_work: f64 = profile.instances.iter().map(|i| i.placement_ms).sum();
+            let instance_bar = |inst: &nestcraft_core::nest3d::Nest3dInstanceProfile| {
+                let name = resolve_part_name(part_names, inst.part_id);
+                let vox = voxel_by_part.get(&inst.part_id).copied().unwrap_or(0);
+                let pct = if total_work > 1e-6 {
+                    (inst.placement_ms / total_work) * 100.0
+                } else {
+                    0.0
+                };
+                let status = if inst.placed { "Placed" } else { "Overflow" };
+                BarItem {
+                    value_ms: inst.placement_ms,
+                    tooltip: format!(
+                        "{name} (Inst #{}, {status})\nPlacement work: {:.2} ms ({pct:.1}% of work time)\nOrientations: {} | Base voxels: {}\nCandidates tested: {} | Collision checks: {}",
+                        inst.instance_id.0,
+                        inst.placement_ms,
+                        inst.orientation_count,
+                        vox,
+                        inst.candidates_tested,
+                        inst.collision_checks
+                    ),
+                    is_overflow: !inst.placed,
+                }
+            };
             match ui_state.sort_mode {
                 ProfilerSortMode::Top25Slowest => {
                     let mut sorted: Vec<_> = profile.instances.iter().collect();
                     sorted.sort_by(|a, b| b.placement_ms.total_cmp(&a.placement_ms));
                     sorted.truncate(25);
-                    let items: Vec<BarItem> = sorted
-                        .into_iter()
-                        .map(|inst| {
-                            let name = resolve_part_name(part_names, inst.part_id);
-                            let vox = voxel_by_part.get(&inst.part_id).copied().unwrap_or(0);
-                            let pct = if total_work > 1e-6 {
-                                (inst.placement_ms / total_work) * 100.0
-                            } else {
-                                0.0
-                            };
-                            let status = if inst.placed { "Placed" } else { "Overflow" };
-                            BarItem {
-                                value_ms: inst.placement_ms,
-                                tooltip: format!(
-                                    "{name} (Inst #{}, {status})\nPlacement work: {:.2} ms ({pct:.1}% of work time)\nOrientations: {} | Base voxels: {}\nCandidates tested: {} | Collision checks: {}",
-                                    inst.instance_id.0,
-                                    inst.placement_ms,
-                                    inst.orientation_count,
-                                    vox,
-                                    inst.candidates_tested,
-                                    inst.collision_checks
-                                ),
-                                is_overflow: !inst.placed,
-                            }
-                        })
-                        .collect();
+                    let items: Vec<BarItem> = sorted.into_iter().map(instance_bar).collect();
                     (
                         items,
                         false,
@@ -364,33 +362,7 @@ fn draw_timing_bar_chart(
                     )
                 }
                 ProfilerSortMode::AllNestingOrder => {
-                    let items: Vec<BarItem> = profile
-                        .instances
-                        .iter()
-                        .map(|inst| {
-                            let name = resolve_part_name(part_names, inst.part_id);
-                            let vox = voxel_by_part.get(&inst.part_id).copied().unwrap_or(0);
-                            let pct = if total_work > 1e-6 {
-                                (inst.placement_ms / total_work) * 100.0
-                            } else {
-                                0.0
-                            };
-                            let status = if inst.placed { "Placed" } else { "Overflow" };
-                            BarItem {
-                                value_ms: inst.placement_ms,
-                                tooltip: format!(
-                                    "{name} (Inst #{}, {status})\nPlacement work: {:.2} ms ({pct:.1}% of work time)\nOrientations: {} | Base voxels: {}\nCandidates tested: {} | Collision checks: {}",
-                                    inst.instance_id.0,
-                                    inst.placement_ms,
-                                    inst.orientation_count,
-                                    vox,
-                                    inst.candidates_tested,
-                                    inst.collision_checks
-                                ),
-                                is_overflow: !inst.placed,
-                            }
-                        })
-                        .collect();
+                    let items: Vec<BarItem> = profile.instances.iter().map(instance_bar).collect();
                     (
                         items,
                         true,

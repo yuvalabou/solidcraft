@@ -106,7 +106,7 @@ impl NestCraftApp {
                 fallback = Some(inst.id);
             }
             if let Some(wb) = self.instance_world_aabb(inst.id)
-                && aabb_overlaps(target_aabb, wb)
+                && nestcraft_core::model::aabbs_overlap(target_aabb, wb)
             {
                 best_overlap = Some(inst.id);
                 break;
@@ -365,7 +365,7 @@ impl NestCraftApp {
                         .iter()
                         .filter(|&&tid| {
                             self.instance_world_aabb(tid)
-                                .is_none_or(|b| !aabb_overlaps(target_aabb, b))
+                                .is_none_or(|b| !nestcraft_core::model::aabbs_overlap(target_aabb, b))
                         })
                         .count();
                     if non_overlapping > 0 {
@@ -513,13 +513,4 @@ fn draw_role_dot(ui: &mut egui::Ui, rgba: [u8; 4]) {
         4.5,
         egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]),
     );
-}
-
-fn aabb_overlaps(a: Aabb, b: Aabb) -> bool {
-    a[0][0] <= b[1][0]
-        && a[1][0] >= b[0][0]
-        && a[0][1] <= b[1][1]
-        && a[1][1] >= b[0][1]
-        && a[0][2] <= b[1][2]
-        && a[1][2] >= b[0][2]
 }

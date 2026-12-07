@@ -747,83 +747,13 @@ impl NestCraftApp {
         ui.add_space(8.0);
         ui.separator();
         ui.label(egui::RichText::new("Active Machine Override").strong());
-        egui::Grid::new("quoting_db_active_machine")
-            .num_columns(4)
-            .spacing([10.0, 5.0])
-            .show(ui, |ui| {
-                ui.label("Machine Rate:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.quoting_config.machine_cost_per_hr)
-                            .speed(1.0)
-                            .range(0.0..=50_000.0)
-                            .suffix(format!(" {cur}/h")),
-                    )
-                    .changed();
-                ui.label("Build Rate:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.quoting_config.build_rate_mm_per_hr)
-                            .speed(0.5)
-                            .range(0.5..=500.0)
-                            .suffix(" mm/h"),
-                    )
-                    .changed();
-                ui.end_row();
-
-                ui.label("Setup Hours:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.quoting_config.setup_hrs)
-                            .speed(0.1)
-                            .range(0.0..=48.0)
-                            .suffix(" h"),
-                    )
-                    .changed();
-                ui.label("Pillow Z:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.quoting_config.pillow_z_mm)
-                            .speed(0.5)
-                            .range(0.0..=200.0)
-                            .suffix(" mm"),
-                    )
-                    .changed();
-                ui.end_row();
-
-                ui.label("Build Margin:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.quoting_config.build_margin)
-                            .speed(0.05)
-                            .range(1.0..=20.0)
-                            .suffix("×"),
-                    )
-                    .changed();
-                ui.label("Parts Margin:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.quoting_config.part_margin)
-                            .speed(0.05)
-                            .range(1.0..=20.0)
-                            .suffix("×"),
-                    )
-                    .changed();
-                ui.end_row();
-
-                ui.label("Min Part Price:");
-                changed |= ui
-                    .add(
-                        egui::DragValue::new(&mut self.quoting_config.part_min_price)
-                            .speed(1.0)
-                            .range(0.0..=10_000.0)
-                            .suffix(format!(" {cur}")),
-                    )
-                    .changed();
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-            });
+        changed |= super::draw_active_machine_quoting_grid(
+            ui,
+            "quoting_db_active_machine",
+            &mut self.quoting_config,
+            cur,
+            false,
+        );
 
         changed
     }

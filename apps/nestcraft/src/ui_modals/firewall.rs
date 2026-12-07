@@ -7,7 +7,6 @@ use solidcraft_ui_kit::{Button, StatusTone, button, row, status_line};
 pub(crate) struct FirewallDialogState {
     pub(crate) open: bool,
     pub(crate) edge_proximity_mm: f32,
-    pub(crate) voxel_size_mm: f32,
     pub(crate) z_padding_mm: f32,
     pub(crate) wall_distances_mm: [f32; 4],
     pub(crate) group_name: String,
@@ -22,7 +21,6 @@ impl Default for FirewallDialogState {
         Self {
             open: false,
             edge_proximity_mm: cfg.edge_proximity_mm,
-            voxel_size_mm: cfg.voxel_size_mm,
             z_padding_mm: cfg.z_padding_mm,
             wall_distances_mm: [4.0; 4],
             group_name: cfg.group_name,

@@ -31,49 +31,12 @@ impl NestCraftApp {
                     "Only 1 part is selected. Multiply into a batch before boxing?",
                     StatusTone::Warning,
                 );
-                row(ui, "Copies", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.sinterbox.single_copies)
-                                .range(1..=200)
-                                .speed(0.2)
-                                .prefix("×"),
-                        );
-                        for preset in [1usize, 4, 6, 9, 12] {
-                            let lbl = if preset == 1 {
-                                "1".to_owned()
-                            } else {
-                                format!("×{preset}")
-                            };
-                            let tone = if self.sinterbox.single_copies == preset {
-                                Button::Primary
-                            } else {
-                                Button::Small
-                            };
-                            if button(ui, &lbl, tone).clicked() {
-                                self.sinterbox.single_copies = preset;
-                            }
-                        }
-                    });
-                });
-                if self.sinterbox.single_copies > 1 {
-                    let grid = distribute_compact_grid(self.sinterbox.single_copies, [true, true, false]);
-                    row(ui, "Part Gap", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut self.sinterbox.single_gap)
-                                    .range(0.0..=50.0)
-                                    .speed(0.25)
-                                    .suffix(" mm"),
-                            );
-                            status_line(
-                                ui,
-                                &format!("Grid: {} × {} × {}", grid[0], grid[1], grid[2]),
-                                StatusTone::Dim,
-                            );
-                        });
-                    });
-                }
+                super::single_copies_batch_controls(
+                    ui,
+                    &mut self.sinterbox.single_copies,
+                    &mut self.sinterbox.single_gap,
+                    &[1, 4, 6, 9, 12],
+                );
                 row(ui, "Custom Grid", |ui| {
                     if button(ui, "Open Duplicate Dialog...", Button::Small).clicked() {
                         switch_to_dup = true;

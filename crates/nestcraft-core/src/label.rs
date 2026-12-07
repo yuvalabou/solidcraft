@@ -258,13 +258,7 @@ fn resolve_token(
         return Some(format_serial(serial_val, default_pad));
     }
     if let Some(spec) = lower.strip_prefix("serial:").or_else(|| lower.strip_prefix("n:")) {
-        let width = spec
-            .trim_start_matches('0')
-            .parse::<usize>()
-            .ok()
-            .or_else(|| spec.parse::<usize>().ok())
-            .unwrap_or(default_pad)
-            .min(12);
+        let width = spec.parse::<usize>().unwrap_or(default_pad).min(12);
         return Some(format_serial(serial_val, width));
     }
     if lower == "part" || lower == "name" {

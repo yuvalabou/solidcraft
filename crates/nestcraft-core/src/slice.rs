@@ -283,13 +283,9 @@ fn slice_single_part_into(
 }
 
 fn tri_normal_raw(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f64; 3] {
-    let ux = f64::from(b[0] - a[0]);
-    let uy = f64::from(b[1] - a[1]);
-    let uz = f64::from(b[2] - a[2]);
-    let vx = f64::from(c[0] - a[0]);
-    let vy = f64::from(c[1] - a[1]);
-    let vz = f64::from(c[2] - a[2]);
-    [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx]
+    use rapier3d::glamx::DVec3;
+    let d = |p: [f32; 3]| DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+    (d(b) - d(a)).cross(d(c) - d(a)).to_array()
 }
 
 /// Intersect triangle `(a, b, c)` with horizontal plane `Z = z` and orient segment CCW around `+Z`.

@@ -421,14 +421,19 @@ fn format_threemf_transform(m: &Transform3x4) -> String {
 }
 
 fn mul_3x4(a: &Transform3x4, b: &Transform3x4) -> Transform3x4 {
-    let mut out = [[0.0_f32; 4]; 3];
-    for r in 0..3 {
-        for c in 0..3 {
-            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
-        }
-        out[r][3] = a[r][0] * b[0][3] + a[r][1] * b[1][3] + a[r][2] * b[2][3] + a[r][3];
-    }
-    out
+    use rapier3d::glamx::{Affine3A, Vec3};
+    let to_aff = |m: &Transform3x4| {
+        Affine3A::from_mat3_translation(
+            crate::model::linear_mat3(m),
+            Vec3::new(m[0][3], m[1][3], m[2][3]),
+        )
+    };
+    let r = to_aff(a) * to_aff(b);
+    [
+        [r.x_axis.x, r.y_axis.x, r.z_axis.x, r.translation.x],
+        [r.x_axis.y, r.y_axis.y, r.z_axis.y, r.translation.y],
+        [r.x_axis.z, r.y_axis.z, r.z_axis.z, r.translation.z],
+    ]
 }
 
 fn build_model_xml(job: &BuildJob) -> String {

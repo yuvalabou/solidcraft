@@ -456,7 +456,7 @@ pub fn build_mesh_error_scene(
     // If defects occupy a tiny region compared to the part, draw a locator box around them
     // so micro-cracks or 4-edge slits are immediately visible from full-part view.
     if let Some([elo, ehi]) = errors.bounds() {
-        let [wlo, whi] = transform_local_aabb([elo, ehi], &transform);
+        let [wlo, whi] = nestcraft_core::model::transform_aabb([elo, ehi], &transform);
         let part_diag = aabb_diag(wb);
         let err_diag = aabb_diag([wlo, whi]);
         if err_diag < part_diag * 0.25 {
@@ -468,23 +468,6 @@ pub fn build_mesh_error_scene(
     }
 
     scene
-}
-
-pub fn transform_local_aabb([lo, hi]: Aabb, transform: &Transform3x4) -> Aabb {
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for &x in &[lo[0], hi[0]] {
-        for &y in &[lo[1], hi[1]] {
-            for &z in &[lo[2], hi[2]] {
-                let p = transform_point(transform, [x, y, z]);
-                for k in 0..3 {
-                    min[k] = min[k].min(p[k]);
-                    max[k] = max[k].max(p[k]);
-                }
-            }
-        }
-    }
-    [min, max]
 }
 
 fn aabb_diag([lo, hi]: Aabb) -> f32 {
@@ -1448,6 +1431,21 @@ pub fn intersect_vertical_plane(
     Some(origin[2] + dir[2] * t)
 }
 
+fn ray_pick_mesh(origin: [f32; 3], dir: [f32; 3], mesh: &TriMesh) -> Option<(f32, usize)> {
+    let mut best: Option<(f32, usize)> = None;
+    for (tri_i, tri) in mesh.indices.iter().enumerate() {
+        let a = mesh.positions[tri[0] as usize];
+        let b = mesh.positions[tri[1] as usize];
+        let c = mesh.positions[tri[2] as usize];
+        if let Some(t) = ray_triangle_intersect(origin, dir, a, b, c)
+            && best.is_none_or(|(best_t, _)| t < best_t)
+        {
+            best = Some((t, tri_i));
+        }
+    }
+    best
+}
+
 fn ray_pick_instance_tri(
     job: &BuildJob,
     ray_origin: [f32; 3],
@@ -1467,15 +1465,10 @@ fn ray_pick_instance_tri(
             continue;
         }
         let (local_origin, local_dir) = inverse_transform_ray(&inst.transform, ray_origin, ray_dir);
-        for (tri_i, tri) in proto.mesh.indices.iter().enumerate() {
-            let a = proto.mesh.positions[tri[0] as usize];
-            let b = proto.mesh.positions[tri[1] as usize];
-            let c = proto.mesh.positions[tri[2] as usize];
-            if let Some(t) = ray_triangle_intersect(local_origin, local_dir, a, b, c)
-                && best.is_none_or(|(best_t, _, _)| t < best_t)
-            {
-                best = Some((t, inst.id, tri_i));
-            }
+        if let Some((t, tri_i)) = ray_pick_mesh(local_origin, local_dir, &proto.mesh)
+            && best.is_none_or(|(best_t, _, _)| t < best_t)
+        {
+            best = Some((t, inst.id, tri_i));
         }
     }
     best
@@ -1944,18 +1937,10 @@ pub fn pick_firewall_candidate(
         if ray_aabb_intersect(ray_origin, ray_dir, cand.bounds).is_none() {
             continue;
         }
-        let pos = &cand.mesh.positions;
-        for &[ia, ib, ic] in &cand.mesh.indices {
-            if let Some(t) = ray_triangle_intersect(
-                ray_origin,
-                ray_dir,
-                pos[ia as usize],
-                pos[ib as usize],
-                pos[ic as usize],
-            ) && best.is_none_or(|(bt, _)| t < bt)
-            {
-                best = Some((t, cand.id));
-            }
+        if let Some((t, _)) = ray_pick_mesh(ray_origin, ray_dir, &cand.mesh)
+            && best.is_none_or(|(bt, _)| t < bt)
+        {
+            best = Some((t, cand.id));
         }
     }
     best.map(|(_, id)| id)
@@ -2009,15 +1994,7 @@ pub fn pick_no_build_zone(
         return false;
     }
     let (local_origin, local_dir) = inverse_transform_ray(&zone.transform(), ray_origin, ray_dir);
-    for tri in &zone.mesh.indices {
-        let a = zone.mesh.positions[tri[0] as usize];
-        let b = zone.mesh.positions[tri[1] as usize];
-        let c = zone.mesh.positions[tri[2] as usize];
-        if ray_triangle_intersect(local_origin, local_dir, a, b, c).is_some() {
-            return true;
-        }
-    }
-    false
+    ray_pick_mesh(local_origin, local_dir, &zone.mesh).is_some()
 }
 
 /// Return all visible instances whose projected world AABB intersects `sel_rect`.

@@ -55,57 +55,31 @@ impl NestCraftApp {
                         });
                     });
 
+                    let mm_row = |ui: &mut egui::Ui, label: &str, val: &mut f32, min: f32| {
+                        row(ui, label, |ui| {
+                            ui.add(
+                                egui::DragValue::new(val)
+                                    .range(min..=2000.0)
+                                    .speed(0.5)
+                                    .suffix(" mm"),
+                            );
+                        });
+                    };
+                    let seg_row = |ui: &mut egui::Ui, val: &mut u32, max: u32| {
+                        row(ui, "Segments", |ui| {
+                            ui.add(egui::DragValue::new(val).range(6..=max).speed(1.0));
+                        });
+                    };
                     match self.library.shape_idx {
                         0 => {
-                            row(ui, "Width (X)", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.box_w)
-                                        .range(0.1..=2000.0)
-                                        .speed(0.5)
-                                        .suffix(" mm"),
-                                );
-                            });
-                            row(ui, "Depth (Y)", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.box_d)
-                                        .range(0.1..=2000.0)
-                                        .speed(0.5)
-                                        .suffix(" mm"),
-                                );
-                            });
-                            row(ui, "Height (Z)", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.box_h)
-                                        .range(0.1..=2000.0)
-                                        .speed(0.5)
-                                        .suffix(" mm"),
-                                );
-                            });
+                            mm_row(ui, "Width (X)", &mut self.library.box_w, 0.1);
+                            mm_row(ui, "Depth (Y)", &mut self.library.box_d, 0.1);
+                            mm_row(ui, "Height (Z)", &mut self.library.box_h, 0.1);
                         }
                         1 => {
-                            row(ui, "Diameter", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.cyl_d)
-                                        .range(0.1..=2000.0)
-                                        .speed(0.5)
-                                        .suffix(" mm"),
-                                );
-                            });
-                            row(ui, "Height (Z)", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.cyl_h)
-                                        .range(0.1..=2000.0)
-                                        .speed(0.5)
-                                        .suffix(" mm"),
-                                );
-                            });
-                            row(ui, "Segments", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.cyl_segments)
-                                        .range(6..=256)
-                                        .speed(1.0),
-                                );
-                            });
+                            mm_row(ui, "Diameter", &mut self.library.cyl_d, 0.1);
+                            mm_row(ui, "Height (Z)", &mut self.library.cyl_h, 0.1);
+                            seg_row(ui, &mut self.library.cyl_segments, 256);
                         }
                         2 => {
                             row(ui, "Sides", |ui| {
@@ -127,72 +101,18 @@ impl NestCraftApp {
                                     }
                                 });
                             });
-                            row(ui, "Diameter", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.poly_d)
-                                        .range(0.1..=2000.0)
-                                        .speed(0.5)
-                                        .suffix(" mm"),
-                                );
-                            });
-                            row(ui, "Height (Z)", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.poly_h)
-                                        .range(0.1..=2000.0)
-                                        .speed(0.5)
-                                        .suffix(" mm"),
-                                );
-                            });
+                            mm_row(ui, "Diameter", &mut self.library.poly_d, 0.1);
+                            mm_row(ui, "Height (Z)", &mut self.library.poly_h, 0.1);
                         }
                         3 => {
-                            row(ui, "Outer Ø", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.tube_outer_d)
-                                        .range(0.2..=2000.0)
-                                        .speed(0.5)
-                                        .suffix(" mm"),
-                                );
-                            });
-                            row(ui, "Inner Ø", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.tube_inner_d)
-                                        .range(0.1..=1999.0)
-                                        .speed(0.5)
-                                        .suffix(" mm"),
-                                );
-                            });
-                            row(ui, "Height (Z)", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.tube_h)
-                                        .range(0.1..=2000.0)
-                                        .speed(0.5)
-                                        .suffix(" mm"),
-                                );
-                            });
-                            row(ui, "Segments", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.tube_segments)
-                                        .range(6..=256)
-                                        .speed(1.0),
-                                );
-                            });
+                            mm_row(ui, "Outer Ø", &mut self.library.tube_outer_d, 0.2);
+                            mm_row(ui, "Inner Ø", &mut self.library.tube_inner_d, 0.1);
+                            mm_row(ui, "Height (Z)", &mut self.library.tube_h, 0.1);
+                            seg_row(ui, &mut self.library.tube_segments, 256);
                         }
                         _ => {
-                            row(ui, "Diameter", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.sphere_d)
-                                        .range(0.1..=2000.0)
-                                        .speed(0.5)
-                                        .suffix(" mm"),
-                                );
-                            });
-                            row(ui, "Segments", |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.library.sphere_segments)
-                                        .range(6..=128)
-                                        .speed(1.0),
-                                );
-                            });
+                            mm_row(ui, "Diameter", &mut self.library.sphere_d, 0.1);
+                            seg_row(ui, &mut self.library.sphere_segments, 128);
                         }
                     }
 

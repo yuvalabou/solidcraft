@@ -1,8 +1,6 @@
-use super::{centered_modal_window, segmented_enum};
+use super::centered_modal_window;
 use crate::app::*;
-use solidcraft_ui_kit::{
-    Button, Segments, StatusTone, button, checkbox_row, row, status_line,
-};
+use solidcraft_ui_kit::{Button, StatusTone, button, status_line};
 
 impl NestCraftApp {
     pub(crate) fn draw_cleaning_sheet_modal(&mut self, ctx: &egui::Context) {
@@ -30,136 +28,92 @@ impl NestCraftApp {
         let sel_count = self.selected_set.len();
 
         centered_modal_window(ctx, "Printable A4 Cleaning Sheet", &mut open).show(ctx, |ui| {
-            let dense = || Segments {
-                dense: true,
-                ..Default::default()
-            };
-            row(ui, "Scope", |ui| {
-                let sel_label = format!("Selected ({sel_count})");
-                ui.push_id("cs_scope_seg", |ui| {
-                    segmented_enum(
-                        ui,
-                        &mut self.cleaning_sheet_config.scope,
-                        &[
-                            (CleaningSheetScope::Selected, sel_label.as_str()),
-                            (CleaningSheetScope::AllVisible, "All Visible"),
-                            (CleaningSheetScope::InsideMachine, "Inside Machine"),
-                        ],
-                        dense(),
-                    )
-                });
-            });
-
-            if checkbox_row(
+            let sel_label = format!("Selected ({sel_count})");
+            super::dense_segmented_enum_row(
+                ui,
+                "cs_scope_seg",
+                "Scope",
+                &mut self.cleaning_sheet_config.scope,
+                &[
+                    (CleaningSheetScope::Selected, sel_label.as_str()),
+                    (CleaningSheetScope::AllVisible, "All Visible"),
+                    (CleaningSheetScope::InsideMachine, "Inside Machine"),
+                ],
+            );
+            super::toggle_row(
                 ui,
                 "cs_group_identical",
                 "Group identical parts (show ×Qty)",
-                self.cleaning_sheet_config.group_identical,
-            ) {
-                self.cleaning_sheet_config.group_identical =
-                    !self.cleaning_sheet_config.group_identical;
-            }
-
-            row(ui, "Sort By", |ui| {
-                ui.push_id("cs_sort_seg", |ui| {
-                    segmented_enum(
-                        ui,
-                        &mut self.cleaning_sheet_config.sort,
-                        &[
-                            (CleaningSheetSort::SizeDesc, "Size"),
-                            (CleaningSheetSort::NameAsc, "Name"),
-                            (CleaningSheetSort::QtyDesc, "Qty"),
-                            (CleaningSheetSort::GroupThenName, "Group"),
-                        ],
-                        dense(),
-                    )
-                });
-            });
-
-            row(ui, "Default Layout", |ui| {
-                ui.push_id("cs_layout_seg", |ui| {
-                    segmented_enum(
-                        ui,
-                        &mut self.cleaning_sheet_config.default_layout,
-                        &[
-                            (CleaningSheetLayout::Table, "Table View"),
-                            (CleaningSheetLayout::Grid3, "Card Grid (3-col)"),
-                        ],
-                        dense(),
-                    )
-                });
-            });
-
-            row(ui, "Page", |ui| {
-                ui.push_id("cs_orient_seg", |ui| {
-                    segmented_enum(
-                        ui,
-                        &mut self.cleaning_sheet_config.page_orientation,
-                        &[
-                            (CleaningSheetOrientation::Portrait, "A4 Portrait"),
-                            (CleaningSheetOrientation::Landscape, "A4 Landscape"),
-                        ],
-                        dense(),
-                    )
-                });
-            });
-
-            row(ui, "View Angle", |ui| {
-                ui.push_id("cs_view_seg", |ui| {
-                    segmented_enum(
-                        ui,
-                        &mut self.cleaning_sheet_config.view_mode,
-                        &[
-                            (CleaningSheetViewMode::Isometric, "Isometric"),
-                            (
-                                CleaningSheetViewMode::DualIsoAndOpposite,
-                                "Dual (Front + Back)",
-                            ),
-                            (CleaningSheetViewMode::CurrentCamera, "Current View"),
-                        ],
-                        dense(),
-                    )
-                });
-            });
-
-            row(ui, "Shading", |ui| {
-                ui.push_id("cs_shade_seg", |ui| {
-                    segmented_enum(
-                        ui,
-                        &mut self.cleaning_sheet_config.keep_part_colors,
-                        &[(false, "Print Grey"), (true, "Part Colors")],
-                        dense(),
-                    )
-                });
-            });
-
-            if checkbox_row(
+                &mut self.cleaning_sheet_config.group_identical,
+            );
+            super::dense_segmented_enum_row(
+                ui,
+                "cs_sort_seg",
+                "Sort By",
+                &mut self.cleaning_sheet_config.sort,
+                &[
+                    (CleaningSheetSort::SizeDesc, "Size"),
+                    (CleaningSheetSort::NameAsc, "Name"),
+                    (CleaningSheetSort::QtyDesc, "Qty"),
+                    (CleaningSheetSort::GroupThenName, "Group"),
+                ],
+            );
+            super::dense_segmented_enum_row(
+                ui,
+                "cs_layout_seg",
+                "Default Layout",
+                &mut self.cleaning_sheet_config.default_layout,
+                &[
+                    (CleaningSheetLayout::Table, "Table View"),
+                    (CleaningSheetLayout::Grid3, "Card Grid (3-col)"),
+                ],
+            );
+            super::dense_segmented_enum_row(
+                ui,
+                "cs_orient_seg",
+                "Page",
+                &mut self.cleaning_sheet_config.page_orientation,
+                &[
+                    (CleaningSheetOrientation::Portrait, "A4 Portrait"),
+                    (CleaningSheetOrientation::Landscape, "A4 Landscape"),
+                ],
+            );
+            super::dense_segmented_enum_row(
+                ui,
+                "cs_view_seg",
+                "View Angle",
+                &mut self.cleaning_sheet_config.view_mode,
+                &[
+                    (CleaningSheetViewMode::Isometric, "Isometric"),
+                    (CleaningSheetViewMode::DualIsoAndOpposite, "Dual (Front + Back)"),
+                    (CleaningSheetViewMode::CurrentCamera, "Current View"),
+                ],
+            );
+            super::dense_segmented_enum_row(
+                ui,
+                "cs_shade_seg",
+                "Shading",
+                &mut self.cleaning_sheet_config.keep_part_colors,
+                &[(false, "Print Grey"), (true, "Part Colors")],
+            );
+            super::toggle_row(
                 ui,
                 "cs_show_dims",
                 "Show Dimensions (mm)",
-                self.cleaning_sheet_config.show_dimensions,
-            ) {
-                self.cleaning_sheet_config.show_dimensions =
-                    !self.cleaning_sheet_config.show_dimensions;
-            }
-            if checkbox_row(
+                &mut self.cleaning_sheet_config.show_dimensions,
+            );
+            super::toggle_row(
                 ui,
                 "cs_show_check",
                 "Show Check-off Box (☐)",
-                self.cleaning_sheet_config.show_checkbox,
-            ) {
-                self.cleaning_sheet_config.show_checkbox =
-                    !self.cleaning_sheet_config.show_checkbox;
-            }
-            if checkbox_row(
+                &mut self.cleaning_sheet_config.show_checkbox,
+            );
+            super::toggle_row(
                 ui,
                 "cs_show_vol",
                 "Show Volume (cm³)",
-                self.cleaning_sheet_config.show_volume,
-            ) {
-                self.cleaning_sheet_config.show_volume =
-                    !self.cleaning_sheet_config.show_volume;
-            }
+                &mut self.cleaning_sheet_config.show_volume,
+            );
 
             ui.add_space(4.0);
             egui::CollapsingHeader::new("Bed & Quote Info")

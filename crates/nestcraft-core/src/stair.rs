@@ -8,7 +8,6 @@
 
 use std::collections::HashSet;
 
-use rapier3d::glamx::Mat3;
 
 use crate::model::{BuildJob, InstanceId, clamp_finite, transform_point};
 
@@ -213,14 +212,7 @@ pub fn analyze_stair_stepping(
             continue;
         };
 
-        let m = &inst.transform;
-        let mirrored = Mat3::from_cols_array_2d(&[
-            [m[0][0], m[0][1], m[0][2]],
-            [m[1][0], m[1][1], m[1][2]],
-            [m[2][0], m[2][1], m[2][2]],
-        ])
-        .determinant()
-            < 0.0;
+        let mirrored = crate::model::linear_mat3(&inst.transform).determinant() < 0.0;
         let mut part_stair_tris = 0_usize;
         let mut part_total_tris = 0_usize;
         let mut part_stair_area = 0.0_f64;
@@ -240,12 +232,9 @@ pub fn analyze_stair_stepping(
             let b = transform_point(&inst.transform, lb);
             let c = transform_point(&inst.transform, lc);
 
-            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let cx = e1[1] * e2[2] - e1[2] * e2[1];
-            let cy = e1[2] * e2[0] - e1[0] * e2[2];
-            let cz = e1[0] * e2[1] - e1[1] * e2[0];
-            let len = (cx * cx + cy * cy + cz * cz).sqrt();
+            let cross = (rapier3d::glamx::Vec3::from(b) - rapier3d::glamx::Vec3::from(a))
+                .cross(rapier3d::glamx::Vec3::from(c) - rapier3d::glamx::Vec3::from(a));
+            let len = cross.length();
             if !len.is_finite() || len <= 1e-12 {
                 continue;
             }
@@ -255,9 +244,7 @@ pub fn analyze_stair_stepping(
             part_total_area += area;
 
             let sign = if mirrored { -1.0_f32 } else { 1.0_f32 };
-            let nx = sign * cx / len;
-            let ny = sign * cy / len;
-            let nz = sign * cz / len;
+            let [nx, ny, nz] = (cross * (sign / len)).to_array();
 
             let dir_ok = match cfg.direction {
                 StairDirection::Both => true,

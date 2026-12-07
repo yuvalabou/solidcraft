@@ -485,18 +485,24 @@ impl NestCraftApp {
             cancel = true;
         }
 
+        let reset_scale_inputs = |dlg: &mut ScaleDialogState, dims: [f32; 3]| {
+            dlg.pct = [100.0, 100.0, 100.0];
+            dlg.factor = [1.0, 1.0, 1.0];
+            dlg.abs_mm = dims;
+            dlg.base_dims = dims;
+        };
+        let close_scale = |dlg: &mut ScaleDialogState| {
+            dlg.open = false;
+            dlg.initial_snapshot = None;
+            dlg.applied_in_session = 0;
+        };
         if undo_scale {
             if self.scale_dlg.applied_in_session > 0 && self.undo() {
                 self.scale_dlg.applied_in_session -= 1;
                 let dims = self.selected_primary_dims();
-                self.scale_dlg.pct = [100.0, 100.0, 100.0];
-                self.scale_dlg.factor = [1.0, 1.0, 1.0];
-                self.scale_dlg.abs_mm = dims;
-                self.scale_dlg.base_dims = dims;
+                reset_scale_inputs(&mut self.scale_dlg, dims);
             } else {
-                self.scale_dlg.open = false;
-                self.scale_dlg.initial_snapshot = None;
-                self.scale_dlg.applied_in_session = 0;
+                close_scale(&mut self.scale_dlg);
             }
         } else if reset_scale {
             self.reset_scale_in_dialog();
@@ -505,19 +511,12 @@ impl NestCraftApp {
             self.scale_dlg.applied_in_session += 1;
             if self.scale_dlg.keep_open {
                 let dims = self.selected_primary_dims();
-                self.scale_dlg.pct = [100.0, 100.0, 100.0];
-                self.scale_dlg.factor = [1.0, 1.0, 1.0];
-                self.scale_dlg.abs_mm = dims;
-                self.scale_dlg.base_dims = dims;
+                reset_scale_inputs(&mut self.scale_dlg, dims);
             } else {
-                self.scale_dlg.open = false;
-                self.scale_dlg.initial_snapshot = None;
-                self.scale_dlg.applied_in_session = 0;
+                close_scale(&mut self.scale_dlg);
             }
         } else if cancel || !open {
-            self.scale_dlg.open = false;
-            self.scale_dlg.initial_snapshot = None;
-            self.scale_dlg.applied_in_session = 0;
+            close_scale(&mut self.scale_dlg);
         }
     }
 }

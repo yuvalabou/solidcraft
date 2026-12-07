@@ -294,9 +294,7 @@ impl TriMesh {
             .iter()
             .map(|&p| transform_point(m, p))
             .collect();
-        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        let det = linear_mat3(m).determinant();
         let indices = if det < 0.0 {
             self.indices.iter().map(|&[a, b, c]| [a, c, b]).collect()
         } else {
@@ -326,41 +324,40 @@ pub fn meshes_bit_equal(a: &TriMesh, b: &TriMesh) -> bool {
 }
 
 fn compute_face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
-    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    let nx = ab[1] * ac[2] - ab[2] * ac[1];
-    let ny = ab[2] * ac[0] - ab[0] * ac[2];
-    let nz = ab[0] * ac[1] - ab[1] * ac[0];
-    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+    use rapier3d::glamx::Vec3;
+    let n = (Vec3::from(b) - Vec3::from(a)).cross(Vec3::from(c) - Vec3::from(a));
+    let len = n.length();
     if len > 1e-12 {
-        [nx / len, ny / len, nz / len]
+        (n / len).into()
     } else {
         [0.0, 0.0, 1.0]
     }
 }
 
-fn signed_tetra_vol6(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f64 {
-    let (ax, ay, az) = (f64::from(a[0]), f64::from(a[1]), f64::from(a[2]));
-    let (bx, by, bz) = (f64::from(b[0]), f64::from(b[1]), f64::from(b[2]));
-    let (cx, cy, cz) = (f64::from(c[0]), f64::from(c[1]), f64::from(c[2]));
-    ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+pub(crate) fn tri_unit_normal_f64(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<[f64; 3]> {
+    use rapier3d::glamx::DVec3;
+    let a = DVec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
+    let b = DVec3::new(b[0] as f64, b[1] as f64, b[2] as f64);
+    let c = DVec3::new(c[0] as f64, c[1] as f64, c[2] as f64);
+    let n = (b - a).cross(c - a);
+    let len = n.length();
+    (len > 1e-18).then(|| (n / len).into())
 }
 
-fn triangle_area(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f64 {
-    let ab = [
-        f64::from(b[0]) - f64::from(a[0]),
-        f64::from(b[1]) - f64::from(a[1]),
-        f64::from(b[2]) - f64::from(a[2]),
-    ];
-    let ac = [
-        f64::from(c[0]) - f64::from(a[0]),
-        f64::from(c[1]) - f64::from(a[1]),
-        f64::from(c[2]) - f64::from(a[2]),
-    ];
-    let cx = ab[1] * ac[2] - ab[2] * ac[1];
-    let cy = ab[2] * ac[0] - ab[0] * ac[2];
-    let cz = ab[0] * ac[1] - ab[1] * ac[0];
-    0.5 * (cx * cx + cy * cy + cz * cz).sqrt()
+pub(crate) fn signed_tetra_vol6(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f64 {
+    use rapier3d::glamx::DVec3;
+    let a = DVec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
+    let b = DVec3::new(b[0] as f64, b[1] as f64, b[2] as f64);
+    let c = DVec3::new(c[0] as f64, c[1] as f64, c[2] as f64);
+    a.dot(b.cross(c))
+}
+
+pub(crate) fn triangle_area(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f64 {
+    use rapier3d::glamx::DVec3;
+    let a = DVec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
+    let b = DVec3::new(b[0] as f64, b[1] as f64, b[2] as f64);
+    let c = DVec3::new(c[0] as f64, c[1] as f64, c[2] as f64);
+    0.5 * (b - a).cross(c - a).length()
 }
 
 /// Built-in heat-set threaded insert catalog entry (from `quoting_editor/data/inserts_catalog.js`).
@@ -769,22 +766,27 @@ pub(crate) fn orthonormal_basis_f64(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     (u.to_array(), v.to_array())
 }
 
+pub(crate) fn linear_mat3(m: &Transform3x4) -> rapier3d::glamx::Mat3 {
+    use rapier3d::glamx::Vec3;
+    rapier3d::glamx::Mat3::from_cols(
+        Vec3::new(m[0][0], m[1][0], m[2][0]),
+        Vec3::new(m[0][1], m[1][1], m[2][1]),
+        Vec3::new(m[0][2], m[1][2], m[2][2]),
+    )
+}
+
 /// Build a rigid 3x4 transform from translation (mm) and XYZ Euler angles (degrees).
 pub fn transform_from_translation_euler_deg(translation: [f32; 3], euler_deg: [f32; 3]) -> Transform3x4 {
-    let (rx, ry, rz) = (
-        euler_deg[0].to_radians(),
-        euler_deg[1].to_radians(),
+    let r = rapier3d::glamx::Mat3::from_euler(
+        rapier3d::glamx::EulerRot::ZYX,
         euler_deg[2].to_radians(),
+        euler_deg[1].to_radians(),
+        euler_deg[0].to_radians(),
     );
-    let (sx, cx) = rx.sin_cos();
-    let (sy, cy) = ry.sin_cos();
-    let (sz, cz) = rz.sin_cos();
-
-    // R = Rz * Ry * Rx
     [
-        [cy * cz, cz * sx * sy - cx * sz, cx * cz * sy + sx * sz, translation[0]],
-        [cy * sz, cx * cz + sx * sy * sz, cx * sy * sz - cz * sx, translation[1]],
-        [-sy, cy * sx, cx * cy, translation[2]],
+        [r.x_axis.x, r.y_axis.x, r.z_axis.x, translation[0]],
+        [r.x_axis.y, r.y_axis.y, r.z_axis.y, translation[1]],
+        [r.x_axis.z, r.y_axis.z, r.z_axis.z, translation[2]],
     ]
 }
 
@@ -835,7 +837,7 @@ impl NoBuildZone {
     }
 }
 
-fn transform_aabb(bounds: Aabb, m: &Transform3x4) -> Aabb {
+pub fn transform_aabb(bounds: Aabb, m: &Transform3x4) -> Aabb {
     let [lo, hi] = bounds;
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
@@ -1031,17 +1033,18 @@ impl BuildJob {
     /// Returns `(part_id, created_new_prototype)`.
     pub fn add_or_reuse_part(&mut self, name: impl Into<String>, mesh: Arc<TriMesh>) -> (PartId, bool) {
         let name = name.into();
-        if let Some(existing) = self.parts.iter().find(|p| {
-            p.name == name && (Arc::ptr_eq(&p.mesh, &mesh) || meshes_bit_equal(&p.mesh, &mesh))
-        }) {
-            return (existing.id, false);
+        let mut matched_mesh = None;
+        for p in &self.parts {
+            if Arc::ptr_eq(&p.mesh, &mesh) || meshes_bit_equal(&p.mesh, &mesh) {
+                if p.name == name {
+                    return (p.id, false);
+                }
+                if matched_mesh.is_none() {
+                    matched_mesh = Some(Arc::clone(&p.mesh));
+                }
+            }
         }
-        let shared_mesh = self
-            .parts
-            .iter()
-            .find(|p| Arc::ptr_eq(&p.mesh, &mesh) || meshes_bit_equal(&p.mesh, &mesh))
-            .map_or(mesh, |p| Arc::clone(&p.mesh));
-        let pid = self.add_part(name, shared_mesh);
+        let pid = self.add_part(name, matched_mesh.unwrap_or(mesh));
         (pid, true)
     }
 
@@ -1672,8 +1675,11 @@ impl BuildJob {
         true
     }
 
-    /// Rotate `inst_id` to `euler_deg` while keeping its local bounding-box center fixed in world space.
-    pub fn set_instance_euler_around_center(&mut self, inst_id: InstanceId, euler_deg: [f32; 3]) -> bool {
+    fn rotate_instance_around_center(
+        &mut self,
+        inst_id: InstanceId,
+        compute_next: impl FnOnce(&PartInstance) -> Option<Transform3x4>,
+    ) -> bool {
         let Some(part_id) = self.instances.iter().find(|i| i.id == inst_id).map(|i| i.part_id) else {
             return false;
         };
@@ -1688,9 +1694,11 @@ impl BuildJob {
         let Some(inst) = self.instances.iter_mut().find(|i| i.id == inst_id) else {
             return false;
         };
+        let Some(next) = compute_next(inst) else {
+            return false;
+        };
         let center_before = transform_point(&inst.transform, local_center);
-        let pos = inst.translation();
-        inst.transform = transform_from_translation_euler_deg(pos, euler_deg);
+        inst.transform = next;
         let center_after = transform_point(&inst.transform, local_center);
         inst.transform[0][3] += center_before[0] - center_after[0];
         inst.transform[1][3] += center_before[1] - center_after[1];
@@ -1698,72 +1706,37 @@ impl BuildJob {
         true
     }
 
+    /// Rotate `inst_id` to `euler_deg` while keeping its local bounding-box center fixed in world space.
+    pub fn set_instance_euler_around_center(&mut self, inst_id: InstanceId, euler_deg: [f32; 3]) -> bool {
+        self.rotate_instance_around_center(inst_id, |inst| {
+            Some(transform_from_translation_euler_deg(inst.translation(), euler_deg))
+        })
+    }
+
     /// Rotate `inst_id` so the face with `local_normal` points along `-Z` (`[0, 0, -1]`),
     /// keeping the instance's local bounding-box center fixed in world space.
     pub fn align_instance_face_to_neg_z(&mut self, inst_id: InstanceId, local_normal: [f32; 3]) -> bool {
-        let Some(part_id) = self.instances.iter().find(|i| i.id == inst_id).map(|i| i.part_id) else {
-            return false;
-        };
-        let Some(bounds) = self.part(part_id).map(|p| p.mesh.bounds) else {
-            return false;
-        };
-        let local_center = [
-            (bounds[0][0] + bounds[1][0]) * 0.5,
-            (bounds[0][1] + bounds[1][1]) * 0.5,
-            (bounds[0][2] + bounds[1][2]) * 0.5,
-        ];
-        let Some(inst) = self.instances.iter_mut().find(|i| i.id == inst_id) else {
-            return false;
-        };
-        let m = &inst.transform;
-        let wx = m[0][0] * local_normal[0] + m[0][1] * local_normal[1] + m[0][2] * local_normal[2];
-        let wy = m[1][0] * local_normal[0] + m[1][1] * local_normal[1] + m[1][2] * local_normal[2];
-        let wz = m[2][0] * local_normal[0] + m[2][1] * local_normal[1] + m[2][2] * local_normal[2];
-        let len = (wx * wx + wy * wy + wz * wz).sqrt();
-        if len < 1e-6 {
-            return false;
-        }
-        let wn = [wx / len, wy / len, wz / len];
-        let target = [0.0_f32, 0.0, -1.0];
-        let c = wn[0] * target[0] + wn[1] * target[1] + wn[2] * target[2];
-
-        let q: [[f32; 3]; 3] = if c > 0.999_999 {
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-        } else if c < -0.999_999 {
-            // 180 deg around X
-            [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]
-        } else {
-            // Rodrigues rotation from wn to target: v = wn x target
-            let vx = wn[1] * target[2] - wn[2] * target[1];
-            let vy = wn[2] * target[0] - wn[0] * target[2];
-            let vz = wn[0] * target[1] - wn[1] * target[0];
-            let k = 1.0 / (1.0 + c);
-            [
-                [1.0 - (vy * vy + vz * vz) * k, vx * vy * k - vz, vx * vz * k + vy],
-                [vx * vy * k + vz, 1.0 - (vx * vx + vz * vz) * k, vy * vz * k - vx],
-                [vx * vz * k - vy, vy * vz * k + vx, 1.0 - (vx * vx + vy * vy) * k],
-            ]
-        };
-
-        let center_before = transform_point(&inst.transform, local_center);
-        let r_old = [
-            [m[0][0], m[0][1], m[0][2]],
-            [m[1][0], m[1][1], m[1][2]],
-            [m[2][0], m[2][1], m[2][2]],
-        ];
-        let mut next = IDENTITY_TRANSFORM;
-        for row in 0..3 {
-            for col in 0..3 {
-                next[row][col] =
-                    q[row][0] * r_old[0][col] + q[row][1] * r_old[1][col] + q[row][2] * r_old[2][col];
+        use rapier3d::glamx::{Mat3, Quat, Vec3};
+        self.rotate_instance_around_center(inst_id, |inst| {
+            let r_old = linear_mat3(&inst.transform);
+            let wn = r_old * Vec3::from(local_normal);
+            if wn.length() < 1e-6 {
+                return None;
             }
-        }
-        inst.transform = next;
-        let center_after = transform_point(&inst.transform, local_center);
-        inst.transform[0][3] += center_before[0] - center_after[0];
-        inst.transform[1][3] += center_before[1] - center_after[1];
-        inst.transform[2][3] += center_before[2] - center_after[2];
-        true
+            let wn = wn.normalize();
+            let target = Vec3::new(0.0, 0.0, -1.0);
+            let q = if wn.dot(target) < -0.999_999 {
+                Mat3::from_rotation_x(std::f32::consts::PI)
+            } else {
+                Mat3::from_quat(Quat::from_rotation_arc(wn, target))
+            };
+            let r = q * r_old;
+            Some([
+                [r.x_axis.x, r.y_axis.x, r.z_axis.x, 0.0],
+                [r.x_axis.y, r.y_axis.y, r.z_axis.y, 0.0],
+                [r.x_axis.z, r.y_axis.z, r.z_axis.z, 0.0],
+            ])
+        })
     }
 
     /// Scale `inst_id`'s mesh by `factors = [sx, sy, sz]` (> 0) around its local bounding-box center.
@@ -2034,7 +2007,7 @@ impl BuildJob {
     }
 }
 
-pub(crate) fn aabbs_overlap(a: Aabb, b: Aabb) -> bool {
+pub fn aabbs_overlap(a: Aabb, b: Aabb) -> bool {
     a[0][0] <= b[1][0]
         && a[1][0] >= b[0][0]
         && a[0][1] <= b[1][1]

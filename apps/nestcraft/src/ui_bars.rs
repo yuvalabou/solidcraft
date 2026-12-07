@@ -265,36 +265,31 @@ impl NestCraftApp {
 
     pub(crate) fn selected_parts_bounds(&self) -> Bounds {
         let mut bounds = Bounds::EMPTY;
-        for inst in &self.job.instances {
-            if !self.selected_set.contains(&inst.id) {
-                continue;
-            }
-            if let Some(proto) = self.job.part(inst.part_id) {
-                Self::add_aabb_to_bounds(&mut bounds, inst.mesh_world_bounds(&proto.mesh));
-            }
+        if let Some(aabb) = crate::viewport::combined_world_bounds(&self.job, &self.selected_set) {
+            Self::add_aabb_to_bounds(&mut bounds, aabb);
         }
         bounds
     }
 
+    fn fit_and_status(&mut self, bounds: &Bounds, msg: &str) {
+        if self.camera.fit_aspect(bounds, self.viewport_aspect) {
+            self.status = msg.to_owned();
+        }
+    }
+
     pub(crate) fn zoom_to_all_parts(&mut self) {
         let bounds = self.all_parts_bounds();
-        if self.camera.fit_aspect(&bounds, self.viewport_aspect) {
-            self.status = "Zoomed to all parts".to_owned();
-        }
+        self.fit_and_status(&bounds, "Zoomed to all parts");
     }
 
     pub(crate) fn zoom_to_selected(&mut self) {
         let bounds = self.selected_parts_bounds();
-        if self.camera.fit_aspect(&bounds, self.viewport_aspect) {
-            self.status = "Zoomed to selected part(s)".to_owned();
-        }
+        self.fit_and_status(&bounds, "Zoomed to selected part(s)");
     }
 
     pub(crate) fn zoom_to_platform(&mut self) {
         let bounds = self.platform_bounds();
-        if self.camera.fit_aspect(&bounds, self.viewport_aspect) {
-            self.status = "Zoomed to platform".to_owned();
-        }
+        self.fit_and_status(&bounds, "Zoomed to platform");
     }
 
     pub(crate) fn zoom_to_all(&mut self) {
@@ -548,24 +543,6 @@ impl NestCraftApp {
                                     }
                                 }
 
-                                StageBar::separator(ui);
-
-                                const PLACEHOLDERS: [(&str, &str, &str); 2] = [
-                                    (
-                                        "Shell",
-                                        "mesh_body",
-                                        "Hollow selected part with configurable wall thickness & drain holes (coming soon)",
-                                    ),
-                                    (
-                                        "Offset",
-                                        "move",
-                                        "Uniform surface offset / tolerance compensation (coming soon)",
-                                    ),
-                                ];
-
-                                for (label, icon, tip) in PLACEHOLDERS {
-                                    icon_label_button(ui, label, icon, false, false).backing_on_hover_text(tip);
-                                }
             });
         });
     }
@@ -697,22 +674,6 @@ impl NestCraftApp {
                                 }
                             }
 
-                            const PLACEHOLDERS: [(&str, &str, &str); 2] = [
-                                (
-                                    "Up / Downskin",
-                                    "sls_duplicate",
-                                    "Analyze upward-facing and downward-facing surface angles (coming soon)",
-                                ),
-                                (
-                                    "Shadow Area",
-                                    "sls_zoom_all",
-                                    "Project XY sintered shadow area and cross-section footprint (coming soon)",
-                                ),
-                            ];
-
-                            for (label, icon, tip) in PLACEHOLDERS {
-                                icon_label_button(ui, label, icon, false, false).backing_on_hover_text(tip);
-                            }
         });
     }
 

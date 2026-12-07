@@ -256,22 +256,23 @@ pub fn decode_nmesh(bytes: &[u8]) -> Result<TriMesh> {
     positions
         .try_reserve_exact(v_count)
         .map_err(|_| NestCraftError::InvalidInput(".nmesh vertex allocation failed".to_owned()))?;
+    fn split4(buf: &[u8], n: usize) -> [&[u8]; 4] {
+        let (p0, r) = buf.split_at(n);
+        let (p1, r) = r.split_at(n);
+        let (p2, p3) = r.split_at(n);
+        [p0, p1, p2, p3]
+    }
     let axis_stride = v_count * 4;
     let (x_planes, rest) = pos_slice.split_at(axis_stride);
     let (y_planes, z_planes) = rest.split_at(axis_stride);
-    let (x0, xr) = x_planes.split_at(v_count);
-    let (x1, xr) = xr.split_at(v_count);
-    let (x2, x3) = xr.split_at(v_count);
-    let (y0, yr) = y_planes.split_at(v_count);
-    let (y1, yr) = yr.split_at(v_count);
-    let (y2, y3) = yr.split_at(v_count);
-    let (z0, zr) = z_planes.split_at(v_count);
-    let (z1, zr) = zr.split_at(v_count);
-    let (z2, z3) = zr.split_at(v_count);
+    let [xp, yp, zp] = [
+        split4(x_planes, v_count),
+        split4(y_planes, v_count),
+        split4(z_planes, v_count),
+    ];
     for i in 0..v_count {
-        let x = f32::from_le_bytes([x0[i], x1[i], x2[i], x3[i]]);
-        let y = f32::from_le_bytes([y0[i], y1[i], y2[i], y3[i]]);
-        let z = f32::from_le_bytes([z0[i], z1[i], z2[i], z3[i]]);
+        let f = |p: [&[u8]; 4]| f32::from_le_bytes([p[0][i], p[1][i], p[2][i], p[3][i]]);
+        let (x, y, z) = (f(xp), f(yp), f(zp));
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
             return Err(NestCraftError::InvalidInput(".nmesh contains non-finite vertex".to_owned()));
         }

@@ -652,31 +652,6 @@ impl From<&NoBuildZone> for NoBuildZoneConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub(crate) enum BedOriginCfg {
-    #[default]
-    FrontLeft,
-    Center,
-}
-
-impl From<BedOrigin> for BedOriginCfg {
-    fn from(o: BedOrigin) -> Self {
-        match o {
-            BedOrigin::FrontLeft => Self::FrontLeft,
-            BedOrigin::Center => Self::Center,
-        }
-    }
-}
-
-impl From<BedOriginCfg> for BedOrigin {
-    fn from(o: BedOriginCfg) -> Self {
-        match o {
-            BedOriginCfg::FrontLeft => Self::FrontLeft,
-            BedOriginCfg::Center => Self::Center,
-        }
-    }
-}
-
 pub(crate) const MACHINE_SLOT_COUNT: usize = 6;
 pub(crate) const P100_MACHINE_SLOT: usize = 2;
 pub(crate) const CUSTOM_MACHINE_SLOT: usize = 5;
@@ -730,7 +705,7 @@ pub(crate) struct MachinePresetConfig {
     pub(crate) min_z_mm: f32,
     pub(crate) clearance_mm: f32,
     #[serde(default)]
-    pub(crate) bed_origin: BedOriginCfg,
+    pub(crate) bed_origin: BedOrigin,
     #[serde(default = "default_preset_material_id")]
     pub(crate) material_id: String,
     #[serde(default)]
@@ -745,7 +720,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             wall_margin_mm: FORMIGA_WALL_MARGIN_MM,
             min_z_mm: 0.0,
             clearance_mm: 2.5,
-            bed_origin: BedOriginCfg::FrontLeft,
+            bed_origin: BedOrigin::FrontLeft,
             material_id: "pa2200".to_owned(),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
@@ -755,7 +730,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             wall_margin_mm: FORMIGA_WALL_MARGIN_MM,
             min_z_mm: 0.0,
             clearance_mm: 2.5,
-            bed_origin: BedOriginCfg::FrontLeft,
+            bed_origin: BedOrigin::FrontLeft,
             material_id: "pa2200".to_owned(),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
@@ -765,7 +740,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             wall_margin_mm: FORMIGA_WALL_MARGIN_MM,
             min_z_mm: 0.0,
             clearance_mm: 2.5,
-            bed_origin: BedOriginCfg::FrontLeft,
+            bed_origin: BedOrigin::FrontLeft,
             material_id: "pa3200gb".to_owned(),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
@@ -775,7 +750,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             wall_margin_mm: FARSOON_WALL_MARGIN_MM,
             min_z_mm: 0.0,
             clearance_mm: 2.5,
-            bed_origin: BedOriginCfg::Center,
+            bed_origin: BedOrigin::Center,
             material_id: "pa2200".to_owned(),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
@@ -785,7 +760,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             wall_margin_mm: FARSOON_WALL_MARGIN_MM,
             min_z_mm: 0.0,
             clearance_mm: 2.5,
-            bed_origin: BedOriginCfg::Center,
+            bed_origin: BedOrigin::Center,
             material_id: "fs3300".to_owned(),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
@@ -795,7 +770,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             wall_margin_mm: 5.0,
             min_z_mm: 0.0,
             clearance_mm: 2.5,
-            bed_origin: BedOriginCfg::FrontLeft,
+            bed_origin: BedOrigin::FrontLeft,
             material_id: "pa2200".to_owned(),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
@@ -1150,7 +1125,7 @@ impl NestCraftApp {
         job.wall_margin_mm = p0.wall_margin_mm;
         job.min_z_mm = p0.min_z_mm;
         job.clearance_mm = p0.clearance_mm;
-        job.bed_origin = p0.bed_origin.into();
+        job.bed_origin = p0.bed_origin;
         job.material_id = p0.material_id.clone();
         job.no_build_zone = load_no_build_zone_for_slot(0);
         let nest3d_config = nestcraft_core::nest3d::Nest3dConfig::from_job(&job);
@@ -1301,7 +1276,7 @@ impl NestCraftApp {
         self.job.wall_margin_mm = p.wall_margin_mm;
         self.job.min_z_mm = p.min_z_mm;
         self.job.clearance_mm = p.clearance_mm;
-        self.job.bed_origin = p.bed_origin.into();
+        self.job.bed_origin = p.bed_origin;
         self.job.material_id = material_id;
         self.quoting_config.apply_machine_defaults(&self.job.machine);
         self.job.no_build_zone = load_no_build_zone_for_slot(idx);
@@ -1703,7 +1678,7 @@ impl NestCraftApp {
         let Some(local_bounds) = insp.errors.bounds() else {
             return;
         };
-        let world_bounds = viewport::transform_local_aabb(local_bounds, &insp.transform);
+        let world_bounds = nestcraft_core::model::transform_aabb(local_bounds, &insp.transform);
         viewport::frame_camera_on_bounds(&mut self.camera, world_bounds, 2.2);
     }
 
@@ -2300,7 +2275,6 @@ impl NestCraftApp {
     pub(crate) fn rebuild_firewall_preview(&mut self) {
         let cfg = nestcraft_core::firewall::FirewallConfig {
             edge_proximity_mm: self.firewall_ui.edge_proximity_mm,
-            voxel_size_mm: self.firewall_ui.voxel_size_mm,
             z_padding_mm: self.firewall_ui.z_padding_mm,
             wall_distances_mm: Some(self.firewall_ui.wall_distances_mm),
             group_name: self.firewall_ui.group_name.clone(),
@@ -2648,59 +2622,63 @@ impl NestCraftApp {
         self.mark_dirty();
     }
 
-    pub(crate) fn toggle_selected_hidden(&mut self) {
+    fn toggle_selected_flag(
+        &mut self,
+        read: impl Fn(&nestcraft_core::model::PartInstance) -> bool,
+        set: impl Fn(&mut nestcraft_core::model::BuildJob, InstanceId, bool) -> bool,
+        on_msg: &str,
+        off_msg: &str,
+    ) {
         let Some(primary) = self.selected else {
             return;
         };
         self.push_undo();
-        let currently_hidden = self
+        let next = !self
             .job
             .instances
             .iter()
             .find(|i| i.id == primary)
-            .is_some_and(|i| i.hidden);
+            .is_some_and(&read);
         let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
         let mut changed = 0usize;
         for id in ids {
-            if self.job.set_instance_hidden(id, !currently_hidden) {
+            if set(&mut self.job, id, next) {
                 changed += 1;
             }
         }
         if changed > 0 {
             self.mark_dirty();
-            self.status = if !currently_hidden {
-                format!("Hidden {changed} instance(s)")
-            } else {
-                format!("Shown {changed} instance(s)")
-            };
+            self.status = format!("{} {changed} instance(s){}", if next { on_msg } else { off_msg }, "");
         }
+    }
+
+    pub(crate) fn toggle_selected_hidden(&mut self) {
+        self.toggle_selected_flag(
+            |i| i.hidden,
+            |j, id, v| j.set_instance_hidden(id, v),
+            "Hidden",
+            "Shown",
+        );
     }
 
     pub(crate) fn toggle_selected_transparent(&mut self) {
         let Some(primary) = self.selected else {
             return;
         };
-        self.push_undo();
-        let currently_transparent = self
+        let next = !self
             .job
             .instances
             .iter()
             .find(|i| i.id == primary)
             .is_some_and(|i| i.transparent);
-        let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
-        let mut changed = 0usize;
-        for id in ids {
-            if self.job.set_instance_transparent(id, !currently_transparent) {
-                changed += 1;
-            }
-        }
-        if changed > 0 {
-            self.mark_dirty();
-            self.status = if currently_transparent {
-                format!("Set {changed} instance(s) opaque")
-            } else {
-                format!("Set {changed} instance(s) 50% transparent")
-            };
+        self.toggle_selected_flag(
+            |i| i.transparent,
+            |j, id, v| j.set_instance_transparent(id, v),
+            "Set",
+            "Set",
+        );
+        if self.status.starts_with("Set ") {
+            self.status.push_str(if next { " 50% transparent" } else { " opaque" });
         }
     }
 
@@ -3359,11 +3337,23 @@ impl NestCraftApp {
         }
     }
 
-    pub(crate) fn start_nest3d(&mut self, ctx: &egui::Context) {
-        if self.is_nest3d_running() || self.calc_task.is_some() || self.job.instances.is_empty() {
-            return;
-        }
-        self.nest3d_dialog_open = false;
+    fn spawn_nest3d_task(
+        &mut self,
+        ctx: &egui::Context,
+        initial_progress: nestcraft_core::nest3d::Nest3dProgress,
+        status: &str,
+        work: impl FnOnce(
+                nestcraft_core::model::BuildJob,
+                HashSet<InstanceId>,
+                Arc<AtomicBool>,
+                Arc<AtomicBool>,
+                mpsc::Sender<Nest3dMsg>,
+                egui::Context,
+                std::time::Instant,
+            ) -> Nest3dMsg
+            + Send
+            + 'static,
+    ) {
         self.drag_state = None;
         self.rotate_drag = None;
         self.drag_zone = None;
@@ -3371,13 +3361,39 @@ impl NestCraftApp {
         self.clear_align_face_mode();
 
         let pre_nest_snapshot = self.snapshot();
-        let mut job = self.job.clone();
-        let cfg = self.nest3d_config.clone();
+        let job = self.job.clone();
         let sel = self.selected_set.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop_and_apply = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
 
+        let cancel_bg = Arc::clone(&cancel);
+        let stop_bg = Arc::clone(&stop_and_apply);
+        let ctx_bg = ctx.clone();
+        let started_at = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let msg = work(job, sel, cancel_bg, stop_bg, tx.clone(), ctx_bg.clone(), started_at);
+            let _ = tx.send(msg);
+            ctx_bg.request_repaint();
+        });
+
+        self.nest3d_task = Some(ActiveNest3dTask {
+            cancel,
+            stop_and_apply,
+            pre_nest_snapshot,
+            started_at,
+            latest: initial_progress,
+            rx,
+        });
+        self.status = status.to_owned();
+    }
+
+    pub(crate) fn start_nest3d(&mut self, ctx: &egui::Context) {
+        if self.is_nest3d_running() || self.calc_task.is_some() || self.job.instances.is_empty() {
+            return;
+        }
+        self.nest3d_dialog_open = false;
+        let cfg = self.nest3d_config.clone();
         let initial_progress = nestcraft_core::nest3d::Nest3dProgress {
             phase: nestcraft_core::nest3d::Nest3dPhase::Preprocessing,
             label: "Preparing 3D voxel masks...".to_owned(),
@@ -3394,56 +3410,31 @@ impl NestCraftApp {
             latest_instance_profile: None,
         };
         self.nest3d_profile = Some(nestcraft_core::nest3d::Nest3dProfile::default());
-
-        let cancel_bg = Arc::clone(&cancel);
-        let stop_bg = Arc::clone(&stop_and_apply);
-        let ctx_bg = ctx.clone();
-        std::thread::spawn(move || {
-            let cb = |prog: nestcraft_core::nest3d::Nest3dProgress| {
-                let _ = tx.send(Nest3dMsg::Progress(prog));
-                ctx_bg.request_repaint();
-            };
-            let res = nestcraft_core::nest3d::nest_3d_with_callbacks(
-                &mut job,
-                &cfg,
-                Some(&sel),
-                Some(cancel_bg.as_ref()),
-                Some(stop_bg.as_ref()),
-                Some(&cb),
-            );
-            let msg = match res {
-                Ok(result) => {
-                    if cancel_bg.load(Ordering::Relaxed) {
-                        Nest3dMsg::Cancelled
-                    } else {
-                        Nest3dMsg::Finished {
-                            job: Box::new(job),
-                            result,
-                        }
-                    }
+        self.spawn_nest3d_task(
+            ctx,
+            initial_progress,
+            "3D Nesting running (camera orbit/zoom active; Esc to cancel)...",
+            move |mut job, sel, cancel_bg, stop_bg, tx, ctx_bg, _| {
+                let cb = |prog: nestcraft_core::nest3d::Nest3dProgress| {
+                    let _ = tx.send(Nest3dMsg::Progress(prog));
+                    ctx_bg.request_repaint();
+                };
+                match nestcraft_core::nest3d::nest_3d_with_callbacks(
+                    &mut job,
+                    &cfg,
+                    Some(&sel),
+                    Some(cancel_bg.as_ref()),
+                    Some(stop_bg.as_ref()),
+                    Some(&cb),
+                ) {
+                    Ok(_) if cancel_bg.load(Ordering::Relaxed) => Nest3dMsg::Cancelled,
+                    Ok(result) => Nest3dMsg::Finished { job: Box::new(job), result },
+                    Err(_) if cancel_bg.load(Ordering::Relaxed) => Nest3dMsg::Cancelled,
+                    Err(e) => Nest3dMsg::Failed(e.to_string()),
                 }
-                Err(e) => {
-                    if cancel_bg.load(Ordering::Relaxed) {
-                        Nest3dMsg::Cancelled
-                    } else {
-                        Nest3dMsg::Failed(e.to_string())
-                    }
-                }
-            };
-            let _ = tx.send(msg);
-            ctx_bg.request_repaint();
-        });
-
-        self.nest3d_task = Some(ActiveNest3dTask {
-            cancel,
-            stop_and_apply,
-            pre_nest_snapshot,
-            started_at: std::time::Instant::now(),
-            latest: initial_progress,
-            rx,
-        });
+            },
+        );
         self.sync_nest3d_ceiling_overlay();
-        self.status = "3D Nesting running (camera orbit/zoom active; Esc to cancel)...".to_owned();
     }
 
     pub(crate) fn start_gravity_settle(&mut self, ctx: &egui::Context) {
@@ -3451,29 +3442,17 @@ impl NestCraftApp {
             return;
         }
         self.gravity_settle_dialog_open = false;
-        self.drag_state = None;
-        self.rotate_drag = None;
-        self.drag_zone = None;
-        self.moving_target = None;
-        self.clear_align_face_mode();
-
-        let pre_nest_snapshot = self.snapshot();
-        let mut job = self.job.clone();
         let cfg = self.gravity_settle_config.clone();
-        let sel = self.selected_set.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stop_and_apply = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-
-        let total_vol: f64 = job
+        let total_vol: f64 = self
+            .job
             .instances
             .iter()
-            .filter(|i| job.is_instance_visible(i))
-            .filter_map(|i| job.part(i.part_id).map(|p| p.mesh.volume_mm3))
+            .filter(|i| self.job.is_instance_visible(i))
+            .filter_map(|i| self.job.part(i.part_id).map(|p| p.mesh.volume_mm3))
             .sum();
-        let [w, d, _] = job.machine.size_mm();
+        let [w, d, _] = self.job.machine.size_mm();
         let bed_area = f64::from(w) * f64::from(d);
-        let initial_placed = job.instances.iter().filter(|i| job.is_instance_visible(i)).count();
+        let initial_placed = self.job.instances.iter().filter(|i| self.job.is_instance_visible(i)).count();
 
         let initial_progress = nestcraft_core::nest3d::Nest3dProgress {
             phase: nestcraft_core::nest3d::Nest3dPhase::Compacting,
@@ -3490,80 +3469,54 @@ impl NestCraftApp {
             catalog_snapshot: None,
             latest_instance_profile: None,
         };
-
-        let cancel_bg = Arc::clone(&cancel);
-        let stop_bg = Arc::clone(&stop_and_apply);
-        let ctx_bg = ctx.clone();
-        let started_bg = std::time::Instant::now();
-        std::thread::spawn(move || {
-            let cb = |sp: nestcraft_core::compact::GravitySettleProgress| {
-                let density = if bed_area > 1e-4 && sp.max_z_mm > 1e-4 {
-                    (total_vol / (bed_area * f64::from(sp.max_z_mm))) * 100.0
-                } else {
-                    0.0
-                };
-                let prog = nestcraft_core::nest3d::Nest3dProgress {
-                    phase: nestcraft_core::nest3d::Nest3dPhase::Compacting,
-                    label: format!(
-                        "Gravity Settle step {}/{} ({}/{} sleeping, -Z {:.1} mm)",
-                        sp.step, sp.total_steps, sp.sleeping_count, sp.dynamic_count, sp.z_reduction_mm
-                    ),
-                    done: sp.step as usize,
-                    total: sp.total_steps.max(1) as usize,
-                    best_max_z_mm: sp.max_z_mm,
-                    best_density_pct: density,
-                    best_placed: initial_placed,
-                    best_overflow: 0,
-                    generation: 0,
-                    elapsed_ms: started_bg.elapsed().as_millis() as u64,
-                    live_transforms: sp.preview_transforms,
-                    catalog_snapshot: None,
-                    latest_instance_profile: None,
-                };
-                let _ = tx.send(Nest3dMsg::Progress(prog));
-                ctx_bg.request_repaint();
-            };
-            let res = nestcraft_core::compact::gravity_settle_with_callbacks(
-                &mut job,
-                &cfg,
-                Some(&sel),
-                None,
-                Some(cancel_bg.as_ref()),
-                Some(stop_bg.as_ref()),
-                Some(&cb),
-            );
-            let msg = match res {
-                Ok(result) => {
-                    if cancel_bg.load(Ordering::Relaxed) {
-                        Nest3dMsg::Cancelled
+        self.spawn_nest3d_task(
+            ctx,
+            initial_progress,
+            "Gravity Settle running (camera orbit/zoom active; Esc to cancel)...",
+            move |mut job, sel, cancel_bg, stop_bg, tx, ctx_bg, started_bg| {
+                let cb = |sp: nestcraft_core::compact::GravitySettleProgress| {
+                    let density = if bed_area > 1e-4 && sp.max_z_mm > 1e-4 {
+                        (total_vol / (bed_area * f64::from(sp.max_z_mm))) * 100.0
                     } else {
-                        Nest3dMsg::SettleFinished {
-                            job: Box::new(job),
-                            result,
-                        }
-                    }
+                        0.0
+                    };
+                    let prog = nestcraft_core::nest3d::Nest3dProgress {
+                        phase: nestcraft_core::nest3d::Nest3dPhase::Compacting,
+                        label: format!(
+                            "Gravity Settle step {}/{} ({}/{} sleeping, -Z {:.1} mm)",
+                            sp.step, sp.total_steps, sp.sleeping_count, sp.dynamic_count, sp.z_reduction_mm
+                        ),
+                        done: sp.step as usize,
+                        total: sp.total_steps.max(1) as usize,
+                        best_max_z_mm: sp.max_z_mm,
+                        best_density_pct: density,
+                        best_placed: initial_placed,
+                        best_overflow: 0,
+                        generation: 0,
+                        elapsed_ms: started_bg.elapsed().as_millis() as u64,
+                        live_transforms: sp.preview_transforms,
+                        catalog_snapshot: None,
+                        latest_instance_profile: None,
+                    };
+                    let _ = tx.send(Nest3dMsg::Progress(prog));
+                    ctx_bg.request_repaint();
+                };
+                match nestcraft_core::compact::gravity_settle_with_callbacks(
+                    &mut job,
+                    &cfg,
+                    Some(&sel),
+                    None,
+                    Some(cancel_bg.as_ref()),
+                    Some(stop_bg.as_ref()),
+                    Some(&cb),
+                ) {
+                    Ok(_) if cancel_bg.load(Ordering::Relaxed) => Nest3dMsg::Cancelled,
+                    Ok(result) => Nest3dMsg::SettleFinished { job: Box::new(job), result },
+                    Err(_) if cancel_bg.load(Ordering::Relaxed) => Nest3dMsg::Cancelled,
+                    Err(e) => Nest3dMsg::Failed(e.to_string()),
                 }
-                Err(e) => {
-                    if cancel_bg.load(Ordering::Relaxed) {
-                        Nest3dMsg::Cancelled
-                    } else {
-                        Nest3dMsg::Failed(e.to_string())
-                    }
-                }
-            };
-            let _ = tx.send(msg);
-            ctx_bg.request_repaint();
-        });
-
-        self.nest3d_task = Some(ActiveNest3dTask {
-            cancel,
-            stop_and_apply,
-            pre_nest_snapshot,
-            started_at: std::time::Instant::now(),
-            latest: initial_progress,
-            rx,
-        });
-        self.status = "Gravity Settle running (camera orbit/zoom active; Esc to cancel)...".to_owned();
+            },
+        );
     }
 
     /// Deselect selected instances that have been nested (placed inside the build envelope,
@@ -3651,11 +3604,7 @@ impl NestCraftApp {
                     updated_ids.push(inst.id);
                 }
             }
-            if matches!(
-                task.latest.phase,
-                nestcraft_core::nest3d::Nest3dPhase::Constructive
-                    | nestcraft_core::nest3d::Nest3dPhase::Refining
-            ) {
+            if matches!(task.latest.phase, nestcraft_core::nest3d::Nest3dPhase::Constructive) {
                 self.deselect_nested_instances(updated_ids, true);
             }
             self.scene_dirty = true;
@@ -3678,13 +3627,8 @@ impl NestCraftApp {
                     self.euler_edit.clear();
                     self.mark_dirty();
                     let stopped_note = if result.stopped_early { " (stopped early)" } else { "" };
-                    let iter_note = if result.stage2_iterations > 0 {
-                        format!(" | {} refine iters", result.stage2_iterations)
-                    } else {
-                        String::new()
-                    };
                     self.status = format!(
-                        "3D Nest{stopped_note}: {} placed, {} overflow | Max Z {:.1} mm | Density {:.2}%{iter_note} ({} ms)",
+                        "3D Nest{stopped_note}: {} placed, {} overflow | Max Z {:.1} mm | Density {:.2}% ({} ms)",
                         result.placed_count,
                         result.overflow_count,
                         result.max_z_mm,

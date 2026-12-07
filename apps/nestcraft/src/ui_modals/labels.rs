@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use super::{copies_preset_row, dense_segmented_row, floating_tool_window, global_side_picker};
+use super::{dense_segmented_row, floating_tool_window, global_side_picker};
 use crate::app::{NestCraftApp, distribute_compact_grid};
 use crate::viewport;
 use nestcraft_core::label::{
@@ -393,32 +393,12 @@ impl NestCraftApp {
                     selected_ids.len()
                 };
                 if single_selected {
-                    let _ = copies_preset_row(
+                    super::single_copies_batch_controls(
                         ui,
                         &mut self.label_ui.single_copies,
+                        &mut self.label_ui.single_gap_mm,
                         &[1, 4, 6, 9, 12],
                     );
-                    if self.label_ui.single_copies > 1 {
-                        let grid = distribute_compact_grid(
-                            self.label_ui.single_copies,
-                            [true, true, false],
-                        );
-                        row(ui, "Part Gap", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.label_ui.single_gap_mm)
-                                        .range(0.0..=50.0)
-                                        .speed(0.25)
-                                        .suffix(" mm"),
-                                );
-                                status_line(
-                                    ui,
-                                    &format!("Grid: {} × {} × {}", grid[0], grid[1], grid[2]),
-                                    StatusTone::Dim,
-                                );
-                            });
-                        });
-                    }
                 }
 
                 let preview_parts: Vec<String> = (0..effective_total.min(3))

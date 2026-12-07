@@ -60,57 +60,18 @@ impl BuildReport {
         };
 
         // Bottom 4-view platform renders.
-        if !self.views.iso_png.is_empty()
-            && let Some(img) = decode_png_to_opaque_rgb(&self.views.iso_png)
-        {
-            let (x, y, w, h) = fit_box(img.width, img.height, 45.0, 55.0, 340.0, 455.0, true);
-            placed.push(PlacedImage {
-                name: "ImIso",
-                image: img,
-                x,
-                y,
-                w,
-                h,
-            });
-        }
-        if !self.views.front_png.is_empty()
-            && let Some(img) = decode_png_to_opaque_rgb(&self.views.front_png)
-        {
-            let (x, y, w, h) = fit_box(img.width, img.height, 398.0, 370.0, 152.0, 135.0, true);
-            placed.push(PlacedImage {
-                name: "ImFront",
-                image: img,
-                x,
-                y,
-                w,
-                h,
-            });
-        }
-        if !self.views.top_png.is_empty()
-            && let Some(img) = decode_png_to_opaque_rgb(&self.views.top_png)
-        {
-            let (x, y, w, h) = fit_box(img.width, img.height, 398.0, 212.0, 152.0, 148.0, true);
-            placed.push(PlacedImage {
-                name: "ImTop",
-                image: img,
-                x,
-                y,
-                w,
-                h,
-            });
-        }
-        if !self.views.side_png.is_empty()
-            && let Some(img) = decode_png_to_opaque_rgb(&self.views.side_png)
-        {
-            let (x, y, w, h) = fit_box(img.width, img.height, 398.0, 55.0, 152.0, 145.0, true);
-            placed.push(PlacedImage {
-                name: "ImSide",
-                image: img,
-                x,
-                y,
-                w,
-                h,
-            });
+        for (name, png, x0, y0, mw, mh) in [
+            ("ImIso", &self.views.iso_png, 45.0, 55.0, 340.0, 455.0),
+            ("ImFront", &self.views.front_png, 398.0, 370.0, 152.0, 135.0),
+            ("ImTop", &self.views.top_png, 398.0, 212.0, 152.0, 148.0),
+            ("ImSide", &self.views.side_png, 398.0, 55.0, 152.0, 145.0),
+        ] {
+            if !png.is_empty()
+                && let Some(img) = decode_png_to_opaque_rgb(png)
+            {
+                let (x, y, w, h) = fit_box(img.width, img.height, x0, y0, mw, mh, true);
+                placed.push(PlacedImage { name, image: img, x, y, w, h });
+            }
         }
 
         let mut pdf = Pdf::new();

@@ -1,13 +1,65 @@
 # Ponytail Audit Notes (`apps/nestcraft` & `crates/nestcraft-core`)
 
-Status: **All 40 ranked recommendations refactored** (`-2,670` net lines across `apps/nestcraft` and `crates/nestcraft-core`, `-1` direct dependency removed: `wgpu` from `apps/nestcraft/Cargo.toml`).
+Pass 1: **All 40 ranked recommendations refactored** (`-2,670` net lines across `apps/nestcraft` and `crates/nestcraft-core`, `-1` direct dependency removed: `wgpu` from `apps/nestcraft/Cargo.toml`).
+
+Pass 2: **28 of 45 ranked findings refactored** (`-1,053` net lines across 43 source files in `apps/nestcraft` and `crates/nestcraft-core`; `-0` deps, all 12 core + 15 app deps actively used).
 
 Verified with:
 - `cargo clippy -p nestcraft-core -p nestcraft -- -D warnings` (clean)
 - `cargo build -p nestcraft` (clean)
-- `cargo test -p nestcraft-core -p nestcraft` (`72` app tests + `180` core tests passing; `1` pre-existing `nest3d` corridor test unchanged from baseline)
+- `cargo test -p nestcraft-core -p nestcraft` (`73` app tests + `192` core tests passing; `1` pre-existing `nest3d::tests::coarse_resolution_single_orientation_places_in_narrow_corridor_via_half_voxel_nudge` failure and `1` ignored unchanged from baseline)
 
-## Completed Cuts
+## Pass 2 Findings (Refactored & Remaining)
+
+| Rank | Status | Tag | Est. Net | Finding |
+|---:|---|---|---:|---|
+| 1 | Partial | `shrink:` | -140 | Added `dense_segmented_enum_row` in `apps/nestcraft/src/ui_modals/mod.rs` and adopted across `cleaning_sheet.rs`, `nest3d.rs`, `gravity_settle.rs`, and `nest2d.rs` (`transform.rs`, `nest3d_profiler.rs`, `overlays.rs` remain). |
+| 2 | Done | `delete:` | -105 | Deleted dead `column_tops` and `HeightMap2D` from `crates/nestcraft-core/src/voxel.rs` and its unit test in `tests/voxel.rs`. |
+| 3 | Pending | `shrink:` | -95 | Verbose `if ui.add(...).changed() { changed = true; }` (~28×), 31 repeated dim header labels, and duplicated `PowerLaw`/`Exponential` tail in `draw_qty_decay_editor` in `apps/nestcraft/src/ui_modals/quoting_db.rs`. |
+| 4 | Pending | `shrink:` | -90 | Duplicate X-sweep-and-prune exact BVH+NBZ clearance gate between `nest_3d_with_callbacks` (`crates/nestcraft-core/src/nest3d.rs:2566-2685`) and `run_exact_clearance_rollback_pass` (`crates/nestcraft-core/src/compact.rs:480-653`). |
+| 5 | Done | `native:` | -85 | Unified triangle normal/area/signed-volume helpers into `crates/nestcraft-core/src/model.rs` using `rapier3d::glamx` across `model.rs`, `io/stl.rs`, `manifold.rs`, `measure.rs`, `stair.rs`, and `slice.rs`. |
+| 6 | Partial | `shrink:` | -85 | Extracted `draw_active_machine_quoting_grid` in `apps/nestcraft/src/ui_modals/mod.rs` shared by `report.rs` and `quoting_db.rs` (company/logo and bed metadata grids remain). |
+| 7 | Done | `shrink:` | -85 | Replaced repetitive `DragValue` rows in `apps/nestcraft/src/ui_modals/library.rs` with local `mm_row` and `seg_row` closures. |
+| 8 | Done | `delete:` | -79 | Deleted dead `pub fn overlaps_at_signed` from `crates/nestcraft-core/src/interlock.rs`. |
+| 9 | Done | `native:` | -70 | Replaced hand-rolled cofactor `invert_transform` with `rapier3d::glamx::{DMat3, DVec3}` and `transform_aabb` with `crate::model::transform_aabb` in `crates/nestcraft-core/src/collision.rs`. |
+| 10 | Pending | `shrink:` | -65 | Duplicate sparse `u64` voxel mask: `SparseWord` + `SparseBitMask` (`crates/nestcraft-core/src/nest3d.rs`) vs `SparsePartWords` (`crates/nestcraft-core/src/interlock.rs`). |
+| 11 | Pending | `native:` | -65 | Hand-rolled 3×3 rotation matrices (`rotate_vec3`, `mat3_mul`, `rot_z_deg`, `rot_x_deg`, `rot_y_deg`, `rotation_from_transform`, `world_aabb_of_box`, `compose_inv_rigid_tf`) in `crates/nestcraft-core/src/voxel.rs`. |
+| 12 | Partial | `shrink:` | -65 | Added in-place `toggle_row` in `apps/nestcraft/src/ui_modals/mod.rs` and adopted in `cleaning_sheet.rs`, `gravity_settle.rs`, `nest2d.rs`, and `nest3d.rs` (other modals remain). |
+| 13 | Done | `shrink:` | -55 | Extracted `scope_segmented_row` in `apps/nestcraft/src/ui_modals/mod.rs` and replaced duplicated blocks in `gravity_settle.rs`, `nest2d.rs`, and `nest3d.rs`. |
+| 14 | Done | `native:` | -50 | Added `linear_mat3` in `model.rs`, used `Mat3::from_euler(EulerRot::ZYX, ...)` & `Quat::from_rotation_arc` in `model.rs`, `Affine3A` for `mul_3x4` in `io/threemf.rs`, and `linear_mat3` in `measure.rs` & `stair.rs`. |
+| 15 | Done | `delete:` | -45 | Deleted dead Stage 2 GA leftovers (`Nest3dOptimizerMode`, `optimizer_mode`, `stage2_iterations`, `Nest3dPhase::Refining`) from `nest3d.rs`, `tests/nest3d.rs`, and `apps/nestcraft/src/app.rs`. |
+| 16 | Done | `shrink:` | -45 | Extracted `spawn_nest3d_task` in `apps/nestcraft/src/app.rs` unifying `start_nest3d` and `start_gravity_settle`. |
+| 17 | Pending | `yagni:` | -45 | 16-variant `PostProcessEdit` command enum and `apply_post_process_to_selected` replay loop in `apps/nestcraft/src/ui_parts_panel/inspector.rs:334-645`. |
+| 18 | Done | `native:` | -40 | Replaced hand-rolled `closest_points_segments` in `crates/nestcraft-core/src/measure.rs` with `rapier3d::parry::query::closest_points` on `Segment`. |
+| 19 | Done | `shrink:` | -38 | Extracted `single_copies_batch_controls` in `apps/nestcraft/src/ui_modals/mod.rs` shared by `sinterbox.rs` and `labels.rs`. |
+| 20 | Pending | `shrink:` | -35 | Duplicated `point_in_tri_2d` / `cross2d` / `dist_sq_2d` helpers across `manifold.rs`, `boolean.rs`, `text_mesh.rs`, and `cut.rs`. |
+| 21 | Pending | `shrink:` | -35 | Duplicated top-down peeling fixed-point loop in `can_candidate_peel_with_cluster` and `verify_peeling_order` (`crates/nestcraft-core/src/interlock.rs`). |
+| 22 | Pending | `shrink:` | -35 | Duplicated Z-slice / Y-scanline triangle rasterizer between `fill_scanline_mask` (`collision.rs`) and `voxelize_part_into` (`thermal.rs`). |
+| 23 | Pending | `shrink:` | -35 | Duplicated `per_part` instancing loop in `build_gpu_scene_with_exclude` and `build_moving_scene` (`apps/nestcraft/src/viewport.rs`). |
+| 24 | Partial | `shrink:` | -35 | Unified PDF/HTML/CSV `rfd::FileDialog` + write + open blocks in `apps/nestcraft/src/ui_modals/report.rs` (`failed_print.rs` remains). |
+| 25 | Done | `shrink:` | -35 | Extracted `optional_drag_row` in `apps/nestcraft/src/ui_modals/mod.rs` shared by `gravity_settle.rs` and `nest3d.rs`. |
+| 26 | Pending | `yagni:` | -32 | Test-only `SlsMaterial` forwarding wrappers `allocate_part_base_unit_costs` and `compute_pentaho_pricing` in `crates/nestcraft-core/src/report.rs`. |
+| 27 | Pending | `shrink:` | -30 | Duplicate edge-classification (`analyze_mesh` vs `collect_mesh_errors`) and `edge_counts` + `UnionFind` rebuild (`fix_shell_orientation`) in `crates/nestcraft-core/src/manifold.rs`. |
+| 28 | Done | `shrink:` | -30 | Extracted `load_leaf_tris` helper in `crates/nestcraft-core/src/voxel.rs` replacing 4 identical `tb_cache` loops in `MeshBvh`. |
+| 29 | Done | `shrink:` | -30 | Replaced 4 copy-pasted view image decode + PDF placement blocks in `BuildReport::to_pdf` (`crates/nestcraft-core/src/report_pdf.rs`) with a loop. |
+| 30 | Done | `shrink:` | -30 | Removed redundant `if len > 1 { par_iter() } else { first() }` branches in `gravity_settle_with_orientation_freedom` (`crates/nestcraft-core/src/compact.rs`). |
+| 31 | Done | `shrink:` | -30 | Factored XY/XZ/YZ checkerboard slice loops in `eliminate_coarse_pinches` (`crates/nestcraft-core/src/sinterbox.rs`) into an axis-parameterized pass. |
+| 32 | Done | `shrink:` | -30 | Extracted `ray_pick_mesh` in `apps/nestcraft/src/viewport.rs` shared by `ray_pick_instance_tri`, `pick_firewall_candidate`, and `pick_no_build_zone`. |
+| 33 | Done | `shrink:` | -30 | Extracted `reset_scale_inputs` and `close_scale` closures in `apps/nestcraft/src/ui_modals/transform.rs`. |
+| 34 | Done | `shrink:` | -28 | Extracted `draw_viewport_pill` in `apps/nestcraft/src/ui_viewport.rs` for rotation, live measure, snap tag, and measurement callout pills. |
+| 35 | Pending | `shrink:` | -28 | Duplicated `combined_world_bounds` loop in `apps/nestcraft/src/ui_modals/split.rs` and `measure.rs`. |
+| 36 | Done | `shrink:` | -26 | Extracted `rotate_instance_around_center` and collapsed `add_or_reuse_part` to a single pass in `crates/nestcraft-core/src/model.rs`. |
+| 37 | Done | `delete:` | -25 | Deleted dead `CutAxis::label` (`cut.rs`); kept `CutPlane::flipped` (`split.rs:234`) and `SnapKind::label` (`ui_viewport.rs:861`) which are actively called. |
+| 38 | Pending | `yagni:` | -25 | Trivial 1-line forwarding wrappers/constants (`STAIR_BANDS`/`stair_rgba`, `THICKNESS_BANDS`/`band_severity`/`thickness_rgba`, `write_nestc`, `SliceDistribution::compute`, `duplicate_instance`/`is_instance_in_no_build_zone`). |
+| 39 | Done | `shrink:` | -25 | Extracted `save_to_library` in `apps/nestcraft/src/library.rs` shared by `save_current_parametric_to_library`, `import_stl_to_library`, and `save_selected_part_to_library`. |
+| 40 | Pending | `shrink:` | -25 | 4× duplicated XYZ `DragValue` rows in `apps/nestcraft/src/ui_build_panel.rs` and `ui_parts_panel/inspector.rs`. |
+| 41 | Done | `shrink:` | -25 | Extracted `instance_bar` closure across `Top25Slowest` and `AllNestingOrder` in `apps/nestcraft/src/ui_modals/nest3d_profiler.rs`. |
+| 42 | Done | `yagni:` | -24 | Deleted mirror enum `BedOriginCfg` + `From` impls in `apps/nestcraft/src/app.rs` and used `nestcraft_core::model::BedOrigin` directly. |
+| 43 | Done | `delete:` | -24 | Deleted permanently disabled `(coming soon)` placeholder buttons (`Shell`, `Offset`, `Up / Downskin`, `Shadow Area`) in `apps/nestcraft/src/ui_bars.rs`. |
+| 44 | Done | `delete:` | -20 | Deleted write-only struct fields (`FeatureEdge::is_boundary`/`dihedral_deg`, `FeatureEdgeIndex::crease_angle_deg` in `measure.rs`; `SprueMetrics::anchor_point`/`anchor_dir`, `SprueCreateResult::sprue_part_id` in `sprue.rs`). |
+| 45 | Partial | `shrink:` / `yagni:` / `stdlib:` | -175 | Completed: `io/nestc.rs` `split4`, `viewport.rs` `transform_local_aabb` -> `model::transform_aabb`, `app.rs` `toggle_selected_flag`, `ui_bars.rs` `selected_parts_bounds` & `fit_and_status`, `firewall.rs` `expand_cell_range` & `inv_rigid_point`, `sinterbox.rs` `short_min_mm` & `if p.text_along_u`, `boolean.rs` `model::aabbs_overlap`, `cut.rs` `rem_euclid(TAU)`, `label.rs` `trim_start_matches('0')`, `ui_modals/mod.rs` `centered_modal_window` -> `centered_progress_window`, `firewall.rs::voxel_size_mm`, `measure.rs::warn_multiplier`. Remaining: `boolean.rs` `par_iter`, `label.rs` `TextMeshOptions`, `interlock.rs` `can_part_escape_tray_with_bounds`, `viewport.rs` `IdLookup` & `INSPECT_DEFAULT_TRANSFORM`, `sprue.rs::append_oriented_box`, `sinterbox.rs::append_extruded_label`, `report.rs::is_bounds_inside_machine`, `nest3d.rs::aabb_of_rotated_mesh`, `library::mesh_dims_mm`. |
+
+## Completed Cuts (Previous Pass)
 
 | Rank | Status | Tag | Summary |
 |---:|---|---|---|

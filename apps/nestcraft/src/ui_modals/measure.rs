@@ -229,7 +229,6 @@ pub(crate) struct MeasureUiState {
     pub(crate) xray_parts: bool,
     pub(crate) show_delta_legs: bool,
     pub(crate) min_wall_mm: f32,
-    pub(crate) warn_multiplier: f32,
     pub(crate) heatmap_visible: bool,
     pub(crate) heatmap_report: Option<WallThicknessReport>,
     pub(crate) feature_index: Option<FeatureEdgeIndex>,
@@ -253,7 +252,6 @@ impl Default for MeasureUiState {
             xray_parts: false,
             show_delta_legs: true,
             min_wall_mm: 0.8,
-            warn_multiplier: 1.5,
             heatmap_visible: false,
             heatmap_report: None,
             feature_index: None,
@@ -368,7 +366,7 @@ impl NestCraftApp {
     pub(crate) fn run_measure_thickness_heatmap(&mut self) {
         let cfg = WallThicknessConfig {
             min_wall_mm: self.measure_ui.min_wall_mm,
-            warn_multiplier: self.measure_ui.warn_multiplier,
+            ..WallThicknessConfig::default()
         };
         let rep = analyze_wall_thickness(
             &self.job,
