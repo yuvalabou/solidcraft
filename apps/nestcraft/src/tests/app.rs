@@ -537,6 +537,79 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert!(save_machine_presets_to_dir(&dir, &presets).is_ok());
         let loaded = load_machine_presets_from_dir(&dir).expect("loaded presets");
         assert_eq!(loaded, presets);
+
+        // Legacy machines.json (without `version`) migrates Formiga slots to 195x240x300.
+        let legacy_json = serde_json::json!([
+            {
+                "name": "EOS Formiga P110",
+                "size_mm": [200.0, 290.0, 330.0],
+                "wall_margin_mm": 5.0,
+                "min_z_mm": 0.0,
+                "clearance_mm": 2.5,
+                "bed_origin": "FrontLeft",
+                "material_id": "pa2200"
+            },
+            {
+                "name": "EOS Formiga P110 Velocis",
+                "size_mm": [180.0, 220.0, 310.0],
+                "wall_margin_mm": 5.0,
+                "min_z_mm": 0.0,
+                "clearance_mm": 2.5,
+                "bed_origin": "FrontLeft",
+                "material_id": "pa2200"
+            },
+            {
+                "name": "EOS Formiga P100",
+                "size_mm": [200.0, 250.0, 330.0],
+                "wall_margin_mm": 5.0,
+                "min_z_mm": 0.0,
+                "clearance_mm": 2.5,
+                "bed_origin": "FrontLeft",
+                "material_id": "pa3200gb"
+            },
+            {
+                "name": "Farsoon HT403P",
+                "size_mm": [400.0, 400.0, 450.0],
+                "wall_margin_mm": 5.0,
+                "min_z_mm": 0.0,
+                "clearance_mm": 2.5,
+                "bed_origin": "Center",
+                "material_id": "pa2200"
+            },
+            {
+                "name": "Farsoon SS403P",
+                "size_mm": [400.0, 400.0, 450.0],
+                "wall_margin_mm": 5.0,
+                "min_z_mm": 0.0,
+                "clearance_mm": 2.5,
+                "bed_origin": "Center",
+                "material_id": "fs3300"
+            },
+            {
+                "name": "Custom SLS",
+                "size_mm": [250.0, 250.0, 300.0],
+                "wall_margin_mm": 5.0,
+                "min_z_mm": 0.0,
+                "clearance_mm": 2.5,
+                "bed_origin": "FrontLeft",
+                "material_id": "pa2200"
+            }
+        ]);
+        std::fs::write(
+            dir.join("machines.json"),
+            serde_json::to_string_pretty(&legacy_json).expect("legacy json"),
+        )
+        .expect("write legacy machines.json");
+        let migrated = load_machine_presets_from_dir(&dir).expect("migrated presets");
+        for slot in [0, 1, 2] {
+            assert_eq!(migrated[slot].size_mm, [195.0, 240.0, 300.0]);
+            assert_eq!(migrated[slot].wall_margin_mm, 10.0);
+            assert_eq!(migrated[slot].version, CURRENT_MACHINE_PRESET_VERSION);
+        }
+        assert_eq!(migrated[3].size_mm, [400.0, 400.0, 450.0]);
+        assert_eq!(migrated[3].wall_margin_mm, 17.0);
+        assert_eq!(migrated[4].wall_margin_mm, 17.0);
+        assert_eq!(migrated[5].wall_margin_mm, 5.0);
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut app = NestCraftApp::new();
@@ -1407,9 +1480,10 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(presets[4].name, "Farsoon SS403P");
         assert_eq!(presets[5].name, "Custom SLS");
 
-        // P110, P110 Velocis, P100 share [200, 250, 330] Front-Left.
+        // P110, P110 Velocis, P100 share [195, 240, 300] (effective build after scaling) Front-Left and 10 mm wall margin.
         for slot in [0, 1, 2] {
-            assert_eq!(presets[slot].size_mm, [200.0, 250.0, 330.0]);
+            assert_eq!(presets[slot].size_mm, [195.0, 240.0, 300.0]);
+            assert_eq!(presets[slot].wall_margin_mm, 10.0);
             assert_eq!(presets[slot].bed_origin, BedOriginCfg::FrontLeft);
         }
         // P110 & P110 Velocis share NBZ directory; P100 has no NBZ.
@@ -1430,9 +1504,11 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(presets[1].material_id, "pa2200");
         assert_eq!(presets[2].material_id, "pa3200gb");
 
-        // HT403P and SS403P share [400, 400, 450] Center origin with distinct default materials.
+        // HT403P and SS403P share [400, 400, 450] Center origin with 17 mm wall margin and distinct default materials.
         assert_eq!(presets[3].size_mm, [400.0, 400.0, 450.0]);
         assert_eq!(presets[4].size_mm, [400.0, 400.0, 450.0]);
+        assert_eq!(presets[3].wall_margin_mm, 17.0);
+        assert_eq!(presets[4].wall_margin_mm, 17.0);
         assert_eq!(presets[3].bed_origin, BedOriginCfg::Center);
         assert_eq!(presets[4].bed_origin, BedOriginCfg::Center);
         assert_eq!(presets[3].material_id, "pa2200");

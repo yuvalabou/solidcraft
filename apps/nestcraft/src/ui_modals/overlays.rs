@@ -173,6 +173,7 @@ impl NestCraftApp {
                 material_id: slot_fixed_material_id(slot)
                     .map(str::to_owned)
                     .unwrap_or_else(|| self.custom_machine.material_id.clone()),
+                version: CURRENT_MACHINE_PRESET_VERSION,
             };
             if let Some(dir) = nestcraft_data_dir()
                 && let Err(e) = save_machine_presets_to_dir(&dir, &self.machine_presets)

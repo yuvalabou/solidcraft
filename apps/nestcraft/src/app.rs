@@ -679,6 +679,11 @@ impl From<BedOriginCfg> for BedOrigin {
 pub(crate) const MACHINE_SLOT_COUNT: usize = 6;
 pub(crate) const P100_MACHINE_SLOT: usize = 2;
 pub(crate) const CUSTOM_MACHINE_SLOT: usize = 5;
+/// Effective Formiga P110 / P110 Velocis / P100 build envelope after scaling (`mm`).
+pub(crate) const FORMIGA_EFFECTIVE_SIZE_MM: [f32; 3] = [195.0, 240.0, 300.0];
+pub(crate) const FORMIGA_WALL_MARGIN_MM: f32 = 10.0;
+pub(crate) const FARSOON_WALL_MARGIN_MM: f32 = 17.0;
+pub(crate) const CURRENT_MACHINE_PRESET_VERSION: u32 = 3;
 
 pub(crate) fn slot_supports_no_build_zone(slot: usize) -> bool {
     slot != P100_MACHINE_SLOT
@@ -693,11 +698,22 @@ pub(crate) fn slot_fixed_material_id(slot: usize) -> Option<&'static str> {
     }
 }
 
-fn normalize_fixed_slot_materials(presets: &mut [MachinePresetConfig; MACHINE_SLOT_COUNT]) {
+fn normalize_machine_presets(presets: &mut [MachinePresetConfig; MACHINE_SLOT_COUNT]) {
     for (slot, preset) in presets.iter_mut().enumerate() {
         if let Some(fixed) = slot_fixed_material_id(slot) {
             preset.material_id = fixed.to_owned();
         }
+        if preset.version < 2 && matches!(slot, 0 | 1 | P100_MACHINE_SLOT) {
+            preset.size_mm = FORMIGA_EFFECTIVE_SIZE_MM;
+        }
+        if preset.version < 3 {
+            match slot {
+                0 | 1 | P100_MACHINE_SLOT => preset.wall_margin_mm = FORMIGA_WALL_MARGIN_MM,
+                3 | 4 => preset.wall_margin_mm = FARSOON_WALL_MARGIN_MM,
+                _ => {}
+            }
+        }
+        preset.version = CURRENT_MACHINE_PRESET_VERSION;
     }
 }
 
@@ -716,54 +732,61 @@ pub(crate) struct MachinePresetConfig {
     pub(crate) bed_origin: BedOriginCfg,
     #[serde(default = "default_preset_material_id")]
     pub(crate) material_id: String,
+    #[serde(default)]
+    pub(crate) version: u32,
 }
 
 pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_COUNT] {
     [
         MachinePresetConfig {
             name: "EOS Formiga P110".to_owned(),
-            size_mm: MachineProfile::FormigaP110.size_mm(),
-            wall_margin_mm: 5.0,
+            size_mm: FORMIGA_EFFECTIVE_SIZE_MM,
+            wall_margin_mm: FORMIGA_WALL_MARGIN_MM,
             min_z_mm: 0.0,
             clearance_mm: 2.5,
             bed_origin: BedOriginCfg::FrontLeft,
             material_id: "pa2200".to_owned(),
+            version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
             name: "EOS Formiga P110 Velocis".to_owned(),
-            size_mm: MachineProfile::FormigaP110.size_mm(),
-            wall_margin_mm: 5.0,
+            size_mm: FORMIGA_EFFECTIVE_SIZE_MM,
+            wall_margin_mm: FORMIGA_WALL_MARGIN_MM,
             min_z_mm: 0.0,
             clearance_mm: 2.5,
             bed_origin: BedOriginCfg::FrontLeft,
             material_id: "pa2200".to_owned(),
+            version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
             name: "EOS Formiga P100".to_owned(),
-            size_mm: MachineProfile::FormigaP110.size_mm(),
-            wall_margin_mm: 5.0,
+            size_mm: FORMIGA_EFFECTIVE_SIZE_MM,
+            wall_margin_mm: FORMIGA_WALL_MARGIN_MM,
             min_z_mm: 0.0,
             clearance_mm: 2.5,
             bed_origin: BedOriginCfg::FrontLeft,
             material_id: "pa3200gb".to_owned(),
+            version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
             name: "Farsoon HT403P".to_owned(),
             size_mm: MachineProfile::FarsoonHT403P.size_mm(),
-            wall_margin_mm: 5.0,
+            wall_margin_mm: FARSOON_WALL_MARGIN_MM,
             min_z_mm: 0.0,
             clearance_mm: 2.5,
             bed_origin: BedOriginCfg::Center,
             material_id: "pa2200".to_owned(),
+            version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
             name: "Farsoon SS403P".to_owned(),
             size_mm: MachineProfile::FarsoonHT403P.size_mm(),
-            wall_margin_mm: 5.0,
+            wall_margin_mm: FARSOON_WALL_MARGIN_MM,
             min_z_mm: 0.0,
             clearance_mm: 2.5,
             bed_origin: BedOriginCfg::Center,
             material_id: "fs3300".to_owned(),
+            version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
             name: "Custom SLS".to_owned(),
@@ -773,6 +796,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             clearance_mm: 2.5,
             bed_origin: BedOriginCfg::FrontLeft,
             material_id: "pa2200".to_owned(),
+            version: CURRENT_MACHINE_PRESET_VERSION,
         },
     ]
 }
@@ -822,7 +846,7 @@ pub(crate) fn load_machine_presets_from_dir(
     let bytes = std::fs::read(dir.join("machines.json")).ok()?;
     let mut presets =
         serde_json::from_slice::<[MachinePresetConfig; MACHINE_SLOT_COUNT]>(&bytes).ok()?;
-    normalize_fixed_slot_materials(&mut presets);
+    normalize_machine_presets(&mut presets);
     Some(presets)
 }
 
