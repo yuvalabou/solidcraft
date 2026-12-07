@@ -98,6 +98,7 @@ fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
                 ThreadedInsertSpec::from_catalog("m4", 2),
             ],
             shop_notes: String::new(),
+            ..Default::default()
         };
     }
     job.add_instance(

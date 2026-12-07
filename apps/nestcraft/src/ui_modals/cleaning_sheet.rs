@@ -162,6 +162,52 @@ impl NestCraftApp {
             }
 
             ui.add_space(4.0);
+            egui::CollapsingHeader::new("Bed & Quote Info")
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::Grid::new("cs_bed_metadata_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Bed Name:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.job.metadata.bed_name)
+                                    .hint_text("e.g. Bed-04 / PA2200")
+                                    .desired_width(180.0),
+                            );
+                            ui.end_row();
+                            ui.label("Order #:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.job.metadata.order_number)
+                                    .hint_text("e.g. ORD-1042")
+                                    .desired_width(180.0),
+                            );
+                            ui.end_row();
+                            ui.label("Customer:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.job.metadata.customer)
+                                    .hint_text("Customer or project")
+                                    .desired_width(180.0),
+                            );
+                            ui.end_row();
+                            ui.label("Operator / By:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.job.metadata.prepared_by)
+                                    .hint_text("Operator / estimator")
+                                    .desired_width(180.0),
+                            );
+                            ui.end_row();
+                            ui.label("Notes:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.job.metadata.notes)
+                                    .hint_text("Optional note")
+                                    .desired_width(180.0),
+                            );
+                            ui.end_row();
+                        });
+                });
+
+            ui.add_space(4.0);
             if row_count == 0 {
                 status_line(
                     ui,

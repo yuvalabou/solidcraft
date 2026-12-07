@@ -154,7 +154,16 @@ impl BuildReport {
         {
             let mut info = pdf.document_info(info_id);
             info.producer(TextStr("NestCraft"));
-            let title = format!("SLS Quote - {}", sanitize_pdf_ascii(&self.machine_name));
+            let stem = self.default_export_stem();
+            let title = if stem == "sls_quote" {
+                format!("SLS Quote - {}", sanitize_pdf_ascii(&self.machine_name))
+            } else {
+                format!(
+                    "SLS Quote - {} ({})",
+                    sanitize_pdf_ascii(&stem),
+                    sanitize_pdf_ascii(&self.machine_name)
+                )
+            };
             info.title(TextStr(&title));
         }
 
@@ -246,6 +255,46 @@ fn build_page_content(
     // Creation date row.
     draw_text_left(&mut c, b"F1", 9.0, 45.0, 735.0, "Report creation date:");
     draw_text_right(&mut c, b"F1", 9.0, 550.0, 735.0, &rep.created_at);
+
+    // Optional per-bed / per-quote metadata in the top-right header.
+    let mut header_meta_lines: Vec<String> = Vec::new();
+    if !rep.metadata.quote_number.trim().is_empty() {
+        header_meta_lines.push(format!("Quote #: {}", rep.metadata.quote_number.trim()));
+    }
+    if !rep.metadata.bed_name.trim().is_empty() {
+        header_meta_lines.push(format!("Bed: {}", rep.metadata.bed_name.trim()));
+    }
+    if !rep.metadata.customer.trim().is_empty() {
+        header_meta_lines.push(format!("Customer: {}", rep.metadata.customer.trim()));
+    }
+    if !rep.metadata.prepared_by.trim().is_empty() {
+        header_meta_lines.push(format!("Prepared By: {}", rep.metadata.prepared_by.trim()));
+    }
+    let mut meta_y = 788.0_f32;
+    for line in header_meta_lines {
+        c.set_fill_rgb(0.18, 0.20, 0.25);
+        draw_text_right(
+            &mut c,
+            b"F1",
+            9.0,
+            550.0,
+            meta_y,
+            &truncate_to_width(&line, 9.0, 310.0),
+        );
+        meta_y -= 12.0;
+    }
+    c.set_fill_rgb(0.05, 0.05, 0.07);
+    if !rep.metadata.notes.trim().is_empty() {
+        let note_line = format!("Notes: {}", rep.metadata.notes.trim());
+        draw_text_left(
+            &mut c,
+            b"F1",
+            8.5,
+            45.0,
+            723.0,
+            &truncate_to_width(&note_line, 8.5, 505.0),
+        );
+    }
 
     // Structural rules matching sample.pdf.
     c.set_line_width(0.7);
@@ -367,7 +416,7 @@ fn build_page_content(
 /// (with itemized post-process / insert rows) and the aggregated Post-Processing
 /// Price Breakdown table.
 fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
-    if rep.quote_lines.is_empty() {
+    if !rep.config.include_parts_table || rep.quote_lines.is_empty() {
         return Vec::new();
     }
 
@@ -605,6 +654,47 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
                     &format_money_1dp(line.line_total),
                 );
             }
+            QuoteLineKind::PartTotal => {
+                draw_filled_rect(&mut c, LEFT, bot_y, TABLE_W, ROW_H, (0.93, 0.95, 0.99));
+                c.set_stroke_rgb(0.65, 0.70, 0.78);
+                c.set_line_width(0.6);
+                draw_line(&mut c, LEFT, bot_y, RIGHT, bot_y);
+                c.set_fill_rgb(0.06, 0.07, 0.10);
+                draw_text_right(&mut c, b"F2", FS, COL_QTY_R, text_y, &format!("{}", line.qty));
+                let indented = format!("  = {} (Total)", line.name);
+                draw_text_left(
+                    &mut c,
+                    b"F2",
+                    FS,
+                    COL_PART_L,
+                    text_y,
+                    &truncate_to_width(&indented, FS, COL_PART_MAX_W),
+                );
+                draw_text_left(
+                    &mut c,
+                    b"F2",
+                    FS,
+                    COL_PROC_L,
+                    text_y,
+                    &truncate_to_width(&line.finishing_label, FS, COL_PROC_MAX_W),
+                );
+                draw_text_right(
+                    &mut c,
+                    b"F2",
+                    FS,
+                    COL_UNIT_R,
+                    text_y,
+                    &format_money_1dp(line.unit_price),
+                );
+                draw_text_right(
+                    &mut c,
+                    b"F2",
+                    FS,
+                    COL_TOT_R,
+                    text_y,
+                    &format_money_1dp(line.line_total),
+                );
+            }
         }
 
         y = bot_y;
@@ -618,7 +708,7 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
         c = new_c;
         y = draw_parts_table_header(&mut c, new_y);
     }
-    let parts_total: f64 = rep.quote_lines.iter().map(|l| l.line_total).sum();
+    let parts_total = rep.parts_table_total();
     let tot_bot = y - HEADER_H;
     draw_filled_rect(&mut c, LEFT, tot_bot, TABLE_W, HEADER_H, (0.92, 0.94, 0.96));
     c.set_stroke_rgb(0.45, 0.50, 0.58);

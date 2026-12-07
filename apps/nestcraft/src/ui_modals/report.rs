@@ -15,6 +15,7 @@ impl NestCraftApp {
 
         let mut open = self.report_dialog_open;
         let mut config_changed = false;
+        let mut metadata_changed = false;
         let mut reset_preset = false;
         let mut choose_logo = false;
         let mut clear_logo = false;
@@ -58,6 +59,84 @@ impl NestCraftApp {
                             StatusTone::Warning,
                         );
                     }
+
+                    ui.add_space(6.0);
+                    ui.columns(2, |cols| {
+                        egui::Grid::new("quote_bed_meta_left")
+                            .num_columns(2)
+                            .spacing([10.0, 5.0])
+                            .show(&mut cols[0], |ui| {
+                                ui.label("Bed Name:");
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.job.metadata.bed_name)
+                                            .hint_text("e.g. Bed-04 / PA2200")
+                                            .desired_width(220.0),
+                                    )
+                                    .changed()
+                                {
+                                    metadata_changed = true;
+                                }
+                                ui.end_row();
+
+                                ui.label("Customer:");
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.job.metadata.customer)
+                                            .hint_text("Customer or project")
+                                            .desired_width(220.0),
+                                    )
+                                    .changed()
+                                {
+                                    metadata_changed = true;
+                                }
+                                ui.end_row();
+
+                                ui.label("Notes:");
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.job.metadata.notes)
+                                            .hint_text("Optional build or quote note")
+                                            .desired_width(220.0),
+                                    )
+                                    .changed()
+                                {
+                                    metadata_changed = true;
+                                }
+                                ui.end_row();
+                            });
+
+                        egui::Grid::new("quote_bed_meta_right")
+                            .num_columns(2)
+                            .spacing([10.0, 5.0])
+                            .show(&mut cols[1], |ui| {
+                                ui.label("Quote #:");
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.job.metadata.quote_number)
+                                            .hint_text("e.g. Q-2026-0142")
+                                            .desired_width(200.0),
+                                    )
+                                    .changed()
+                                {
+                                    metadata_changed = true;
+                                }
+                                ui.end_row();
+
+                                ui.label("Prepared By:");
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.job.metadata.prepared_by)
+                                            .hint_text("Operator / estimator")
+                                            .desired_width(200.0),
+                                    )
+                                    .changed()
+                                {
+                                    metadata_changed = true;
+                                }
+                                ui.end_row();
+                            });
+                    });
 
                     ui.add_space(6.0);
                     ui.separator();
@@ -325,6 +404,22 @@ impl NestCraftApp {
                                         }
                                     });
                                     ui.end_row();
+
+                                    ui.label("Laser Marking:");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.quoting_config.laser_base_fee)
+                                                .speed(1.0)
+                                                .range(0.0..=5_000.0)
+                                                .suffix(format!(" {cur}/part")),
+                                        )
+                                        .changed()
+                                    {
+                                        config_changed = true;
+                                    }
+                                    ui.label("");
+                                    ui.label("");
+                                    ui.end_row();
                                 });
 
                             if let Some(p) = &self.quoting_config.logo_png_path {
@@ -418,6 +513,34 @@ impl NestCraftApp {
                                                 ui.label(format_money_1dp(line.line_total));
                                                 ui.label("");
                                             }
+                                            QuoteLineKind::PartTotal => {
+                                                ui.label(
+                                                    egui::RichText::new(format!("{}", line.qty)).strong(),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "  ↳ {} (Total)",
+                                                        line.name
+                                                    ))
+                                                    .strong(),
+                                                );
+                                                ui.label("");
+                                                ui.label("");
+                                                ui.label(
+                                                    egui::RichText::new(&line.finishing_label).strong(),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format_money_1dp(line.unit_price))
+                                                        .strong()
+                                                        .color(t.accent),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format_money_1dp(line.line_total))
+                                                        .strong()
+                                                        .color(t.accent),
+                                                );
+                                                ui.label("");
+                                            }
                                         }
                                         ui.end_row();
                                     }
@@ -474,6 +597,16 @@ impl NestCraftApp {
                     }
 
                     ui.separator();
+                    if ui
+                        .checkbox(
+                            &mut self.quoting_config.include_parts_table,
+                            "Include Parts Table in Quote (HTML/PDF)",
+                        )
+                        .changed()
+                    {
+                        config_changed = true;
+                    }
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if button(ui, "Export PDF...", Button::Primary).clicked() {
                             export_pdf = true;
@@ -514,15 +647,23 @@ impl NestCraftApp {
             self.quoting_config.logo_png_path = None;
             self.persist_quoting_config();
             self.regenerate_report_preview();
+        } else if metadata_changed {
+            self.regenerate_report_preview();
         } else if config_changed {
             self.persist_quoting_config();
             self.regenerate_report_preview();
         } else if refresh {
             self.regenerate_report_preview();
         } else if export_pdf {
+            let default_name = format!(
+                "{}.pdf",
+                self.report_preview
+                    .as_ref()
+                    .map_or_else(|| "sls_quote".to_owned(), |r| r.default_export_stem())
+            );
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("PDF Quote Sheet", &["pdf"])
-                .set_file_name("sls_quote.pdf")
+                .set_file_name(&default_name)
                 .save_file()
             {
                 let rep = self.build_export_report();
@@ -544,9 +685,15 @@ impl NestCraftApp {
                 Err(e) => self.status = format!("Failed to open HTML quote: {e}"),
             }
         } else if export_html {
+            let default_name = format!(
+                "{}.html",
+                self.report_preview
+                    .as_ref()
+                    .map_or_else(|| "sls_quote".to_owned(), |r| r.default_export_stem())
+            );
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("HTML Quote Sheet", &["html"])
-                .set_file_name("sls_quote.html")
+                .set_file_name(&default_name)
                 .save_file()
             {
                 let rep = self.build_export_report();
@@ -559,7 +706,7 @@ impl NestCraftApp {
             && let Some(rep) = &self.report_preview
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("CSV Report", &["csv"])
-                .set_file_name("sls_quote.csv")
+                .set_file_name(format!("{}.csv", rep.default_export_stem()))
                 .save_file()
         {
             match std::fs::write(&path, rep.to_csv()).and_then(|()| open_file_in_default_app(&path)) {

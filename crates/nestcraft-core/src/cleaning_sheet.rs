@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::model::{BuildJob, GroupId, InstanceId, PartId, Transform3x4};
+use crate::model::{BedMetadata, BuildJob, GroupId, InstanceId, PartId, Transform3x4};
 use crate::report::{escape_xml, is_bounds_inside_machine, material_by_id};
 
 /// Which instances from the build job to include on the cleaning sheet.
@@ -120,6 +120,7 @@ pub struct CleaningSheetItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CleaningSheet {
     pub job_title: String,
+    pub metadata: BedMetadata,
     pub machine_name: String,
     pub machine_size_mm: [f32; 3],
     pub material_name: String,
@@ -217,7 +218,9 @@ impl CleaningSheet {
         };
 
         let material = material_by_id(&job.material_id);
-        let clean_title = if job_title.trim().is_empty() {
+        let clean_title = if !job.metadata.bed_name.trim().is_empty() {
+            job.metadata.bed_name.trim().to_owned()
+        } else if job_title.trim().is_empty() {
             "Untitled Bed".to_owned()
         } else {
             job_title
@@ -225,6 +228,7 @@ impl CleaningSheet {
 
         Self {
             job_title: clean_title,
+            metadata: job.metadata.clone(),
             machine_name: job.machine.name().to_owned(),
             machine_size_mm: job.machine.size_mm(),
             material_name: material.name.to_owned(),
@@ -255,6 +259,36 @@ impl CleaningSheet {
         let show_check = self.config.show_checkbox;
         let show_vol = self.config.show_volume;
         let is_dual = self.config.view_mode == CleaningSheetViewMode::DualIsoAndOpposite;
+
+        let mut extra_meta_parts = Vec::new();
+        if !self.metadata.order_number.trim().is_empty() {
+            extra_meta_parts.push(format!(
+                "Order #: <strong>{}</strong>",
+                escape_xml(self.metadata.order_number.trim())
+            ));
+        }
+        if !self.metadata.customer.trim().is_empty() {
+            extra_meta_parts.push(format!(
+                "Customer: <strong>{}</strong>",
+                escape_xml(self.metadata.customer.trim())
+            ));
+        }
+        if !self.metadata.notes.trim().is_empty() {
+            extra_meta_parts.push(format!(
+                "Notes: {}",
+                escape_xml(self.metadata.notes.trim())
+            ));
+        }
+        let extra_meta_html = if extra_meta_parts.is_empty() {
+            String::new()
+        } else {
+            format!("<div class=\"sheet-meta\" style=\"margin-top:2px;\">{}</div>", extra_meta_parts.join(" &nbsp;|&nbsp; "))
+        };
+        let operator_html = if self.metadata.prepared_by.trim().is_empty() {
+            "<span class=\"write-line\"></span>".to_owned()
+        } else {
+            format!("<strong>{}</strong>", escape_xml(self.metadata.prepared_by.trim()))
+        };
 
         let mut table_rows = String::new();
         let mut grid_cards = String::new();
@@ -709,9 +743,10 @@ impl CleaningSheet {
           Scope: <strong>{scope}</strong> &nbsp;|&nbsp;\n\
           <strong>{count_summary}</strong>\n\
         </div>\n\
+        {extra_meta_html}\n\
       </div>\n\
       <div class=\"sheet-signoff\">\n\
-        <div>Operator: <span class=\"write-line\"></span></div>\n\
+        <div>Operator: {operator_html}</div>\n\
         <div style=\"margin-top:4px;\">Date / Batch: <span class=\"write-line\"></span></div>\n\
       </div>\n\
     </header>\n\
@@ -784,6 +819,8 @@ impl CleaningSheet {
             material = escape_xml(&self.material_name),
             scope = escape_xml(&self.scope_label),
             count_summary = count_summary,
+            extra_meta_html = extra_meta_html,
+            operator_html = operator_html,
             empty_notice = empty_notice,
             dims_th = dims_th,
             check_th = check_th,

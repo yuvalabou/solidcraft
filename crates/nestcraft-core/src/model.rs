@@ -437,6 +437,28 @@ impl ThreadedInsertSpec {
 
 /// Per-part post-processing, hardware assembly, and shop-floor instructions.
 ///
+/// Surface finish options for spray paint / UV coating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PaintFinish {
+    Shiny,
+    Matt,
+    SilkMatt,
+}
+
+impl PaintFinish {
+    /// All supported paint finish options in display order.
+    pub const ALL: [Self; 3] = [Self::Shiny, Self::Matt, Self::SilkMatt];
+
+    /// Human-readable label for UI checkboxes, badges, and reports.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Shiny => "Shiny",
+            Self::Matt => "Matt",
+            Self::SilkMatt => "Silk Matt",
+        }
+    }
+}
+
 /// Flows into per-part & batch quote pricing (`report.rs`) as well as printable
 /// A4 cleaning sheets (`cleaning_sheet.rs`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -450,8 +472,16 @@ pub struct PartQuotingParams {
     pub dye_color: String,
     /// Enable industrial spray paint / UV barrier coating.
     pub paint_coating: bool,
+    /// Selected paint finish options (`Shiny`, `Matt`, `Silk Matt`).
+    pub paint_finishes: Vec<PaintFinish>,
+    /// Multi-color paint entries (e.g. `["Black", "Red"]`).
+    pub paint_colors: Vec<String>,
     /// Optional paint / coating specification (e.g. `"Matte Black UV"`).
     pub paint_spec: String,
+    /// Enable laser marking on each part.
+    pub laser_marking: bool,
+    /// Optional laser marking specification (e.g. `"Logo + S/N"`).
+    pub laser_spec: String,
     /// Heat-set threaded inserts installed on each part.
     pub inserts: Vec<ThreadedInsertSpec>,
     /// Optional shop-floor / finishing notes printed on the cleaning sheet.
@@ -464,8 +494,46 @@ impl PartQuotingParams {
         !self.amt_blast
             && !self.dye_dipping
             && !self.paint_coating
+            && !self.laser_marking
             && self.inserts.iter().all(|ins| ins.qty_per_part == 0)
             && self.shop_notes.trim().is_empty()
+    }
+
+    /// Format the active paint finishes, multi-color entries, and optional spec into one label.
+    pub fn paint_label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.paint_finishes.is_empty() {
+            let finishes: Vec<&str> = self.paint_finishes.iter().map(|f| f.label()).collect();
+            parts.push(finishes.join(", "));
+        }
+        let colors: Vec<&str> = self
+            .paint_colors
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !colors.is_empty() {
+            parts.push(colors.join(" + "));
+        }
+        let spec = self.paint_spec.trim();
+        if !spec.is_empty() {
+            parts.push(spec.to_owned());
+        }
+        if parts.is_empty() {
+            "Paint/UV".to_owned()
+        } else {
+            format!("Paint: {}", parts.join(" | "))
+        }
+    }
+
+    /// Format the laser marking label including optional specification.
+    pub fn laser_label(&self) -> String {
+        let spec = self.laser_spec.trim();
+        if spec.is_empty() {
+            "Laser Marking".to_owned()
+        } else {
+            format!("Laser: {spec}")
+        }
     }
 
     /// Human-readable summary badges for quote tables and A4 cleaning sheets.
@@ -483,12 +551,10 @@ impl PartQuotingParams {
             }
         }
         if self.paint_coating {
-            let spec = self.paint_spec.trim();
-            if spec.is_empty() {
-                out.push("Paint/UV".to_owned());
-            } else {
-                out.push(format!("Paint: {spec}"));
-            }
+            out.push(self.paint_label());
+        }
+        if self.laser_marking {
+            out.push(self.laser_label());
         }
         for ins in &self.inserts {
             if ins.qty_per_part > 0 {
@@ -742,6 +808,36 @@ pub struct BedMetrics {
     pub packing_density_pct: f64,
 }
 
+/// Per-bed / per-quote metadata shown on reports and persisted with `.nestc` projects.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BedMetadata {
+    /// Human-readable bed / build identifier (e.g. `"Bed-04 / PA2200"`).
+    pub bed_name: String,
+    /// Commercial quote number (e.g. `"Q-2026-0142"`).
+    pub quote_number: String,
+    /// Shop-floor / production order number for cleaning sheets (e.g. `"ORD-1042"`).
+    pub order_number: String,
+    /// Customer or project name.
+    pub customer: String,
+    /// Operator or estimator name.
+    pub prepared_by: String,
+    /// Optional short quote / build note.
+    pub notes: String,
+}
+
+impl BedMetadata {
+    /// Returns `true` when all metadata fields are empty or whitespace.
+    pub fn is_empty(&self) -> bool {
+        self.bed_name.trim().is_empty()
+            && self.quote_number.trim().is_empty()
+            && self.order_number.trim().is_empty()
+            && self.customer.trim().is_empty()
+            && self.prepared_by.trim().is_empty()
+            && self.notes.trim().is_empty()
+    }
+}
+
 /// Complete NestCraft build job state.
 #[derive(Debug, Clone)]
 pub struct BuildJob {
@@ -757,6 +853,8 @@ pub struct BuildJob {
     pub bed_origin: BedOrigin,
     /// Selected SLS material identifier (see `report::SLS_MATERIALS`).
     pub material_id: String,
+    /// Per-bed / per-quote metadata (bed name, quote number, customer, notes).
+    pub metadata: BedMetadata,
     /// Unique part prototypes.
     pub parts: Vec<PartPrototype>,
     /// Placed part instances.
@@ -790,6 +888,7 @@ impl BuildJob {
             min_z_mm: 0.0,
             bed_origin,
             material_id: "pa2200".to_owned(),
+            metadata: BedMetadata::default(),
             parts: Vec::new(),
             instances: Vec::new(),
             groups: Vec::new(),

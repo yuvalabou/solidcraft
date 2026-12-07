@@ -126,6 +126,7 @@ fn part_finishing_and_inserts_flow_to_quote_nestc_and_cleaning_sheet() {
             paint_spec: String::new(),
             inserts: vec![ThreadedInsertSpec::from_catalog("m3", 4)],
             shop_notes: "Mask boss faces before dye".to_owned(),
+            ..Default::default()
         };
     }
     job.add_instance(
@@ -230,6 +231,7 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
             paint_spec: String::new(),
             inserts: vec![ThreadedInsertSpec::from_catalog("m3", 2)],
             shop_notes: String::new(),
+            ..Default::default()
         };
     }
     for i in 0..4 {
@@ -245,11 +247,11 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
     }
 
     let rep = BuildReport::generate(&job);
-    // 9 total instances on platform, consolidated into 1 + (1 + 1) + (1 + 3) = 7 quote lines.
+    // 9 total instances on platform, consolidated into 1 + (1 + 1 + 1) + (1 + 3 + 1) = 9 quote lines.
     assert_eq!(rep.included_parts.len(), 9);
-    assert_eq!(rep.quote_lines.len(), 7);
+    assert_eq!(rep.quote_lines.len(), 9);
 
-    // Part A: Bracket, qty 3, single line.
+    // Part A: Bracket, qty 3, single line (no add-ons -> no PartTotal row).
     assert_eq!(rep.quote_lines[0].kind, QuoteLineKind::Part);
     assert_eq!(rep.quote_lines[0].name, "Bracket");
     assert_eq!(rep.quote_lines[0].qty, 3);
@@ -258,7 +260,7 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
         (rep.quote_lines[0].line_total - rep.quote_lines[0].unit_price * 3.0).abs() < 1e-9
     );
 
-    // Part B: Cap, qty 2, base line + AMT BLAST add-on line.
+    // Part B: Cap, qty 2, base line + AMT BLAST add-on line + PartTotal line.
     assert_eq!(rep.quote_lines[1].kind, QuoteLineKind::Part);
     assert_eq!(rep.quote_lines[1].name, "Cap");
     assert_eq!(rep.quote_lines[1].qty, 2);
@@ -273,13 +275,27 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
         (rep.quote_lines[2].line_total - rep.quote_lines[2].unit_price * 2.0).abs() < 1e-9
     );
 
-    // Part C: Enclosure, qty 4, base line + 3 split option lines.
-    assert_eq!(rep.quote_lines[3].kind, QuoteLineKind::Part);
-    assert_eq!(rep.quote_lines[3].name, "Enclosure");
-    assert_eq!(rep.quote_lines[3].qty, 4);
-    assert_eq!(rep.quote_lines[3].finishing_label, "Base Print");
+    assert_eq!(rep.quote_lines[3].kind, QuoteLineKind::PartTotal);
+    assert_eq!(rep.quote_lines[3].name, "Cap");
+    assert_eq!(rep.quote_lines[3].qty, 2);
+    assert_eq!(rep.quote_lines[3].finishing_label, "Finished Part");
+    assert!(
+        (rep.quote_lines[3].unit_price
+            - (rep.quote_lines[1].unit_price + rep.quote_lines[2].unit_price))
+            .abs()
+            < 1e-9
+    );
+    assert!(
+        (rep.quote_lines[3].line_total - rep.quote_lines[3].unit_price * 2.0).abs() < 1e-9
+    );
 
-    let addon_labels: Vec<&str> = rep.quote_lines[4..7]
+    // Part C: Enclosure, qty 4, base line + 3 split option lines + PartTotal line.
+    assert_eq!(rep.quote_lines[4].kind, QuoteLineKind::Part);
+    assert_eq!(rep.quote_lines[4].name, "Enclosure");
+    assert_eq!(rep.quote_lines[4].qty, 4);
+    assert_eq!(rep.quote_lines[4].finishing_label, "Base Print");
+
+    let addon_labels: Vec<&str> = rep.quote_lines[5..8]
         .iter()
         .map(|l| {
             assert_eq!(l.kind, QuoteLineKind::Addon);
@@ -290,6 +306,21 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
         })
         .collect();
     assert_eq!(addon_labels, vec!["AMT BLAST", "Dye: Black", "2x M3"]);
+
+    assert_eq!(rep.quote_lines[8].kind, QuoteLineKind::PartTotal);
+    assert_eq!(rep.quote_lines[8].name, "Enclosure");
+    assert_eq!(rep.quote_lines[8].qty, 4);
+    assert_eq!(rep.quote_lines[8].finishing_label, "Finished Part");
+    let enc_expected_unit: f64 = rep.quote_lines[4..8].iter().map(|l| l.unit_price).sum();
+    assert!((rep.quote_lines[8].unit_price - enc_expected_unit).abs() < 1e-9);
+    assert!(
+        (rep.quote_lines[8].line_total - rep.quote_lines[8].unit_price * 4.0).abs() < 1e-9
+    );
+
+    // Table total must sum billable rows (Part + Addon) without double-counting PartTotal.
+    let expected_total: f64 =
+        rep.quote_lines[0].line_total + rep.quote_lines[3].line_total + rep.quote_lines[8].line_total;
+    assert!((rep.parts_table_total() - expected_total).abs() < 1e-9);
 
     // Aggregated post-process breakdown combines AMT BLAST across Cap (2) + Enclosure (4) = 6 parts.
     assert_eq!(rep.post_process_breakdown.len(), 3);
@@ -306,6 +337,8 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
     assert!(html.contains("<section class=\"parts-appendix\">"));
     assert!(html.contains("<th class=\"num\">Qty</th>"));
     assert!(html.contains("class=\"addon-row\""));
+    assert!(html.contains("class=\"part-total-row\""));
+    assert!(html.contains("Finished Part"));
     assert!(html.contains("Base Print"));
     assert!(html.contains("Dye: Black"));
     assert!(html.contains("Post-Processing Price Breakdown"));
@@ -316,10 +349,12 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
     assert!(csv.contains("3,Part,Bracket,"));
     assert!(csv.contains("2,Part,Cap,"));
     assert!(csv.contains("2,Option,Cap,,,,,,AMT BLAST,"));
+    assert!(csv.contains("2,PartTotal,Cap,,,,,,Finished Part,"));
     assert!(csv.contains("4,Part,Enclosure,"));
     assert!(csv.contains("4,Option,Enclosure,,,,,,AMT BLAST,"));
     assert!(csv.contains("4,Option,Enclosure,,,,,,Dye: Black,"));
     assert!(csv.contains("4,Option,Enclosure,,,,,,2x M3,"));
+    assert!(csv.contains("4,PartTotal,Enclosure,,,,,,Finished Part,"));
     assert!(csv.contains("Post-Process,Parts,Base Cost,Quoted Price"));
     assert!(csv.contains("AMT BLAST,6,"));
 }
@@ -440,4 +475,123 @@ fn zero_volume_and_degenerate_parts_fall_back_safely() {
         assert!(c.is_finite());
         assert!((c - 75.0).abs() < 1e-9);
     }
+}
+
+#[test]
+fn bed_metadata_roundtrips_nestc_and_flows_to_report_outputs() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    job.metadata.bed_name = "Bed-04 / PA2200".to_owned();
+    job.metadata.quote_number = "Q-2026-0142".to_owned();
+    job.metadata.order_number = "ORD-1042".to_owned();
+    job.metadata.customer = "Acme Robotics".to_owned();
+    job.metadata.prepared_by = "Alex".to_owned();
+    job.metadata.notes = "Rush 48h turnaround".to_owned();
+    let pid = job.add_part("Housing", box_mesh(25.0, 25.0, 25.0));
+    let _ = job.add_instance(
+        pid,
+        [
+            [1.0, 0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+    );
+
+    let bytes = crate::io::nestc::write_nestc(&job).expect("write nestc");
+    let loaded = crate::io::nestc::read_nestc(&bytes).expect("read nestc");
+    assert_eq!(loaded.metadata, job.metadata);
+
+    let rep = BuildReport::generate(&loaded);
+    assert_eq!(rep.default_export_stem(), "Q-2026-0142_Bed-04___PA2200");
+
+    let html = rep.to_html();
+    assert!(html.contains("Q-2026-0142"));
+    assert!(html.contains("Bed-04 / PA2200"));
+    assert!(html.contains("Acme Robotics"));
+    assert!(html.contains("Alex"));
+    assert!(html.contains("Rush 48h turnaround"));
+
+    let csv = rep.to_csv();
+    assert!(csv.contains("Quote Number,Q-2026-0142"));
+    assert!(csv.contains("Bed Name,Bed-04 / PA2200"));
+    assert!(csv.contains("Customer,Acme Robotics"));
+    assert!(csv.contains("Prepared By,Alex"));
+    assert!(csv.contains("Notes,Rush 48h turnaround"));
+
+    let pdf = rep.to_pdf().expect("pdf with metadata");
+    assert!(pdf.starts_with(b"%PDF-"));
+
+    let cs = crate::cleaning_sheet::CleaningSheet::collect(
+        &loaded,
+        &std::collections::HashSet::new(),
+        String::new(),
+        crate::cleaning_sheet::CleaningSheetConfig {
+            scope: crate::cleaning_sheet::CleaningSheetScope::InsideMachine,
+            ..Default::default()
+        },
+    );
+    let cs_html = cs.to_html();
+    assert!(cs_html.contains("Bed-04 / PA2200"));
+    assert!(cs_html.contains("Order #: <strong>ORD-1042</strong>"));
+    assert!(!cs_html.contains("Quote #:"));
+    assert!(cs_html.contains("Acme Robotics"));
+    assert!(cs_html.contains("Alex"));
+    assert!(cs_html.contains("Rush 48h turnaround"));
+}
+
+#[test]
+fn paint_finishes_multicolor_laser_and_hebrew_text_flow_to_quote_and_nestc() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    job.metadata.bed_name = "מגש בדיקה 01".to_owned();
+    job.metadata.customer = "לקוח לדוגמה".to_owned();
+    let pid = job.add_part("Cover", box_mesh(30.0, 30.0, 10.0));
+    if let Some(p) = job.part_mut(pid) {
+        p.quoting.paint_coating = true;
+        p.quoting.paint_finishes = vec![
+            crate::model::PaintFinish::Shiny,
+            crate::model::PaintFinish::SilkMatt,
+        ];
+        p.quoting.paint_colors = vec!["Black".to_owned(), "Red".to_owned()];
+        p.quoting.laser_marking = true;
+        p.quoting.laser_spec = "Logo + S/N".to_owned();
+    }
+    let _ = job.add_instance(
+        pid,
+        [
+            [1.0, 0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+    );
+
+    let bytes = crate::io::nestc::write_nestc(&job).expect("write nestc");
+    let loaded = crate::io::nestc::read_nestc(&bytes).expect("read nestc");
+    assert_eq!(loaded.metadata.bed_name, "מגש בדיקה 01");
+    let loaded_q = &loaded.part(pid).expect("part").quoting;
+    assert_eq!(
+        loaded_q.paint_finishes,
+        vec![
+            crate::model::PaintFinish::Shiny,
+            crate::model::PaintFinish::SilkMatt,
+        ]
+    );
+    assert_eq!(loaded_q.paint_colors, vec!["Black", "Red"]);
+    assert!(loaded_q.laser_marking);
+    assert_eq!(loaded_q.laser_spec, "Logo + S/N");
+
+    let rep = BuildReport::generate(&loaded);
+    let html = rep.to_html();
+    assert!(html.contains("Paint: Shiny, Silk Matt | Black + Red"));
+    assert!(html.contains("Laser: Logo + S/N"));
+    assert!(html.contains("מגש בדיקה 01"));
+    assert!(html.contains("לקוח לדוגמה"));
+
+    let mut no_table_cfg = QuotingConfig::for_job(&loaded);
+    no_table_cfg.include_parts_table = false;
+    let rep_no_table = BuildReport::generate_with_config(&loaded, &no_table_cfg);
+    assert!(!rep_no_table.to_html().contains("<section class=\"parts-appendix\">"));
+    let pdf_no_table = rep_no_table.to_pdf().expect("pdf without parts table");
+    assert!(pdf_no_table.starts_with(b"%PDF-"));
+    // Without the parts appendix, only 1 page is emitted.
+    let pdf_text = String::from_utf8_lossy(&pdf_no_table);
+    assert!(pdf_text.contains("/Count 1"));
 }

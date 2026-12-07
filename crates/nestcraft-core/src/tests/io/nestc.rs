@@ -61,6 +61,7 @@ fn write_legacy_v1_nestc(job: &BuildJob) -> Vec<u8> {
         min_z_mm: job.min_z_mm,
         bed_origin,
         material_id: job.material_id.clone(),
+        metadata: job.metadata.clone(),
         parts,
         groups,
         instances,

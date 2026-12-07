@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cleaning_sheet::encode_base64;
 use crate::manifold;
-use crate::model::{Aabb, BuildJob, MachineProfile, PartQuotingParams};
+use crate::model::{Aabb, BedMetadata, BuildJob, MachineProfile, PartQuotingParams};
 
 /// SLS powder material properties (sourced from `quoting_editor/data/materials.js`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -199,6 +199,10 @@ pub struct QuotingConfig {
     pub paint_base_fee: f64,
     /// Spray paint / UV coating surface area rate per cm² (default `0.25`).
     pub paint_area_rate: f64,
+    /// Laser marking fee per part (default `15.0`).
+    pub laser_base_fee: f64,
+    /// Include the itemized parts & post-processing table in exported HTML/PDF quotes (default `true`).
+    pub include_parts_table: bool,
 }
 
 impl Default for QuotingConfig {
@@ -225,6 +229,8 @@ impl Default for QuotingConfig {
             dye_area_rate: 0.08,
             paint_base_fee: 35.0,
             paint_area_rate: 0.25,
+            laser_base_fee: 15.0,
+            include_parts_table: true,
         }
     }
 }
@@ -286,6 +292,8 @@ impl QuotingConfig {
             dye_area_rate: clamp(self.dye_area_rate, 0.08, 0.0, 1_000.0),
             paint_base_fee: clamp(self.paint_base_fee, 35.0, 0.0, 10_000.0),
             paint_area_rate: clamp(self.paint_area_rate, 0.25, 0.0, 1_000.0),
+            laser_base_fee: clamp(self.laser_base_fee, 15.0, 0.0, 10_000.0),
+            include_parts_table: self.include_parts_table,
         }
     }
 }
@@ -344,6 +352,16 @@ pub enum QuoteLineKind {
     Part,
     /// Itemized finishing or threaded-insert add-on line belonging to the preceding part.
     Addon,
+    /// Summary subtotal line for a part with add-ons (`Base Print` + all `Addon` lines).
+    PartTotal,
+}
+
+impl QuoteLineKind {
+    /// Returns `true` for billable lines (`Part` and `Addon`) and `false` for
+    /// summary rows (`PartTotal`) so table totals never double-count.
+    pub const fn contributes_to_total(self) -> bool {
+        !matches!(self, Self::PartTotal)
+    }
 }
 
 /// Consolidated per-part (or itemized per-finish-option) line item in a build report.
@@ -384,6 +402,7 @@ pub struct PostProcessBreakdownRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildReport {
     pub created_at: String,
+    pub metadata: BedMetadata,
     pub machine_name: String,
     pub machine_size_mm: [f32; 3],
     pub material: SlsMaterial,
@@ -693,8 +712,10 @@ impl BuildReport {
                     unit_price: base_unit,
                     line_total: base_unit * qty_f,
                 });
+                let mut addons_unit_sum = 0.0_f64;
                 for (label, cost, is_insert) in group.addon_items {
                     let addon_unit = cost * config.part_margin;
+                    addons_unit_sum += addon_unit;
                     let summary_label = if is_insert {
                         match label.split_once("x ") {
                             Some((_, thread)) if !thread.trim().is_empty() => {
@@ -737,6 +758,21 @@ impl BuildReport {
                         line_total: addon_unit * qty_f,
                     });
                 }
+                let finished_unit = base_unit + addons_unit_sum;
+                quote_lines.push(QuoteLineItem {
+                    part_id: group.part_id,
+                    kind: QuoteLineKind::PartTotal,
+                    name: group.name,
+                    qty: group.qty,
+                    size_mm: group.size_mm,
+                    volume_cm3: group.volume_cm3,
+                    area_cm2: group.area_cm2,
+                    is_manifold: group.is_manifold,
+                    finishing_label: "Finished Part".to_owned(),
+                    addons_cost: group.fin_cost_per_part + group.ins_cost_per_part,
+                    unit_price: finished_unit,
+                    line_total: finished_unit * qty_f,
+                });
             }
         }
 
@@ -753,6 +789,7 @@ impl BuildReport {
 
         Self {
             created_at: current_timestamp_string(),
+            metadata: job.metadata.clone(),
             machine_name: job.machine.name().to_owned(),
             machine_size_mm,
             material,
@@ -795,6 +832,42 @@ impl BuildReport {
         }
     }
 
+    /// Filename-safe export stem derived from quote number / bed name, falling back to `"sls_quote"`.
+    pub fn default_export_stem(&self) -> String {
+        let mut parts = Vec::new();
+        for raw in [&self.metadata.quote_number, &self.metadata.bed_name] {
+            let clean: String = raw
+                .trim()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let clean = clean.trim_matches('_').to_owned();
+            if !clean.is_empty() {
+                parts.push(clean);
+            }
+        }
+        if parts.is_empty() {
+            "sls_quote".to_owned()
+        } else {
+            parts.join("_")
+        }
+    }
+
+    /// Sum of all billable quote line totals (excluding `PartTotal` summary rows).
+    pub fn parts_table_total(&self) -> f64 {
+        self.quote_lines
+            .iter()
+            .filter(|l| l.kind.contributes_to_total())
+            .map(|l| l.line_total)
+            .sum()
+    }
+
     /// Render a single-page A4 print-optimized HTML quote sheet modeled after `sample.pdf`.
     pub fn to_html(&self) -> String {
         let cur = escape_xml(&self.config.currency_code);
@@ -827,6 +900,48 @@ impl BuildReport {
             String::new()
         };
 
+        let mut meta_items = Vec::new();
+        if !self.metadata.quote_number.trim().is_empty() {
+            meta_items.push(format!(
+                "<span><strong>Quote #:</strong> {}</span>",
+                escape_xml(self.metadata.quote_number.trim())
+            ));
+        }
+        if !self.metadata.bed_name.trim().is_empty() {
+            meta_items.push(format!(
+                "<span><strong>Bed:</strong> {}</span>",
+                escape_xml(self.metadata.bed_name.trim())
+            ));
+        }
+        if !self.metadata.customer.trim().is_empty() {
+            meta_items.push(format!(
+                "<span><strong>Customer:</strong> {}</span>",
+                escape_xml(self.metadata.customer.trim())
+            ));
+        }
+        if !self.metadata.prepared_by.trim().is_empty() {
+            meta_items.push(format!(
+                "<span><strong>Prepared By:</strong> {}</span>",
+                escape_xml(self.metadata.prepared_by.trim())
+            ));
+        }
+        let meta_strip_html = if meta_items.is_empty() && self.metadata.notes.trim().is_empty() {
+            String::new()
+        } else {
+            let notes_html = if self.metadata.notes.trim().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<div class=\"job-notes\"><strong>Notes:</strong> {}</div>",
+                    escape_xml(self.metadata.notes.trim())
+                )
+            };
+            format!(
+                "<div class=\"job-meta-bar\"><div class=\"job-meta-items\">{}</div>{notes_html}</div>",
+                meta_items.join("")
+            )
+        };
+
         let mut parts_rows = String::new();
         for line in &self.quote_lines {
             match line.kind {
@@ -856,6 +971,17 @@ impl BuildReport {
                     let _ = writeln!(
                         parts_rows,
                         "<tr class=\"addon-row\"><td class=\"num\">{}</td><td class=\"addon-indent\">&rdsh; {}</td><td></td><td></td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td></td></tr>",
+                        line.qty,
+                        escape_xml(&line.name),
+                        escape_xml(&line.finishing_label),
+                        format_money_1dp(line.unit_price),
+                        format_money_1dp(line.line_total),
+                    );
+                }
+                QuoteLineKind::PartTotal => {
+                    let _ = writeln!(
+                        parts_rows,
+                        "<tr class=\"part-total-row\"><td class=\"num\">{}</td><td class=\"addon-indent\">&rdsh; {} (Total)</td><td></td><td></td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td></td></tr>",
                         line.qty,
                         escape_xml(&line.name),
                         escape_xml(&line.finishing_label),
@@ -895,7 +1021,7 @@ impl BuildReport {
                 items.join(" &nbsp;|&nbsp; ")
             )
         };
-        let parts_table_total: f64 = self.quote_lines.iter().map(|l| l.line_total).sum();
+        let parts_table_total = self.parts_table_total();
         let pp_breakdown_html = if self.post_process_breakdown.is_empty() {
             String::new()
         } else {
@@ -927,7 +1053,7 @@ impl BuildReport {
                 format_money_1dp(pp_quoted_sum),
             )
         };
-        let parts_appendix_html = if self.quote_lines.is_empty() {
+        let parts_appendix_html = if !self.config.include_parts_table || self.quote_lines.is_empty() {
             String::new()
         } else {
             let n = self.included_parts.len();
@@ -983,6 +1109,9 @@ impl BuildReport {
     display: flex; justify-content: space-between; align-items: baseline;\n\
     font-size: 9pt; color: #111827; margin-bottom: 10px;\n\
   }}\n\
+  .job-meta-bar {{ font-size: 9pt; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px; padding: 5px 8px; margin-bottom: 10px; }}\n\
+  .job-meta-items {{ display: flex; flex-wrap: wrap; gap: 6px 18px; }}\n\
+  .job-notes {{ margin-top: 3px; color: #374151; }}\n\
   .summary-wrap {{\n\
     display: grid; grid-template-columns: 1fr 1fr;\n\
     border-collapse: collapse; margin-bottom: 18px;\n\
@@ -1031,6 +1160,7 @@ impl BuildReport {
   table.parts-tbl th {{ background: #f8fafc; }}\n\
   table.parts-tbl th.num, table.parts-tbl td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}\n\
   table.parts-tbl tr.addon-row {{ color: #4b5563; background: #f9fafb; }}\n\
+  table.parts-tbl tr.part-total-row {{ font-weight: 700; color: #111827; background: #eef2ff; border-bottom: 1.5px solid #cbd5e1; }}\n\
   table.parts-tbl td.addon-indent {{ padding-left: 18px; }}\n\
   table.parts-tbl tfoot td {{ font-weight: 700; background: #f1f5f9; border-top: 1.5px solid #94a3b8; }}\n\
   .pp-breakdown {{ margin-top: 12px; break-inside: avoid; page-break-inside: avoid; }}\n\
@@ -1052,6 +1182,7 @@ impl BuildReport {
       <span>Report creation date:</span>\n\
       <span>{created_at}</span>\n\
     </div>\n\
+    {meta_strip_html}\n\
     <section class=\"summary-wrap\">\n\
       <div class=\"summary-left\">\n\
         <table class=\"meta-tbl\">\n\
@@ -1090,6 +1221,7 @@ impl BuildReport {
             mat_code = escape_xml(self.material.short_code),
             header_brand = header_brand,
             created_at = escape_xml(&self.created_at),
+            meta_strip_html = meta_strip_html,
             ox = self.outbox_mm[0],
             oy = self.outbox_mm[1],
             oz = self.outbox_mm[2],
@@ -1117,8 +1249,27 @@ impl BuildReport {
     /// Render a CSV build summary and consolidated part table.
     pub fn to_csv(&self) -> String {
         let mut out = format!(
-            "Created At,{}\nMachine,{}\nMaterial,{}\nCurrency,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Inserts,{}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Price,{:.2}\n\nQty,Line Type,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Line Total,Manifold\n",
+            "Created At,{}\n",
             csv_cell(&self.created_at),
+        );
+        if !self.metadata.quote_number.trim().is_empty() {
+            let _ = writeln!(out, "Quote Number,{}", csv_cell(self.metadata.quote_number.trim()));
+        }
+        if !self.metadata.bed_name.trim().is_empty() {
+            let _ = writeln!(out, "Bed Name,{}", csv_cell(self.metadata.bed_name.trim()));
+        }
+        if !self.metadata.customer.trim().is_empty() {
+            let _ = writeln!(out, "Customer,{}", csv_cell(self.metadata.customer.trim()));
+        }
+        if !self.metadata.prepared_by.trim().is_empty() {
+            let _ = writeln!(out, "Prepared By,{}", csv_cell(self.metadata.prepared_by.trim()));
+        }
+        if !self.metadata.notes.trim().is_empty() {
+            let _ = writeln!(out, "Notes,{}", csv_cell(self.metadata.notes.trim()));
+        }
+        let _ = write!(
+            out,
+            "Machine,{}\nMaterial,{}\nCurrency,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Inserts,{}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Price,{:.2}\n\nQty,Line Type,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Line Total,Manifold\n",
             csv_cell(&self.machine_name),
             csv_cell(self.material.name),
             csv_cell(&self.config.currency_code),
@@ -1177,6 +1328,18 @@ impl BuildReport {
                         line.line_total,
                     );
                 }
+                QuoteLineKind::PartTotal => {
+                    let _ = writeln!(
+                        out,
+                        "{},PartTotal,{},,,,,,{},{:.2},{:.2},{:.2},",
+                        line.qty,
+                        csv_cell(&line.name),
+                        csv_cell(&line.finishing_label),
+                        line.addons_cost,
+                        line.unit_price,
+                        line.line_total,
+                    );
+                }
             }
         }
         if !self.post_process_breakdown.is_empty() {
@@ -1222,13 +1385,14 @@ pub fn compute_part_addon_items(
         items.push((label, cfg.dye_base_fee + area * cfg.dye_area_rate, false));
     }
     if quoting.paint_coating {
-        let spec = quoting.paint_spec.trim();
-        let label = if spec.is_empty() {
-            "Paint/UV".to_owned()
-        } else {
-            format!("Paint: {spec}")
-        };
-        items.push((label, cfg.paint_base_fee + area * cfg.paint_area_rate, false));
+        items.push((
+            quoting.paint_label(),
+            cfg.paint_base_fee + area * cfg.paint_area_rate,
+            false,
+        ));
+    }
+    if quoting.laser_marking {
+        items.push((quoting.laser_label(), cfg.laser_base_fee, false));
     }
     for ins in &quoting.inserts {
         if ins.qty_per_part > 0 {

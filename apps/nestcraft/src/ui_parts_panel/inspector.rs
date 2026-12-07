@@ -375,16 +375,70 @@ impl NestCraftApp {
                                 edits.push(PostProcessEdit::SetPaintCoating(!q.paint_coating));
                             }
                             if q.paint_coating {
+                                row(ui, "Finish", |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for finish in nestcraft_core::model::PaintFinish::ALL {
+                                            let mut checked = q.paint_finishes.contains(&finish);
+                                            if ui.checkbox(&mut checked, finish.label()).changed() {
+                                                edits.push(PostProcessEdit::TogglePaintFinish(finish));
+                                            }
+                                        }
+                                    });
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("Paint Colors").small().color(t.text_dim));
+                                    if button(ui, "+ Add Color", Button::Small).clicked() {
+                                        edits.push(PostProcessEdit::AddPaintColor("Black".to_owned()));
+                                    }
+                                });
+                                for (idx, color) in q.paint_colors.iter_mut().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(color)
+                                                    .hint_text("e.g. Black, Red")
+                                                    .desired_width(130.0),
+                                            )
+                                            .changed()
+                                        {
+                                            edits.push(PostProcessEdit::UpdatePaintColor {
+                                                index: idx,
+                                                color: color.clone(),
+                                            });
+                                        }
+                                        if button(ui, "×", Button::Small).clicked() {
+                                            edits.push(PostProcessEdit::RemovePaintColor(idx));
+                                        }
+                                    });
+                                }
                                 row(ui, "Paint Spec", |ui| {
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut q.paint_spec)
-                                                .hint_text("e.g. Matte Black UV")
+                                                .hint_text("Optional note / RAL")
                                                 .desired_width(130.0),
                                         )
                                         .changed()
                                     {
                                         edits.push(PostProcessEdit::SetPaintSpec(q.paint_spec.clone()));
+                                    }
+                                });
+                            }
+
+                            if checkbox_row(ui, "part_laser_marking", "Laser Marking", q.laser_marking) {
+                                edits.push(PostProcessEdit::SetLaserMarking(!q.laser_marking));
+                            }
+                            if q.laser_marking {
+                                row(ui, "Laser Spec", |ui| {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut q.laser_spec)
+                                                .hint_text("e.g. Logo + S/N")
+                                                .desired_width(130.0),
+                                        )
+                                        .changed()
+                                    {
+                                        edits.push(PostProcessEdit::SetLaserSpec(q.laser_spec.clone()));
                                     }
                                 });
                             }
@@ -514,7 +568,27 @@ impl NestCraftApp {
                 }
                 PostProcessEdit::SetDyeColor(c) => q.dye_color.clone_from(c),
                 PostProcessEdit::SetPaintCoating(v) => q.paint_coating = *v,
+                PostProcessEdit::TogglePaintFinish(finish) => {
+                    if let Some(pos) = q.paint_finishes.iter().position(|f| f == finish) {
+                        q.paint_finishes.remove(pos);
+                    } else {
+                        q.paint_finishes.push(*finish);
+                    }
+                }
+                PostProcessEdit::AddPaintColor(color) => q.paint_colors.push(color.clone()),
+                PostProcessEdit::UpdatePaintColor { index, color } => {
+                    if let Some(existing) = q.paint_colors.get_mut(*index) {
+                        existing.clone_from(color);
+                    }
+                }
+                PostProcessEdit::RemovePaintColor(index) => {
+                    if *index < q.paint_colors.len() {
+                        q.paint_colors.remove(*index);
+                    }
+                }
                 PostProcessEdit::SetPaintSpec(s) => q.paint_spec.clone_from(s),
+                PostProcessEdit::SetLaserMarking(v) => q.laser_marking = *v,
+                PostProcessEdit::SetLaserSpec(s) => q.laser_spec.clone_from(s),
                 PostProcessEdit::AddInsert(spec) => q.inserts.push(spec.clone()),
                 PostProcessEdit::UpdateInsert { index, spec } => {
                     if let Some(existing) = q.inserts.get_mut(*index) {
@@ -539,7 +613,16 @@ pub(crate) enum PostProcessEdit {
     SetDyeDipping(bool),
     SetDyeColor(String),
     SetPaintCoating(bool),
+    TogglePaintFinish(nestcraft_core::model::PaintFinish),
+    AddPaintColor(String),
+    UpdatePaintColor {
+        index: usize,
+        color: String,
+    },
+    RemovePaintColor(usize),
     SetPaintSpec(String),
+    SetLaserMarking(bool),
+    SetLaserSpec(String),
     AddInsert(ThreadedInsertSpec),
     UpdateInsert {
         index: usize,

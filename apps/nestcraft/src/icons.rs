@@ -40,7 +40,37 @@ pub fn install_look_and_icons(ctx: &egui::Context) {
     solidcraft_look::glyphs::install();
     solidcraft_look::themes::install();
     icons::install(&NESTCRAFT_ICONS);
-    solidcraft_look::fonts::install(ctx);
+    let mut fonts = solidcraft_look::fonts::definitions();
+    install_hebrew_fallback(&mut fonts);
+    solidcraft_look::fonts::apply(ctx, fonts);
+}
+
+fn install_hebrew_fallback(fonts: &mut egui::FontDefinitions) {
+    let candidates = [
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+    ];
+    let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else {
+        return;
+    };
+    let name = "hebrew-fallback".to_owned();
+    fonts
+        .font_data
+        .insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+    for family in solidcraft_ui_kit::type_face::sans_families() {
+        let list = fonts.families.entry(family).or_default();
+        if !list.contains(&name) {
+            list.push(name.clone());
+        }
+    }
+    let mono = fonts.families.entry(egui::FontFamily::Monospace).or_default();
+    if !mono.contains(&name) {
+        mono.push(name);
+    }
 }
 
 #[cfg(test)]

@@ -16,7 +16,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::model::{
-    BedOrigin, BuildJob, GroupId, InstanceId, MachineProfile, NoBuildZone, PartGroup, PartId,
+    BedMetadata, BedOrigin, BuildJob, GroupId, InstanceId, MachineProfile, NoBuildZone, PartGroup,
+    PartId,
     PartInstance, PartPrototype, PartQuotingParams, RotationConstraint, Transform3x4, TriMesh,
 };
 use crate::{NestCraftError, Result};
@@ -41,6 +42,8 @@ struct NestcProject {
     bed_origin: BedOrigin,
     #[serde(default = "default_material_id")]
     material_id: String,
+    #[serde(default, skip_serializing_if = "BedMetadata::is_empty")]
+    metadata: BedMetadata,
     parts: Vec<NestcPart>,
     groups: Vec<NestcGroup>,
     instances: Vec<NestcInstance>,
@@ -458,6 +461,7 @@ pub fn write_nestc_with_progress(
         min_z_mm: job.min_z_mm,
         bed_origin,
         material_id: job.material_id.clone(),
+        metadata: job.metadata.clone(),
         parts,
         groups,
         instances,
@@ -622,6 +626,7 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
     job.min_z_mm = project.min_z_mm;
     job.bed_origin = project.bed_origin;
     job.material_id = project.material_id;
+    job.metadata = project.metadata;
 
     let mut max_part_id = 0_u32;
     let mut part_ids = HashSet::with_capacity(project.parts.len());
