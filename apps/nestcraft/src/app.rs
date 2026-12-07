@@ -1349,12 +1349,19 @@ impl NestCraftApp {
         let job = self.job.clone();
         let selected = self.selected_set.clone();
         let cfg = self.cleaning_sheet_config.clone();
+        let mat_name = self.quoting_config.material_entry_by_id(&job.material_id).name;
         let job_title = self.cleaning_sheet_job_title();
         let capturer = self.capturer.clone();
         let cam_angles = (self.camera.yaw, self.camera.pitch);
         self.spawn_calc_task("Generating Cleaning Sheet", true, move |c, t| {
             let mut sheet =
-                nestcraft_core::cleaning_sheet::CleaningSheet::collect(&job, &selected, job_title, cfg);
+                nestcraft_core::cleaning_sheet::CleaningSheet::collect_with_material_name(
+                    &job,
+                    &selected,
+                    job_title,
+                    cfg,
+                    Some(&mat_name),
+                );
             crate::cleaning_sheet::render_cleaning_sheet_thumbnails(
                 &mut sheet,
                 &job,

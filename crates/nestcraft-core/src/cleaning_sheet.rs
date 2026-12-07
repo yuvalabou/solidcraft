@@ -140,6 +140,18 @@ impl CleaningSheet {
         job_title: String,
         config: CleaningSheetConfig,
     ) -> Self {
+        Self::collect_with_material_name(job, selected, job_title, config, None)
+    }
+
+    /// Collect and sort matching parts from `job`, using an optional custom `material_name`
+    /// resolved from the active `QuotingConfig` database.
+    pub fn collect_with_material_name(
+        job: &BuildJob,
+        selected: &HashSet<InstanceId>,
+        job_title: String,
+        config: CleaningSheetConfig,
+        material_name: Option<&str>,
+    ) -> Self {
         let group_names: HashMap<GroupId, String> = job
             .groups
             .iter()
@@ -217,7 +229,11 @@ impl CleaningSheet {
             CleaningSheetScope::InsideMachine => "Inside Machine".to_owned(),
         };
 
-        let material = material_by_id(&job.material_id);
+        let resolved_material_name = material_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| material_by_id(&job.material_id).name.to_owned());
         let clean_title = if !job.metadata.bed_name.trim().is_empty() {
             job.metadata.bed_name.trim().to_owned()
         } else if job_title.trim().is_empty() {
@@ -231,7 +247,7 @@ impl CleaningSheet {
             metadata: job.metadata.clone(),
             machine_name: job.machine.name().to_owned(),
             machine_size_mm: job.machine.size_mm(),
-            material_name: material.name.to_owned(),
+            material_name: resolved_material_name,
             scope_label,
             total_instances,
             items,

@@ -447,9 +447,20 @@ impl NestCraftApp {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new("Threaded Inserts").strong());
                                 if button(ui, "+ Add", Button::Small).clicked() {
-                                    edits.push(PostProcessEdit::AddInsert(
-                                        ThreadedInsertSpec::from_catalog("m3", 2),
-                                    ));
+                                    let default_ins = cfg_snapshot
+                                        .inserts
+                                        .iter()
+                                        .find(|i| i.enabled && i.id.eq_ignore_ascii_case("m3"))
+                                        .or_else(|| cfg_snapshot.inserts.iter().find(|i| i.enabled))
+                                        .map(|i| ThreadedInsertSpec {
+                                            thread: i.thread.clone(),
+                                            qty_per_part: 2,
+                                            unit_hw_cost: i.unit_hw_cost,
+                                            unit_labor_cost: i.unit_labor_cost,
+                                            use_db_pricing: true,
+                                        })
+                                        .unwrap_or_else(|| ThreadedInsertSpec::from_catalog("m3", 2));
+                                    edits.push(PostProcessEdit::AddInsert(default_ins));
                                 }
                             });
 
