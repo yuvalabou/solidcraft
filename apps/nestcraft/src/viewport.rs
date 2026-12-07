@@ -1878,13 +1878,97 @@ pub fn append_split_preview(scene: &mut GpuScene, preview: &SplitOverlayPreview)
     }
 }
 
-/// Build a combined depth-tested highlight [`GpuScene`] for active stair, collision, interlock, and split overlays.
+/// Render live 3D preview meshes for candidate Farsoon firewall walls.
+pub fn append_firewall_preview(
+    scene: &mut GpuScene,
+    candidates: &[nestcraft_core::firewall::FirewallCandidate],
+    hovered_id: Option<usize>,
+) {
+    for cand in candidates {
+        let hovered = hovered_id == Some(cand.id);
+        let fill_col = if hovered {
+            scene.color([239, 68, 68, 165])
+        } else {
+            scene.color([245, 158, 11, 130])
+        };
+        let edge_col = if hovered {
+            scene.color([254, 202, 202, 255])
+        } else {
+            scene.color([253, 224, 71, 240])
+        };
+
+        let pos = &cand.mesh.positions;
+        let norms = &cand.mesh.tri_normals;
+        for (ti, &[ia, ib, ic]) in cand.mesh.indices.iter().enumerate() {
+            let n = norms.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
+            scene.trans_tri(pos[ia as usize], n, fill_col);
+            scene.trans_tri(pos[ib as usize], n, fill_col);
+            scene.trans_tri(pos[ic as usize], n, fill_col);
+        }
+
+        let [bmin, bmax] = cand.bounds;
+        let corners = [
+            [bmin[0], bmin[1], bmin[2]],
+            [bmax[0], bmin[1], bmin[2]],
+            [bmax[0], bmax[1], bmin[2]],
+            [bmin[0], bmax[1], bmin[2]],
+            [bmin[0], bmin[1], bmax[2]],
+            [bmax[0], bmin[1], bmax[2]],
+            [bmax[0], bmax[1], bmax[2]],
+            [bmin[0], bmax[1], bmax[2]],
+        ];
+        let edges = [
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ];
+        for (a, b) in edges {
+            scene.lifted_line(corners[a], corners[b], edge_col, 1.6, [[0.0; 3]; 2]);
+        }
+    }
+}
+
+/// Pick the closest firewall preview candidate hit by a screen-space pointer ray.
+pub fn pick_firewall_candidate(
+    candidates: &[nestcraft_core::firewall::FirewallCandidate],
+    cam: &Camera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let (ray_origin, ray_dir) = screen_ray(cam, rect, pointer)?;
+    let mut best: Option<(f32, usize)> = None;
+    for cand in candidates {
+        if ray_aabb_intersect(ray_origin, ray_dir, cand.bounds).is_none() {
+            continue;
+        }
+        let pos = &cand.mesh.positions;
+        for &[ia, ib, ic] in &cand.mesh.indices {
+            if let Some(t) = ray_triangle_intersect(
+                ray_origin,
+                ray_dir,
+                pos[ia as usize],
+                pos[ib as usize],
+                pos[ic as usize],
+            ) && best.is_none_or(|(bt, _)| t < bt)
+            {
+                best = Some((t, cand.id));
+            }
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Build a combined depth-tested highlight [`GpuScene`] for active stair, collision, interlock, split, and firewall overlays.
 pub fn build_analysis_highlight_scene(
     job: &BuildJob,
     collision_rep: Option<&nestcraft_core::collision::CollisionReport>,
     interlock_rep: Option<&nestcraft_core::interlock::InterlockReport>,
     stair_rep: Option<&nestcraft_core::stair::StairReport>,
     split_preview: Option<&SplitOverlayPreview>,
+    firewall_preview: Option<(&[nestcraft_core::firewall::FirewallCandidate], Option<usize>)>,
 ) -> GpuScene {
     let mut scene = GpuScene::with_palette(Palette::default());
     if let Some(rep) = stair_rep {
@@ -1898,6 +1982,9 @@ pub fn build_analysis_highlight_scene(
     }
     if let Some(preview) = split_preview {
         append_split_preview(&mut scene, preview);
+    }
+    if let Some((candidates, hovered_id)) = firewall_preview {
+        append_firewall_preview(&mut scene, candidates, hovered_id);
     }
     scene
 }

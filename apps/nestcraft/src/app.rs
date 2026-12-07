@@ -537,6 +537,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) measure_ui: crate::ui_modals::measure::MeasureUiState,
     pub(crate) boolean_ui: crate::ui_modals::boolean::BooleanUiState,
     pub(crate) split_ui: crate::ui_modals::split::SplitUiState,
+    pub(crate) firewall_ui: crate::ui_modals::firewall::FirewallDialogState,
     pub(crate) color_picker: ColorPickerState,
     pub(crate) pending_keep_delete: Option<KeepOrDeleteAction>,
     pub(crate) export_stl: ExportStlDialogState,
@@ -1189,6 +1190,7 @@ impl NestCraftApp {
             measure_ui: crate::ui_modals::measure::MeasureUiState::default(),
             boolean_ui: crate::ui_modals::boolean::BooleanUiState::default(),
             split_ui: crate::ui_modals::split::SplitUiState::default(),
+            firewall_ui: crate::ui_modals::firewall::FirewallDialogState::default(),
             color_picker: ColorPickerState::default(),
             pending_keep_delete: None,
             export_stl: ExportStlDialogState::default(),
@@ -2283,6 +2285,101 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn open_firewall_dialog(&mut self) {
+        if !self.job.machine.is_farsoon() {
+            self.status = "Firewall is only available for Farsoon build platforms".to_owned();
+            return;
+        }
+        self.firewall_ui.open = true;
+        self.firewall_ui.hovered_candidate_id = None;
+        let max_dist = (self.job.wall_margin_mm - 1.0).max(0.0);
+        self.firewall_ui.wall_distances_mm = [max_dist; 4];
+        self.rebuild_firewall_preview();
+    }
+
+    pub(crate) fn rebuild_firewall_preview(&mut self) {
+        let cfg = nestcraft_core::firewall::FirewallConfig {
+            edge_proximity_mm: self.firewall_ui.edge_proximity_mm,
+            voxel_size_mm: self.firewall_ui.voxel_size_mm,
+            z_padding_mm: self.firewall_ui.z_padding_mm,
+            wall_distances_mm: Some(self.firewall_ui.wall_distances_mm),
+            group_name: self.firewall_ui.group_name.clone(),
+            ..Default::default()
+        };
+        match nestcraft_core::firewall::generate_firewall_preview(&self.job, &cfg) {
+            Ok(preview) => {
+                self.firewall_ui.candidates = preview.candidates;
+                self.firewall_ui.hovered_candidate_id = None;
+                self.firewall_ui.error = None;
+                self.status = format!(
+                    "Firewall preview: {} wall(s) generated (click any preview wall to delete)",
+                    self.firewall_ui.candidates.len()
+                );
+            }
+            Err(e) => {
+                self.firewall_ui.candidates.clear();
+                self.firewall_ui.hovered_candidate_id = None;
+                self.firewall_ui.error = Some(e.to_string());
+                self.status = format!("Firewall preview failed: {e}");
+            }
+        }
+        self.rebuild_analysis_overlay();
+    }
+
+    pub(crate) fn delete_firewall_candidate(&mut self, id: usize) {
+        let before = self.firewall_ui.candidates.len();
+        self.firewall_ui.candidates.retain(|c| c.id != id);
+        if self.firewall_ui.hovered_candidate_id == Some(id) {
+            self.firewall_ui.hovered_candidate_id = None;
+        }
+        if self.firewall_ui.candidates.len() < before {
+            self.status = format!(
+                "Removed firewall preview #{id} ({} remaining)",
+                self.firewall_ui.candidates.len()
+            );
+            self.rebuild_analysis_overlay();
+        }
+    }
+
+    pub(crate) fn apply_firewall(&mut self) {
+        if self.firewall_ui.candidates.is_empty() {
+            self.status = "No firewall walls remaining to add".to_owned();
+            return;
+        }
+        self.push_undo();
+        match nestcraft_core::firewall::apply_firewall_candidates(
+            &mut self.job,
+            &self.firewall_ui.candidates,
+            &self.firewall_ui.group_name,
+        ) {
+            Ok(res) => {
+                self.select_instances(&res.instance_ids);
+                self.mark_dirty();
+                self.status = format!(
+                    "Added {} firewall instance(s) to group \"{}\"",
+                    res.instance_ids.len(),
+                    self.firewall_ui.group_name.trim()
+                );
+                self.close_firewall_dialog();
+            }
+            Err(e) => {
+                if let Some(snap) = self.undo_stack.pop() {
+                    self.restore_snapshot(snap);
+                }
+                self.firewall_ui.error = Some(e.to_string());
+                self.status = format!("Firewall failed: {e}");
+            }
+        }
+    }
+
+    pub(crate) fn close_firewall_dialog(&mut self) {
+        self.firewall_ui.open = false;
+        self.firewall_ui.candidates.clear();
+        self.firewall_ui.hovered_candidate_id = None;
+        self.firewall_ui.error = None;
+        self.rebuild_analysis_overlay();
+    }
+
     pub(crate) fn snapshot(&self) -> UndoSnapshot {
         UndoSnapshot {
             job: self.job.clone(),
@@ -2752,6 +2849,7 @@ impl NestCraftApp {
             || self.measure_ui.open
             || self.boolean_ui.open
             || self.split_ui.open
+            || self.firewall_ui.open
             || self.library.open
             || self.color_picker.open
             || self.export_stl.open
@@ -2985,6 +3083,10 @@ impl NestCraftApp {
             .then_some(self.stair.report.as_ref())
             .flatten();
         let split_preview = self.current_split_overlay_preview();
+        let firewall_preview = self.firewall_ui.open.then_some((
+            self.firewall_ui.candidates.as_slice(),
+            self.firewall_ui.hovered_candidate_id,
+        ));
         let col_empty = col.is_none_or(|rep| {
             rep.colliding_ids.is_empty()
                 && rep.overlap_voxels.is_empty()
@@ -2994,11 +3096,19 @@ impl NestCraftApp {
         });
         let il_empty = il.is_none_or(|rep| rep.trapped_ids.is_empty());
         let st_empty = st.is_none_or(|rep| rep.faces.is_empty());
-        let is_empty = col_empty && il_empty && st_empty && split_preview.is_none();
+        let fw_empty = firewall_preview.is_none_or(|(cands, _)| cands.is_empty());
+        let is_empty = col_empty && il_empty && st_empty && split_preview.is_none() && fw_empty;
         if is_empty && !self.collision_overlay_nonempty {
             return;
         }
-        let hl = viewport::build_analysis_highlight_scene(&self.job, col, il, st, split_preview.as_ref());
+        let hl = viewport::build_analysis_highlight_scene(
+            &self.job,
+            col,
+            il,
+            st,
+            split_preview.as_ref(),
+            firewall_preview,
+        );
         if let Ok(mut guard) = self.hl_slot.lock() {
             *guard = Some(hl);
         }

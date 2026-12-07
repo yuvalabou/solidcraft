@@ -2675,3 +2675,48 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert!(app.measure_ui.feature_index.is_none());
         assert!(app.measure_ui.bvh_cache.is_empty());
     }
+
+    #[test]
+    fn firewall_preview_delete_and_apply_groups_in_tree() {
+        let mut app = NestCraftApp::new();
+        // Default machine is Formiga P110 -> Firewall should refuse to open.
+        app.open_firewall_dialog();
+        assert!(!app.firewall_ui.open);
+
+        // Switch to Farsoon HT403P and place a part near the -X and -Y corner.
+        app.job = nestcraft_core::model::BuildJob::new(nestcraft_core::model::MachineProfile::FarsoonHT403P);
+        let mesh = Arc::new(nestcraft_core::primitives::box_mesh(20.0, 20.0, 20.0).unwrap());
+        let pid = app.job.add_part("corner_part", mesh);
+        app.job
+            .add_instance(
+                pid,
+                [
+                    [1.0, 0.0, 0.0, -185.0],
+                    [0.0, 1.0, 0.0, -185.0],
+                    [0.0, 0.0, 1.0, 10.0],
+                ],
+            )
+            .unwrap();
+
+        app.open_firewall_dialog();
+        assert!(app.firewall_ui.open);
+        assert_eq!(app.firewall_ui.candidates.len(), 2);
+
+        // Delete one candidate from the preview, then apply the remaining one.
+        let remove_id = app.firewall_ui.candidates[0].id;
+        app.delete_firewall_candidate(remove_id);
+        assert_eq!(app.firewall_ui.candidates.len(), 1);
+
+        app.apply_firewall();
+        assert!(!app.firewall_ui.open);
+        assert_eq!(app.job.instances.len(), 2); // 1 original + 1 firewall
+        let fw_group = app
+            .job
+            .groups
+            .iter()
+            .find(|g| g.name == "Firewall")
+            .expect("Firewall group created");
+        let fw_inst = &app.job.instances[1];
+        assert_eq!(fw_inst.group_id, Some(fw_group.id));
+        assert_eq!(app.job.part(fw_inst.part_id).unwrap().name, "firewall");
+    }

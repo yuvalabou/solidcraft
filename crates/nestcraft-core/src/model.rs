@@ -106,6 +106,12 @@ impl MachineProfile {
         f64::from(x) * f64::from(y) * f64::from(z)
     }
 
+    /// Return `true` when this profile represents a Farsoon build platform.
+    pub fn is_farsoon(&self) -> bool {
+        matches!(self, Self::FarsoonHT403P)
+            || matches!(self, Self::Custom { name, .. } if name.to_ascii_lowercase().contains("farsoon"))
+    }
+
     /// Construct a validated custom machine profile with dimensions clamped to at least `10 mm`.
     pub fn custom(name: impl Into<String>, size_mm: [f32; 3]) -> Self {
         let raw_name = name.into();

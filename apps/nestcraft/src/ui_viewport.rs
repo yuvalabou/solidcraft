@@ -509,6 +509,22 @@ impl NestCraftApp {
                     self.collision_overlay_nonempty = true;
                     self.rebuild_analysis_overlay();
                 }
+            } else if self.firewall_ui.open
+                && !self.firewall_ui.candidates.is_empty()
+                && let Some(pos) = resp.hover_pos()
+                && !over_compass
+                && !over_view_bar
+            {
+                let hovered = viewport::pick_firewall_candidate(
+                    &self.firewall_ui.candidates,
+                    &self.camera,
+                    rect,
+                    pos,
+                );
+                if self.firewall_ui.hovered_candidate_id != hovered {
+                    self.firewall_ui.hovered_candidate_id = hovered;
+                    self.rebuild_analysis_overlay();
+                }
             } else if self.hovered_face.is_some() && self.align_face_target.is_none() && !studio_picking {
                 self.hovered_face = None;
                 self.collision_overlay_nonempty = true;
@@ -560,6 +576,15 @@ impl NestCraftApp {
                         viewport::pick_measure_snap(&self.job, &self.camera, rect, pos, &self.measure_ui)
                     {
                         self.on_measure_click(snap);
+                    }
+                } else if self.firewall_ui.open {
+                    if let Some(cand_id) = viewport::pick_firewall_candidate(
+                        &self.firewall_ui.candidates,
+                        &self.camera,
+                        rect,
+                        pos,
+                    ) {
+                        self.delete_firewall_candidate(cand_id);
                     }
                 } else if isolated_view {
                     // Isolated viewport (Part Repair / Label Studio): ignore build-chamber part selection clicks.

@@ -526,6 +526,28 @@ impl NestCraftApp {
                                     }
                                 }
 
+                                let is_farsoon = self.job.machine.is_farsoon();
+                                if icon_label_button(
+                                    ui,
+                                    "Firewall",
+                                    "sls_sinterbox",
+                                    is_farsoon && !self.job.instances.is_empty() && self.calc_task.is_none(),
+                                    self.firewall_ui.open,
+                                )
+                                .backing_on_hover_text(if is_farsoon {
+                                    "Generate 1 mm thermal-protection firewall walls along Farsoon bed edges near parts (click preview to delete)"
+                                } else {
+                                    "Firewall is only available for Farsoon build platforms"
+                                })
+                                .clicked()
+                                {
+                                    if self.firewall_ui.open {
+                                        self.close_firewall_dialog();
+                                    } else {
+                                        self.open_firewall_dialog();
+                                    }
+                                }
+
                                 StageBar::separator(ui);
 
                                 const PLACEHOLDERS: [(&str, &str, &str); 2] = [

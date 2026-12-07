@@ -126,6 +126,7 @@ impl eframe::App for NestCraftApp {
         self.draw_measure_modal(&ctx);
         self.draw_boolean_modal(&ctx);
         self.draw_split_modal(&ctx);
+        self.draw_firewall_modal(&ctx);
         self.draw_color_picker_modal(&ctx);
         self.draw_export_stl_modal(&ctx);
         self.draw_report_modal(&ctx);

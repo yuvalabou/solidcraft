@@ -248,7 +248,7 @@ fn collision_highlight_uses_depth_tested_yellow_geometry_without_xray() {
         .expect("b");
 
     let rep = nestcraft_core::collision::detect_collisions(&job, None, 3.0);
-    let hl = build_analysis_highlight_scene(&job, Some(&rep), None, None, None);
+    let hl = build_analysis_highlight_scene(&job, Some(&rep), None, None, None, None);
     assert!(hl.xray.is_empty(), "collision highlight should not use xray");
     assert!(hl.overlay.is_empty(), "collision highlight should not draw un-occluded overlay lines");
     assert!(!hl.trans.is_empty(), "expected depth-tested translucent yellow overlap quads");
@@ -270,7 +270,7 @@ fn collision_highlight_uses_depth_tested_yellow_geometry_without_xray() {
         peeling_order: Vec::new(),
         checked_components: 1,
     };
-    let combined = build_analysis_highlight_scene(&job, Some(&rep), Some(&irep), None, None);
+    let combined = build_analysis_highlight_scene(&job, Some(&rep), Some(&irep), None, None, None);
     assert!(combined.xray.is_empty(), "analysis highlight must stay depth-tested");
     assert!(!combined.lines.is_empty(), "expected wireframe and cluster link lines");
 }
@@ -315,7 +315,7 @@ fn stair_highlight_emits_depth_tested_tris_only_for_shallow_faces() {
         nestcraft_core::stair::StairConfig::default(),
         None,
     );
-    let flat_hl = build_analysis_highlight_scene(&job, None, None, Some(&flat_rep), None);
+    let flat_hl = build_analysis_highlight_scene(&job, None, None, Some(&flat_rep), None, None);
     assert!(flat_hl.tris.is_empty(), "axis-aligned cube should emit no stair tris");
 
     if let Some(inst) = job.instances.iter_mut().find(|i| i.id == iid) {
@@ -327,7 +327,7 @@ fn stair_highlight_emits_depth_tested_tris_only_for_shallow_faces() {
         nestcraft_core::stair::StairConfig::default(),
         None,
     );
-    let tilted_hl = build_analysis_highlight_scene(&job, None, None, Some(&tilted_rep), None);
+    let tilted_hl = build_analysis_highlight_scene(&job, None, None, Some(&tilted_rep), None, None);
     assert!(tilted_hl.xray.is_empty(), "stair highlight must stay depth-tested");
     assert!(tilted_hl.overlay.is_empty(), "stair highlight must not draw xray overlay");
     assert!(!tilted_hl.tris.is_empty(), "tilted cube should emit depth-tested stair tris");
