@@ -129,6 +129,12 @@ pub(crate) enum CalcOutcome {
         keep_originals: bool,
     },
     BooleanFailed(String),
+    ShellReady {
+        mesh: nestcraft_core::model::TriMesh,
+        target_id: InstanceId,
+        keep_original: bool,
+    },
+    ShellFailed(String),
     SplitReady {
         results: Vec<crate::ui_modals::split::SplitInstanceOutput>,
         keep_originals: bool,
@@ -536,6 +542,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) sprue_ui: crate::ui_modals::sprue::SprueUiState,
     pub(crate) measure_ui: crate::ui_modals::measure::MeasureUiState,
     pub(crate) boolean_ui: crate::ui_modals::boolean::BooleanUiState,
+    pub(crate) shell_ui: crate::ui_modals::shell::ShellUiState,
     pub(crate) split_ui: crate::ui_modals::split::SplitUiState,
     pub(crate) firewall_ui: crate::ui_modals::firewall::FirewallDialogState,
     pub(crate) color_picker: ColorPickerState,
@@ -1164,6 +1171,7 @@ impl NestCraftApp {
             sprue_ui: crate::ui_modals::sprue::SprueUiState::default(),
             measure_ui: crate::ui_modals::measure::MeasureUiState::default(),
             boolean_ui: crate::ui_modals::boolean::BooleanUiState::default(),
+            shell_ui: crate::ui_modals::shell::ShellUiState::default(),
             split_ui: crate::ui_modals::split::SplitUiState::default(),
             firewall_ui: crate::ui_modals::firewall::FirewallDialogState::default(),
             color_picker: ColorPickerState::default(),
@@ -2826,6 +2834,7 @@ impl NestCraftApp {
             || self.sprue_ui.open
             || self.measure_ui.open
             || self.boolean_ui.open
+            || self.shell_ui.open
             || self.split_ui.open
             || self.firewall_ui.open
             || self.library.open
@@ -3881,6 +3890,46 @@ impl NestCraftApp {
                     CalcOutcome::BooleanFailed(err) => {
                         self.boolean_ui.last_error = Some(err.clone());
                         self.status = format!("Boolean failed: {err}");
+                    }
+                    CalcOutcome::ShellReady {
+                        mesh,
+                        target_id,
+                        keep_original,
+                    } => {
+                        let tri_count = mesh.indices.len();
+                        let vol_cm3 = mesh.volume_mm3 / 1000.0;
+                        self.push_undo();
+                        match self.job.apply_boolean_result(
+                            &[target_id],
+                            target_id,
+                            "Shell",
+                            mesh,
+                            keep_original,
+                        ) {
+                            Ok(new_id) => {
+                                if !keep_original {
+                                    self.euler_edit.remove(&target_id);
+                                }
+                                self.shell_ui.open = false;
+                                self.shell_ui.last_error = None;
+                                self.select_instance(Some(new_id));
+                                self.mark_dirty();
+                                self.status = format!(
+                                    "Shell complete: #{} ({tri_count} tris, {vol_cm3:.2} cm³)",
+                                    new_id.0
+                                );
+                            }
+                            Err(e) => {
+                                self.undo_stack.pop();
+                                let msg = format!("Shell failed: {e}");
+                                self.shell_ui.last_error = Some(msg.clone());
+                                self.status = msg;
+                            }
+                        }
+                    }
+                    CalcOutcome::ShellFailed(err) => {
+                        self.shell_ui.last_error = Some(err.clone());
+                        self.status = format!("Shell failed: {err}");
                     }
                     CalcOutcome::SplitReady {
                         results,

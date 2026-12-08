@@ -302,3 +302,7 @@ SolidCraft changes:
 `[patch]`: `solidcraft-kernel` depends on it by path, only with the feature, and no build we ship
 turns that on. OCCT is downloaded and built into the module at build time and is never stored here;
 the licence terms are in `vendor/occt-capi/README.md`.
+
+## ferroform-core 2.0.0 (MIT, FerroForm contributors)
+
+`vendor/ferroform-core` is the FerroForm TPMS lattice engine behind NestCraft's Shell (`crates/nestcraft-core/src/shell.rs`). It is a copy of FerroForm's `crates/ferroform-core`, depended on by path (not a `[patch]`). Changes from upstream: a standalone `Cargo.toml` (versions matching the workspace) and one `expect` in `convert_stl` replaced by an error, marked `SolidCraft:`. To update, copy upstream's `src/` over it and re-apply those two changes.

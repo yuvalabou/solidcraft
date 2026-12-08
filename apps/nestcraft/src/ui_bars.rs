@@ -504,6 +504,20 @@ impl NestCraftApp {
                                 }
                                 if icon_label_button(
                                     ui,
+                                    "Shell",
+                                    "sls_hollow",
+                                    self.selected_set.len() == 1 && self.calc_task.is_none(),
+                                    self.shell_ui.open,
+                                )
+                                .backing_on_hover_text(
+                                    "Hollow the selected part to a uniform wall, or fill it with a gyroid / TPMS lattice",
+                                )
+                                .clicked()
+                                {
+                                    self.open_shell_dialog();
+                                }
+                                if icon_label_button(
+                                    ui,
                                     "Cut / Split",
                                     "resize",
                                     !self.job.instances.is_empty() && self.calc_task.is_none(),

@@ -2425,6 +2425,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
+name = "ferroform-core"
+version = "2.0.0"
+dependencies = [
+ "rayon",
+ "serde",
+ "zip",
+]
+
+[[package]]
 name = "ff"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4051,6 +4060,7 @@ dependencies = [
 name = "nestcraft-core"
 version = "0.56.0"
 dependencies = [
+ "ferroform-core",
  "flate2",
  "pdf-writer",
  "png",

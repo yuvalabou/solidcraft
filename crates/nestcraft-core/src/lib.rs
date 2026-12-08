@@ -28,6 +28,7 @@ pub mod primitives;
 pub mod recovery;
 pub mod report;
 pub mod report_pdf;
+pub mod shell;
 pub mod sinterbox;
 pub mod slice;
 pub mod sprue;

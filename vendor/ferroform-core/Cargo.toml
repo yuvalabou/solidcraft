@@ -1,0 +1,12 @@
+[package]
+name = "ferroform-core"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "FerroForm TPMS lattice engine, vendored for NestCraft shells (see vendor/README.md)"
+
+[dependencies]
+rayon = "1.12"
+serde = { version = "1", features = ["derive", "rc"] }
+# SolidCraft: matches the workspace's zip version.
+zip = { version = "9", default-features = false, features = ["deflate"] }
