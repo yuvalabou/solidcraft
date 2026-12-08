@@ -24,7 +24,10 @@
 - z compensation.
 - selection drag only selects parts that are fully enclosed, (select small parts shadowed by large parts).
 - "no build zone" does not block selection.
-
+- release pipeline, if can be done like solidcraft update notification its amazing (as its a repo as well. and the goal is to install on multiple job computers).
+- per machine licences so it won't leak outside?
+- smoother color grading everywhere there is (stairs, thickness, etc)
+- improved error fixing.
 
 
 ## SLA workshop
