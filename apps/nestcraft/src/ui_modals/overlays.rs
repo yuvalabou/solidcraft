@@ -203,7 +203,7 @@ impl NestCraftApp {
                         segmented_enum(
                             ui,
                             &mut self.export_stl.selected_only,
-                            &[(false, "All Visible"), (true, "Selected Only")],
+                            &[(false, "Inside Machine"), (true, "Selected Only")],
                             Segments {
                                 dense: true,
                                 ..Default::default()

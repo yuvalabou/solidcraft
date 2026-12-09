@@ -247,10 +247,10 @@ impl NestCraftApp {
                             .then(|| viewport::pick_instance(&self.job, &self.camera, rect, pos))
                             .flatten()
                     });
+                    // Only already-selected parts may be dragged; dragging from an unselected part
+                    // starts a marquee selection instead.
+                    let hit = hit.filter(|iid| self.selected_set.contains(iid));
                     if let Some(iid) = hit {
-                        if !self.selected_set.contains(&iid) {
-                            self.select_instance(Some(iid));
-                        }
                         if let Some(inst) = self.job.instances.iter().find(|i| i.id == iid)
                             && !inst.locked
                         {
@@ -268,7 +268,9 @@ impl NestCraftApp {
                                 .unwrap_or_else(|| inst.translation());
                             self.start_instance_drag(iid, rect, start_pos, anchor);
                         }
-                    } else if viewport::pick_no_build_zone(&self.job, &self.camera, rect, start_pos) {
+                    } else if self.nbz_editing
+                        && viewport::pick_no_build_zone(&self.job, &self.camera, rect, start_pos)
+                    {
                         if let Some(zone) = &self.job.no_build_zone
                             && !zone.locked
                         {

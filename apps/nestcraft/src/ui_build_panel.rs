@@ -303,6 +303,9 @@ impl NestCraftApp {
                                 zone.locked = !zone.locked;
                                 zone_changed = true;
                             }
+                            if checkbox_row(ui, "nbz_edit_viewport", "Edit in Viewport", self.nbz_editing) {
+                                self.nbz_editing = !self.nbz_editing;
+                            }
                             row(ui, "Quick Place", |ui| {
                                 ui.horizontal(|ui| {
                                     if button(ui, "Drop Min Z", Button::Small)

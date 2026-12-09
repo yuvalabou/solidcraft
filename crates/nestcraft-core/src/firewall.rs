@@ -511,6 +511,11 @@ fn connected_components(grid: &[bool], nu: usize, nz: usize) -> Vec<Vec<(usize, 
     components
 }
 
+/// Build a watertight wall mesh from an occupied `(U, Z)` cell grid.
+///
+/// Front/back faces are greedily merged into maximal rectangles (clean single planar walls),
+/// while every vertex lives on the shared lattice so neighbouring faces share exact vertices
+/// (no T-junction gaps, no per-quad duplicate vertices).
 #[allow(clippy::too_many_arguments)]
 fn build_wall_mesh_from_grid(
     grid: &[bool],
@@ -524,78 +529,133 @@ fn build_wall_mesh_from_grid(
     t1: f32,
     axis_is_x: bool,
 ) -> Result<TriMesh> {
-    let mut positions = Vec::new();
-    let mut indices = Vec::new();
+    use std::collections::HashMap;
+
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut indices: Vec<[u32; 3]> = Vec::new();
+    let mut lattice: HashMap<(usize, usize, u8), u32> = HashMap::new();
 
     let pt = |t: f32, u: f32, z: f32| -> [f32; 3] {
         if axis_is_x { [t, u, z] } else { [u, t, z] }
     };
-    let n_t_neg = if axis_is_x { [-1.0, 0.0, 0.0] } else { [0.0, -1.0, 0.0] };
-    let n_t_pos = if axis_is_x { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let n_t = |layer: u8| -> [f32; 3] {
+        let s = if layer == 0 { -1.0 } else { 1.0 };
+        if axis_is_x { [s, 0.0, 0.0] } else { [0.0, s, 0.0] }
+    };
     let n_u_neg = if axis_is_x { [0.0, -1.0, 0.0] } else { [-1.0, 0.0, 0.0] };
     let n_u_pos = if axis_is_x { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
-    let n_z_neg = [0.0, 0.0, -1.0];
-    let n_z_pos = [0.0, 0.0, 1.0];
 
+    let mut vert = |positions: &mut Vec<[f32; 3]>, iu: usize, iz: usize, layer: u8| -> u32 {
+        *lattice.entry((iu, iz, layer)).or_insert_with(|| {
+            let t = if layer == 0 { t0 } else { t1 };
+            positions.push(pt(t, u_min + iu as f32 * du, z_min + iz as f32 * dz));
+            (positions.len() - 1) as u32
+        })
+    };
+
+    fn push_tri(positions: &[[f32; 3]], indices: &mut Vec<[u32; 3]>, a: u32, b: u32, c: u32, n: [f32; 3]) {
+        let (pa, pb, pc) = (positions[a as usize], positions[b as usize], positions[c as usize]);
+        let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+        let cx = e1[1] * e2[2] - e1[2] * e2[1];
+        let cy = e1[2] * e2[0] - e1[0] * e2[2];
+        let cz = e1[0] * e2[1] - e1[1] * e2[0];
+        if cx * n[0] + cy * n[1] + cz * n[2] >= 0.0 {
+            indices.push([a, b, c]);
+        } else {
+            indices.push([a, c, b]);
+        }
+    }
+
+    let occ = |iu: usize, iz: usize| grid[iz * nu + iu];
+
+    // Greedy rectangle merge for the two large planar faces.
+    let mut used = vec![false; nu * nz];
     for iz in 0..nz {
-        let z0 = z_min + iz as f32 * dz;
-        let z1 = z0 + dz;
         for iu in 0..nu {
-            if !grid[iz * nu + iu] {
+            if !occ(iu, iz) || used[iz * nu + iu] {
                 continue;
             }
-            let u0 = u_min + iu as f32 * du;
-            let u1 = u0 + du;
+            let mut w = 1;
+            while iu + w < nu && occ(iu + w, iz) && !used[iz * nu + iu + w] {
+                w += 1;
+            }
+            let mut h = 1;
+            'grow: while iz + h < nz {
+                for k in 0..w {
+                    if !occ(iu + k, iz + h) || used[(iz + h) * nu + iu + k] {
+                        break 'grow;
+                    }
+                }
+                h += 1;
+            }
+            for jz in iz..iz + h {
+                for ju in iu..iu + w {
+                    used[jz * nu + ju] = true;
+                }
+            }
+            // Perimeter lattice points (CCW in (u, z)), including every intermediate lattice
+            // point so edges match the neighbouring faces exactly.
+            let mut ring: Vec<(usize, usize)> = Vec::with_capacity(2 * (w + h));
+            ring.extend((iu..iu + w).map(|u| (u, iz)));
+            ring.extend((iz..iz + h).map(|z| (iu + w, z)));
+            ring.extend((iu + 1..=iu + w).rev().map(|u| (u, iz + h)));
+            ring.extend((iz + 1..=iz + h).rev().map(|z| (iu, z)));
+            for layer in 0..2u8 {
+                let centre_idx = {
+                    let t = if layer == 0 { t0 } else { t1 };
+                    let uc = u_min + (iu as f32 + w as f32 * 0.5) * du;
+                    let zc = z_min + (iz as f32 + h as f32 * 0.5) * dz;
+                    positions.push(pt(t, uc, zc));
+                    (positions.len() - 1) as u32
+                };
+                for k in 0..ring.len() {
+                    let (au, az) = ring[k];
+                    let (bu, bz) = ring[(k + 1) % ring.len()];
+                    let a = vert(&mut positions, au, az, layer);
+                    let b = vert(&mut positions, bu, bz, layer);
+                    push_tri(&positions, &mut indices, centre_idx, a, b, n_t(layer));
+                }
+            }
+        }
+    }
 
-            // Front (-T) and Back (+T) wall faces.
-            push_oriented_quad(&mut positions, &mut indices, pt(t0, u0, z0), pt(t0, u1, z0), pt(t0, u1, z1), pt(t0, u0, z1), n_t_neg);
-            push_oriented_quad(&mut positions, &mut indices, pt(t1, u0, z0), pt(t1, u1, z0), pt(t1, u1, z1), pt(t1, u0, z1), n_t_pos);
-
-            // Exposed perimeter faces along -U, +U, -Z, +Z.
-            if iu == 0 || !grid[iz * nu + (iu - 1)] {
-                push_oriented_quad(&mut positions, &mut indices, pt(t0, u0, z0), pt(t1, u0, z0), pt(t1, u0, z1), pt(t0, u0, z1), n_u_neg);
+    // Exposed perimeter faces (unit quads on shared lattice vertices).
+    for iz in 0..nz {
+        for iu in 0..nu {
+            if !occ(iu, iz) {
+                continue;
             }
-            if iu + 1 == nu || !grid[iz * nu + (iu + 1)] {
-                push_oriented_quad(&mut positions, &mut indices, pt(t0, u1, z0), pt(t1, u1, z0), pt(t1, u1, z1), pt(t0, u1, z1), n_u_pos);
+            let mut quad = |positions: &mut Vec<[f32; 3]>, c: [(usize, usize, u8); 4], n: [f32; 3]| {
+                let v: Vec<u32> = c.iter().map(|&(u, z, l)| vert(positions, u, z, l)).collect();
+                push_tri(positions, &mut indices, v[0], v[1], v[2], n);
+                push_tri(positions, &mut indices, v[0], v[2], v[3], n);
+            };
+            if iu == 0 || !occ(iu - 1, iz) {
+                quad(&mut positions, [(iu, iz, 0), (iu, iz, 1), (iu, iz + 1, 1), (iu, iz + 1, 0)], n_u_neg);
             }
-            if iz == 0 || !grid[(iz - 1) * nu + iu] {
-                push_oriented_quad(&mut positions, &mut indices, pt(t0, u0, z0), pt(t1, u0, z0), pt(t1, u1, z0), pt(t0, u1, z0), n_z_neg);
+            if iu + 1 == nu || !occ(iu + 1, iz) {
+                quad(
+                    &mut positions,
+                    [(iu + 1, iz, 0), (iu + 1, iz, 1), (iu + 1, iz + 1, 1), (iu + 1, iz + 1, 0)],
+                    n_u_pos,
+                );
             }
-            if iz + 1 == nz || !grid[(iz + 1) * nu + iu] {
-                push_oriented_quad(&mut positions, &mut indices, pt(t0, u0, z1), pt(t1, u0, z1), pt(t1, u1, z1), pt(t0, u1, z1), n_z_pos);
+            if iz == 0 || !occ(iu, iz - 1) {
+                quad(&mut positions, [(iu, iz, 0), (iu, iz, 1), (iu + 1, iz, 1), (iu + 1, iz, 0)], [0.0, 0.0, -1.0]);
+            }
+            if iz + 1 == nz || !occ(iu, iz + 1) {
+                quad(
+                    &mut positions,
+                    [(iu, iz + 1, 0), (iu, iz + 1, 1), (iu + 1, iz + 1, 1), (iu + 1, iz + 1, 0)],
+                    [0.0, 0.0, 1.0],
+                );
             }
         }
     }
 
     TriMesh::from_indexed(positions, indices)
 }
-
-fn push_oriented_quad(
-    positions: &mut Vec<[f32; 3]>,
-    indices: &mut Vec<[u32; 3]>,
-    p00: [f32; 3],
-    p10: [f32; 3],
-    p11: [f32; 3],
-    p01: [f32; 3],
-    expected_normal: [f32; 3],
-) {
-    let base = positions.len() as u32;
-    positions.extend_from_slice(&[p00, p10, p11, p01]);
-    let e1 = [p10[0] - p00[0], p10[1] - p00[1], p10[2] - p00[2]];
-    let e2 = [p01[0] - p00[0], p01[1] - p00[1], p01[2] - p00[2]];
-    let cx = e1[1] * e2[2] - e1[2] * e2[1];
-    let cy = e1[2] * e2[0] - e1[0] * e2[2];
-    let cz = e1[0] * e2[1] - e1[1] * e2[0];
-    let dot = cx * expected_normal[0] + cy * expected_normal[1] + cz * expected_normal[2];
-    if dot >= 0.0 {
-        indices.push([base, base + 1, base + 2]);
-        indices.push([base, base + 2, base + 3]);
-    } else {
-        indices.push([base, base + 2, base + 1]);
-        indices.push([base, base + 3, base + 2]);
-    }
-}
-
 fn expand_cell_range(lo: usize, hi: usize, min_cells: usize, max_cells: usize) -> (usize, usize) {
     let cur = hi - lo + 1;
     if cur >= min_cells {

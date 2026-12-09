@@ -548,6 +548,8 @@ pub(crate) struct NestCraftApp {
     pub(crate) color_picker: ColorPickerState,
     pub(crate) pending_keep_delete: Option<KeepOrDeleteAction>,
     pub(crate) export_stl: ExportStlDialogState,
+    /// When true the No-Build Zone mesh can be picked and dragged in the viewport.
+    pub(crate) nbz_editing: bool,
     pub(crate) report_dialog_open: bool,
     pub(crate) report_preview: Option<nestcraft_core::report::BuildReport>,
     pub(crate) quoting_db_dialog_open: bool,
@@ -1177,6 +1179,7 @@ impl NestCraftApp {
             color_picker: ColorPickerState::default(),
             pending_keep_delete: None,
             export_stl: ExportStlDialogState::default(),
+            nbz_editing: false,
             report_dialog_open: false,
             report_preview: None,
             quoting_db_dialog_open: false,
@@ -1969,19 +1972,27 @@ impl NestCraftApp {
         if ids.is_empty() {
             return;
         }
+        let Some([lo, hi]) = viewport::combined_world_bounds(&self.job, &self.selected_set) else {
+            return;
+        };
+        // World-axis rotation about the shared group centerpoint (rigid for multi-selection).
+        let pivot = [
+            (lo[0] + hi[0]) * 0.5,
+            (lo[1] + hi[1]) * 0.5,
+            (lo[2] + hi[2]) * 0.5,
+        ];
+        let w_axis = world_axis(axis);
+        let angle = deg.to_radians();
         self.push_undo();
         for sel_id in ids {
-            let new_euler = if let Some(inst) = self.job.instances.iter().find(|i| i.id == sel_id) {
-                let euler = self.euler_edit.entry(sel_id).or_insert_with(|| inst.euler_deg());
-                euler[axis] = (euler[axis] + deg).rem_euclid(360.0);
-                Some(*euler)
-            } else {
-                None
-            };
-            if let Some(euler) = new_euler {
-                self.job.set_instance_euler_around_center(sel_id, euler);
-                self.job.clamp_instance_above_floor(sel_id);
+            if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == sel_id) {
+                if inst.locked {
+                    continue;
+                }
+                inst.transform = rotate_transform_around_pivot(inst.transform, pivot, w_axis, angle);
+                self.euler_edit.insert(sel_id, inst.euler_deg());
             }
+            self.job.clamp_instance_above_floor(sel_id);
         }
         self.mark_dirty();
     }
@@ -4137,7 +4148,11 @@ impl NestCraftApp {
     pub(crate) fn quick_save_target(&self) -> Option<PathBuf> {
         let path = self.current_bed_path.as_ref()?;
         let saved = self.last_saved_config.as_ref()?;
-        if saved == &SavedBedConfig::from_job(&self.job) {
+        let file_day = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .map(yyyymmdd_from_system_time);
+        if saved == &SavedBedConfig::from_job(&self.job) && file_day.is_none_or(|d| d == today_yyyymmdd()) {
             Some(path.clone())
         } else {
             None
@@ -4369,6 +4384,34 @@ impl NestCraftApp {
         }
     }
 
+    /// Right-most X of existing instances, or `None` when the bed is empty
+    /// (so the first import can land at the origin).
+    fn staging_max_x(&self) -> Option<f32> {
+        self.job
+            .instances
+            .iter()
+            .filter_map(|inst| {
+                let proto = self.job.part(inst.part_id)?;
+                Some(inst.mesh_world_bounds(&proto.mesh)[1][0])
+            })
+            .reduce(f32::max)
+    }
+
+    /// Shift a freshly imported instance in X so it sits clear of all existing parts.
+    fn place_in_staging(&mut self, iid: InstanceId, max_x: f32) {
+        const STAGING_GAP_MM: f32 = 20.0;
+        let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == iid) else {
+            return;
+        };
+        let Some(proto) = self.job.parts.iter().find(|p| p.id == inst.part_id) else {
+            return;
+        };
+        let min_x = inst.mesh_world_bounds(&proto.mesh)[0][0];
+        let mut t = inst.translation();
+        t[0] += max_x + STAGING_GAP_MM - min_x;
+        inst.set_translation(t);
+    }
+
     pub(crate) fn poll_load_task(&mut self, ctx: &egui::Context) {
         let Some(mut task) = self.load_task.take() else {
             return;
@@ -4397,7 +4440,11 @@ impl NestCraftApp {
                                         if created || !self.scene_cache.parts.contains_key(&pid) {
                                             self.scene_cache.parts.insert(pid, shared_tris);
                                         }
+                                        let staging_x = self.staging_max_x();
                                         if let Ok(iid) = self.job.add_instance(pid, IDENTITY_TRANSFORM) {
+                                            if let Some(max_x) = staging_x {
+                                                self.place_in_staging(iid, max_x);
+                                            }
                                             if let Some(min_z) = self.job.instance_min_z(iid)
                                                 && min_z < -1e-4
                                             {
@@ -4529,17 +4576,27 @@ impl NestCraftApp {
         Err((msg, colliding_ids))
     }
 
+    /// Safe export filter: selected parts, or visible parts that touch the machine envelope
+    /// (staging-area / off-bed parts are never exported implicitly).
+    pub(crate) fn export_instance_included(&self, inst: &nestcraft_core::model::PartInstance, selected_only: bool) -> bool {
+        if selected_only {
+            return self.selected_set.contains(&inst.id);
+        }
+        if !self.job.is_instance_visible(inst) {
+            return false;
+        }
+        self.job
+            .part(inst.part_id)
+            .is_some_and(|p| self.job.bounds_overlap_machine(inst.mesh_world_bounds(&p.mesh)))
+    }
+
     pub(crate) fn export_individual_stls(&self, dir: &Path) -> Result<usize, String> {
         let instances: Vec<&nestcraft_core::model::PartInstance> = self
             .job
             .instances
             .iter()
             .filter(|inst| {
-                if self.export_stl.selected_only {
-                    self.selected_set.contains(&inst.id)
-                } else {
-                    self.job.is_instance_visible(inst)
-                }
+                self.export_instance_included(inst, self.export_stl.selected_only)
             })
             .collect();
         if instances.is_empty() {
@@ -4609,9 +4666,21 @@ impl NestCraftApp {
 
 
     pub(crate) fn export_threemf_file(&mut self, path: &Path) {
-        match threemf::write_threemf(&self.job) {
+        let selected_only = !self.selected_set.is_empty();
+        let ids: HashSet<InstanceId> = self
+            .job
+            .instances
+            .iter()
+            .filter(|i| self.export_instance_included(i, selected_only))
+            .map(|i| i.id)
+            .collect();
+        if ids.is_empty() {
+            self.status = "No selected or on-bed parts to export".to_owned();
+            return;
+        }
+        match threemf::write_threemf_subset(&self.job, Some(&ids)) {
             Ok(bytes) => match std::fs::write(path, bytes) {
-                Ok(()) => self.status = format!("Exported 3MF to {}", path.display()),
+                Ok(()) => self.status = format!("Exported {} part(s) ({}) to {}", ids.len(), if selected_only { "selected" } else { "inside machine" }, path.display()),
                 Err(e) => self.status = format!("Write error: {e}"),
             },
             Err(e) => self.status = format!("3MF export error: {e}"),
@@ -4825,7 +4894,11 @@ pub(crate) fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 }
 
 pub(crate) fn today_yyyymmdd() -> String {
-    let secs = std::time::SystemTime::now()
+    yyyymmdd_from_system_time(std::time::SystemTime::now())
+}
+
+pub(crate) fn yyyymmdd_from_system_time(t: std::time::SystemTime) -> String {
+    let secs = t
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let days = (secs / 86_400) as i64;

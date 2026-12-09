@@ -131,3 +131,19 @@ fn apply_firewall_candidates_names_parts_and_groups_in_tree() {
         assert_eq!(proto.name, "firewall");
     }
 }
+
+#[test]
+fn firewall_wall_mesh_is_watertight_and_merged() {
+    let mut job = BuildJob::new(MachineProfile::FarsoonHT403P);
+    let mesh = Arc::new(box_mesh(20.0, 20.0, 20.0).unwrap());
+    let pid = job.add_part("small_edge_part", mesh);
+    job.add_instance(pid, tf_xyz(-185.0, 0.0, 10.0)).unwrap();
+
+    let preview = generate_firewall_preview(&job, &FirewallConfig::default()).unwrap();
+    let cand = &preview.candidates[0];
+    let report = crate::manifold::analyze_mesh(&cand.mesh);
+    assert!(report.is_watertight_manifold(), "{report:?}");
+    assert_eq!(report.shell_count, 1);
+    // One merged rectangle per planar face: far fewer triangles than per-cell quads.
+    assert!(cand.mesh.indices.len() < 2000);
+}

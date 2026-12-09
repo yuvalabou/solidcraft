@@ -97,3 +97,23 @@ fn allows_shared_dag_3mf_components() {
     assert_eq!(items.len(), 2);
     assert!((items[1].transform[0][3] - 20.0).abs() < 1e-4);
 }
+
+#[test]
+fn subset_export_only_writes_requested_instances() {
+    let mesh = Arc::new(
+        TriMesh::from_indexed(
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+            vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+        )
+        .expect("valid tetra"),
+    );
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("tetra", mesh);
+    let a = job.add_instance(pid, transform_from_translation_euler_deg([0.0, 0.0, 0.0], [0.0; 3])).unwrap();
+    job.add_instance(pid, transform_from_translation_euler_deg([500.0, 0.0, 0.0], [0.0; 3])).unwrap();
+
+    let only: std::collections::HashSet<_> = [a].into_iter().collect();
+    let bytes = write_threemf_subset(&job, Some(&only)).expect("3mf written");
+    let reloaded = read_threemf_into_job(&bytes, MachineProfile::FormigaP110).expect("3mf read");
+    assert_eq!(reloaded.instances.len(), 1);
+}

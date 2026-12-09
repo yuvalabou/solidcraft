@@ -1997,7 +1997,7 @@ pub fn pick_no_build_zone(
     ray_pick_mesh(local_origin, local_dir, &zone.mesh).is_some()
 }
 
-/// Return all visible instances whose projected world AABB intersects `sel_rect`.
+/// Return all visible instances whose projected world AABB is fully enclosed by `sel_rect`.
 pub fn instances_in_screen_rect(
     job: &BuildJob,
     cam: &Camera,
@@ -2033,7 +2033,7 @@ pub fn instances_in_screen_rect(
         }
         if any_projected {
             let proj_rect = egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y));
-            if proj_rect.intersects(sel_rect) {
+            if sel_rect.contains_rect(proj_rect) {
                 hits.push(inst.id);
             }
         }

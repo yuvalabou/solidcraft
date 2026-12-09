@@ -201,6 +201,8 @@ impl NestCraftApp {
                                 )
                                 .clicked()
                             {
+                                self.export_stl.selected_only = !self.selected_set.is_empty();
+                                self.export_stl.collision_error = None;
                                 self.export_stl.open = true;
                             }
 

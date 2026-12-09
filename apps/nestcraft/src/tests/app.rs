@@ -1022,10 +1022,19 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert!((cy - 60.0).abs() < 1e-3, "cy={cy}");
         assert!((cz - 20.0).abs() < 1e-3, "cz={cz}");
 
+        // Rotations are about world axes: Rx(45) * Rz(90) maps +X to (0, cos45, sin45).
         app.rotate_selected_by(0, 45.0);
-        let euler = app.job.instances[0].euler_deg();
-        assert!((euler[0] - 45.0).abs() < 1e-3);
-        assert!((euler[2] - 90.0).abs() < 1e-3);
+        let tf = app.job.instances[0].transform;
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(tf[0][0].abs() < 1e-3 && (tf[1][0] - s).abs() < 1e-3 && (tf[2][0] - s).abs() < 1e-3);
+        let wb = app.job.instances[0].world_bounds(app.job.part(pid).expect("part").mesh.bounds);
+        let c = [
+            (wb[0][0] + wb[1][0]) * 0.5,
+            (wb[0][1] + wb[1][1]) * 0.5,
+            (wb[0][2] + wb[1][2]) * 0.5,
+        ];
+        // Pure rotation about the shared centerpoint keeps the (rotated) centroid in place.
+        assert!((c[0] - 110.0).abs() < 1e-2, "cx={}", c[0]);
     }
 
     #[test]

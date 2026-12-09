@@ -13,6 +13,10 @@ const DEGENERATE_AREA_EPS: f64 = 1e-10;
 /// Spatial welding tolerance in millimetres (`0.1 µm`).
 const WELD_EPS: f64 = 1e-4;
 
+/// Progressively coarser welding tolerances (mm) tried by [`repair_mesh`] when the finest
+/// tolerance leaves holes or non-manifold edges (stubborn micro-cracks between shells).
+const WELD_EPS_ESCALATION: [f64; 3] = [WELD_EPS, 1e-3, 1e-2];
+
 /// Maximum vertex count for a single boundary hole loop attempted by [`repair_mesh`].
 const MAX_HOLE_LOOP_VERTS: usize = 512;
 
@@ -405,10 +409,33 @@ pub struct RepairSummary {
 /// 6. Global outward orientation on closed shells via signed volume
 /// 7. Vertex compaction and [`TriMesh`] rebuild
 pub fn repair_mesh(mesh: &TriMesh) -> Result<(TriMesh, RepairSummary)> {
+    let defects = |r: &ManifoldReport| {
+        r.boundary_edge_count + r.non_manifold_edge_count + r.flipped_edge_count + r.degenerate_triangle_count
+    };
+    let mut best: Option<(TriMesh, RepairSummary)> = None;
+    let mut last_err = None;
+    for eps in WELD_EPS_ESCALATION {
+        match repair_mesh_with_weld(mesh, eps) {
+            Ok((m, s)) => {
+                let done = s.after.is_watertight_manifold();
+                if best.as_ref().is_none_or(|(_, b)| defects(&s.after) < defects(&b.after)) {
+                    best = Some((m, s));
+                }
+                if done {
+                    break;
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    best.ok_or_else(|| last_err.unwrap_or_else(|| NestCraftError::InvalidInput("mesh repair failed".to_owned())))
+}
+
+fn repair_mesh_with_weld(mesh: &TriMesh, weld_eps: f64) -> Result<(TriMesh, RepairSummary)> {
     let before = analyze_mesh(mesh);
 
     // Pass 1: Boundary-safe vertex welding.
-    let (mut positions, mut indices, welded_vertices) = weld_vertices(&mesh.positions, &mesh.indices);
+    let (mut positions, mut indices, welded_vertices) = weld_vertices_eps(&mesh.positions, &mesh.indices, weld_eps);
 
     // Pass 2: Remove degenerate and duplicate/opposing triangles.
     let (cleaned_indices, removed_degenerate_tris, removed_duplicate_tris) =
@@ -471,8 +498,16 @@ fn is_degenerate_tri(positions: &[[f32; 3]], [i0, i1, i2]: [u32; 3]) -> bool {
 
 /// Pass 1: Boundary-safe vertex welding using a `3×3×3` spatial hash neighborhood.
 pub(crate) fn weld_vertices(positions: &[[f32; 3]], indices: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, usize) {
-    let eps_sq = WELD_EPS * WELD_EPS;
-    let inv_eps = 1.0 / WELD_EPS;
+    weld_vertices_eps(positions, indices, WELD_EPS)
+}
+
+fn weld_vertices_eps(
+    positions: &[[f32; 3]],
+    indices: &[[u32; 3]],
+    eps: f64,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, usize) {
+    let eps_sq = eps * eps;
+    let inv_eps = 1.0 / eps;
     let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::with_capacity(positions.len());
     let mut new_positions: Vec<[f32; 3]> = Vec::with_capacity(positions.len());
     let mut remap: Vec<u32> = Vec::with_capacity(positions.len());

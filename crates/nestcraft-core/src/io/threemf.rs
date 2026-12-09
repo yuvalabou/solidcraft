@@ -82,6 +82,11 @@ pub fn read_threemf(bytes: &[u8]) -> Result<Vec<ThreeMfLoadedItem>> {
 
 /// Write a [`BuildJob`] to a `.3mf` archive with `<build><item>` transforms.
 pub fn write_threemf(job: &BuildJob) -> Result<Vec<u8>> {
+    write_threemf_subset(job, None)
+}
+
+/// Like [`write_threemf`] but only writes build items whose instance id is in `only` (when set).
+pub fn write_threemf_subset(job: &BuildJob, only: Option<&std::collections::HashSet<crate::model::InstanceId>>) -> Result<Vec<u8>> {
     let mut buf = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut buf);
@@ -97,7 +102,7 @@ pub fn write_threemf(job: &BuildJob) -> Result<Vec<u8>> {
         zip.write_all(ROOT_RELS_XML.as_bytes())
             .map_err(|e| NestCraftError::InvalidInput(format!("3MF zip write failed: {e}")))?;
 
-        let model_xml = build_model_xml(job);
+        let model_xml = build_model_xml(job, only);
         zip.start_file("3D/3dmodel.model", opts)
             .map_err(|e| NestCraftError::InvalidInput(format!("3MF zip write failed: {e}")))?;
         zip.write_all(model_xml.as_bytes())
@@ -436,7 +441,7 @@ fn mul_3x4(a: &Transform3x4, b: &Transform3x4) -> Transform3x4 {
     ]
 }
 
-fn build_model_xml(job: &BuildJob) -> String {
+fn build_model_xml(job: &BuildJob, only: Option<&std::collections::HashSet<crate::model::InstanceId>>) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n\
@@ -455,7 +460,7 @@ fn build_model_xml(job: &BuildJob) -> String {
         xml.push_str("      </triangles>\n    </mesh>\n  </object>\n");
     }
     xml.push_str("</resources>\n<build>\n");
-    for inst in &job.instances {
+    for inst in job.instances.iter().filter(|i| only.is_none_or(|s| s.contains(&i.id))) {
         let xform = format_threemf_transform(&inst.transform);
         let _ = writeln!(xml, "  <item objectid=\"{}\" transform=\"{}\"/>", inst.part_id.0, xform);
     }
