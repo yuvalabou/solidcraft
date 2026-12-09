@@ -1328,6 +1328,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.operation() == OffsetOperation::LocalOperation
     }
 
+    fn refines_thread_corners(&self) -> bool {
+        self.inner.has_thread_reach()
+    }
+
     fn keeps_edge(&self, original: Handle) -> bool {
         match original.object {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self.inner.keeps_edgeuse(u),
@@ -1370,6 +1374,17 @@ impl CreatorExecutive<Handle> for Executive<'_> {
                     rails.map(|e| Handle::topology(Arena::Original, EntityRef::Edge(e)))
                 })
             }
+            _ => None,
+        }
+    }
+
+    fn band_opposite(&self, edge: Handle) -> Option<Handle> {
+        match edge.object {
+            Object::Topology(Arena::Original, EntityRef::Edge(e)) => self
+                .inner
+                .band_opposites
+                .get(&e)
+                .map(|&o| Handle::topology(Arena::Original, EntityRef::Edge(o))),
             _ => None,
         }
     }
