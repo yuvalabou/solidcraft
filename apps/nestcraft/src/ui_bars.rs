@@ -484,6 +484,12 @@ impl NestCraftApp {
                                 {
                                     self.open_labels_dialog();
                                 }
+                                if icon_label_button(ui, "Sinterbox", "sls_sinterbox", !self.selected_set.is_empty(), self.sinterbox.open)
+                                    .backing_on_hover_text("Wrap selected part(s) in a perforated Sinterbox cage with optional 3D label")
+                                    .clicked()
+                                {
+                                    self.open_sinterbox_dialog();
+                                }
                                 if icon_label_button(ui, "Sprue Tree", "sls_sinterbox", !self.selected_set.is_empty(), self.sprue_ui.open)
                                     .backing_on_hover_text("Attach tapered breakaway branches and link parts into a radial Wheel or Tree sprue group")
                                     .clicked()
