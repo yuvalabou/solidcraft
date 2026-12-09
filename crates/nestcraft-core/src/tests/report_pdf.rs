@@ -111,7 +111,8 @@ fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
     assert_eq!(rep.total_inserts, 6);
     let page1_bytes = build_page_content(&rep, false, &[], 2);
     let page1_text = String::from_utf8_lossy(&page1_bytes);
-    assert!(page1_text.contains("Total Inserts:"));
+    assert!(!page1_text.contains("Total Inserts:"));
+    assert!(!page1_text.contains("Add-ons:"));
 
     let parts_pages = build_parts_pages(&rep);
     assert_eq!(parts_pages.len(), 1);

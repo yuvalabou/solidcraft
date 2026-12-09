@@ -1012,7 +1012,7 @@ pub struct BuildReport {
     pub total_inserts: u32,
     /// Aggregated batch hardware procurement counts (`(thread_label, total_qty)`).
     pub insert_procurement: Vec<(String, u32)>,
-    /// Subtotal before margin (`Handling + Printing + Material + Add-ons`) for full build.
+    /// Subtotal before margin (`Handling + Printing + Material`) for full build.
     pub total_build_cost: f64,
     /// Subtotal before margin (`Handling + Printing + Material`) for parts basis.
     pub total_parts_cost: f64,
@@ -1218,8 +1218,8 @@ impl BuildReport {
         );
 
         let addons_total_cost = finishing_total_cost + inserts_total_cost;
-        let total_build_cost = pricing.total_build_cost + addons_total_cost;
-        let total_parts_cost = pricing.total_parts_cost + addons_total_cost;
+        let total_build_cost = pricing.total_build_cost;
+        let total_parts_cost = pricing.total_parts_cost;
         let margin_build_price = total_build_cost * config.build_margin;
         let margin_parts_price = total_parts_cost * config.part_margin;
         let per_part_price = if n == 0 {
@@ -1571,22 +1571,6 @@ impl BuildReport {
                 }
             }
         }
-        let addons_row_html = if self.addons_total_cost > 0.005 {
-            format!(
-                "<tr><td class=\"lbl\">Add-ons:</td><td class=\"handling-val\" colspan=\"2\">{}</td><td class=\"cur\">{cur}</td></tr>",
-                format_money_1dp(self.addons_total_cost)
-            )
-        } else {
-            String::new()
-        };
-        let total_inserts_row_html = if self.total_inserts > 0 {
-            format!(
-                "<tr><td class=\"lbl\" colspan=\"3\">Total Inserts:</td><td class=\"num\">{}</td></tr>",
-                self.total_inserts
-            )
-        } else {
-            String::new()
-        };
         let procurement_html = if self.insert_procurement.is_empty() {
             String::new()
         } else {
@@ -1773,7 +1757,6 @@ impl BuildReport {
             <tr><td class=\"lbl\" colspan=\"2\">Platform Density:</td><td class=\"num\" colspan=\"2\">{dens:.2}</td></tr>\n\
             <tr><td class=\"lbl\">Machine:</td><td class=\"num\" colspan=\"3\">{machine}</td></tr>\n\
             <tr><td class=\"lbl\">Material:</td><td>{mat_code}</td><td class=\"num\">{weight:.2}</td><td class=\"num\">Kg</td></tr>\n\
-            {total_inserts_row_html}\n\
           </tbody>\n\
         </table>\n\
       </div>\n\
@@ -1784,7 +1767,6 @@ impl BuildReport {
             <tr><td class=\"lbl\">Handling:</td><td class=\"handling-val\" colspan=\"2\">{handling}</td><td class=\"cur\">{cur}</td></tr>\n\
             <tr><td class=\"lbl\">Printing:</td><td class=\"num build-col\">{print_b}</td><td class=\"num\">{print_p}</td><td class=\"cur\">{cur}</td></tr>\n\
             <tr><td class=\"lbl\">Material:</td><td class=\"num build-col\">{mat_b}</td><td class=\"num\">{mat_p}</td><td class=\"cur\">{cur}</td></tr>\n\
-            {addons_row_html}\n\
             <tr><td class=\"lbl\">Total:</td><td class=\"num build-col\">{tot_b}</td><td class=\"num\">{tot_p}</td><td class=\"cur\">{cur}</td></tr>\n\
             <tr><td class=\"lbl\">Margin:</td><td class=\"num build-col\">{mar_b}</td><td class=\"num\">{mar_p}</td><td class=\"cur\">{cur}</td></tr>\n\
             <tr><td class=\"lbl\">Part:</td><td></td><td class=\"num\">{per_part}</td><td class=\"cur\">{cur}</td></tr>\n\
@@ -1808,13 +1790,11 @@ impl BuildReport {
             n = self.included_parts.len(),
             dens = self.platform_density_pct,
             weight = self.platform_weight_kg,
-            total_inserts_row_html = total_inserts_row_html,
             handling = format_money_1dp(self.handling_cost),
             print_b = format_money_1dp(self.printing_build_cost),
             print_p = format_money_1dp(self.printing_parts_cost),
             mat_b = format_money_1dp(self.material_build_cost),
             mat_p = format_money_1dp(self.material_parts_cost),
-            addons_row_html = addons_row_html,
             tot_b = format_money_1dp(self.total_build_cost),
             tot_p = format_money_1dp(self.total_parts_cost),
             mar_b = format_money_1dp(self.margin_build_price),

@@ -260,8 +260,7 @@ fn build_page_content(
     // Structural rules matching sample.pdf.
     c.set_line_width(0.7);
     // Central vertical divider between metadata and pricing.
-    let divider_bottom_y = if rep.total_inserts > 0 { 531.0 } else { 532.0 };
-    draw_line(&mut c, 305.0, divider_bottom_y, 305.0, 720.0);
+    draw_line(&mut c, 305.0, 532.0, 305.0, 720.0);
     // Main header underline across both columns.
     draw_line(&mut c, 45.0, 682.0, 550.0, 682.0);
     // Short vertical divider between Build and Parts header.
@@ -301,20 +300,6 @@ fn build_page_content(
     draw_text_right(&mut c, b"F1", fs, 264.0, 562.0, &format!("{:.2}", rep.platform_weight_kg));
     draw_text_right(&mut c, b"F1", fs, 298.0, 562.0, "Kg");
 
-    if rep.total_inserts > 0 {
-        c.set_line_width(0.55);
-        draw_line(&mut c, 45.0, 531.0, 305.0, 531.0);
-        draw_text_left(&mut c, b"F1", fs, 45.0, 537.0, "Total Inserts:");
-        draw_text_right(
-            &mut c,
-            b"F1",
-            fs,
-            298.0,
-            537.0,
-            &format!("{}", rep.total_inserts),
-        );
-    }
-
     // Right column headers (Build: | Parts:).
     draw_text_right(&mut c, b"F1", fs, 424.0, 688.0, "Build:");
     draw_text_right(&mut c, b"F1", fs, 496.0, 688.0, "Parts:");
@@ -338,32 +323,22 @@ fn build_page_content(
     draw_text_right(&mut c, b"F1", fs, 498.0, 612.0, &format_money_1dp(rep.material_parts_cost));
     draw_text_right(&mut c, b"F1", fs, 550.0, 612.0, cur);
 
-    // Optional Add-ons row (finishing + threaded inserts) shifts Total/Margin/Part down cleanly.
-    let shift = if rep.addons_total_cost > 0.005 {
-        draw_text_left(&mut c, b"F1", fs, 314.0, 587.0, "Add-ons:");
-        draw_text_centered(&mut c, b"F1", fs, 434.0, 587.0, &format_money_1dp(rep.addons_total_cost));
-        draw_text_right(&mut c, b"F1", fs, 550.0, 587.0, cur);
-        22.0_f32
-    } else {
-        0.0_f32
-    };
-
     // Total row.
-    draw_text_left(&mut c, b"F1", fs, 314.0, 587.0 - shift, "Total:");
-    draw_text_right(&mut c, b"F1", fs, 426.0, 587.0 - shift, &format_money_1dp(rep.total_build_cost));
-    draw_text_right(&mut c, b"F1", fs, 498.0, 587.0 - shift, &format_money_1dp(rep.total_parts_cost));
-    draw_text_right(&mut c, b"F1", fs, 550.0, 587.0 - shift, cur);
+    draw_text_left(&mut c, b"F1", fs, 314.0, 587.0, "Total:");
+    draw_text_right(&mut c, b"F1", fs, 426.0, 587.0, &format_money_1dp(rep.total_build_cost));
+    draw_text_right(&mut c, b"F1", fs, 498.0, 587.0, &format_money_1dp(rep.total_parts_cost));
+    draw_text_right(&mut c, b"F1", fs, 550.0, 587.0, cur);
 
     // Margin row.
-    draw_text_left(&mut c, b"F1", fs, 314.0, 562.0 - shift, "Margin:");
-    draw_text_right(&mut c, b"F1", fs, 426.0, 562.0 - shift, &format_money_1dp(rep.margin_build_price));
-    draw_text_right(&mut c, b"F1", fs, 498.0, 562.0 - shift, &format_money_1dp(rep.margin_parts_price));
-    draw_text_right(&mut c, b"F1", fs, 550.0, 562.0 - shift, cur);
+    draw_text_left(&mut c, b"F1", fs, 314.0, 562.0, "Margin:");
+    draw_text_right(&mut c, b"F1", fs, 426.0, 562.0, &format_money_1dp(rep.margin_build_price));
+    draw_text_right(&mut c, b"F1", fs, 498.0, 562.0, &format_money_1dp(rep.margin_parts_price));
+    draw_text_right(&mut c, b"F1", fs, 550.0, 562.0, cur);
 
     // Per-part row.
-    draw_text_left(&mut c, b"F1", fs, 314.0, 537.0 - shift, "Part:");
-    draw_text_right(&mut c, b"F1", fs, 498.0, 537.0 - shift, &format_money_1dp(rep.per_part_price));
-    draw_text_right(&mut c, b"F1", fs, 550.0, 537.0 - shift, cur);
+    draw_text_left(&mut c, b"F1", fs, 314.0, 537.0, "Part:");
+    draw_text_right(&mut c, b"F1", fs, 498.0, 537.0, &format_money_1dp(rep.per_part_price));
+    draw_text_right(&mut c, b"F1", fs, 550.0, 537.0, cur);
 
     if total_pages > 1 {
         c.set_fill_rgb(0.45, 0.47, 0.52);

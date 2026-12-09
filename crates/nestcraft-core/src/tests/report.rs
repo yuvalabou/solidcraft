@@ -155,9 +155,22 @@ fn part_finishing_and_inserts_flow_to_quote_nestc_and_cleaning_sheet() {
     assert!((rep.inserts_total_cost - 21.60).abs() < 1e-6);
     assert_eq!(rep.total_inserts, 8);
     assert_eq!(rep.insert_procurement, vec![("M3".to_owned(), 8)]);
+    assert!(rep.addons_total_cost > 0.0);
+    assert!(
+        (rep.total_build_cost
+            - (rep.handling_cost + rep.printing_build_cost + rep.material_build_cost))
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (rep.total_parts_cost
+            - (rep.handling_cost + rep.printing_parts_cost + rep.material_parts_cost))
+            .abs()
+            < 1e-6
+    );
     let html = rep.to_html();
-    assert!(html.contains("Add-ons:"));
-    assert!(html.contains("Total Inserts:"));
+    assert!(!html.contains("Add-ons:"));
+    assert!(!html.contains("Total Inserts:"));
     assert!(html.contains("8 total inserts"));
     assert!(html.contains("8&times; M3"));
     let csv = rep.to_csv();

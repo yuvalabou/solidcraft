@@ -184,16 +184,6 @@ impl NestCraftApp {
                                 ui.label("");
                                 ui.label(format!("{:.1} h", rep.est_build_hours));
                                 ui.end_row();
-
-                                if rep.total_inserts > 0 {
-                                    ui.label("Total Inserts:");
-                                    ui.label("");
-                                    ui.label("");
-                                    ui.label(
-                                        egui::RichText::new(format!("{}", rep.total_inserts)).strong(),
-                                    );
-                                    ui.end_row();
-                                }
                             });
 
                         cols[1].label(egui::RichText::new("Quote Breakdown").strong());
@@ -225,14 +215,6 @@ impl NestCraftApp {
                                 ui.label(format_money_1dp(rep.material_parts_cost));
                                 ui.label(&cur);
                                 ui.end_row();
-
-                                if rep.addons_total_cost > 0.005 {
-                                    ui.label("Add-ons:");
-                                    ui.label(format_money_1dp(rep.addons_total_cost));
-                                    ui.label(format_money_1dp(rep.addons_total_cost));
-                                    ui.label(&cur);
-                                    ui.end_row();
-                                }
 
                                 ui.label(egui::RichText::new("Total:").strong());
                                 ui.label(egui::RichText::new(format_money_1dp(rep.total_build_cost)).strong());
