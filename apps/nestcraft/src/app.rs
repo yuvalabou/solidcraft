@@ -576,6 +576,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) gravity_settle_last_result: Option<nestcraft_core::compact::GravitySettleResult>,
     pub(crate) slice_dist: SliceDistPanelState,
     pub(crate) thermal_map_open: bool,
+    pub(crate) thermal_cloud_visible: bool,
     pub(crate) thermal_report: Option<nestcraft_core::thermal::ThermalMapReport>,
     pub(crate) collision_check_active: bool,
     pub(crate) collision_cache: nestcraft_core::collision::CollisionCache,
@@ -1206,6 +1207,7 @@ impl NestCraftApp {
             gravity_settle_last_result: None,
             slice_dist: SliceDistPanelState::default(),
             thermal_map_open: false,
+            thermal_cloud_visible: true,
             thermal_report: None,
             collision_check_active: false,
             collision_cache: nestcraft_core::collision::CollisionCache::new(),
@@ -3814,9 +3816,12 @@ impl NestCraftApp {
                             colors.insert(p.instance_id, nestcraft_core::thermal::thermal_rgba(p.peak_density_pct));
                         }
                         self.scene_cache.thermal_colors = Some(colors);
+                        self.scene_cache.thermal_cloud = self
+                            .thermal_cloud_visible
+                            .then(|| Arc::new(rep.cloud.clone()));
                         self.thermal_report = Some(rep);
                         self.scene_dirty = true;
-                        self.status = "Thermal Map updated (20×20×20 mm local sintered density)".to_owned();
+                        self.status = "Thermal Map updated (volumetric 3D cloud + 20×20×20 mm density)".to_owned();
                     }
                     CalcOutcome::Slice(dist) => {
                         self.slice_dist.cache = Some(dist);
@@ -4058,6 +4063,7 @@ impl NestCraftApp {
             self.start_thermal_map();
         } else {
             self.scene_cache.thermal_colors = None;
+            self.scene_cache.thermal_cloud = None;
             self.thermal_report = None;
             self.status = "Thermal Map disabled".to_owned();
             self.scene_dirty = true;
@@ -4321,6 +4327,8 @@ impl NestCraftApp {
         self.interlock_dirty = false;
         self.slice_dist.cache = None;
         self.slice_dist.dirty = false;
+        self.scene_cache.thermal_colors = None;
+        self.scene_cache.thermal_cloud = None;
         self.thermal_report = None;
         self.stair.report = None;
         self.camera = self.default_camera_for_job();

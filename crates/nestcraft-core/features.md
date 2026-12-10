@@ -36,6 +36,10 @@ Refined feature list and bug fixes for **NestCraft** (`crates/nestcraft-core` + 
 22. **Dogbone (ISO 527) tensile specimen generator:** Add a built-in dogbone specimen generator based on `C:\Users\Degamim-I9\Desktop\SLS_wiki\raw\tools\iso527_generator`.
 23. **Focus tree on selected part(s):** Automatically scroll/expand the project tree to reveal and highlight the currently selected part(s).
 24. **Minimum bounding-box orientation in context menu:** Add an action in the part context menu to rotate the selected part(s) into their minimum-volume/height bounding-box orientation.
+25. **AMT blast hanger generator:** Add an AMT blast hanger design tool similar to the sprue and Sinterbox generators.
+26. **AMT blast pricing & volume rules:** Update AMT blast cost calculations to account for part/batch volume and a minimum order price (not only per-part minimum).
+27. **Dye dipping color-based pricing:** Differentiate dye dipping pricing between **Black** and **any other color**.
+28. **Exclude paint color from automated pricing:** List paint color as a post-process item in the quote/order breakdown, but exclude it from automated price calculations since paint pricing is subjective.
 
 ---
 
@@ -58,6 +62,6 @@ Refined feature list and bug fixes for **NestCraft** (`crates/nestcraft-core` + 
 
 28. **Release pipeline & update notifications:** Set up a release pipeline with in-app update notifications (matching SolidCraft's updater) for deploying across multiple shop/job computers.
 29. **Move Face for insert holes:** Add a **Move Face** tool with multi-hole selection to resize bores/bosses to standard threaded-insert table diameters.
-30. **Volumetric 3D thermal map cloud:** Visualize the thermal map as a bed-filling, near-transparent cloud of ~`2×2` mm voxels where each part's thermal weight is driven by its mass/volume and surrounding powder voids cool off gradually with distance.
+30. ~~**Volumetric 3D thermal map cloud:**~~ *(Implemented)* Visualize the thermal map as a bed-filling, near-transparent cloud of ~`2×2` mm voxels where each part's thermal weight is driven by its mass/volume and surrounding powder voids cool off gradually with distance.
 31. **Per-machine licensing:** Add per-machine license binding to prevent unauthorized redistribution outside authorized computers.
 32. **SLA quoting system:** Dedicated quoting engine for SLA resin builds (resin volume, support material/removal, and post-cure/finishing pricing).

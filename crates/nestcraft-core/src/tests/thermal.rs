@@ -86,3 +86,61 @@ fn thermal_map_flags_solid_cube_hotspot() {
     assert!(rep.peak_density_pct > 50.0, "expected hotspot > 50%, got {}", rep.peak_density_pct);
     assert_eq!(rep.hotspot_part_count, 1);
 }
+
+#[test]
+fn thermal_cloud_weights_by_mass_and_cools_with_distance() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let big_id = job.add_part("Big", cube_mesh(40.0));
+    let small_id = job.add_part("Small", cube_mesh(8.0));
+    // Place far apart so their thermal halos don't overlap.
+    job.add_instance(
+        big_id,
+        [[1.0, 0.0, 0.0, 20.0], [0.0, 1.0, 0.0, 20.0], [0.0, 0.0, 1.0, 0.0]],
+    )
+    .expect("big");
+    job.add_instance(
+        small_id,
+        [[1.0, 0.0, 0.0, 150.0], [0.0, 1.0, 0.0, 180.0], [0.0, 0.0, 1.0, 0.0]],
+    )
+    .expect("small");
+
+    let rep = ThermalMapReport::compute(&job);
+    assert!((rep.cloud.pitch_mm - 2.0).abs() < 0.01, "expected ~2mm pitch, got {}", rep.cloud.pitch_mm);
+    assert!(!rep.cloud.voxels.is_empty());
+
+    let sample_near = |x: f32, y: f32, z: f32| -> f32 {
+        rep.cloud
+            .voxels
+            .iter()
+            .filter(|v| {
+                (v.center_mm[0] - x).abs() <= 2.5
+                    && (v.center_mm[1] - y).abs() <= 2.5
+                    && (v.center_mm[2] - z).abs() <= 2.5
+            })
+            .map(|v| v.heat)
+            .fold(0.0_f32, f32::max)
+    };
+
+    let big_core = sample_near(40.0, 40.0, 20.0);
+    let small_core = sample_near(154.0, 184.0, 4.0);
+    assert!(
+        big_core > small_core + 0.15,
+        "heavier part ({big_core}) must have higher thermal weight than small part ({small_core})"
+    );
+
+    // Powder void cooling outward from Big's +X face at x = 60.0 (y = 40, z = 20).
+    let d2 = sample_near(62.0, 40.0, 20.0);
+    let d6 = sample_near(66.0, 40.0, 20.0);
+    let d12 = sample_near(72.0, 40.0, 20.0);
+    assert!(
+        big_core > d2 && d2 > d6 && d6 > d12,
+        "powder void must cool gradually with distance: core={big_core}, 2mm={d2}, 6mm={d6}, 12mm={d12}"
+    );
+}
+
+#[test]
+fn empty_job_produces_empty_thermal_cloud() {
+    let job = BuildJob::new(MachineProfile::FormigaP110);
+    let rep = ThermalMapReport::compute(&job);
+    assert!(rep.cloud.voxels.is_empty());
+}

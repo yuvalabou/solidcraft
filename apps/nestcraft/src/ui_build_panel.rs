@@ -565,6 +565,7 @@ impl NestCraftApp {
         }
 
         let mut recompute = false;
+        let mut toggle_cloud = false;
         let mut select_part: Option<nestcraft_core::model::InstanceId> = None;
 
         let close_now = draw_analysis_sidebar(
@@ -588,6 +589,22 @@ impl NestCraftApp {
                         );
                     }
                     value_row(ui, "Kernel", &format!("{:.0}×{:.0}×{:.0} mm ({:.1} mm pitch)", rep.kernel_mm, rep.kernel_mm, rep.kernel_mm, rep.pitch_mm));
+                    value_row(
+                        ui,
+                        "Cloud Voxels",
+                        &format!(
+                            "{} ({:.1}×{:.1} mm)",
+                            rep.cloud.voxels.len(),
+                            rep.cloud.render_size_mm,
+                            rep.cloud.render_size_mm
+                        ),
+                    );
+                    if ui
+                        .checkbox(&mut self.thermal_cloud_visible, "Volumetric 3D Cloud")
+                        .changed()
+                    {
+                        toggle_cloud = true;
+                    }
                     value_row(ui, "Peak Density", &format!("{:.1}%", rep.peak_density_pct));
                     value_row(
                         ui,
@@ -641,6 +658,15 @@ impl NestCraftApp {
 
         if close_now {
             self.toggle_thermal_map();
+        } else if toggle_cloud {
+            self.scene_cache.thermal_cloud = if self.thermal_cloud_visible {
+                self.thermal_report
+                    .as_ref()
+                    .map(|rep| std::sync::Arc::new(rep.cloud.clone()))
+            } else {
+                None
+            };
+            self.scene_dirty = true;
         } else if recompute {
             self.start_thermal_map();
             self.scene_dirty = true;

@@ -45,7 +45,9 @@ pub fn mesh_to_shared_tris(mesh: &TriMesh) -> Arc<SharedTris> {
 pub struct SceneCache {
     pub parts: HashMap<PartId, Arc<SharedTris>>,
     pub no_build_zone: Option<(Arc<TriMesh>, Arc<SharedTris>)>,
+    pub unit_cube: Option<Arc<SharedTris>>,
     pub thermal_colors: Option<HashMap<InstanceId, [u8; 4]>>,
+    pub thermal_cloud: Option<Arc<nestcraft_core::thermal::ThermalCloud>>,
     pub boolean_role_colors: Option<HashMap<InstanceId, [u8; 4]>>,
     pub collision_ids: HashSet<InstanceId>,
     pub interlock_ids: HashSet<InstanceId>,
@@ -58,6 +60,56 @@ impl SceneCache {
             .entry(part_id)
             .or_insert_with(|| mesh_to_shared_tris(mesh))
             .clone()
+    }
+
+    fn unit_cube_tris(&mut self) -> Arc<SharedTris> {
+        if let Some(tris) = &self.unit_cube {
+            return tris.clone();
+        }
+        let p = [
+            [-0.5_f32, -0.5, -0.5],
+            [0.5, -0.5, -0.5],
+            [0.5, 0.5, -0.5],
+            [-0.5, 0.5, -0.5],
+            [-0.5, -0.5, 0.5],
+            [0.5, -0.5, 0.5],
+            [0.5, 0.5, 0.5],
+            [-0.5, 0.5, 0.5],
+        ];
+        let tris_idx: [([usize; 3], [f32; 3]); 12] = [
+            ([0, 2, 1], [0.0, 0.0, -1.0]),
+            ([0, 3, 2], [0.0, 0.0, -1.0]),
+            ([4, 5, 6], [0.0, 0.0, 1.0]),
+            ([4, 6, 7], [0.0, 0.0, 1.0]),
+            ([0, 1, 5], [0.0, -1.0, 0.0]),
+            ([0, 5, 4], [0.0, -1.0, 0.0]),
+            ([1, 2, 6], [1.0, 0.0, 0.0]),
+            ([1, 6, 5], [1.0, 0.0, 0.0]),
+            ([2, 3, 7], [0.0, 1.0, 0.0]),
+            ([2, 7, 6], [0.0, 1.0, 0.0]),
+            ([3, 0, 4], [-1.0, 0.0, 0.0]),
+            ([3, 4, 7], [-1.0, 0.0, 0.0]),
+        ];
+        let mut vertices = Vec::with_capacity(12 * 3 * 24);
+        let mut indices = Vec::with_capacity(12 * 3);
+        let mut next_idx = 0_u32;
+        for (idx, n) in tris_idx {
+            for vi in idx {
+                for f in p[vi].into_iter().chain(n) {
+                    vertices.extend_from_slice(&f.to_le_bytes());
+                }
+                indices.push(next_idx);
+                next_idx += 1;
+            }
+        }
+        let tris = Arc::new(SharedTris {
+            vertices,
+            indices,
+            flat: false,
+            bounds: [[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+        });
+        self.unit_cube = Some(tris.clone());
+        tris
     }
 
     fn no_build_zone_tris(&mut self, mesh: &Arc<TriMesh>) -> Arc<SharedTris> {
@@ -330,7 +382,45 @@ pub fn build_gpu_scene_with_exclude(
         append_no_build_zone(&mut scene, job, tokens, cache, pal.oob);
     }
 
+    if let Some(cloud) = cache.thermal_cloud.clone()
+        && !cloud.voxels.is_empty()
+    {
+        let cube_tris = cache.unit_cube_tris();
+        append_thermal_cloud(&mut scene, &cloud, cube_tris);
+    }
+
     scene
+}
+
+/// Append a near-transparent volumetric 3D thermal cloud of voxel cubes into `scene`.
+fn append_thermal_cloud(
+    scene: &mut GpuScene,
+    cloud: &nestcraft_core::thermal::ThermalCloud,
+    cube_tris: Arc<SharedTris>,
+) {
+    const BUCKETS: usize = 64;
+    const MAX_ALPHA: u8 = 48;
+    let mut palette = [PaletteIndex(0); BUCKETS];
+    for (i, slot) in palette.iter_mut().enumerate() {
+        let heat = i as f32 / (BUCKETS - 1) as f32;
+        *slot = scene.color(nestcraft_core::thermal::thermal_cloud_rgba(heat, MAX_ALPHA));
+    }
+
+    let mut mesh = new_instanced_mesh(
+        0x5448_4552_4d41_4c01,
+        cube_tris,
+        InstanceLook::Faded,
+        true,
+    );
+    mesh.instances.reserve(cloud.voxels.len() * 64);
+    for v in &cloud.voxels {
+        let s = v.size_mm;
+        let [cx, cy, cz] = v.center_mm;
+        let rows = [[s, 0.0, 0.0, cx], [0.0, s, 0.0, cy], [0.0, 0.0, s, cz]];
+        let bucket = ((v.heat.clamp(0.0, 1.0) * (BUCKETS - 1) as f32).round() as usize).min(BUCKETS - 1);
+        mesh.place(rows, palette[bucket]);
+    }
+    scene.instanced.push(mesh);
 }
 
 /// Build a [`GpuScene`] containing only `target` at its current transform for [`solidcraft_viewport_gpu::view::MovingLayer`].

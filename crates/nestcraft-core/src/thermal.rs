@@ -20,6 +20,28 @@ pub struct PartThermalReport {
     pub hotspot_xyz: [f32; 3],
 }
 
+/// A single voxel sample in the volumetric 3D thermal cloud.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThermalCloudVoxel {
+    /// World-space center `[x, y, z]` in millimetres.
+    pub center_mm: [f32; 3],
+    /// Side length of this voxel cube in millimetres (~2.0 mm, or coarsened on very large beds).
+    pub size_mm: f32,
+    /// Normalized thermal intensity in `0.0..=1.0` (`0.0` = cool powder, `1.0` = peak hotspot).
+    pub heat: f32,
+}
+
+/// Sparse volumetric 3D thermal cloud covering the active build bed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ThermalCloud {
+    /// Computation voxel pitch in millimetres (nominally `2.0` mm).
+    pub pitch_mm: f32,
+    /// Emitted voxel cube size in millimetres (`>= pitch_mm`).
+    pub render_size_mm: f32,
+    /// Non-cool voxels (`heat >= 0.04`) for near-transparent volumetric rendering.
+    pub voxels: Vec<ThermalCloudVoxel>,
+}
+
 /// Chamber-wide 3D thermal density map result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThermalMapReport {
@@ -37,6 +59,33 @@ pub struct ThermalMapReport {
     pub excluded_oob_count: usize,
     /// Per-part thermal summaries sorted hottest-first.
     pub parts: Vec<PartThermalReport>,
+    /// Volumetric 3D thermal cloud (~2×2 mm voxels) with mass-weighted sources and powder cooling.
+    pub cloud: ThermalCloud,
+}
+
+/// Map normalized volumetric cloud heat (`0.0..=1.0`) to a near-transparent RGBA color.
+pub fn thermal_cloud_rgba(heat: f32, max_alpha: u8) -> [u8; 4] {
+    let t = heat.clamp(0.0, 1.0);
+    let (c0, c1, u) = if t < 0.35 {
+        ([59.0_f32, 130.0, 246.0], [34.0_f32, 197.0, 94.0], t / 0.35)
+    } else if t < 0.68 {
+        ([34.0_f32, 197.0, 94.0], [245.0_f32, 158.0, 11.0], (t - 0.35) / 0.33)
+    } else {
+        ([245.0_f32, 158.0, 11.0], [239.0_f32, 68.0, 68.0], (t - 0.68) / 0.32)
+    };
+    let alpha = if max_alpha == 0 {
+        0
+    } else {
+        (t.powf(0.85) * f32::from(max_alpha))
+            .round()
+            .clamp(4.0, f32::from(max_alpha)) as u8
+    };
+    [
+        (c0[0] + (c1[0] - c0[0]) * u).round() as u8,
+        (c0[1] + (c1[1] - c0[1]) * u).round() as u8,
+        (c0[2] + (c1[2] - c0[2]) * u).round() as u8,
+        alpha,
+    ]
 }
 
 /// Map a local sintered density percentage (`0..=100`) to an RGBA color ramp.
@@ -67,43 +116,21 @@ impl ThermalMapReport {
     /// Compute a 20×20×20 mm sliding-box thermal density map with optional `(done, total)` progress callback.
     pub fn compute_with_progress(job: &BuildJob, progress: Option<&dyn Fn(usize, usize)>) -> Self {
         const KERNEL_MM: f32 = 20.0;
+        const CLOUD_TARGET_PITCH_MM: f32 = 2.0;
+        const MAX_AXIS_CELLS: usize = 240;
+
         let ([min_x, min_y], [max_x, max_y]) = job.bed_xy_bounds();
         let min_z = job.min_z_mm;
-        let max_z = job.machine.size_mm()[2];
-        let span_x = (max_x - min_x).max(10.0);
-        let span_y = (max_y - min_y).max(10.0);
-        let span_z = (max_z - min_z).max(10.0);
+        let machine_max_z = job.machine.size_mm()[2];
 
-        // Keep grid <= 100 cells per axis for instant interactive response.
-        let max_span = span_x.max(span_y).max(span_z);
-        let pitch = (max_span / 96.0).max(5.0);
-        let nx = ((span_x / pitch).ceil() as usize).clamp(1, 100);
-        let ny = ((span_y / pitch).ceil() as usize).clamp(1, 100);
-        let nz = ((span_z / pitch).ceil() as usize).clamp(1, 100);
-
-        let total_cells = nx * ny * nz;
-        // Binary global occupancy; per-part membership lives in `IncludedPart::voxels`.
-        let mut occ = vec![0u8; total_cells];
-        let mut excluded_oob_count = 0usize;
-
-        struct IncludedPart {
-            instance_id: InstanceId,
-            name: String,
-            sum_density: f64,
-            voxel_count: usize,
-            peak_density_pct: f32,
-            hotspot_xyz: [f32; 3],
-            voxels: Vec<u32>,
-        }
-
-        let mut included: Vec<IncludedPart> = Vec::new();
         let total_insts = job.instances.len().max(1);
         if let Some(cb) = progress {
             cb(0, total_insts);
         }
 
-        // Collect the parts to voxelize, then voxelize them in parallel (pure per-part work).
+        let mut excluded_oob_count = 0usize;
         let mut work = Vec::new();
+        let mut highest_part_z = min_z + 10.0;
         for inst in &job.instances {
             if !job.is_instance_visible(inst) {
                 continue;
@@ -116,9 +143,39 @@ impl ThermalMapReport {
                 excluded_oob_count += 1;
                 continue;
             }
+            highest_part_z = highest_part_z.max(wb[1][2]);
             work.push((inst, proto, wb));
         }
 
+        let max_z = (highest_part_z + 20.0).min(machine_max_z).max(min_z + 10.0);
+        let span_x = (max_x - min_x).max(10.0);
+        let span_y = (max_y - min_y).max(10.0);
+        let span_z = (max_z - min_z).max(10.0);
+
+        // Target ~2×2 mm voxels for volumetric thermal cloud, capped at 240 cells per axis.
+        let max_span = span_x.max(span_y).max(span_z);
+        let pitch = (max_span / MAX_AXIS_CELLS as f32).max(CLOUD_TARGET_PITCH_MM);
+        let nx = ((span_x / pitch).ceil() as usize).clamp(1, MAX_AXIS_CELLS);
+        let ny = ((span_y / pitch).ceil() as usize).clamp(1, MAX_AXIS_CELLS);
+        let nz = ((span_z / pitch).ceil() as usize).clamp(1, MAX_AXIS_CELLS);
+
+        let total_cells = nx * ny * nz;
+        // Binary global occupancy; per-part membership lives in `IncludedPart::voxels`.
+        let mut occ = vec![0u8; total_cells];
+
+        struct IncludedPart {
+            instance_id: InstanceId,
+            name: String,
+            sum_density: f64,
+            voxel_count: usize,
+            peak_density_pct: f32,
+            hotspot_xyz: [f32; 3],
+            voxels: Vec<u32>,
+        }
+
+        let mut included: Vec<IncludedPart> = Vec::new();
+
+        // Voxelize all included parts in parallel.
         let voxel_lists: Vec<Vec<u32>> = work
             .par_iter()
             .map(|(inst, proto, wb)| {
@@ -137,9 +194,20 @@ impl ThermalMapReport {
             cb(total_insts, total_insts);
         }
 
+        let sintered_density = crate::report::material_by_id(&job.material_id).sintered_density_g_cm3 as f32;
+        let voxel_vol_cm3 = (pitch * pitch * pitch) / 1000.0;
+        let mut heat_source = vec![0.0_f32; total_cells];
+
         for ((inst, proto, wb), voxels) in work.iter().zip(voxel_lists) {
+            let part_mass_g = (voxels.len() as f32) * voxel_vol_cm3 * sintered_density;
+            // Mass/volume-driven thermal weight in [0.25, 1.0].
+            let mass_weight = (0.25 + 0.75 * (1.0 - (-part_mass_g / 80.0).exp())).clamp(0.25, 1.0);
             for &flat in &voxels {
-                occ[flat as usize] = 1;
+                let idx = flat as usize;
+                occ[idx] = 1;
+                if mass_weight > heat_source[idx] {
+                    heat_source[idx] = mass_weight;
+                }
             }
             included.push(IncludedPart {
                 instance_id: inst.id,
@@ -165,8 +233,15 @@ impl ThermalMapReport {
                 hotspot_part_count: 0,
                 excluded_oob_count,
                 parts: Vec::new(),
+                cloud: ThermalCloud {
+                    pitch_mm: pitch,
+                    render_size_mm: pitch,
+                    voxels: Vec::new(),
+                },
             };
         }
+
+        let cloud = build_thermal_cloud(&heat_source, [min_x, min_y, min_z], pitch, [nx, ny, nz]);
 
         // Build 3D prefix sum over binary occupancy (1 if occupied, 0 if empty).
         let pref = PrefixSum3D::from_fn(nx, ny, nz, |x, y, z| u32::from(occ[(z * ny + y) * nx + x] != 0));
@@ -230,7 +305,150 @@ impl ThermalMapReport {
             hotspot_part_count,
             excluded_oob_count,
             parts,
+            cloud,
         }
+    }
+}
+
+/// Diffuse mass-weighted part heat sources into surrounding powder voids so cooling is gradual.
+fn build_thermal_cloud(
+    heat_source: &[f32],
+    origin: [f32; 3],
+    pitch: f32,
+    dims: [usize; 3],
+) -> ThermalCloud {
+    const DIFFUSION_PASSES: usize = 6;
+    const MIN_VISIBLE_HEAT: f32 = 0.04;
+    const MAX_CLOUD_VOXELS: usize = 80_000;
+
+    let [nx, ny, nz] = dims;
+    let total = nx * ny * nz;
+    if total == 0 {
+        return ThermalCloud {
+            pitch_mm: pitch,
+            render_size_mm: pitch,
+            voxels: Vec::new(),
+        };
+    }
+
+    let mut cur = heat_source.to_vec();
+    let mut tmp = vec![0.0_f32; total];
+    let slice_len = nx * ny;
+
+    for _ in 0..DIFFUSION_PASSES {
+        // X pass (parallel over Z-Y rows)
+        tmp.par_chunks_mut(nx)
+            .enumerate()
+            .for_each(|(row, dst)| {
+                let src = &cur[row * nx..(row + 1) * nx];
+                for x in 0..nx {
+                    let l = if x > 0 { src[x - 1] } else { 0.0 };
+                    let c = src[x];
+                    let r = if x + 1 < nx { src[x + 1] } else { 0.0 };
+                    dst[x] = (l + c + r) * (1.0 / 3.0);
+                }
+            });
+
+        // Y pass (parallel over Z slices)
+        cur.par_chunks_mut(slice_len)
+            .enumerate()
+            .for_each(|(z, dst_slice)| {
+                let src_slice = &tmp[z * slice_len..(z + 1) * slice_len];
+                for y in 0..ny {
+                    let y0 = y.saturating_sub(1);
+                    let y2 = (y + 1).min(ny - 1);
+                    for x in 0..nx {
+                        let u = if y > 0 { src_slice[y0 * nx + x] } else { 0.0 };
+                        let c = src_slice[y * nx + x];
+                        let d = if y + 1 < ny { src_slice[y2 * nx + x] } else { 0.0 };
+                        dst_slice[y * nx + x] = (u + c + d) * (1.0 / 3.0);
+                    }
+                }
+            });
+
+        // Z pass + anchor solid part voxels at their mass-weighted heat source.
+        tmp.par_chunks_mut(slice_len)
+            .enumerate()
+            .for_each(|(z, dst_slice)| {
+                let base = z * slice_len;
+                for i in 0..slice_len {
+                    let b = if z > 0 { cur[(z - 1) * slice_len + i] } else { 0.0 };
+                    let c = cur[base + i];
+                    let f = if z + 1 < nz { cur[(z + 1) * slice_len + i] } else { 0.0 };
+                    let diffused = (b + c + f) * (1.0 / 3.0);
+                    dst_slice[i] = diffused.max(heat_source[base + i]);
+                }
+            });
+
+        std::mem::swap(&mut cur, &mut tmp);
+    }
+
+    // Collect sparse active voxels; downsample 2×2×2 if exceeding render budget.
+    let mut step = 1usize;
+    let mut grid = cur;
+    let (mut gnx, mut gny, mut gnz) = (nx, ny, nz);
+
+    loop {
+        let active_count = grid.par_iter().filter(|&&h| h >= MIN_VISIBLE_HEAT).count();
+        if active_count <= MAX_CLOUD_VOXELS || (gnx <= 1 && gny <= 1 && gnz <= 1) {
+            let render_size_mm = pitch * step as f32;
+            let mut voxels = Vec::with_capacity(active_count);
+            for z in 0..gnz {
+                let cz = origin[2] + (z as f32 + 0.5) * render_size_mm;
+                for y in 0..gny {
+                    let cy = origin[1] + (y as f32 + 0.5) * render_size_mm;
+                    let row = (z * gny + y) * gnx;
+                    for x in 0..gnx {
+                        let heat = grid[row + x];
+                        if heat >= MIN_VISIBLE_HEAT {
+                            voxels.push(ThermalCloudVoxel {
+                                center_mm: [origin[0] + (x as f32 + 0.5) * render_size_mm, cy, cz],
+                                size_mm: render_size_mm,
+                                heat: heat.clamp(0.0, 1.0),
+                            });
+                        }
+                    }
+                }
+            }
+            return ThermalCloud {
+                pitch_mm: pitch,
+                render_size_mm,
+                voxels,
+            };
+        }
+
+        let nnx = gnx.div_ceil(2);
+        let nny = gny.div_ceil(2);
+        let nnz = gnz.div_ceil(2);
+        let mut next = vec![0.0_f32; nnx * nny * nnz];
+        for z in 0..nnz {
+            for y in 0..nny {
+                for x in 0..nnx {
+                    let mut sum = 0.0_f32;
+                    let mut cnt = 0_u32;
+                    for dz in 0..2 {
+                        let sz = z * 2 + dz;
+                        if sz >= gnz { continue; }
+                        for dy in 0..2 {
+                            let sy = y * 2 + dy;
+                            if sy >= gny { continue; }
+                            for dx in 0..2 {
+                                let sx = x * 2 + dx;
+                                if sx >= gnx { continue; }
+                                sum += grid[(sz * gny + sy) * gnx + sx];
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    next[(z * nny + y) * nnx + x] = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
+                }
+            }
+        }
+        grid = next;
+        gnx = nnx;
+        gny = nny;
+        gnz = nnz;
+        step *= 2;
     }
 }
 
