@@ -151,6 +151,7 @@ impl CleaningSheet {
         config: CleaningSheetConfig,
         material_name: Option<&str>,
     ) -> Self {
+        let sinterbox_groups = job.sinterbox_group_summaries();
         let group_names: HashMap<GroupId, String> = job
             .groups
             .iter()
@@ -159,6 +160,7 @@ impl CleaningSheet {
 
         let mut items: Vec<CleaningSheetItem> = Vec::new();
         let mut grouped_index: HashMap<GroupKey, usize> = HashMap::new();
+        let mut sinterbox_index: HashMap<GroupId, usize> = HashMap::new();
         let mut total_instances = 0usize;
 
         for inst in &job.instances {
@@ -182,6 +184,56 @@ impl CleaningSheet {
             let Some(proto) = job.part(inst.part_id) else {
                 continue;
             };
+
+            let wb = inst.mesh_world_bounds(&proto.mesh);
+            let size_mm = [
+                (wb[1][0] - wb[0][0]).max(0.0),
+                (wb[1][1] - wb[0][1]).max(0.0),
+                (wb[1][2] - wb[0][2]).max(0.0),
+            ];
+            let vol_cm3 = proto.mesh.volume_mm3 / 1_000.0;
+            let group_name = inst.group_id.and_then(|gid| group_names.get(&gid).cloned());
+
+            if let Some((gid, sb)) = inst
+                .group_id
+                .and_then(|gid| sinterbox_groups.get(&gid).map(|sb| (gid, *sb)))
+            {
+                if let Some(&idx) = sinterbox_index.get(&gid) {
+                    if let Some(existing) = items.get_mut(idx) {
+                        existing.instance_ids.push(inst.id);
+                        existing.volume_cm3 += vol_cm3;
+                        if inst.id == sb.cage_instance_id {
+                            existing.part_id = inst.part_id;
+                            existing.representative_transform = inst.transform;
+                            existing.size_mm = size_mm;
+                            existing.color_rgb = inst.color;
+                        }
+                    }
+                    continue;
+                }
+                sinterbox_index.insert(gid, items.len());
+                total_instances += 1;
+                let base_name = group_name.clone().unwrap_or_else(|| proto.name.clone());
+                let mut badges = proto.quoting.badges();
+                badges.push(format!("×{} enclosed", sb.enclosed_count));
+                items.push(CleaningSheetItem {
+                    part_id: inst.part_id,
+                    instance_ids: vec![inst.id],
+                    representative_transform: inst.transform,
+                    name: format!("{base_name} (×{})", sb.enclosed_count),
+                    group_name,
+                    color_rgb: inst.color,
+                    qty: 1,
+                    size_mm,
+                    volume_cm3: vol_cm3,
+                    finishing_badges: badges,
+                    shop_notes: proto.quoting.shop_notes.trim().to_owned(),
+                    thumb_primary_png: Vec::new(),
+                    thumb_secondary_png: None,
+                });
+                continue;
+            }
+
             total_instances += 1;
 
             if config.group_identical {
@@ -196,13 +248,6 @@ impl CleaningSheet {
                 grouped_index.insert(key, items.len());
             }
 
-            let wb = inst.mesh_world_bounds(&proto.mesh);
-            let size_mm = [
-                (wb[1][0] - wb[0][0]).max(0.0),
-                (wb[1][1] - wb[0][1]).max(0.0),
-                (wb[1][2] - wb[0][2]).max(0.0),
-            ];
-            let group_name = inst.group_id.and_then(|gid| group_names.get(&gid).cloned());
             items.push(CleaningSheetItem {
                 part_id: inst.part_id,
                 instance_ids: vec![inst.id],
@@ -212,7 +257,7 @@ impl CleaningSheet {
                 color_rgb: inst.color,
                 qty: 1,
                 size_mm,
-                volume_cm3: proto.mesh.volume_mm3 / 1_000.0,
+                volume_cm3: vol_cm3,
                 finishing_badges: proto.quoting.badges(),
                 shop_notes: proto.quoting.shop_notes.trim().to_owned(),
                 thumb_primary_png: Vec::new(),

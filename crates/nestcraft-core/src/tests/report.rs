@@ -751,3 +751,49 @@ fn estimate_build_hours_handles_zero_and_positive_heights() {
     // 45 mm / 15 mm/hr = 3.0 hr + 1.5 hr setup = 4.5 hr
     assert!((estimate_build_hours(45.0, &cfg) - 4.5).abs() < 1e-9);
 }
+
+#[test]
+fn sinterbox_groups_cage_and_enclosed_parts_as_single_unit_with_qty() {
+    use crate::cleaning_sheet::{CleaningSheet, CleaningSheetConfig, CleaningSheetScope};
+    use crate::model::transform_from_translation_euler_deg;
+    use crate::sinterbox::{SinterboxConfig, create_sinterbox};
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Clip", box_mesh(12.0, 12.0, 10.0));
+    let i1 = job
+        .add_instance(
+            pid,
+            transform_from_translation_euler_deg([40.0, 40.0, 5.0], [0.0, 0.0, 0.0]),
+        )
+        .expect("i1");
+    let i2 = job
+        .add_instance(
+            pid,
+            transform_from_translation_euler_deg([60.0, 40.0, 5.0], [0.0, 0.0, 0.0]),
+        )
+        .expect("i2");
+    let cfg = SinterboxConfig {
+        label_enabled: false,
+        ..Default::default()
+    };
+    let _res = create_sinterbox(&mut job, &[i1, i2], &cfg, None).expect("create sinterbox");
+
+    let rep = BuildReport::generate(&job);
+    assert_eq!(rep.included_parts.len(), 1);
+    assert_eq!(rep.quote_lines.len(), 1);
+    assert_eq!(rep.quote_lines[0].qty, 1);
+    assert!(rep.quote_lines[0].name.contains("×2"));
+
+    let sheet = CleaningSheet::collect(
+        &job,
+        &std::collections::HashSet::new(),
+        "SinterboxBed".to_owned(),
+        CleaningSheetConfig {
+            scope: CleaningSheetScope::AllVisible,
+            ..Default::default()
+        },
+    );
+    assert_eq!(sheet.items.len(), 1);
+    assert_eq!(sheet.total_instances, 1);
+    assert!(sheet.items[0].name.contains("×2"));
+}

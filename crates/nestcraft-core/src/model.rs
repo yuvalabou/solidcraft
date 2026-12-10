@@ -33,6 +33,13 @@ pub struct PartId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InstanceId(pub u32);
 
+/// Summary of a Sinterbox group: its cage instance ID and enclosed part count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SinterboxGroupSummary {
+    pub cage_instance_id: InstanceId,
+    pub enclosed_count: usize,
+}
+
 /// Unique identifier for a hierarchical project tree group in a [`BuildJob`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GroupId(pub u32);
@@ -1632,6 +1639,54 @@ impl BuildJob {
         };
         group.hidden = hidden;
         true
+    }
+
+    /// Identify groups that represent a Sinterbox cage enclosing one or more parts.
+    ///
+    /// A group qualifies when its name starts with `"Sinterbox"` (case-insensitive) and it
+    /// contains a cage instance whose part name starts with `"Sinterbox"` plus at least one
+    /// other non-cage instance.
+    #[must_use]
+    pub fn sinterbox_group_summaries(&self) -> std::collections::HashMap<GroupId, SinterboxGroupSummary> {
+        let mut by_group: std::collections::HashMap<GroupId, (Option<InstanceId>, usize)> =
+            std::collections::HashMap::new();
+        for g in &self.groups {
+            if g.name.trim_start().to_ascii_lowercase().starts_with("sinterbox") {
+                by_group.insert(g.id, (None, 0));
+            }
+        }
+        if by_group.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        for inst in &self.instances {
+            let Some(gid) = inst.group_id else {
+                continue;
+            };
+            let Some((cage_id, enclosed)) = by_group.get_mut(&gid) else {
+                continue;
+            };
+            let is_cage = self.part(inst.part_id).is_some_and(|p| {
+                p.name.trim_start().to_ascii_lowercase().starts_with("sinterbox")
+            });
+            if is_cage && cage_id.is_none() {
+                *cage_id = Some(inst.id);
+            } else {
+                *enclosed += 1;
+            }
+        }
+        by_group
+            .into_iter()
+            .filter_map(|(gid, (cage_id, enclosed_count))| {
+                let cage_instance_id = cage_id?;
+                (enclosed_count > 0).then_some((
+                    gid,
+                    SinterboxGroupSummary {
+                        cage_instance_id,
+                        enclosed_count,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Assign or clear an instance's group membership.

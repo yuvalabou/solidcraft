@@ -1069,8 +1069,16 @@ impl BuildReport {
             ins_cost_per_part: f64,
         }
 
+        let sinterbox_groups = job.sinterbox_group_summaries();
+        let group_names: HashMap<crate::model::GroupId, String> = job
+            .groups
+            .iter()
+            .map(|g| (g.id, g.name.clone()))
+            .collect();
+
         let mut part_groups: Vec<PartGroup> = Vec::new();
         let mut group_index: HashMap<u32, usize> = HashMap::new();
+        let mut sinterbox_index: HashMap<crate::model::GroupId, usize> = HashMap::new();
         let mut included_part_group_indices: Vec<usize> = Vec::new();
 
         for inst in &job.instances {
@@ -1087,27 +1095,72 @@ impl BuildReport {
                 continue;
             }
 
-            let idx = if let Some(&existing_idx) = group_index.get(&inst.part_id.0) {
+            let vol_cm3 = proto.mesh.volume_mm3 / 1_000.0;
+            let area_cm2 = proto.mesh.surface_area_mm2 / 100.0;
+            let is_manifold = manifold::analyze_mesh(&proto.mesh).is_watertight_manifold();
+            let lb = proto.mesh.bounds;
+            let inst_size = [
+                lb[1][0] - lb[0][0],
+                lb[1][1] - lb[0][1],
+                lb[1][2] - lb[0][2],
+            ];
+
+            let sb_match = inst
+                .group_id
+                .and_then(|gid| sinterbox_groups.get(&gid).map(|sb| (gid, *sb)));
+
+            let (idx, emit_row) = if let Some((gid, sb)) = sb_match {
+                if let Some(&existing_idx) = sinterbox_index.get(&gid) {
+                    if let Some(g) = part_groups.get_mut(existing_idx) {
+                        g.volume_cm3 += vol_cm3;
+                        g.area_cm2 += area_cm2;
+                        g.is_manifold &= is_manifold;
+                        if inst.id == sb.cage_instance_id {
+                            g.part_id = inst.part_id.0;
+                            g.size_mm = inst_size;
+                            g.quoting = proto.quoting.clone();
+                        }
+                    }
+                    (existing_idx, false)
+                } else {
+                    let g_name = group_names
+                        .get(&gid)
+                        .cloned()
+                        .unwrap_or_else(|| proto.name.clone());
+                    let display_name = format!("{g_name} (×{})", sb.enclosed_count);
+                    let mut badges = proto.quoting.badges();
+                    badges.push(format!("×{} enclosed", sb.enclosed_count));
+                    let new_idx = part_groups.len();
+                    sinterbox_index.insert(gid, new_idx);
+                    part_groups.push(PartGroup {
+                        part_id: inst.part_id.0,
+                        name: display_name,
+                        qty: 1,
+                        size_mm: inst_size,
+                        volume_cm3: vol_cm3,
+                        area_cm2,
+                        is_manifold,
+                        finishing_badges: badges,
+                        quoting: proto.quoting.clone(),
+                        addon_items: Vec::new(),
+                        fin_cost_per_part: 0.0,
+                        ins_cost_per_part: 0.0,
+                    });
+                    (new_idx, true)
+                }
+            } else if let Some(&existing_idx) = group_index.get(&inst.part_id.0) {
                 if let Some(g) = part_groups.get_mut(existing_idx) {
                     g.qty += 1;
                 }
-                existing_idx
+                (existing_idx, true)
             } else {
-                let vol_cm3 = proto.mesh.volume_mm3 / 1_000.0;
-                let area_cm2 = proto.mesh.surface_area_mm2 / 100.0;
-                let is_manifold = manifold::analyze_mesh(&proto.mesh).is_watertight_manifold();
-                let lb = proto.mesh.bounds;
                 let new_idx = part_groups.len();
                 group_index.insert(inst.part_id.0, new_idx);
                 part_groups.push(PartGroup {
                     part_id: inst.part_id.0,
                     name: proto.name.clone(),
                     qty: 1,
-                    size_mm: [
-                        lb[1][0] - lb[0][0],
-                        lb[1][1] - lb[0][1],
-                        lb[1][2] - lb[0][2],
-                    ],
+                    size_mm: inst_size,
                     volume_cm3: vol_cm3,
                     area_cm2,
                     is_manifold,
@@ -1117,15 +1170,8 @@ impl BuildReport {
                     fin_cost_per_part: 0.0,
                     ins_cost_per_part: 0.0,
                 });
-                new_idx
+                (new_idx, true)
             };
-
-            let Some(group) = part_groups.get(idx) else {
-                continue;
-            };
-            let vol_cm3 = group.volume_cm3;
-            let area_cm2 = group.area_cm2;
-            let is_manifold = group.is_manifold;
 
             for ins in &proto.quoting.inserts {
                 if ins.qty_per_part > 0 {
@@ -1146,24 +1192,25 @@ impl BuildReport {
                 union_min[k] = union_min[k].min(f64::from(wb[0][k]));
                 union_max[k] = union_max[k].max(f64::from(wb[1][k]));
             }
-            included_parts.push(ReportPartRow {
-                instance_id: inst.id.0,
-                name: proto.name.clone(),
-                size_mm: [
-                    wb[1][0] - wb[0][0],
-                    wb[1][1] - wb[0][1],
-                    wb[1][2] - wb[0][2],
-                ],
-                volume_cm3: vol_cm3,
-                area_cm2,
-                min_z_mm: wb[0][2],
-                max_z_mm: wb[1][2],
-                is_manifold,
-                finishing_badges: group.finishing_badges.clone(),
-                addons_cost: 0.0,
-                unit_price: 0.0,
-            });
-            included_part_group_indices.push(idx);
+            if emit_row {
+                let Some(group) = part_groups.get(idx) else {
+                    continue;
+                };
+                included_parts.push(ReportPartRow {
+                    instance_id: inst.id.0,
+                    name: group.name.clone(),
+                    size_mm: group.size_mm,
+                    volume_cm3: vol_cm3,
+                    area_cm2,
+                    min_z_mm: wb[0][2],
+                    max_z_mm: wb[1][2],
+                    is_manifold,
+                    finishing_badges: group.finishing_badges.clone(),
+                    addons_cost: 0.0,
+                    unit_price: 0.0,
+                });
+                included_part_group_indices.push(idx);
+            }
         }
 
         let n = included_parts.len();
