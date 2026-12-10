@@ -728,6 +728,35 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert!(app.load_task.is_none());
         assert_eq!(app.job.instances.len(), 2);
         assert!(app.below_zero_import_dialog.is_empty());
+        assert!(app.thin_wall_warnings.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_import_warns_on_thin_wall_below_0_6mm() {
+        let dir = std::env::temp_dir().join(format!("nestcraft_thin_wall_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let thin_stl = dir.join("thin_fin.stl");
+        let mesh = nestcraft_core::primitives::box_mesh(20.0, 20.0, 0.4).expect("thin box");
+        let bytes = nestcraft_core::io::stl::write_binary_stl(&mesh, None).expect("stl");
+        assert!(std::fs::write(&thin_stl, bytes).is_ok());
+
+        let mut app = NestCraftApp::new();
+        let ctx = egui::Context::default();
+        app.start_import_files(vec![thin_stl], &ctx);
+        for _ in 0..200 {
+            app.poll_load_task(&ctx);
+            if app.load_task.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.load_task.is_none());
+        assert_eq!(app.thin_wall_warnings.len(), 1);
+        assert_eq!(app.thin_wall_warnings[0].1, "thin_fin");
+        assert!((app.thin_wall_warnings[0].2 - 0.4).abs() < 0.02);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

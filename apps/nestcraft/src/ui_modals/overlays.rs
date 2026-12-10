@@ -365,6 +365,82 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn draw_thin_wall_warning_banner(&mut self, ctx: &egui::Context, t: &Tokens) {
+        if self.thin_wall_warnings.is_empty() {
+            return;
+        }
+        let count = self.thin_wall_warnings.len();
+        let min_mm = self
+            .thin_wall_warnings
+            .iter()
+            .map(|(_, _, mm)| *mm)
+            .fold(f32::INFINITY, f32::min);
+        let first_name = self.thin_wall_warnings[0].1.as_str();
+        let summary = if count == 1 {
+            format!(
+                "Thin wall (< {:.1} mm) detected in '{}' (min {:.2} mm)",
+                nestcraft_core::measure::IMPORT_THIN_WALL_THRESHOLD_MM,
+                first_name,
+                min_mm,
+            )
+        } else {
+            format!(
+                "Thin walls (< {:.1} mm) detected in {count} imported parts (min {:.2} mm)",
+                nestcraft_core::measure::IMPORT_THIN_WALL_THRESHOLD_MM,
+                min_mm,
+            )
+        };
+
+        let mut open_heatmap = false;
+        let mut dismiss = false;
+
+        egui::Area::new(egui::Id::NULL.with("sls_thin_wall_import_banner"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 52.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(t.dialog_footer)
+                    .stroke(egui::Stroke::new(1.5, t.warning))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(summary)
+                                    .size(t.font_small)
+                                    .color(t.warning)
+                                    .strong(),
+                            );
+                            ui.add_space(6.0);
+                            if button(ui, "Wall Heatmap", Button::Primary).clicked() {
+                                open_heatmap = true;
+                            }
+                            if button(ui, "Dismiss", Button::Small).clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+
+        if open_heatmap {
+            let ids: Vec<nestcraft_core::model::InstanceId> = self
+                .thin_wall_warnings
+                .iter()
+                .map(|(id, _, _)| *id)
+                .filter(|id| self.job.instances.iter().any(|i| i.id == *id))
+                .collect();
+            self.thin_wall_warnings.clear();
+            if !ids.is_empty() {
+                self.select_instances(&ids);
+                self.open_measure_studio(Some(
+                    crate::ui_modals::measure::MeasureToolMode::ThicknessHeatmap,
+                ));
+            }
+        } else if dismiss {
+            self.thin_wall_warnings.clear();
+        }
+    }
+
     pub(crate) fn draw_load_progress_modal(&self, ctx: &egui::Context) {
         let Some(task) = &self.load_task else {
             return;

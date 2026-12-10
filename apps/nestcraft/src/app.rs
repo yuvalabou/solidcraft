@@ -58,8 +58,8 @@ pub(crate) struct BoxSelectState {
 }
 
 pub(crate) enum ImportedKind {
-    Stl(Arc<TriMesh>, Arc<SharedTris>),
-    ThreeMf(Vec<(ThreeMfLoadedItem, Arc<SharedTris>)>),
+    Stl(Arc<TriMesh>, Arc<SharedTris>, Option<f32>),
+    ThreeMf(Vec<(ThreeMfLoadedItem, Arc<SharedTris>, Option<f32>)>),
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +96,7 @@ pub(crate) struct ActiveLoadTask {
     pub(crate) imported_files: usize,
     pub(crate) imported_items: usize,
     pub(crate) below_zero_instances: Vec<(InstanceId, f32)>,
+    pub(crate) thin_wall_instances: Vec<(InstanceId, String, f32)>,
     pub(crate) pushed_undo: bool,
     pub(crate) errors: Vec<String>,
 }
@@ -257,7 +258,12 @@ pub(crate) fn load_single_file_outcome(path: &Path) -> BackgroundLoadOutcome {
                             .entry(key)
                             .or_insert_with(|| viewport::mesh_to_shared_tris(&item.mesh))
                             .clone();
-                        (item, tris)
+                        let thin_wall = nestcraft_core::measure::detect_thin_walls_below(
+                            &item.mesh,
+                            &item.transform,
+                            nestcraft_core::measure::IMPORT_THIN_WALL_THRESHOLD_MM,
+                        );
+                        (item, tris, thin_wall)
                     })
                     .collect();
                 let name = path
@@ -277,6 +283,11 @@ pub(crate) fn load_single_file_outcome(path: &Path) -> BackgroundLoadOutcome {
             Ok(mesh) => {
                 let mesh = Arc::new(mesh);
                 let tris = viewport::mesh_to_shared_tris(&mesh);
+                let thin_wall = nestcraft_core::measure::detect_thin_walls_below(
+                    &mesh,
+                    &IDENTITY_TRANSFORM,
+                    nestcraft_core::measure::IMPORT_THIN_WALL_THRESHOLD_MM,
+                );
                 let stem = path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -284,7 +295,7 @@ pub(crate) fn load_single_file_outcome(path: &Path) -> BackgroundLoadOutcome {
                     .to_owned();
                 BackgroundLoadOutcome::Imported {
                     name: stem,
-                    kind: ImportedKind::Stl(mesh, tris),
+                    kind: ImportedKind::Stl(mesh, tris, thin_wall),
                 }
             }
             Err(e) => BackgroundLoadOutcome::Failed(format!("STL import error: {e}")),
@@ -601,6 +612,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) last_saved_config: Option<SavedBedConfig>,
     pub(crate) calc_task: Option<BackgroundCalcTask>,
     pub(crate) below_zero_import_dialog: Vec<(InstanceId, f32)>,
+    pub(crate) thin_wall_warnings: Vec<(InstanceId, String, f32)>,
     pub(crate) undo_stack: Vec<UndoSnapshot>,
     pub(crate) redo_stack: Vec<UndoSnapshot>,
     pub(crate) viewport_ctx_menu: Option<InstanceId>,
@@ -1232,6 +1244,7 @@ impl NestCraftApp {
             last_saved_config: None,
             calc_task: None,
             below_zero_import_dialog: Vec::new(),
+            thin_wall_warnings: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             viewport_ctx_menu: None,
@@ -2406,6 +2419,7 @@ impl NestCraftApp {
         self.color_picker.undo_pushed = false;
         self.clear_align_face_mode();
         self.below_zero_import_dialog.clear();
+        self.thin_wall_warnings.clear();
         self.scene_cache.parts.clear();
         self.manifold_cache.clear();
         self.part_thumbs.clear();
@@ -4351,6 +4365,7 @@ impl NestCraftApp {
             imported_files: 0,
             imported_items: 0,
             below_zero_instances: Vec::new(),
+            thin_wall_instances: Vec::new(),
             pushed_undo: false,
             errors: Vec::new(),
         });
@@ -4443,7 +4458,8 @@ impl NestCraftApp {
                                 }
                                 task.imported_files += 1;
                                 match kind {
-                                    ImportedKind::Stl(mesh, shared_tris) => {
+                                    ImportedKind::Stl(mesh, shared_tris, thin_wall) => {
+                                        let part_name = name.clone();
                                         let (pid, created) = self.job.add_or_reuse_part(name, mesh);
                                         if created || !self.scene_cache.parts.contains_key(&pid) {
                                             self.scene_cache.parts.insert(pid, shared_tris);
@@ -4458,13 +4474,17 @@ impl NestCraftApp {
                                             {
                                                 task.below_zero_instances.push((iid, min_z));
                                             }
+                                            if let Some(min_mm) = thin_wall {
+                                                task.thin_wall_instances.push((iid, part_name, min_mm));
+                                            }
                                             last_imported_id = Some(iid);
                                             task.imported_items += 1;
                                             any_imported = true;
                                         }
                                     }
                                     ImportedKind::ThreeMf(items) => {
-                                        for (item, shared_tris) in items {
+                                        for (item, shared_tris, thin_wall) in items {
+                                            let part_name = item.name.clone();
                                             let (pid, created) = self.job.add_or_reuse_part(item.name, item.mesh);
                                             if created || !self.scene_cache.parts.contains_key(&pid) {
                                                 self.scene_cache.parts.insert(pid, shared_tris);
@@ -4474,6 +4494,9 @@ impl NestCraftApp {
                                                     && min_z < -1e-4
                                                 {
                                                     task.below_zero_instances.push((iid, min_z));
+                                                }
+                                                if let Some(min_mm) = thin_wall {
+                                                    task.thin_wall_instances.push((iid, part_name, min_mm));
                                                 }
                                                 last_imported_id = Some(iid);
                                                 task.imported_items += 1;
@@ -4514,6 +4537,9 @@ impl NestCraftApp {
             if !opened_bed {
                 if !task.below_zero_instances.is_empty() {
                     self.below_zero_import_dialog.extend(task.below_zero_instances);
+                }
+                if !task.thin_wall_instances.is_empty() {
+                    self.thin_wall_warnings = task.thin_wall_instances;
                 }
                 if task.imported_items > 0 {
                     self.status = if task.errors.is_empty() {

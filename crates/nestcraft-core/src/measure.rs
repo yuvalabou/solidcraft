@@ -16,8 +16,8 @@ use rapier3d::glamx::{DMat3, DVec3, Vec3};
 use rayon::prelude::*;
 
 use crate::model::{
-    BuildJob, InstanceId, PartId, Transform3x4, clamp_finite, linear_mat3, orthonormal_basis,
-    orthonormal_basis_f64, transform_point,
+    BuildJob, InstanceId, PartId, Transform3x4, TriMesh, clamp_finite, linear_mat3,
+    orthonormal_basis, orthonormal_basis_f64, transform_point,
 };
 use crate::stair::{SEVERITY_BANDS, severity_band, severity_rgba};
 use crate::voxel::MeshBvh;
@@ -798,6 +798,108 @@ pub fn thickness_rgba(severity: f32) -> [u8; 4] {
     severity_rgba(severity)
 }
 
+/// Default thin-wall warning threshold (mm) checked on STL/3MF import.
+pub const IMPORT_THIN_WALL_THRESHOLD_MM: f32 = 0.6;
+
+/// Compute the minimum inward wall thickness (mm) at triangle `tri_i` up to `local_max_t`,
+/// returning `(triangle_area_mm2, min_thickness_mm)`.
+fn raycast_inward_wall_thickness(
+    mesh: &TriMesh,
+    bvh: &MeshBvh,
+    tri_i: usize,
+    tf: &Transform3x4,
+    local_max_t: f32,
+) -> (f64, Option<f32>) {
+    let &[i0, i1, i2] = &mesh.indices[tri_i];
+    let (Some(&a_loc), Some(&b_loc), Some(&c_loc)) = (
+        mesh.positions.get(i0 as usize),
+        mesh.positions.get(i1 as usize),
+        mesh.positions.get(i2 as usize),
+    ) else {
+        return (0.0, None);
+    };
+    let a = transform_point(tf, a_loc);
+    let b = transform_point(tf, b_loc);
+    let c = transform_point(tf, c_loc);
+    let area = crate::model::triangle_area(a, b, c);
+    if area <= 1e-10 {
+        return (0.0, None);
+    }
+
+    let local_n = Vec3::from_array(mesh.tri_normals.get(tri_i).copied().unwrap_or([0.0, 0.0, 1.0]));
+    let inward = (-local_n).normalize_or_zero();
+    if inward.length_squared() < 1e-8 {
+        return (area, None);
+    }
+    let centroid_loc = (Vec3::from_array(a_loc) + Vec3::from_array(b_loc) + Vec3::from_array(c_loc)) / 3.0;
+    let centroid_w = Vec3::from_array(transform_point(tf, centroid_loc.to_array()));
+
+    let mut best_mm = f32::INFINITY;
+    if let Some((t, _)) = bvh.raycast(
+        mesh,
+        centroid_loc.to_array(),
+        inward.to_array(),
+        1e-3,
+        local_max_t,
+        Some(tri_i),
+    ) {
+        let hit_w = Vec3::from_array(transform_point(tf, (centroid_loc + inward * t).to_array()));
+        let d = centroid_w.distance(hit_w);
+        if d.is_finite() && d > 1e-4 {
+            best_mm = best_mm.min(d);
+        }
+    }
+    // 4-ray narrow 10 deg cone for robust thin-rib / fillet capture
+    let (u, v) = orthonormal_basis(inward.to_array());
+    let (u, v) = (Vec3::from_array(u), Vec3::from_array(v));
+    let (sin_t, cos_t) = 10.0_f32.to_radians().sin_cos();
+    for &(cu, cv) in &[(1.0_f32, 0.0_f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        let dir = (inward * cos_t + (u * cu + v * cv) * sin_t).normalize_or_zero();
+        if let Some((t, hit_tri)) = bvh.raycast(
+            mesh,
+            centroid_loc.to_array(),
+            dir.to_array(),
+            1e-3,
+            local_max_t,
+            Some(tri_i),
+        ) {
+            let hn = Vec3::from_array(mesh.tri_normals.get(hit_tri).copied().unwrap_or([0.0; 3]));
+            if hn.dot(inward) > 0.25 {
+                let hit_w = Vec3::from_array(transform_point(tf, (centroid_loc + dir * t).to_array()));
+                let d = centroid_w.distance(hit_w);
+                if d.is_finite() && d > 1e-4 {
+                    best_mm = best_mm.min(d);
+                }
+            }
+        }
+    }
+
+    let hit = (best_mm.is_finite()).then_some(best_mm);
+    (area, hit)
+}
+
+/// Detect whether `mesh` (under `tf`) has any walls thinner than `threshold_mm`.
+///
+/// Returns `Some(min_thickness_mm)` when at least one triangle measures strictly below
+/// `threshold_mm`, or `None` otherwise.
+#[must_use]
+pub fn detect_thin_walls_below(mesh: &TriMesh, tf: &Transform3x4, threshold_mm: f32) -> Option<f32> {
+    if mesh.indices.is_empty() || !threshold_mm.is_finite() || threshold_mm <= 0.0 {
+        return None;
+    }
+    let bvh = MeshBvh::build(mesh);
+    let scale_est = transform_scale_estimate(tf).max(1e-4);
+    let local_max_t = (threshold_mm / scale_est) * 1.05;
+    let min_mm = (0..mesh.indices.len())
+        .into_par_iter()
+        .filter_map(|tri_i| {
+            let (_, hit) = raycast_inward_wall_thickness(mesh, &bvh, tri_i, tf, local_max_t);
+            hit.filter(|&mm| mm < threshold_mm)
+        })
+        .reduce(|| f32::INFINITY, f32::min);
+    (min_mm.is_finite() && min_mm < threshold_mm).then_some(min_mm)
+}
+
 /// Run parallel BVH-accelerated wall-thickness heatmap analysis across `target_ids`.
 #[must_use]
 pub fn analyze_wall_thickness(
@@ -841,74 +943,21 @@ pub fn analyze_wall_thickness(
         let tri_results: Vec<(f64, Option<f32>, Option<ThinWallFace>)> = (0..mesh.indices.len())
             .into_par_iter()
             .map(|tri_i| {
+                let (area, hit) = raycast_inward_wall_thickness(mesh, bvh, tri_i, &tf, local_max_t);
+                let Some(best_mm) = hit.filter(|&mm| mm <= warn_limit) else {
+                    return (area, None, None);
+                };
                 let &[i0, i1, i2] = &mesh.indices[tri_i];
                 let (Some(&a_loc), Some(&b_loc), Some(&c_loc)) = (
                     mesh.positions.get(i0 as usize),
                     mesh.positions.get(i1 as usize),
                     mesh.positions.get(i2 as usize),
                 ) else {
-                    return (0.0, None, None);
+                    return (area, None, None);
                 };
                 let a = transform_point(&tf, a_loc);
                 let b = transform_point(&tf, b_loc);
                 let c = transform_point(&tf, c_loc);
-                let area = crate::model::triangle_area(a, b, c);
-                if area <= 1e-10 {
-                    return (0.0, None, None);
-                }
-
-                let local_n = Vec3::from_array(mesh.tri_normals.get(tri_i).copied().unwrap_or([0.0, 0.0, 1.0]));
-                let inward = (-local_n).normalize_or_zero();
-                if inward.length_squared() < 1e-8 {
-                    return (area, None, None);
-                }
-                let centroid_loc = (Vec3::from_array(a_loc) + Vec3::from_array(b_loc) + Vec3::from_array(c_loc)) / 3.0;
-                let centroid_w = Vec3::from_array(transform_point(&tf, centroid_loc.to_array()));
-
-                let mut best_mm = f32::INFINITY;
-                // Primary inward ray
-                if let Some((t, _)) = bvh.raycast(
-                    mesh,
-                    centroid_loc.to_array(),
-                    inward.to_array(),
-                    1e-3,
-                    local_max_t,
-                    Some(tri_i),
-                ) {
-                    let hit_w = Vec3::from_array(transform_point(&tf, (centroid_loc + inward * t).to_array()));
-                    let d = centroid_w.distance(hit_w);
-                    if d.is_finite() && d > 1e-4 {
-                        best_mm = best_mm.min(d);
-                    }
-                }
-                // 4-ray narrow 10 deg cone for robust thin-rib / fillet capture
-                let (u, v) = orthonormal_basis(inward.to_array());
-                let (u, v) = (Vec3::from_array(u), Vec3::from_array(v));
-                let (sin_t, cos_t) = 10.0_f32.to_radians().sin_cos();
-                for &(cu, cv) in &[(1.0_f32, 0.0_f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-                    let dir = (inward * cos_t + (u * cu + v * cv) * sin_t).normalize_or_zero();
-                    if let Some((t, hit_tri)) = bvh.raycast(
-                        mesh,
-                        centroid_loc.to_array(),
-                        dir.to_array(),
-                        1e-3,
-                        local_max_t,
-                        Some(tri_i),
-                    ) {
-                        let hn = Vec3::from_array(mesh.tri_normals.get(hit_tri).copied().unwrap_or([0.0; 3]));
-                        if hn.dot(inward) > 0.25 {
-                            let hit_w = Vec3::from_array(transform_point(&tf, (centroid_loc + dir * t).to_array()));
-                            let d = centroid_w.distance(hit_w);
-                            if d.is_finite() && d > 1e-4 {
-                                best_mm = best_mm.min(d);
-                            }
-                        }
-                    }
-                }
-
-                if !best_mm.is_finite() || best_mm > warn_limit {
-                    return (area, None, None);
-                }
 
                 // Severity: 0.0 at warn_limit -> 0.5 at min_wall_mm -> 1.0 at <= 0.35 * min_wall_mm
                 let sev = if best_mm >= cfg.min_wall_mm {
@@ -920,6 +969,9 @@ pub fn analyze_wall_thickness(
                     0.5 + 0.5 * (1.0 - ((best_mm - floor) / span).clamp(0.0, 1.0))
                 };
                 let band = severity_band(sev) as u8;
+                let local_n = Vec3::from_array(
+                    mesh.tri_normals.get(tri_i).copied().unwrap_or([0.0, 0.0, 1.0]),
+                );
                 let wn = (linear_mat3(&tf) * local_n).normalize_or_zero().to_array();
                 let face = ThinWallFace {
                     verts: [a, b, c],

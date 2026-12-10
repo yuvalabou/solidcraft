@@ -134,3 +134,15 @@ fn face_to_face_parallel_and_perpendicular() {
     assert!(perp.perpendicular_distance_mm.is_none());
     assert!((perp.angle_deg - 90.0).abs() < 0.5);
 }
+
+#[test]
+fn detect_thin_walls_below_flags_sub_threshold_slab_only() {
+    let thin = box_mesh(20.0, 20.0, 0.4).expect("thin slab");
+    let thick = box_mesh(20.0, 20.0, 1.2).expect("thick slab");
+    let id_tf = crate::model::IDENTITY_TRANSFORM;
+
+    let min_thin = detect_thin_walls_below(&thin, &id_tf, IMPORT_THIN_WALL_THRESHOLD_MM)
+        .expect("0.4 mm slab must trigger < 0.6 mm warning");
+    assert!((min_thin - 0.4).abs() < 0.02, "min_thin={min_thin}");
+    assert!(detect_thin_walls_below(&thick, &id_tf, IMPORT_THIN_WALL_THRESHOLD_MM).is_none());
+}
