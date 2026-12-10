@@ -1472,6 +1472,50 @@ fn octahedral_rotations() -> Vec<[[f32; 3]; 3]> {
     out
 }
 
+/// Compute the orientation matrix that minimizes bounding-box volume (and ties by minimum Z height).
+#[must_use]
+pub fn min_bbox_orientation(mesh: &TriMesh) -> [[f32; 3]; 3] {
+    if mesh.positions.is_empty() {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let pca = compute_pca_rotation(mesh);
+    let oct = octahedral_rotations();
+    let mut candidates = Vec::with_capacity(oct.len() * 2);
+    for r in &oct {
+        candidates.push(*r);
+    }
+    for r in &oct {
+        candidates.push(mat3_mul(r, &pca));
+    }
+
+    let mut best_rot = candidates[0];
+    let mut best_score = (f64::INFINITY, f64::INFINITY);
+    for rot in candidates {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for &[x, y, z] in &mesh.positions {
+            let rx = rot[0][0] * x + rot[0][1] * y + rot[0][2] * z;
+            let ry = rot[1][0] * x + rot[1][1] * y + rot[1][2] * z;
+            let rz = rot[2][0] * x + rot[2][1] * y + rot[2][2] * z;
+            lo[0] = lo[0].min(rx);
+            lo[1] = lo[1].min(ry);
+            lo[2] = lo[2].min(rz);
+            hi[0] = hi[0].max(rx);
+            hi[1] = hi[1].max(ry);
+            hi[2] = hi[2].max(rz);
+        }
+        let dx = f64::from((hi[0] - lo[0]).max(0.0));
+        let dy = f64::from((hi[1] - lo[1]).max(0.0));
+        let dz = f64::from((hi[2] - lo[2]).max(0.0));
+        let vol = dx * dy * dz;
+        if vol + 1e-6 < best_score.0 || ((vol - best_score.0).abs() <= 1e-6 && dz + 1e-6 < best_score.1) {
+            best_score = (vol, dz);
+            best_rot = rot;
+        }
+    }
+    best_rot
+}
+
 /// Generate candidate 3×3 orientation matrices respecting `constraint`, `(xy_step, z_step)`,
 /// and optional PCA pre-alignment.
 pub fn generate_candidate_rotations(

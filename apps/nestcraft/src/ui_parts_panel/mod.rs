@@ -69,6 +69,7 @@ pub(crate) enum InstanceContextAction {
     UngroupSelected(InstanceId),
     SetGroup(InstanceId, Option<GroupId>),
     AlignFace(InstanceId),
+    MinBboxOrientation(InstanceId),
     OpenSplit(InstanceId),
     OpenMeasure(InstanceId),
     ShellsToParts(InstanceId),
@@ -203,6 +204,9 @@ pub(crate) fn draw_shared_instance_context_menu(
 
         if icon_label_button(ui, "Align Face to Z", "sls_orient_lock", true, false).clicked() {
             emit(ui, InstanceContextAction::AlignFace(info.id));
+        }
+        if ui.button("Min Bounding-Box Orientation").clicked() {
+            emit(ui, InstanceContextAction::MinBboxOrientation(info.id));
         }
         if !info.from_viewport && ui.button("Scale... (Ctrl+S)").clicked() {
             emit(ui, InstanceContextAction::OpenScale(info.id));
@@ -602,6 +606,10 @@ impl NestCraftApp {
             InstanceContextAction::AlignFace(id) => {
                 self.select_instance(Some(id));
                 self.start_align_face_mode(id);
+            }
+            InstanceContextAction::MinBboxOrientation(id) => {
+                self.ensure_instance_selected(id);
+                self.orient_selected_to_min_bbox();
             }
             InstanceContextAction::OpenSplit(id) => {
                 self.ensure_instance_selected(id);

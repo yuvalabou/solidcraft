@@ -2565,6 +2565,34 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     }
 
     #[test]
+    fn min_bbox_orientation_minimizes_tilted_bar_volume_and_height() {
+        let mut app = NestCraftApp::new();
+        let mesh = Arc::new(nestcraft_core::primitives::box_mesh(40.0, 10.0, 5.0).expect("bar"));
+        let pid = app.job.add_part("Bar", mesh.clone());
+        let tf = nestcraft_core::model::transform_from_translation_euler_deg(
+            [50.0, 50.0, 0.0],
+            [35.0, 45.0, 20.0],
+        );
+        let iid = app.job.add_instance(pid, tf).expect("iid");
+        let before_wb = app.job.instances[0].mesh_world_bounds(&mesh);
+        let before_vol = (before_wb[1][0] - before_wb[0][0])
+            * (before_wb[1][1] - before_wb[0][1])
+            * (before_wb[1][2] - before_wb[0][2]);
+
+        app.apply_instance_context_action(
+            crate::ui_parts_panel::InstanceContextAction::MinBboxOrientation(iid),
+        );
+        let after_wb = app.job.instances[0].mesh_world_bounds(&mesh);
+        let after_vol = (after_wb[1][0] - after_wb[0][0])
+            * (after_wb[1][1] - after_wb[0][1])
+            * (after_wb[1][2] - after_wb[0][2]);
+        let after_z = after_wb[1][2] - after_wb[0][2];
+
+        assert!(after_vol < before_vol * 0.5, "before={before_vol} after={after_vol}");
+        assert!((after_z - 5.0).abs() < 0.1, "after_z={after_z}");
+    }
+
+    #[test]
     fn export_individual_stls_blocks_when_bed_parts_collide_on_exact_bvh() {
         let dir = std::env::temp_dir().join(format!(
             "nestcraft_export_bvh_collision_guard_{}",

@@ -1562,6 +1562,52 @@ impl NestCraftApp {
         self.custom_machine.open = true;
     }
 
+    pub(crate) fn orient_selected_to_min_bbox(&mut self) {
+        let ids = self.ordered_selected_ids();
+        if ids.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let mut changed = 0usize;
+        for iid in ids {
+            let Some(inst) = self.job.instance(iid) else {
+                continue;
+            };
+            let Some(proto) = self.job.part(inst.part_id).cloned() else {
+                continue;
+            };
+            let old_wb = inst.mesh_world_bounds(&proto.mesh);
+            let old_cx = 0.5 * (old_wb[0][0] + old_wb[1][0]);
+            let old_cy = 0.5 * (old_wb[0][1] + old_wb[1][1]);
+            let old_min_z = old_wb[0][2];
+
+            let rot = nestcraft_core::voxel::min_bbox_orientation(&proto.mesh);
+            let mut tf = [
+                [rot[0][0], rot[0][1], rot[0][2], 0.0],
+                [rot[1][0], rot[1][1], rot[1][2], 0.0],
+                [rot[2][0], rot[2][1], rot[2][2], 0.0],
+            ];
+            let mut dummy = inst.clone();
+            dummy.transform = tf;
+            let new_wb = dummy.mesh_world_bounds(&proto.mesh);
+            let new_cx = 0.5 * (new_wb[0][0] + new_wb[1][0]);
+            let new_cy = 0.5 * (new_wb[0][1] + new_wb[1][1]);
+            tf[0][3] = old_cx - new_cx;
+            tf[1][3] = old_cy - new_cy;
+            tf[2][3] = old_min_z - new_wb[0][2];
+
+            if let Some(inst_mut) = self.job.instances.iter_mut().find(|i| i.id == iid) {
+                inst_mut.transform = tf;
+                self.euler_edit.insert(iid, inst_mut.euler_deg());
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.mark_dirty();
+            self.status = format!("Oriented {changed} part(s) to minimum bounding box");
+        }
+    }
+
     pub(crate) fn split_part_shells(&mut self, part_id: PartId) {
         let Some(proto) = self.job.part(part_id).cloned() else {
             return;
