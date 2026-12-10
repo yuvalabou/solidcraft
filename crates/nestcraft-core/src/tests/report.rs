@@ -909,3 +909,24 @@ fn amt_blast_accounts_for_volume_and_enforces_min_order_price() {
     let rep_big = BuildReport::generate_with_config(&job_big, &cfg);
     assert!((rep_big.finishing_total_cost - 210.0).abs() < 1e-6);
 }
+
+#[test]
+fn dye_dipping_differentiates_black_vs_other_colors() {
+    let mut cfg = QuotingConfig::default();
+    cfg.dye_other_color_surcharge = 25.0;
+
+    let q_black = PartQuotingParams {
+        dye_dipping: true,
+        dye_color: "Black".to_owned(),
+        ..Default::default()
+    };
+    let q_red = PartQuotingParams {
+        dye_dipping: true,
+        dye_color: "Red".to_owned(),
+        ..Default::default()
+    };
+
+    let (fin_black, _) = compute_part_addons_cost(50.0, &q_black, &cfg);
+    let (fin_red, _) = compute_part_addons_cost(50.0, &q_red, &cfg);
+    assert!((fin_red - fin_black - 25.0).abs() < 1e-9);
+}

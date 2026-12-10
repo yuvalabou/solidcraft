@@ -580,6 +580,8 @@ pub struct QuotingConfig {
     pub dye_base_fee: f64,
     /// Dye dipping surface area rate per cm² (default `0.08`).
     pub dye_area_rate: f64,
+    /// Additional surcharge per part when dyeing any color other than Black (default `15.0`).
+    pub dye_other_color_surcharge: f64,
     /// Spray paint / UV coating base fee per part (default `35.0`).
     pub paint_base_fee: f64,
     /// Spray paint / UV coating surface area rate per cm² (default `0.25`).
@@ -634,6 +636,7 @@ impl Default for QuotingConfig {
             amt_area_rate: 0.12,
             dye_base_fee: 10.0,
             dye_area_rate: 0.08,
+            dye_other_color_surcharge: 15.0,
             paint_base_fee: 35.0,
             paint_area_rate: 0.25,
             laser_base_fee: 15.0,
@@ -874,6 +877,7 @@ impl QuotingConfig {
             amt_area_rate: amt_area,
             dye_base_fee: dye_base,
             dye_area_rate: dye_area,
+            dye_other_color_surcharge: clamp(self.dye_other_color_surcharge, 15.0, 0.0, 10_000.0),
             paint_base_fee: paint_base,
             paint_area_rate: paint_area,
             laser_base_fee: laser_base,
@@ -2124,16 +2128,20 @@ pub fn compute_part_addon_items_with_context(
     }
     if quoting.dye_dipping {
         let color = quoting.dye_color.trim();
+        let is_black = color.is_empty()
+            || color.eq_ignore_ascii_case("black")
+            || color.eq_ignore_ascii_case("ral 9005")
+            || color.eq_ignore_ascii_case("ral9005");
         let label = if color.is_empty() {
             "Dye Dip".to_owned()
         } else {
             format!("Dye: {color}")
         };
-        items.push((
-            label,
-            eval_pp("dye_dipping", cfg.dye_base_fee, cfg.dye_area_rate),
-            false,
-        ));
+        let mut cost = eval_pp("dye_dipping", cfg.dye_base_fee, cfg.dye_area_rate);
+        if !is_black && cost > 0.0 {
+            cost += cfg.dye_other_color_surcharge.max(0.0);
+        }
+        items.push((label, cost, false));
     }
     if quoting.paint_coating {
         let mut cost = eval_pp("paint_coating", cfg.paint_base_fee, cfg.paint_area_rate);

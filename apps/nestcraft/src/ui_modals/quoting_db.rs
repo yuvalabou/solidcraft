@@ -361,7 +361,21 @@ impl NestCraftApp {
 
         ui.add_space(8.0);
         ui.separator();
-        ui.label(egui::RichText::new("Paint Finish Surcharges").strong());
+        ui.label(egui::RichText::new("Dye Color & Paint Finish Surcharges").strong());
+        ui.horizontal(|ui| {
+            ui.label("Dye Other Color (non-Black):");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.quoting_config.dye_other_color_surcharge)
+                        .speed(0.5)
+                        .range(0.0..=5_000.0)
+                        .suffix(format!(" {cur}")),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
         ui.horizontal(|ui| {
             ui.label("Shiny:");
             if ui
