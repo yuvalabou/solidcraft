@@ -100,4 +100,32 @@ fn invalid_parametric_inputs_return_error_without_panic() {
     assert!(tube_mesh(20.0, 25.0, 10.0, 32).is_err());
     assert!(sphere_mesh(-5.0, 24).is_err());
     assert!(sphere_mesh(10.0, 4).is_err());
+    assert!(dogbone_mesh(150.0, 20.0, 10.0, 60.0, 60.0, 4.0).is_err());
+    assert!(dogbone_mesh(50.0, 10.0, 20.0, 60.0, 60.0, 4.0).is_err());
+}
+
+#[test]
+fn iso527_dogbone_presets_are_watertight_manifold_with_exact_bounds() {
+    for (shape, expected_dims) in [
+        (ParametricShape::dogbone_iso527_1b(), [150.0_f32, 20.0, 4.0]),
+        (ParametricShape::dogbone_iso527_1a(), [170.0_f32, 20.0, 4.0]),
+        (ParametricShape::dogbone_iso527_1ba(), [75.0_f32, 10.0, 2.0]),
+    ] {
+        let mesh = generate_primitive_mesh(&shape).expect("dogbone");
+        let report = manifold::analyze_mesh(&mesh);
+        assert!(
+            report.is_watertight_manifold(),
+            "{} must be watertight manifold: {report:?}",
+            shape.default_name()
+        );
+        let size = [
+            mesh.bounds[1][0] - mesh.bounds[0][0],
+            mesh.bounds[1][1] - mesh.bounds[0][1],
+            mesh.bounds[1][2] - mesh.bounds[0][2],
+        ];
+        for axis in 0..3 {
+            assert!((size[axis] - expected_dims[axis]).abs() < 1e-3);
+        }
+        assert!(mesh.bounds[0][2].abs() < 1e-4);
+    }
 }

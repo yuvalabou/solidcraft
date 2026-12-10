@@ -45,6 +45,13 @@ pub(crate) struct LibraryState {
     // Sphere
     pub(crate) sphere_d: f32,
     pub(crate) sphere_segments: u32,
+    // Dogbone (ISO 527)
+    pub(crate) dogbone_length: f32,
+    pub(crate) dogbone_gauge_w: f32,
+    pub(crate) dogbone_tab_w: f32,
+    pub(crate) dogbone_gauge_l: f32,
+    pub(crate) dogbone_radius: f32,
+    pub(crate) dogbone_thickness: f32,
     // Saved STLs
     pub(crate) entries: Vec<LibraryPartEntry>,
     pub(crate) loaded: bool,
@@ -73,6 +80,12 @@ impl Default for LibraryState {
             tube_segments: 48,
             sphere_d: 25.0,
             sphere_segments: 32,
+            dogbone_length: 150.0,
+            dogbone_gauge_w: 10.0,
+            dogbone_tab_w: 20.0,
+            dogbone_gauge_l: 60.0,
+            dogbone_radius: 60.0,
+            dogbone_thickness: 4.0,
             entries: Vec::new(),
             loaded: false,
             last_error: None,
@@ -103,6 +116,14 @@ impl LibraryState {
             4 => ParametricShape::Sphere {
                 diameter_mm: self.sphere_d,
                 segments: self.sphere_segments,
+            },
+            5 => ParametricShape::Dogbone {
+                length_mm: self.dogbone_length,
+                gauge_width_mm: self.dogbone_gauge_w,
+                tab_width_mm: self.dogbone_tab_w,
+                gauge_length_mm: self.dogbone_gauge_l,
+                shoulder_radius_mm: self.dogbone_radius,
+                thickness_mm: self.dogbone_thickness,
             },
             _ => ParametricShape::Box {
                 width_mm: self.box_w,

@@ -46,7 +46,7 @@ impl NestCraftApp {
                             segmented(
                                 ui,
                                 &mut self.library.shape_idx,
-                                &["Box", "Cylinder", "Polygon", "Tube", "Sphere"],
+                                &["Box", "Cylinder", "Polygon", "Tube", "Sphere", "Dogbone"],
                                 Segments {
                                     dense: true,
                                     ..Default::default()
@@ -110,9 +110,47 @@ impl NestCraftApp {
                             mm_row(ui, "Height (Z)", &mut self.library.tube_h, 0.1);
                             seg_row(ui, &mut self.library.tube_segments, 256);
                         }
-                        _ => {
+                        4 => {
                             mm_row(ui, "Diameter", &mut self.library.sphere_d, 0.1);
                             seg_row(ui, &mut self.library.sphere_segments, 128);
+                        }
+                        _ => {
+                            row(ui, "ISO Preset", |ui| {
+                                ui.horizontal(|ui| {
+                                    let apply_preset = |lib: &mut crate::library::LibraryState, shape: nestcraft_core::primitives::ParametricShape| {
+                                        if let nestcraft_core::primitives::ParametricShape::Dogbone {
+                                            length_mm,
+                                            gauge_width_mm,
+                                            tab_width_mm,
+                                            gauge_length_mm,
+                                            shoulder_radius_mm,
+                                            thickness_mm,
+                                        } = shape {
+                                            lib.dogbone_length = length_mm;
+                                            lib.dogbone_gauge_w = gauge_width_mm;
+                                            lib.dogbone_tab_w = tab_width_mm;
+                                            lib.dogbone_gauge_l = gauge_length_mm;
+                                            lib.dogbone_radius = shoulder_radius_mm;
+                                            lib.dogbone_thickness = thickness_mm;
+                                        }
+                                    };
+                                    if button(ui, "Type 1B", Button::Small).clicked() {
+                                        apply_preset(&mut self.library, nestcraft_core::primitives::ParametricShape::dogbone_iso527_1b());
+                                    }
+                                    if button(ui, "Type 1A", Button::Small).clicked() {
+                                        apply_preset(&mut self.library, nestcraft_core::primitives::ParametricShape::dogbone_iso527_1a());
+                                    }
+                                    if button(ui, "Type 1BA", Button::Small).clicked() {
+                                        apply_preset(&mut self.library, nestcraft_core::primitives::ParametricShape::dogbone_iso527_1ba());
+                                    }
+                                });
+                            });
+                            mm_row(ui, "Length", &mut self.library.dogbone_length, 10.0);
+                            mm_row(ui, "Gauge Width", &mut self.library.dogbone_gauge_w, 1.0);
+                            mm_row(ui, "Tab Width", &mut self.library.dogbone_tab_w, 2.0);
+                            mm_row(ui, "Gauge Length", &mut self.library.dogbone_gauge_l, 2.0);
+                            mm_row(ui, "Radius", &mut self.library.dogbone_radius, 2.0);
+                            mm_row(ui, "Thickness", &mut self.library.dogbone_thickness, 0.4);
                         }
                     }
 
