@@ -2610,6 +2610,12 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         let initial_count = app.job.instances.len();
         app.open_amt_hanger_dialog();
         assert!(app.hanger_ui.open);
+        assert!(app.hanger_ui.cached_preview.is_some());
+        app.close_hanger_studio();
+        assert!(!app.hanger_ui.open);
+
+        app.open_amt_hanger_dialog();
+        assert!(app.hanger_ui.open);
         assert!(app.apply_amt_hanger());
         assert!(!app.hanger_ui.open);
         assert_eq!(app.job.instances.len(), initial_count + 1);

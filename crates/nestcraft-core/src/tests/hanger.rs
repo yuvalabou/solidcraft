@@ -61,3 +61,33 @@ fn amt_hanger_rejects_invalid_inputs_without_panicking() {
     };
     assert!(generate_amt_hanger_mesh(&job, &[InstanceId(1)], &bad).is_err());
 }
+
+#[test]
+fn amt_hanger_picked_surface_and_preview_work_along_arbitrary_normal() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Clip", Arc::new(box_mesh(14.0, 12.0, 10.0).expect("box")));
+    let iid = job
+        .add_instance(
+            pid,
+            transform_from_translation_euler_deg([40.0, 40.0, 0.0], [0.0, 0.0, 0.0]),
+        )
+        .expect("iid");
+
+    let cfg = AmtHangerConfig {
+        style: HangerStyle::OpenHook,
+        anchor: HangerAnchor::PickedSurface {
+            world_point: [47.0, 40.0, 8.0],
+            world_normal: [0.707, 0.0, 0.707],
+            snap_to_global_xyz: false,
+        },
+        copies: 2,
+        ..Default::default()
+    };
+    let preview = compute_hanger_preview(&job, iid, &cfg).expect("preview");
+    assert_eq!(preview.extra_part_transforms.len(), 1);
+    let rep = manifold::analyze_mesh(&preview.hanger_mesh);
+    assert!(
+        rep.is_watertight_manifold(),
+        "PickedSurface preview hanger must be watertight manifold: {rep:?}"
+    );
+}

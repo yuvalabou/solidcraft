@@ -820,6 +820,59 @@ pub fn build_sprue_studio_scene(
     scene
 }
 
+pub fn build_hanger_studio_scene(
+    proto: &PartPrototype,
+    primary_transform: Transform3x4,
+    part_color: Option<[u8; 3]>,
+    preview: Option<&nestcraft_core::hanger::HangerPreview>,
+    tokens: &Tokens,
+    cache: &mut SceneCache,
+) -> GpuScene {
+    let mut scene = GpuScene::with_palette(Palette::default());
+
+    let fill_rgba = part_color
+        .map(|[r, g, b]| [r, g, b, 255])
+        .unwrap_or([186, 196, 210, 255]);
+    let copy_rgba = [
+        fill_rgba[0].saturating_sub(14),
+        fill_rgba[1].saturating_sub(14),
+        fill_rgba[2].saturating_sub(10),
+        255,
+    ];
+    let primary_col = pbr_part_color(&mut scene, fill_rgba);
+    let copy_col = pbr_part_color(&mut scene, copy_rgba);
+
+    let tris = cache.part_tris(proto.id, &proto.mesh);
+    let mut part_mesh = new_instanced_mesh(u64::from(proto.id.0), tris, InstanceLook::Pbr, false);
+    part_mesh.place(primary_transform, primary_col);
+    if let Some(prev) = preview {
+        for &tf in &prev.extra_part_transforms {
+            part_mesh.place(tf, copy_col);
+        }
+    }
+    scene.instanced.push(part_mesh);
+
+    let wb = preview
+        .map(|p| p.bounds)
+        .unwrap_or_else(|| proto.mesh.world_bounds(&primary_transform));
+    draw_studio_bounds_and_triad(&mut scene, wb, tokens, 0.22, (6.0, 45.0), 2.5);
+
+    if let Some(prev) = preview {
+        let hanger_col = pbr_part_color(&mut scene, tokens.accent.to_array());
+        let hanger_tris = mesh_to_shared_tris(&prev.hanger_mesh);
+        scene.instanced.push(single_instance_mesh(
+            0x4841_4E47_4552_5052,
+            hanger_tris,
+            InstanceLook::Pbr,
+            false,
+            IDENTITY_TRANSFORM,
+            hanger_col,
+        ));
+    }
+
+    scene
+}
+
 /// Draw a 3D crosshair marker centered at `p` with half-size `r`.
 fn draw_crosshair_3d(
     scene: &mut GpuScene,

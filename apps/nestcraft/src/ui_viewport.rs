@@ -86,8 +86,10 @@ impl NestCraftApp {
             let inspecting_errors = self.error_inspect.is_some();
             let label_studio = self.label_ui.open;
             let sprue_studio = self.sprue_ui.open;
+            let hanger_studio = self.hanger_ui.open;
             let measure_studio = self.measure_ui.open;
-            let isolated_view = inspecting_errors || label_studio || sprue_studio || measure_studio;
+            let isolated_view =
+                inspecting_errors || label_studio || sprue_studio || hanger_studio || measure_studio;
             let gizmo = if !isolated_view && self.rotate_gizmo_open && self.align_face_target.is_none() && !self.zoom_rect_mode {
                 viewport::project_rotation_gizmo(&self.job, &self.selected_set, &self.camera, rect, z_only_gizmo)
             } else {
@@ -459,8 +461,10 @@ impl NestCraftApp {
             let label_active_iid = self.label_ui.active_target().map(|(id, _)| id);
             let sprue_picking = self.sprue_ui.open && self.sprue_ui.placement_mode_idx == 0;
             let sprue_active_iid = self.sprue_ui.target_instance_id;
+            let hanger_picking = self.hanger_ui.open && self.hanger_ui.placement_mode_idx == 0;
+            let hanger_active_iid = self.hanger_ui.target_instance_id;
             let split_picking = self.split_ui.open && self.split_ui.picking_face;
-            let studio_picking = label_picking || sprue_picking || split_picking;
+            let studio_picking = label_picking || sprue_picking || hanger_picking || split_picking;
             if (studio_picking || measure_studio)
                 && !over_compass
                 && !over_view_bar
@@ -566,6 +570,17 @@ impl NestCraftApp {
                         self.mark_dirty();
                         self.status = format!(
                             "Picked sprue branch anchor at ({:.1}, {:.1}, {:.1}) mm",
+                            pick.world_point[0], pick.world_point[1], pick.world_point[2]
+                        );
+                    }
+                } else if hanger_picking {
+                    if let Some(pick) = viewport::pick_face(&self.job, &self.camera, rect, pos, hanger_active_iid) {
+                        self.hanger_ui.picked_world_point = Some(pick.world_point);
+                        self.hanger_ui.picked_world_normal = Some(pick.world_normal);
+                        self.hanger_ui.show_preview = true;
+                        self.mark_dirty();
+                        self.status = format!(
+                            "Picked AMT hanger surface at ({:.1}, {:.1}, {:.1}) mm",
                             pick.world_point[0], pick.world_point[1], pick.world_point[2]
                         );
                     }
@@ -1363,6 +1378,47 @@ impl NestCraftApp {
                 }
                 if do_exit {
                     self.close_sprue_studio();
+                }
+            } else if self.hanger_ui.open
+                && let Some(target_id) = self.hanger_ui.target_instance_id
+            {
+                let part_name = instance_part_name(&self.job, target_id);
+                let style_txt = match self.hanger_ui.style {
+                    nestcraft_core::hanger::HangerStyle::ClosedEyelet => {
+                        format!("● Eyelet ×{}", self.hanger_ui.copies)
+                    }
+                    nestcraft_core::hanger::HangerStyle::OpenHook => {
+                        format!("● Hook ×{}", self.hanger_ui.copies)
+                    }
+                };
+                let mut do_frame = false;
+                let (hud_rect, do_exit) = draw_studio_hud(
+                    ui,
+                    rect,
+                    t,
+                    t.accent,
+                    &format!("AMT Hanger Studio: {part_name}"),
+                    260.0,
+                    |ui| {
+                        ui.separator();
+                        ui.label(egui::RichText::new(&style_txt).small().color(t.accent));
+                    },
+                    |ui| {
+                        if ui
+                            .small_button("Frame")
+                            .backing_on_hover_text("Frame camera on AMT hanger preview")
+                            .clicked()
+                        {
+                            do_frame = true;
+                        }
+                    },
+                );
+                self.studio_hud_rect = Some(hud_rect);
+                if do_frame {
+                    self.frame_hanger_studio();
+                }
+                if do_exit {
+                    self.close_hanger_studio();
                 }
             } else if self.measure_ui.open && !self.measure_ui.target_instance_ids.is_empty() {
                 let target_title = if self.measure_ui.target_instance_ids.len() == 1 {

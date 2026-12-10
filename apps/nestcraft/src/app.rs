@@ -1752,6 +1752,8 @@ impl NestCraftApp {
         self.label_ui.open = false;
         self.sprue_ui.open = false;
         self.sprue_ui.cached_preview = None;
+        self.hanger_ui.open = false;
+        self.hanger_ui.cached_preview = None;
         self.measure_ui.open = false;
         self.measure_ui.pending_picks.clear();
         self.measure_ui.hovered_snap = None;
@@ -5035,6 +5037,27 @@ impl NestCraftApp {
                 inst.color,
                 preview_ref,
                 show_full_cluster,
+                &tokens,
+                &mut self.scene_cache,
+            )
+        } else if self.hanger_ui.open
+            && let Some(target_id) = self.hanger_ui.target_instance_id
+            && let Some(inst) = self.job.instances.iter().find(|i| i.id == target_id).cloned()
+            && let Some(proto) = self.job.part(inst.part_id).cloned()
+        {
+            if self.hanger_ui.show_preview {
+                self.ensure_hanger_preview();
+            }
+            let preview_ref = self
+                .hanger_ui
+                .show_preview
+                .then_some(self.hanger_ui.cached_preview.as_ref())
+                .flatten();
+            viewport::build_hanger_studio_scene(
+                &proto,
+                inst.transform,
+                inst.color,
+                preview_ref,
                 &tokens,
                 &mut self.scene_cache,
             )
