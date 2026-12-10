@@ -227,7 +227,7 @@ impl NestCraftApp {
 
         egui::Grid::new("quoting_db_pp_grid")
             .striped(true)
-            .num_columns(7)
+            .num_columns(9)
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
                 ui.label(egui::RichText::new("On").small().color(t.text_dim));
@@ -236,7 +236,13 @@ impl NestCraftApp {
                 ui.label(egui::RichText::new(format!("Area ({cur}/cm²)"))
                     .small()
                     .color(t.text_dim));
+                ui.label(egui::RichText::new(format!("Vol ({cur}/cm³)"))
+                    .small()
+                    .color(t.text_dim));
                 ui.label(egui::RichText::new(format!("Min ({cur})")).small().color(t.text_dim));
+                ui.label(egui::RichText::new(format!("Min Order ({cur})"))
+                    .small()
+                    .color(t.text_dim));
                 ui.label(egui::RichText::new("Decay").small().color(t.text_dim));
                 ui.label(egui::RichText::new("Formula Template").small().color(t.text_dim));
                 ui.end_row();
@@ -277,9 +283,30 @@ impl NestCraftApp {
                     }
                     if ui
                         .add(
+                            egui::DragValue::new(&mut pp.volume_rate)
+                                .speed(0.01)
+                                .range(0.0..=1_000.0)
+                                .max_decimals(3),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
                             egui::DragValue::new(&mut pp.min_fee)
                                 .speed(0.5)
                                 .range(0.0..=10_000.0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut pp.min_order_price)
+                                .speed(1.0)
+                                .range(0.0..=100_000.0),
                         )
                         .changed()
                     {

@@ -688,6 +688,8 @@ fn quoting_db_live_insert_material_and_sample_preview_update() {
     if let Some(pp) = cfg.post_processes.iter_mut().find(|p| p.id == "amt_blast") {
         pp.base_fee = 50.0;
         pp.area_rate = 0.0;
+        pp.volume_rate = 0.0;
+        pp.min_order_price = 0.0;
     }
     cfg.part_qty_decay = QtyDecayConfig {
         mode: QtyDecayMode::SteppedTiers,
@@ -861,4 +863,49 @@ fn per_instance_quoting_splits_report_and_cleaning_sheet_lines_and_roundtrips_ne
         loaded.instances.iter().find(|i| i.id == i2).and_then(|i| i.quoting.as_ref()).map(|q| q.dye_color.as_str()),
         Some("White")
     );
+}
+
+#[test]
+fn amt_blast_accounts_for_volume_and_enforces_min_order_price() {
+    use crate::model::transform_from_translation_euler_deg;
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid_small = job.add_part("Small", box_mesh(10.0, 10.0, 10.0)); // 1 cm³
+    let _i1 = job
+        .add_instance(
+            pid_small,
+            transform_from_translation_euler_deg([20.0, 20.0, 0.0], [0.0, 0.0, 0.0]),
+        )
+        .expect("i1");
+    if let Some(p) = job.part_mut(pid_small) {
+        p.quoting.amt_blast = true;
+    }
+
+    let mut cfg = QuotingConfig::for_job(&job);
+    if let Some(pp) = cfg.post_processes.iter_mut().find(|p| p.id == "amt_blast") {
+        pp.base_fee = 10.0;
+        pp.area_rate = 0.0;
+        pp.volume_rate = 2.0;
+        pp.min_fee = 0.0;
+        pp.min_order_price = 100.0;
+    }
+
+    // Single 1 cm³ part: raw = 10 + 2*1 = 12 < 100 min_order_price => clamped to 100.0
+    let rep_small = BuildReport::generate_with_config(&job, &cfg);
+    assert!((rep_small.finishing_total_cost - 100.0).abs() < 1e-6);
+
+    // Big 100 cm³ part: raw = 10 + 2*100 = 210 > 100 min_order_price => 210.0
+    let mut job_big = BuildJob::new(MachineProfile::FormigaP110);
+    let pid_b = job_big.add_part("Big", box_mesh(100.0, 100.0, 10.0));
+    job_big
+        .add_instance(
+            pid_b,
+            transform_from_translation_euler_deg([20.0, 20.0, 0.0], [0.0, 0.0, 0.0]),
+        )
+        .expect("ib");
+    if let Some(p) = job_big.part_mut(pid_b) {
+        p.quoting.amt_blast = true;
+    }
+    let rep_big = BuildReport::generate_with_config(&job_big, &cfg);
+    assert!((rep_big.finishing_total_cost - 210.0).abs() < 1e-6);
 }

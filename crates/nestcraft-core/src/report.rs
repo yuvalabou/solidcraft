@@ -273,7 +273,11 @@ pub struct PostProcessOptionConfig {
     pub enabled: bool,
     pub base_fee: f64,
     pub area_rate: f64,
+    #[serde(default)]
+    pub volume_rate: f64,
     pub min_fee: f64,
+    #[serde(default)]
+    pub min_order_price: f64,
     pub formula: FormulaTemplate,
     pub qty_decay_enabled: bool,
 }
@@ -286,7 +290,9 @@ impl Default for PostProcessOptionConfig {
             enabled: true,
             base_fee: 10.0,
             area_rate: 0.10,
+            volume_rate: 0.0,
             min_fee: 0.0,
+            min_order_price: 0.0,
             formula: FormulaTemplate::Standard,
             qty_decay_enabled: false,
         }
@@ -302,7 +308,9 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
             enabled: true,
             base_fee: 20.0,
             area_rate: 0.12,
+            volume_rate: 0.10,
             min_fee: 0.0,
+            min_order_price: 80.0,
             formula: FormulaTemplate::Standard,
             qty_decay_enabled: false,
         },
@@ -312,7 +320,9 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
             enabled: true,
             base_fee: 10.0,
             area_rate: 0.08,
+            volume_rate: 0.0,
             min_fee: 0.0,
+            min_order_price: 0.0,
             formula: FormulaTemplate::Standard,
             qty_decay_enabled: false,
         },
@@ -322,7 +332,9 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
             enabled: true,
             base_fee: 35.0,
             area_rate: 0.25,
+            volume_rate: 0.0,
             min_fee: 0.0,
+            min_order_price: 0.0,
             formula: FormulaTemplate::Standard,
             qty_decay_enabled: false,
         },
@@ -332,7 +344,9 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
             enabled: true,
             base_fee: 15.0,
             area_rate: 0.0,
+            volume_rate: 0.0,
             min_fee: 0.0,
+            min_order_price: 0.0,
             formula: FormulaTemplate::FlatPerPart,
             qty_decay_enabled: false,
         },
@@ -342,7 +356,9 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
             enabled: true,
             base_fee: 0.0,
             area_rate: 0.0,
+            volume_rate: 0.0,
             min_fee: 0.0,
+            min_order_price: 0.0,
             formula: FormulaTemplate::FlatPerPart,
             qty_decay_enabled: false,
         },
@@ -352,7 +368,9 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
             enabled: true,
             base_fee: 0.0,
             area_rate: 0.0,
+            volume_rate: 0.0,
             min_fee: 0.0,
+            min_order_price: 0.0,
             formula: FormulaTemplate::FlatPerPart,
             qty_decay_enabled: false,
         },
@@ -820,7 +838,9 @@ impl QuotingConfig {
                     enabled: p.enabled,
                     base_fee: clamp(p.base_fee, 0.0, 0.0, 10_000.0),
                     area_rate: clamp(p.area_rate, 0.0, 0.0, 1_000.0),
+                    volume_rate: clamp(p.volume_rate, 0.0, 0.0, 1_000.0),
                     min_fee: clamp(p.min_fee, 0.0, 0.0, 10_000.0),
+                    min_order_price: clamp(p.min_order_price, 0.0, 0.0, 100_000.0),
                     formula: p.formula.clone(),
                     qty_decay_enabled: p.qty_decay_enabled,
                 })
@@ -1263,6 +1283,43 @@ impl BuildReport {
             let qf = group.qty as f64;
             finishing_total_cost += fin_cost_per_part * qf;
             inserts_total_cost += ins_cost_per_part * qf;
+        }
+        // Enforce batch-level minimum order price for AMT BLAST across all AMT-blasted parts.
+        if let Some(amt_pp) = config.post_process_by_id("amt_blast")
+            && amt_pp.enabled
+            && amt_pp.min_order_price > 0.0
+        {
+            let mut amt_batch_total = 0.0_f64;
+            let mut amt_total_qty = 0usize;
+            for g in &part_groups {
+                if g.quoting.amt_blast {
+                    let per_part_amt: f64 = g
+                        .addon_items
+                        .iter()
+                        .filter(|(lbl, _, is_ins)| !*is_ins && lbl == "AMT BLAST")
+                        .map(|(_, c, _)| *c)
+                        .sum();
+                    amt_batch_total += per_part_amt * (g.qty as f64);
+                    amt_total_qty += g.qty;
+                }
+            }
+            if amt_total_qty > 0 && amt_batch_total < amt_pp.min_order_price {
+                let shortfall_per_part =
+                    (amt_pp.min_order_price - amt_batch_total) / (amt_total_qty as f64);
+                for g in &mut part_groups {
+                    if g.quoting.amt_blast {
+                        if let Some(item) = g
+                            .addon_items
+                            .iter_mut()
+                            .find(|(lbl, _, is_ins)| !*is_ins && lbl == "AMT BLAST")
+                        {
+                            item.1 += shortfall_per_part;
+                        }
+                        g.fin_cost_per_part += shortfall_per_part;
+                        finishing_total_cost += shortfall_per_part * (g.qty as f64);
+                    }
+                }
+            }
         }
         for (row, &g_idx) in included_parts.iter_mut().zip(&included_part_group_indices) {
             if let Some(g) = part_groups.get(g_idx) {
@@ -2041,11 +2098,16 @@ pub fn compute_part_addon_items_with_context(
                 hw: 0.0,
                 labor: 0.0,
             };
-            let raw = pp.formula.evaluate(&ctx);
-            if pp.qty_decay_enabled {
+            let raw = pp.formula.evaluate(&ctx) + vol * pp.volume_rate.max(0.0);
+            let decayed = if pp.qty_decay_enabled {
                 raw * addon_decay
             } else {
                 raw
+            };
+            if pp.min_order_price > 0.0 && pp.id == "amt_blast" && part_qty == build_qty {
+                decayed.max(pp.min_order_price / qty_f)
+            } else {
+                decayed
             }
         } else {
             def_base + area * def_rate
