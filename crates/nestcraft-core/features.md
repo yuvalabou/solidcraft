@@ -31,6 +31,11 @@ Refined feature list and bug fixes for **NestCraft** (`crates/nestcraft-core` + 
 17. **Cleaning sheet for successful parts on failed print report:** When loading a failed print report, add an option to export a cleaning sheet covering only the successful parts.
 18. **"Select All Instances" context menu:** Add a **Select All Instances** action (selecting all instances of the clicked `PartId`) to both the 3D viewport and project tree context menus.
 19. **Less reflective, higher-contrast part shading (`apps/nestcraft/src/viewport.rs`):** Reduce excessive specular reflectivity on parts and make surfaces/edges more pronounced for clearer visual inspection.
+20. **Integrated directory searchbox for quotes/orders:** Add an integrated searchbox to search configured directories for quote/order folders and jump directly to or open the matching quote/order.
+21. **Recent jobs quick open:** Add a quick-open list/menu of recently opened `.nestc` jobs for fast one-click reopening.
+22. **Dogbone (ISO 527) tensile specimen generator:** Add a built-in dogbone specimen generator based on `C:\Users\Degamim-I9\Desktop\SLS_wiki\raw\tools\iso527_generator`.
+23. **Focus tree on selected part(s):** Automatically scroll/expand the project tree to reveal and highlight the currently selected part(s).
+24. **Minimum bounding-box orientation in context menu:** Add an action in the part context menu to rotate the selected part(s) into their minimum-volume/height bounding-box orientation.
 
 ---
 
