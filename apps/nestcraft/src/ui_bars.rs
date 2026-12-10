@@ -134,6 +134,14 @@ impl NestCraftApp {
                             {
                                 self.open_quoting_db_dialog();
                             }
+                            if icon_label_button(ui, "Find Quote", "open", true, self.quote_search.open)
+                                .backing_on_hover_text(
+                                    "Search configured directories for quote/order folders and open matching jobs",
+                                )
+                                .clicked()
+                            {
+                                self.open_quote_search_dialog();
+                            }
                             if icon_label_button(
                                 ui,
                                 "Cleaning Sheet",

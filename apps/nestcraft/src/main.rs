@@ -132,6 +132,7 @@ impl eframe::App for NestCraftApp {
         self.draw_export_stl_modal(&ctx);
         self.draw_report_modal(&ctx);
         self.draw_quoting_db_modal(&ctx);
+        self.draw_quote_search_modal(&ctx);
         self.draw_cleaning_sheet_modal(&ctx);
         self.draw_failed_print_modal(&ctx);
         self.draw_nest2d_modal(&ctx);

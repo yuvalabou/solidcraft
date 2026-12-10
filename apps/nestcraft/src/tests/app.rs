@@ -2502,6 +2502,34 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     }
 
     #[test]
+    fn quote_search_dirs_roundtrip_and_find_matching_order_folders() {
+        use crate::ui_modals::quote_search::{
+            load_quote_search_dirs_from_dir, save_quote_search_dirs_to_dir,
+            search_quote_order_dirs,
+        };
+
+        let dir = std::env::temp_dir().join(format!("nestcraft_quote_search_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let orders_root = dir.join("orders");
+        let q1 = orders_root.join("Q-2026-1042_Acme_Bracket");
+        let q2 = orders_root.join("Q-2026-1099_Beta_Clip");
+        assert!(std::fs::create_dir_all(&q1).is_ok());
+        assert!(std::fs::create_dir_all(&q2).is_ok());
+        assert!(std::fs::write(q1.join("acme_bed.nestc"), b"dummy").is_ok());
+
+        save_quote_search_dirs_to_dir(&dir, &[orders_root.clone()]).expect("save dirs");
+        let loaded = load_quote_search_dirs_from_dir(&dir);
+        assert_eq!(loaded, vec![orders_root]);
+
+        let hits = search_quote_order_dirs(&loaded, "1042 acme", 20);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Q-2026-1042_Acme_Bracket");
+        assert_eq!(hits[0].nestc_files.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn export_individual_stls_blocks_when_bed_parts_collide_on_exact_bvh() {
         let dir = std::env::temp_dir().join(format!(
             "nestcraft_export_bvh_collision_guard_{}",

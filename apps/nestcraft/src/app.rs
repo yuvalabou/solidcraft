@@ -570,6 +570,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) quoting_db_dialog_open: bool,
     pub(crate) quoting_db_ui: crate::ui_modals::quoting_db::QuotingDbUiState,
     pub(crate) quoting_config: nestcraft_core::report::QuotingConfig,
+    pub(crate) quote_search: crate::ui_modals::quote_search::QuoteSearchState,
     pub(crate) cleaning_sheet_dialog_open: bool,
     pub(crate) cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig,
     pub(crate) capturer: Option<Arc<solidcraft_viewport_gpu::capture::Capturer>>,
@@ -1173,6 +1174,9 @@ impl NestCraftApp {
         let quoting_config = nestcraft_data_dir()
             .and_then(|d| load_quoting_config_from_dir(&d))
             .unwrap_or_else(|| nestcraft_core::report::QuotingConfig::for_job(&job));
+        let quote_search_dirs = nestcraft_data_dir()
+            .map(|d| crate::ui_modals::quote_search::load_quote_search_dirs_from_dir(&d))
+            .unwrap_or_default();
         let mut scene_cache = viewport::SceneCache::default();
         scene_cache.z_warning_threshold_mm = p0.z_warning_threshold_mm;
         Self {
@@ -1215,6 +1219,10 @@ impl NestCraftApp {
             quoting_db_dialog_open: false,
             quoting_db_ui: crate::ui_modals::quoting_db::QuotingDbUiState::default(),
             quoting_config,
+            quote_search: crate::ui_modals::quote_search::QuoteSearchState {
+                dirs: quote_search_dirs,
+                ..Default::default()
+            },
             cleaning_sheet_dialog_open: false,
             cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig::default(),
             capturer,
@@ -2902,6 +2910,7 @@ impl NestCraftApp {
             || self.export_stl.open
             || self.report_dialog_open
             || self.quoting_db_dialog_open
+            || self.quote_search.open
             || self.cleaning_sheet_dialog_open
             || self.failed_print.open
             || self.nest2d_dialog_open

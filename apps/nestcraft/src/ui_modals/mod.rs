@@ -13,6 +13,7 @@ mod nest3d;
 pub(crate) mod nest3d_profiler;
 mod overlays;
 pub(crate) mod quoting_db;
+pub(crate) mod quote_search;
 mod report;
 pub(crate) mod shell;
 mod sinterbox;
