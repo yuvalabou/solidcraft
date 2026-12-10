@@ -124,7 +124,6 @@ pub struct CleaningSheet {
     pub machine_name: String,
     pub machine_size_mm: [f32; 3],
     pub material_name: String,
-    pub scope_label: String,
     pub total_instances: usize,
     pub items: Vec<CleaningSheetItem>,
     pub config: CleaningSheetConfig,
@@ -223,12 +222,6 @@ impl CleaningSheet {
 
         sort_items(&mut items, config.sort);
 
-        let scope_label = match config.scope {
-            CleaningSheetScope::Selected => "Selected Parts".to_owned(),
-            CleaningSheetScope::AllVisible => "All Visible Parts".to_owned(),
-            CleaningSheetScope::InsideMachine => "Inside Machine".to_owned(),
-        };
-
         let resolved_material_name = material_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -248,7 +241,6 @@ impl CleaningSheet {
             machine_name: job.machine.name().to_owned(),
             machine_size_mm: job.machine.size_mm(),
             material_name: resolved_material_name,
-            scope_label,
             total_instances,
             items,
             config,
@@ -756,7 +748,6 @@ impl CleaningSheet {
         <div class=\"sheet-meta\">\n\
           Machine: <strong>{machine}</strong> ({mx:.0}&times;{my:.0}&times;{mz:.0} mm) &nbsp;|&nbsp;\n\
           Material: <strong>{material}</strong> &nbsp;|&nbsp;\n\
-          Scope: <strong>{scope}</strong> &nbsp;|&nbsp;\n\
           <strong>{count_summary}</strong>\n\
         </div>\n\
         {extra_meta_html}\n\
@@ -833,7 +824,6 @@ impl CleaningSheet {
             my = self.machine_size_mm[1],
             mz = self.machine_size_mm[2],
             material = escape_xml(&self.material_name),
-            scope = escape_xml(&self.scope_label),
             count_summary = count_summary,
             extra_meta_html = extra_meta_html,
             operator_html = operator_html,

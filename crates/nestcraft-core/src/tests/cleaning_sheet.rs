@@ -142,4 +142,5 @@ fn to_html_contains_a4_css_escaped_fields_and_embedded_png() {
     assert!(html.contains("&times;3"));
     assert!(html.contains("card-grid"));
     assert!(html.contains("parts-table"));
+    assert!(!html.contains("Scope:"));
 }

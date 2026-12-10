@@ -5,8 +5,8 @@ use solidcraft_ui_kit::{Button, StatusTone, button, status_line};
 impl NestCraftApp {
     pub(crate) fn draw_cleaning_sheet_modal(&mut self, ctx: &egui::Context) {
         use nestcraft_core::cleaning_sheet::{
-            CleaningSheet, CleaningSheetLayout, CleaningSheetOrientation, CleaningSheetScope,
-            CleaningSheetSort, CleaningSheetViewMode,
+            CleaningSheet, CleaningSheetLayout, CleaningSheetOrientation, CleaningSheetSort,
+            CleaningSheetViewMode,
         };
 
         if !self.cleaning_sheet_dialog_open {
@@ -25,21 +25,8 @@ impl NestCraftApp {
         );
         let row_count = preview_sheet.items.len();
         let total_parts = preview_sheet.total_instances;
-        let sel_count = self.selected_set.len();
 
         centered_modal_window(ctx, "Printable A4 Cleaning Sheet", &mut open).show(ctx, |ui| {
-            let sel_label = format!("Selected ({sel_count})");
-            super::dense_segmented_enum_row(
-                ui,
-                "cs_scope_seg",
-                "Scope",
-                &mut self.cleaning_sheet_config.scope,
-                &[
-                    (CleaningSheetScope::Selected, sel_label.as_str()),
-                    (CleaningSheetScope::AllVisible, "All Visible"),
-                    (CleaningSheetScope::InsideMachine, "Inside Machine"),
-                ],
-            );
             super::toggle_row(
                 ui,
                 "cs_group_identical",
