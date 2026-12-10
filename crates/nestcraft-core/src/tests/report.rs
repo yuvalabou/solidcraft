@@ -930,3 +930,32 @@ fn dye_dipping_differentiates_black_vs_other_colors() {
     let (fin_red, _) = compute_part_addons_cost(50.0, &q_red, &cfg);
     assert!((fin_red - fin_black - 25.0).abs() < 1e-9);
 }
+
+#[test]
+fn paint_color_is_listed_in_breakdown_but_excluded_from_automated_pricing() {
+    use crate::model::{PaintFinish, transform_from_translation_euler_deg};
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Cover", box_mesh(20.0, 20.0, 10.0));
+    job.add_instance(
+        pid,
+        transform_from_translation_euler_deg([20.0, 20.0, 0.0], [0.0, 0.0, 0.0]),
+    )
+    .expect("i1");
+    if let Some(p) = job.part_mut(pid) {
+        p.quoting.paint_coating = true;
+        p.quoting.paint_finishes = vec![PaintFinish::Matt];
+        p.quoting.paint_colors = vec!["RAL 7016".to_owned()];
+    }
+
+    let rep = BuildReport::generate(&job);
+    assert_eq!(rep.finishing_total_cost, 0.0);
+    assert!(rep
+        .quote_lines
+        .iter()
+        .any(|l| l.kind == QuoteLineKind::Addon && l.finishing_label.contains("RAL 7016")));
+    assert!(rep
+        .post_process_breakdown
+        .iter()
+        .any(|r| r.label.contains("RAL 7016") && r.quoted_price == 0.0));
+}

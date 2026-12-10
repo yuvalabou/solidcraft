@@ -2144,11 +2144,8 @@ pub fn compute_part_addon_items_with_context(
         items.push((label, cost, false));
     }
     if quoting.paint_coating {
-        let mut cost = eval_pp("paint_coating", cfg.paint_base_fee, cfg.paint_area_rate);
-        for &finish in &quoting.paint_finishes {
-            cost += cfg.paint_finish_surcharges.for_finish(finish);
-        }
-        items.push((quoting.paint_label(), cost, false));
+        // List paint color/finish in the breakdown, but exclude it from automated price calculations.
+        items.push((quoting.paint_label(), 0.0, false));
     }
     if quoting.laser_marking {
         items.push((
