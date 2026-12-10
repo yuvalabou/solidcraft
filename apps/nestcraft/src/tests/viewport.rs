@@ -82,9 +82,16 @@ fn transparent_instance_uses_faded_look_separate_from_opaque_siblings() {
     let mut cache = SceneCache::default();
     let scene = build_gpu_scene(&job, &HashSet::from([i1]), &Tokens::get(), &mut cache);
     assert_eq!(scene.instanced.len(), 2);
-    assert!(scene.instanced.iter().any(|m| m.look == InstanceLook::Opaque));
+    assert!(scene.instanced.iter().any(|m| m.look == InstanceLook::Pbr));
     assert!(scene.instanced.iter().any(|m| m.look == InstanceLook::Faded));
     assert!(Arc::ptr_eq(&scene.instanced[0].tris, &scene.instanced[1].tris));
+    assert!(
+        scene
+            .palette
+            .materials()
+            .iter()
+            .any(|mat| mat.pbr && mat.metallic == 0.0 && mat.roughness >= 0.8)
+    );
 }
 
 #[test]
@@ -260,7 +267,10 @@ fn collision_highlight_uses_depth_tested_yellow_geometry_without_xray() {
     };
     let scene = build_gpu_scene_with_exclude(&job, &HashSet::new(), &Tokens::get(), &mut cache, None);
     assert!(
-        scene.instanced.iter().all(|m| m.look == InstanceLook::Opaque),
+        scene
+            .instanced
+            .iter()
+            .all(|m| matches!(m.look, InstanceLook::Opaque | InstanceLook::Pbr)),
         "colliding non-transparent parts should stay opaque"
     );
 

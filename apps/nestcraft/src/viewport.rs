@@ -10,7 +10,9 @@ use nestcraft_core::model::{
 };
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::{Camera, StandardView, UpAxis};
-use solidcraft_viewport_gpu::view::{GpuScene, InstanceLook, InstancedMesh, Palette, PaletteIndex, SharedTris};
+use solidcraft_viewport_gpu::view::{
+    GpuScene, InstanceLook, InstancedMesh, Material, Palette, PaletteIndex, SharedTris,
+};
 
 /// Convert a pure-Rust [`TriMesh`] into GPU-ready flat-shaded [`SharedTris`].
 pub fn mesh_to_shared_tris(mesh: &TriMesh) -> Arc<SharedTris> {
@@ -187,6 +189,38 @@ fn single_instance_mesh(
     mesh
 }
 
+fn srgb_u8_to_linear(c: u8) -> f32 {
+    let u = f32::from(c) / 255.0;
+    if u <= 0.04045 {
+        u / 12.92
+    } else {
+        ((u + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Intern an opaque part colour with a matte SLS nylon PBR material (high roughness, low glare).
+fn pbr_part_color(scene: &mut GpuScene, rgba: [u8; 4]) -> PaletteIndex {
+    let idx = scene.color(rgba);
+    let base = [
+        srgb_u8_to_linear(rgba[0]),
+        srgb_u8_to_linear(rgba[1]),
+        srgb_u8_to_linear(rgba[2]),
+    ];
+    Arc::make_mut(&mut scene.palette).set_material(
+        idx,
+        Material {
+            base,
+            metallic: 0.0,
+            roughness: 0.85,
+            ior: 1.35,
+            pbr: true,
+            two_sided: false,
+            turn: None,
+        },
+    );
+    idx
+}
+
 struct ScenePalette {
     part: PaletteIndex,
     part_faded: PaletteIndex,
@@ -199,26 +233,29 @@ struct ScenePalette {
 impl ScenePalette {
     fn new(scene: &mut GpuScene, tokens: &Tokens) -> Self {
         Self {
-            part: scene.color([
-                DEFAULT_PART_RGB[0],
-                DEFAULT_PART_RGB[1],
-                DEFAULT_PART_RGB[2],
-                255,
-            ]),
+            part: pbr_part_color(
+                scene,
+                [
+                    DEFAULT_PART_RGB[0],
+                    DEFAULT_PART_RGB[1],
+                    DEFAULT_PART_RGB[2],
+                    255,
+                ],
+            ),
             part_faded: scene.color([
                 DEFAULT_PART_RGB[0],
                 DEFAULT_PART_RGB[1],
                 DEFAULT_PART_RGB[2],
                 128,
             ]),
-            selected: scene.color(tokens.accent.to_array()),
+            selected: pbr_part_color(scene, tokens.accent.to_array()),
             selected_faded: scene.color([
                 tokens.accent.r(),
                 tokens.accent.g(),
                 tokens.accent.b(),
                 128,
             ]),
-            oob: scene.color(tokens.form_error.to_array()),
+            oob: pbr_part_color(scene, tokens.form_error.to_array()),
             oob_faded: scene.color([
                 tokens.form_error.r(),
                 tokens.form_error.g(),
@@ -240,8 +277,10 @@ impl ScenePalette {
             return if transparent { self.oob_faded } else { self.oob };
         }
         if let Some([r, g, b]) = custom_rgb {
-            let alpha = if transparent { 128 } else { 255 };
-            return scene.color([r, g, b, alpha]);
+            if transparent {
+                return scene.color([r, g, b, 128]);
+            }
+            return pbr_part_color(scene, [r, g, b, 255]);
         }
         match (is_selected, transparent) {
             (true, true) => self.selected_faded,
@@ -338,7 +377,7 @@ pub fn build_gpu_scene_with_exclude(
         let look = if inst.transparent {
             InstanceLook::Faded
         } else {
-            InstanceLook::Opaque
+            InstanceLook::Pbr
         };
         let entry = per_part
             .entry((proto.id, inst.transparent))
@@ -359,14 +398,18 @@ pub fn build_gpu_scene_with_exclude(
             let mut rgba = *role_rgba;
             if inst.transparent {
                 rgba[3] = 128;
+                scene.color(rgba)
+            } else {
+                pbr_part_color(&mut scene, rgba)
             }
-            scene.color(rgba)
         } else if let Some(t_rgba) = cache.thermal_colors.as_ref().and_then(|m| m.get(&inst.id)) {
             let mut rgba = *t_rgba;
             if inst.transparent {
                 rgba[3] = 128;
+                scene.color(rgba)
+            } else {
+                pbr_part_color(&mut scene, rgba)
             }
-            scene.color(rgba)
         } else {
             pal.instance_color(&mut scene, inst.color, valid, is_selected, inst.transparent)
         };
@@ -519,7 +562,7 @@ pub fn build_moving_scene(
                 let look = if inst.transparent {
                     InstanceLook::Faded
                 } else {
-                    InstanceLook::Opaque
+                    InstanceLook::Pbr
                 };
                 let entry = per_part
                     .entry((proto.id, inst.transparent))
