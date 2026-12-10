@@ -1009,6 +1009,10 @@ impl NestCraftApp {
             q_edited |= ui.checkbox(&mut q_params.dye_dipping, "Dye").changed();
             q_edited |= ui.checkbox(&mut q_params.paint_coating, "Paint").changed();
             q_edited |= ui.checkbox(&mut q_params.laser_marking, "Laser").changed();
+            q_edited |= ui
+                .checkbox(&mut q_params.serviceability_tag, "Serviceability Tag")
+                .changed();
+            q_edited |= ui.checkbox(&mut q_params.inspections, "Inspections").changed();
         });
         ui.horizontal(|ui| {
             ui.label("Test Insert:");

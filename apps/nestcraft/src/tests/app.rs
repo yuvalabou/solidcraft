@@ -2425,6 +2425,8 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
 
         app.apply_post_process_to_selected(&PostProcessEdit::SetAmtBlast(true));
         app.apply_post_process_to_selected(&PostProcessEdit::SetDyeDipping(true));
+        app.apply_post_process_to_selected(&PostProcessEdit::SetServiceabilityTag(true));
+        app.apply_post_process_to_selected(&PostProcessEdit::SetInspections(true));
         app.apply_post_process_to_selected(&PostProcessEdit::AddInsert(
             ThreadedInsertSpec::from_catalog("m3", 4),
         ));
@@ -2444,6 +2446,10 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
             .expect("inst 2");
 
         assert!(q0.amt_blast && q1.amt_blast && !q2.amt_blast);
+        assert!(q0.serviceability_tag && q1.serviceability_tag && !q2.serviceability_tag);
+        assert!(q0.inspections && q1.inspections && !q2.inspections);
+        assert!(q0.badges().iter().any(|b| b == "Serviceability Tag"));
+        assert!(q0.badges().iter().any(|b| b == "Inspections"));
         assert!(q0.dye_dipping && q1.dye_dipping && !q2.dye_dipping);
         assert_eq!(q0.dye_color, "Black");
         assert_eq!(q1.dye_color, "Navy");

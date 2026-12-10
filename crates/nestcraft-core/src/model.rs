@@ -550,6 +550,12 @@ pub struct PartQuotingParams {
     pub laser_marking: bool,
     /// Optional laser marking specification (e.g. `"Logo + S/N"`).
     pub laser_spec: String,
+    /// Attach a serviceability / traceability tag.
+    #[serde(default)]
+    pub serviceability_tag: bool,
+    /// Perform post-build quality / dimensional inspections.
+    #[serde(default)]
+    pub inspections: bool,
     /// Heat-set threaded inserts installed on each part.
     pub inserts: Vec<ThreadedInsertSpec>,
     /// Optional shop-floor / finishing notes printed on the cleaning sheet.
@@ -563,6 +569,8 @@ impl PartQuotingParams {
             && !self.dye_dipping
             && !self.paint_coating
             && !self.laser_marking
+            && !self.serviceability_tag
+            && !self.inspections
             && self.inserts.iter().all(|ins| ins.qty_per_part == 0)
             && self.shop_notes.trim().is_empty()
     }
@@ -623,6 +631,12 @@ impl PartQuotingParams {
         }
         if self.laser_marking {
             out.push(self.laser_label());
+        }
+        if self.serviceability_tag {
+            out.push("Serviceability Tag".to_owned());
+        }
+        if self.inspections {
+            out.push("Inspections".to_owned());
         }
         for ins in &self.inserts {
             if ins.qty_per_part > 0 {

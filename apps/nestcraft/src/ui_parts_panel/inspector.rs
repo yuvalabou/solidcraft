@@ -450,6 +450,20 @@ impl NestCraftApp {
                                 });
                             }
 
+                            if checkbox_row(
+                                ui,
+                                "part_serviceability_tag",
+                                "Serviceability Tag",
+                                q.serviceability_tag,
+                            ) {
+                                edits.push(PostProcessEdit::SetServiceabilityTag(
+                                    !q.serviceability_tag,
+                                ));
+                            }
+                            if checkbox_row(ui, "part_inspections", "Inspections", q.inspections) {
+                                edits.push(PostProcessEdit::SetInspections(!q.inspections));
+                            }
+
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new("Threaded Inserts").strong());
@@ -616,6 +630,8 @@ impl NestCraftApp {
                 PostProcessEdit::SetPaintSpec(s) => q.paint_spec.clone_from(s),
                 PostProcessEdit::SetLaserMarking(v) => q.laser_marking = *v,
                 PostProcessEdit::SetLaserSpec(s) => q.laser_spec.clone_from(s),
+                PostProcessEdit::SetServiceabilityTag(v) => q.serviceability_tag = *v,
+                PostProcessEdit::SetInspections(v) => q.inspections = *v,
                 PostProcessEdit::AddInsert(spec) => q.inserts.push(spec.clone()),
                 PostProcessEdit::UpdateInsert { index, spec } => {
                     if let Some(existing) = q.inserts.get_mut(*index) {
@@ -650,6 +666,8 @@ pub(crate) enum PostProcessEdit {
     SetPaintSpec(String),
     SetLaserMarking(bool),
     SetLaserSpec(String),
+    SetServiceabilityTag(bool),
+    SetInspections(bool),
     AddInsert(ThreadedInsertSpec),
     UpdateInsert {
         index: usize,

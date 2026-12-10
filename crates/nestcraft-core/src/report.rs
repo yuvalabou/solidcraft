@@ -336,6 +336,26 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
             formula: FormulaTemplate::FlatPerPart,
             qty_decay_enabled: false,
         },
+        PostProcessOptionConfig {
+            id: "serviceability_tag".to_owned(),
+            label: "Serviceability Tag".to_owned(),
+            enabled: true,
+            base_fee: 0.0,
+            area_rate: 0.0,
+            min_fee: 0.0,
+            formula: FormulaTemplate::FlatPerPart,
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "inspections".to_owned(),
+            label: "Inspections".to_owned(),
+            enabled: true,
+            base_fee: 0.0,
+            area_rate: 0.0,
+            min_fee: 0.0,
+            formula: FormulaTemplate::FlatPerPart,
+            qty_decay_enabled: false,
+        },
     ]
 }
 
@@ -2064,6 +2084,20 @@ pub fn compute_part_addon_items_with_context(
         items.push((
             quoting.laser_label(),
             eval_pp("laser_marking", cfg.laser_base_fee, 0.0),
+            false,
+        ));
+    }
+    if quoting.serviceability_tag {
+        items.push((
+            "Serviceability Tag".to_owned(),
+            eval_pp("serviceability_tag", 0.0, 0.0),
+            false,
+        ));
+    }
+    if quoting.inspections {
+        items.push((
+            "Inspections".to_owned(),
+            eval_pp("inspections", 0.0, 0.0),
             false,
         ));
     }
