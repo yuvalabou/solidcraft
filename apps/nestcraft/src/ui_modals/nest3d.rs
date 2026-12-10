@@ -236,6 +236,38 @@ impl NestCraftApp {
                             });
                         });
 
+                        row(ui, "Time Budget", |ui| {
+                            ui.horizontal(|ui| {
+                                let mut limited = self.nest3d_config.time_limit_secs > 0.0;
+                                if ui.checkbox(&mut limited, "Limit").changed() {
+                                    self.nest3d_config.time_limit_secs =
+                                        if limited { 45.0 } else { 0.0 };
+                                    self.nest3d_config.preset = Nest3dPreset::Custom;
+                                }
+                                if limited {
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut self.nest3d_config.time_limit_secs,
+                                            )
+                                            .range(1.0..=3600.0)
+                                            .speed(1.0)
+                                            .suffix(" s"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.nest3d_config.preset = Nest3dPreset::Custom;
+                                    }
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("Unlimited (Stop/Esc to cancel)")
+                                            .small()
+                                            .color(t.text_dim),
+                                    );
+                                }
+                            });
+                        });
+
                         ui.add_space(4.0);
                         let adv = egui::CollapsingHeader::new("Advanced Options")
                             .id_salt("nest3d_adv_hdr")
