@@ -89,6 +89,8 @@ struct NestcInstance {
     #[serde(default)]
     color: Option<[u8; 3]>,
     group_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quoting: Option<PartQuotingParams>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -429,6 +431,7 @@ pub fn write_nestc_with_progress(
             transparent: i.transparent,
             color: i.color,
             group_id: i.group_id.map(|g| g.0),
+            quoting: i.quoting.clone(),
         })
         .collect();
     let no_build_zone = match &job.no_build_zone {
@@ -698,6 +701,7 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
             transparent: i.transparent,
             color: i.color,
             group_id: i.group_id.map(GroupId).filter(|gid| group_ids.contains(gid)),
+            quoting: i.quoting,
         });
     }
 

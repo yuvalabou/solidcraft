@@ -159,7 +159,8 @@ impl CleaningSheet {
             .collect();
 
         let mut items: Vec<CleaningSheetItem> = Vec::new();
-        let mut grouped_index: HashMap<GroupKey, usize> = HashMap::new();
+        let mut item_quotings: Vec<crate::model::PartQuotingParams> = Vec::new();
+        let mut grouped_index: HashMap<GroupKey, Vec<usize>> = HashMap::new();
         let mut sinterbox_index: HashMap<GroupId, usize> = HashMap::new();
         let mut total_instances = 0usize;
 
@@ -185,6 +186,7 @@ impl CleaningSheet {
                 continue;
             };
 
+            let eff_quoting = inst.quoting.as_ref().unwrap_or(&proto.quoting);
             let wb = inst.mesh_world_bounds(&proto.mesh);
             let size_mm = [
                 (wb[1][0] - wb[0][0]).max(0.0),
@@ -214,7 +216,7 @@ impl CleaningSheet {
                 sinterbox_index.insert(gid, items.len());
                 total_instances += 1;
                 let base_name = group_name.clone().unwrap_or_else(|| proto.name.clone());
-                let mut badges = proto.quoting.badges();
+                let mut badges = eff_quoting.badges();
                 badges.push(format!("×{} enclosed", sb.enclosed_count));
                 items.push(CleaningSheetItem {
                     part_id: inst.part_id,
@@ -227,10 +229,11 @@ impl CleaningSheet {
                     size_mm,
                     volume_cm3: vol_cm3,
                     finishing_badges: badges,
-                    shop_notes: proto.quoting.shop_notes.trim().to_owned(),
+                    shop_notes: eff_quoting.shop_notes.trim().to_owned(),
                     thumb_primary_png: Vec::new(),
                     thumb_secondary_png: None,
                 });
+                item_quotings.push(eff_quoting.clone());
                 continue;
             }
 
@@ -238,14 +241,17 @@ impl CleaningSheet {
 
             if config.group_identical {
                 let key: GroupKey = (inst.part_id, inst.group_id, inst.color);
-                if let Some(&idx) = grouped_index.get(&key) {
+                if let Some(&idx) = grouped_index
+                    .get(&key)
+                    .and_then(|indices| indices.iter().find(|&&i| item_quotings[i] == *eff_quoting))
+                {
                     if let Some(existing) = items.get_mut(idx) {
                         existing.qty += 1;
                         existing.instance_ids.push(inst.id);
                     }
                     continue;
                 }
-                grouped_index.insert(key, items.len());
+                grouped_index.entry(key).or_default().push(items.len());
             }
 
             items.push(CleaningSheetItem {
@@ -258,11 +264,12 @@ impl CleaningSheet {
                 qty: 1,
                 size_mm,
                 volume_cm3: vol_cm3,
-                finishing_badges: proto.quoting.badges(),
-                shop_notes: proto.quoting.shop_notes.trim().to_owned(),
+                finishing_badges: eff_quoting.badges(),
+                shop_notes: eff_quoting.shop_notes.trim().to_owned(),
                 thumb_primary_png: Vec::new(),
                 thumb_secondary_png: None,
             });
+            item_quotings.push(eff_quoting.clone());
         }
 
         sort_items(&mut items, config.sort);

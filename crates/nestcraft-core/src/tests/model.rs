@@ -73,6 +73,7 @@ fn euler_deg_roundtrips_transform() {
         transparent: false,
         color: None,
         group_id: None,
+        quoting: None,
     };
     let out = inst.euler_deg();
     for k in 0..3 {

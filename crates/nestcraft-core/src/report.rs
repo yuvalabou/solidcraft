@@ -1077,7 +1077,7 @@ impl BuildReport {
             .collect();
 
         let mut part_groups: Vec<PartGroup> = Vec::new();
-        let mut group_index: HashMap<u32, usize> = HashMap::new();
+        let mut group_index: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut sinterbox_index: HashMap<crate::model::GroupId, usize> = HashMap::new();
         let mut included_part_group_indices: Vec<usize> = Vec::new();
 
@@ -1095,6 +1095,7 @@ impl BuildReport {
                 continue;
             }
 
+            let eff_quoting = inst.quoting.as_ref().unwrap_or(&proto.quoting);
             let vol_cm3 = proto.mesh.volume_mm3 / 1_000.0;
             let area_cm2 = proto.mesh.surface_area_mm2 / 100.0;
             let is_manifold = manifold::analyze_mesh(&proto.mesh).is_watertight_manifold();
@@ -1118,7 +1119,7 @@ impl BuildReport {
                         if inst.id == sb.cage_instance_id {
                             g.part_id = inst.part_id.0;
                             g.size_mm = inst_size;
-                            g.quoting = proto.quoting.clone();
+                            g.quoting = eff_quoting.clone();
                         }
                     }
                     (existing_idx, false)
@@ -1128,7 +1129,7 @@ impl BuildReport {
                         .cloned()
                         .unwrap_or_else(|| proto.name.clone());
                     let display_name = format!("{g_name} (×{})", sb.enclosed_count);
-                    let mut badges = proto.quoting.badges();
+                    let mut badges = eff_quoting.badges();
                     badges.push(format!("×{} enclosed", sb.enclosed_count));
                     let new_idx = part_groups.len();
                     sinterbox_index.insert(gid, new_idx);
@@ -1141,21 +1142,24 @@ impl BuildReport {
                         area_cm2,
                         is_manifold,
                         finishing_badges: badges,
-                        quoting: proto.quoting.clone(),
+                        quoting: eff_quoting.clone(),
                         addon_items: Vec::new(),
                         fin_cost_per_part: 0.0,
                         ins_cost_per_part: 0.0,
                     });
                     (new_idx, true)
                 }
-            } else if let Some(&existing_idx) = group_index.get(&inst.part_id.0) {
+            } else if let Some(&existing_idx) = group_index
+                .get(&inst.part_id.0)
+                .and_then(|indices| indices.iter().find(|&&i| part_groups[i].quoting == *eff_quoting))
+            {
                 if let Some(g) = part_groups.get_mut(existing_idx) {
                     g.qty += 1;
                 }
                 (existing_idx, true)
             } else {
                 let new_idx = part_groups.len();
-                group_index.insert(inst.part_id.0, new_idx);
+                group_index.entry(inst.part_id.0).or_default().push(new_idx);
                 part_groups.push(PartGroup {
                     part_id: inst.part_id.0,
                     name: proto.name.clone(),
@@ -1164,8 +1168,8 @@ impl BuildReport {
                     volume_cm3: vol_cm3,
                     area_cm2,
                     is_manifold,
-                    finishing_badges: proto.quoting.badges(),
-                    quoting: proto.quoting.clone(),
+                    finishing_badges: eff_quoting.badges(),
+                    quoting: eff_quoting.clone(),
                     addon_items: Vec::new(),
                     fin_cost_per_part: 0.0,
                     ins_cost_per_part: 0.0,
@@ -1173,7 +1177,7 @@ impl BuildReport {
                 (new_idx, true)
             };
 
-            for ins in &proto.quoting.inserts {
+            for ins in &eff_quoting.inserts {
                 if ins.qty_per_part > 0 {
                     let key = if ins.thread.trim().is_empty() {
                         "Custom".to_owned()

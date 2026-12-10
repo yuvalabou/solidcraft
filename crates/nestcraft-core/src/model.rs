@@ -671,6 +671,8 @@ pub struct PartInstance {
     pub color: Option<[u8; 3]>,
     /// Optional project-tree group membership.
     pub group_id: Option<GroupId>,
+    /// Optional per-instance post-processing / quoting override (`None` inherits prototype's `quoting`).
+    pub quoting: Option<PartQuotingParams>,
 }
 
 impl PartInstance {
@@ -1106,6 +1108,7 @@ impl BuildJob {
             transparent: false,
             color: None,
             group_id: None,
+            quoting: None,
         });
         Ok(id)
     }
@@ -1689,6 +1692,18 @@ impl BuildJob {
             .collect()
     }
 
+    /// Effective post-processing & quoting parameters for `inst` (instance override if set,
+    /// otherwise its prototype's `quoting`).
+    #[must_use]
+    pub fn effective_instance_quoting<'a>(
+        &'a self,
+        inst: &'a PartInstance,
+    ) -> Option<&'a PartQuotingParams> {
+        inst.quoting
+            .as_ref()
+            .or_else(|| self.part(inst.part_id).map(|p| &p.quoting))
+    }
+
     /// Assign or clear an instance's group membership.
     pub fn set_instance_group(&mut self, inst_id: InstanceId, group_id: Option<GroupId>) -> bool {
         if let Some(gid) = group_id
@@ -1878,6 +1893,7 @@ impl BuildJob {
                 new_inst.transparent = src.transparent;
                 new_inst.color = src.color;
                 new_inst.group_id = src.group_id;
+                new_inst.quoting = src.quoting.clone();
             }
             created.push(new_id);
         }

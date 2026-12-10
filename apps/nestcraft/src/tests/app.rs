@@ -2430,9 +2430,18 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         ));
         app.apply_post_process_to_selected(&PostProcessEdit::SetShopNotes("Check threads".to_owned()));
 
-        let q0 = &app.job.part(pid0).expect("part 0").quoting;
-        let q1 = &app.job.part(pid1).expect("part 1").quoting;
-        let q2 = &app.job.part(pid2).expect("part 2").quoting;
+        let q0 = app
+            .job
+            .effective_instance_quoting(&app.job.instances[0])
+            .expect("inst 0");
+        let q1 = app
+            .job
+            .effective_instance_quoting(&app.job.instances[1])
+            .expect("inst 1");
+        let q2 = app
+            .job
+            .effective_instance_quoting(&app.job.instances[2])
+            .expect("inst 2");
 
         assert!(q0.amt_blast && q1.amt_blast && !q2.amt_blast);
         assert!(q0.dye_dipping && q1.dye_dipping && !q2.dye_dipping);
@@ -2443,9 +2452,27 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(q0.inserts.len(), 1);
         assert_eq!(q1.inserts.len(), 1);
         assert!(q2.inserts.is_empty());
+
         assert_eq!(q0.shop_notes, "Check threads");
         assert_eq!(q1.shop_notes, "Check threads");
         assert!(q2.shop_notes.is_empty());
+
+        // Now duplicate part 0 and give the new instance a distinct dye color.
+        app.select_instance(Some(id0));
+        app.duplicate_selected();
+        let id_dup = app.selected.expect("dup");
+        assert_eq!(app.job.instances.last().expect("last").part_id, pid0);
+        app.apply_post_process_to_selected(&PostProcessEdit::SetDyeColor("White".to_owned()));
+        let q0_after = app
+            .job
+            .effective_instance_quoting(&app.job.instances[0])
+            .expect("inst 0");
+        let q_dup = app
+            .job
+            .effective_instance_quoting(app.job.instances.iter().find(|i| i.id == id_dup).expect("dup"))
+            .expect("dup");
+        assert_eq!(q0_after.dye_color, "Black");
+        assert_eq!(q_dup.dye_color, "White");
         let _ = id2;
     }
 

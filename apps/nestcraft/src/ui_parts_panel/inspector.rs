@@ -328,7 +328,7 @@ impl NestCraftApp {
                 .find(|i| i.id == sel_id)
                 .map(|i| i.part_id);
             if let Some(part_id) = selected_part_id {
-                let target_part_ids = self.selected_part_ids();
+                let target_inst_ids = self.ordered_selected_ids();
                 let cur = self.quoting_config.currency_code.clone();
                 let cfg_snapshot = self.quoting_config.clone();
                 let mut edits: Vec<PostProcessEdit> = Vec::new();
@@ -339,16 +339,23 @@ impl NestCraftApp {
                     .id_salt("part_finishing_hardware_sec")
                     .default_open(false)
                     .show(ui, |ui| {
-                        if target_part_ids.len() > 1 {
+                        if target_inst_ids.len() > 1 {
                             status_line(
                                 ui,
-                                &format!("Applies to {} selected parts", target_part_ids.len()),
+                                &format!("Applies to {} selected instances", target_inst_ids.len()),
                                 StatusTone::Dim,
                             );
                         }
                         if let Some(proto) = self.job.part(part_id) {
                             let area_cm2 = proto.mesh.surface_area_mm2 / 100.0;
-                            let mut q = proto.quoting.clone();
+                            let eff_q = self
+                                .job
+                                .instances
+                                .iter()
+                                .find(|i| i.id == sel_id)
+                                .and_then(|i| self.job.effective_instance_quoting(i))
+                                .unwrap_or(&proto.quoting);
+                            let mut q = eff_q.clone();
 
                             if checkbox_row(ui, "part_amt_blast", "AMT BLAST Vapor Smooth", q.amt_blast) {
                                 edits.push(PostProcessEdit::SetAmtBlast(!q.amt_blast));
@@ -522,7 +529,7 @@ impl NestCraftApp {
                             });
 
                             let (fin_cost, ins_cost) =
-                                compute_part_addons_cost(area_cm2, &proto.quoting, &cfg_snapshot);
+                                compute_part_addons_cost(area_cm2, eff_q, &cfg_snapshot);
                             let total_addon = fin_cost + ins_cost;
                             if total_addon > 0.005 {
                                 value_row(
@@ -563,13 +570,21 @@ impl NestCraftApp {
         ids
     }
 
-    /// Apply a single post-processing / hardware edit individually to every selected part.
+    /// Apply a single post-processing / hardware edit individually to every selected instance.
     pub(crate) fn apply_post_process_to_selected(&mut self, edit: &PostProcessEdit) {
-        for pid in self.selected_part_ids() {
-            let Some(proto) = self.job.part_mut(pid) else {
+        let target_ids = self.ordered_selected_ids();
+        let proto_quotings: std::collections::HashMap<PartId, nestcraft_core::model::PartQuotingParams> =
+            self.job
+                .parts
+                .iter()
+                .map(|p| (p.id, p.quoting.clone()))
+                .collect();
+        for inst in &mut self.job.instances {
+            if !target_ids.contains(&inst.id) {
                 continue;
-            };
-            let q = &mut proto.quoting;
+            }
+            let seed = proto_quotings.get(&inst.part_id).cloned().unwrap_or_default();
+            let q = inst.quoting.get_or_insert(seed);
             match edit {
                 PostProcessEdit::SetAmtBlast(v) => q.amt_blast = *v,
                 PostProcessEdit::SetDyeDipping(v) => {

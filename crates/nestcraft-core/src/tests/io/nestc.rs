@@ -39,6 +39,7 @@ fn write_legacy_v1_nestc(job: &BuildJob) -> Vec<u8> {
             transparent: i.transparent,
             color: i.color,
             group_id: i.group_id.map(|g| g.0),
+            quoting: i.quoting.clone(),
         })
         .collect();
     let no_build_zone = job.no_build_zone.as_ref().map(|z| NestcNoBuildZone {

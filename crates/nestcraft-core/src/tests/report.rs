@@ -797,3 +797,68 @@ fn sinterbox_groups_cage_and_enclosed_parts_as_single_unit_with_qty() {
     assert_eq!(sheet.total_instances, 1);
     assert!(sheet.items[0].name.contains("×2"));
 }
+
+#[test]
+fn per_instance_quoting_splits_report_and_cleaning_sheet_lines_and_roundtrips_nestc() {
+    use crate::cleaning_sheet::{CleaningSheet, CleaningSheetConfig, CleaningSheetScope};
+    use crate::io::nestc::{read_nestc, write_nestc};
+    use crate::model::transform_from_translation_euler_deg;
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Knob", box_mesh(15.0, 15.0, 15.0));
+    let i1 = job
+        .add_instance(
+            pid,
+            transform_from_translation_euler_deg([20.0, 20.0, 0.0], [0.0, 0.0, 0.0]),
+        )
+        .expect("i1");
+    let i2 = job
+        .add_instance(
+            pid,
+            transform_from_translation_euler_deg([60.0, 20.0, 0.0], [0.0, 0.0, 0.0]),
+        )
+        .expect("i2");
+
+    job.instances[0].quoting = Some(PartQuotingParams {
+        dye_dipping: true,
+        dye_color: "Black".to_owned(),
+        ..Default::default()
+    });
+    job.instances[1].quoting = Some(PartQuotingParams {
+        dye_dipping: true,
+        dye_color: "White".to_owned(),
+        ..Default::default()
+    });
+
+    let rep = BuildReport::generate(&job);
+    let main_lines: Vec<_> = rep
+        .quote_lines
+        .iter()
+        .filter(|l| l.kind == QuoteLineKind::Part)
+        .collect();
+    assert_eq!(main_lines.len(), 2);
+    assert!(rep.quote_lines.iter().any(|l| l.kind == QuoteLineKind::Addon && l.finishing_label.contains("Black")));
+    assert!(rep.quote_lines.iter().any(|l| l.kind == QuoteLineKind::Addon && l.finishing_label.contains("White")));
+
+    let sheet = CleaningSheet::collect(
+        &job,
+        &std::collections::HashSet::new(),
+        "PerInst".to_owned(),
+        CleaningSheetConfig {
+            scope: CleaningSheetScope::AllVisible,
+            ..Default::default()
+        },
+    );
+    assert_eq!(sheet.items.len(), 2);
+
+    let bytes = write_nestc(&job).expect("write");
+    let loaded = read_nestc(&bytes).expect("read");
+    assert_eq!(
+        loaded.instances.iter().find(|i| i.id == i1).and_then(|i| i.quoting.as_ref()).map(|q| q.dye_color.as_str()),
+        Some("Black")
+    );
+    assert_eq!(
+        loaded.instances.iter().find(|i| i.id == i2).and_then(|i| i.quoting.as_ref()).map(|q| q.dye_color.as_str()),
+        Some("White")
+    );
+}
