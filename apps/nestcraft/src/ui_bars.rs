@@ -110,6 +110,42 @@ impl NestCraftApp {
                             {
                                 self.start_import_files(vec![path], ctx);
                             }
+                            let mut open_recent: Option<std::path::PathBuf> = None;
+                            let mut clear_recent = false;
+                            ui.add_enabled_ui(
+                                self.load_task.is_none() && !running_3d && !self.recent_jobs.is_empty(),
+                                |ui| {
+                                    ui.menu_button("Recent", |ui| {
+                                        for p in &self.recent_jobs {
+                                            let label = p
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("bed.nestc");
+                                            if ui
+                                                .button(label)
+                                                .on_hover_text(p.display().to_string())
+                                                .clicked()
+                                            {
+                                                open_recent = Some(p.clone());
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.separator();
+                                        if ui.button("Clear Recent").clicked() {
+                                            clear_recent = true;
+                                            ui.close();
+                                        }
+                                    });
+                                },
+                            );
+                            if let Some(path) = open_recent {
+                                self.start_import_files(vec![path], ctx);
+                            } else if clear_recent {
+                                self.recent_jobs.clear();
+                                if let Some(dir) = nestcraft_data_dir() {
+                                    let _ = save_recent_jobs_to_dir(&dir, &self.recent_jobs);
+                                }
+                            }
                             if icon_label_button(ui, "Save Bed", "save", self.save_task.is_none() && !running_3d, false)
                                 .backing_on_hover_text(
                                     "Save current bed, parts, and settings as .nestc (Ctrl+Shift+S). Quick-saves directly if machine and chamber settings are unchanged.",

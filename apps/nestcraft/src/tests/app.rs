@@ -2530,6 +2530,26 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     }
 
     #[test]
+    fn recent_jobs_dedups_most_recent_first_and_persists() {
+        let dir = std::env::temp_dir().join(format!("nestcraft_recent_jobs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut app = NestCraftApp::new();
+        app.recent_jobs.clear();
+        let a = dir.join("a.nestc");
+        let b = dir.join("b.nestc");
+        app.record_recent_job(&a);
+        app.record_recent_job(&b);
+        app.record_recent_job(&a);
+        assert_eq!(app.recent_jobs, vec![a.clone(), b.clone()]);
+
+        save_recent_jobs_to_dir(&dir, &app.recent_jobs).expect("save");
+        let loaded = load_recent_jobs_from_dir(&dir);
+        assert_eq!(loaded, vec![a, b]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn export_individual_stls_blocks_when_bed_parts_collide_on_exact_bvh() {
         let dir = std::env::temp_dir().join(format!(
             "nestcraft_export_bvh_collision_guard_{}",

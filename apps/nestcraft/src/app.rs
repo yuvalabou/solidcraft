@@ -571,6 +571,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) quoting_db_ui: crate::ui_modals::quoting_db::QuotingDbUiState,
     pub(crate) quoting_config: nestcraft_core::report::QuotingConfig,
     pub(crate) quote_search: crate::ui_modals::quote_search::QuoteSearchState,
+    pub(crate) recent_jobs: Vec<PathBuf>,
     pub(crate) cleaning_sheet_dialog_open: bool,
     pub(crate) cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig,
     pub(crate) capturer: Option<Arc<solidcraft_viewport_gpu::capture::Capturer>>,
@@ -813,6 +814,24 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
     ]
+}
+
+const RECENT_JOBS_FILE: &str = "recent_jobs.json";
+const MAX_RECENT_JOBS: usize = 12;
+
+pub(crate) fn load_recent_jobs_from_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(bytes) = std::fs::read(dir.join(RECENT_JOBS_FILE)) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Vec<PathBuf>>(&bytes).unwrap_or_default()
+}
+
+pub(crate) fn save_recent_jobs_to_dir(dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
+    let json = serde_json::to_string_pretty(paths)
+        .map_err(|e| format!("Failed to serialize recent jobs: {e}"))?;
+    std::fs::write(dir.join(RECENT_JOBS_FILE), json)
+        .map_err(|e| format!("Failed to save recent jobs: {e}"))
 }
 
 pub(crate) fn nestcraft_data_dir() -> Option<PathBuf> {
@@ -1177,6 +1196,9 @@ impl NestCraftApp {
         let quote_search_dirs = nestcraft_data_dir()
             .map(|d| crate::ui_modals::quote_search::load_quote_search_dirs_from_dir(&d))
             .unwrap_or_default();
+        let recent_jobs = nestcraft_data_dir()
+            .map(|d| load_recent_jobs_from_dir(&d))
+            .unwrap_or_default();
         let mut scene_cache = viewport::SceneCache::default();
         scene_cache.z_warning_threshold_mm = p0.z_warning_threshold_mm;
         Self {
@@ -1223,6 +1245,7 @@ impl NestCraftApp {
                 dirs: quote_search_dirs,
                 ..Default::default()
             },
+            recent_jobs,
             cleaning_sheet_dialog_open: false,
             cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig::default(),
             capturer,
@@ -4327,6 +4350,7 @@ impl NestCraftApp {
                 saved_config,
             }) => {
                 self.save_task = None;
+                self.record_recent_job(&path);
                 self.current_bed_path = Some(path);
                 self.last_saved_config = Some(saved_config);
                 self.status = format!("Saved bed to {path_display}");
@@ -4353,10 +4377,20 @@ impl NestCraftApp {
         )
     }
 
+    pub(crate) fn record_recent_job(&mut self, path: &Path) {
+        self.recent_jobs.retain(|p| p != path);
+        self.recent_jobs.insert(0, path.to_path_buf());
+        self.recent_jobs.truncate(MAX_RECENT_JOBS);
+        if let Some(dir) = nestcraft_data_dir() {
+            let _ = save_recent_jobs_to_dir(&dir, &self.recent_jobs);
+        }
+    }
+
     pub(crate) fn apply_loaded_bed(&mut self, job: BuildJob, path_display: &str, source_path: Option<PathBuf>) {
         self.job = job;
         match source_path {
             Some(path) => {
+                self.record_recent_job(&path);
                 self.last_saved_config = Some(SavedBedConfig::from_job(&self.job));
                 self.current_bed_path = Some(path);
             }
