@@ -624,6 +624,29 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     }
 
     #[test]
+    fn z_warning_threshold_renders_red_hatched_shadow_when_exceeded() {
+        let presets = default_machine_presets();
+        assert_eq!(presets[0].z_warning_threshold_mm, None);
+        assert_eq!(presets[3].z_warning_threshold_mm, Some(520.0));
+        assert_eq!(presets[4].z_warning_threshold_mm, Some(520.0));
+
+        let mut app = NestCraftApp::new();
+        app.apply_machine_slot(3);
+        app.job.machine = nestcraft_core::model::MachineProfile::custom("Farsoon Tall", [400.0, 400.0, 600.0]);
+        let tokens = solidcraft_theme::Tokens::dark();
+        let selected = HashSet::new();
+
+        // Build height 600 > 520 threshold, so the Z-warning shadow + hatching must be emitted.
+        let scene_warn = crate::viewport::build_gpu_scene(&app.job, &selected, &tokens, &mut app.scene_cache);
+        assert!(scene_warn.instanced.iter().any(|m| m.key == 0x5a57_4152_4e01));
+
+        // Raising threshold above machine height suppresses the risk zone.
+        app.scene_cache.z_warning_threshold_mm = Some(650.0);
+        let scene_safe = crate::viewport::build_gpu_scene(&app.job, &selected, &tokens, &mut app.scene_cache);
+        assert!(!scene_safe.instanced.iter().any(|m| m.key == 0x5a57_4152_4e01));
+    }
+
+    #[test]
     fn move_selection_supports_relative_and_absolute_modes() {
         let mut app = NestCraftApp::new();
         app.add_sample_part();

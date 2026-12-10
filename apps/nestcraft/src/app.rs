@@ -508,6 +508,8 @@ pub(crate) struct CustomMachineDialogState {
     pub(crate) clearance: f32,
     pub(crate) bed_origin: BedOrigin,
     pub(crate) material_id: String,
+    pub(crate) z_warning_enabled: bool,
+    pub(crate) z_warning_threshold_mm: f32,
 }
 
 impl Default for CustomMachineDialogState {
@@ -521,6 +523,8 @@ impl Default for CustomMachineDialogState {
             clearance: 2.5,
             bed_origin: BedOrigin::FrontLeft,
             material_id: "pa2200".to_owned(),
+            z_warning_enabled: false,
+            z_warning_threshold_mm: 520.0,
         }
     }
 }
@@ -681,7 +685,7 @@ pub(crate) const CUSTOM_MACHINE_SLOT: usize = 5;
 pub(crate) const FORMIGA_EFFECTIVE_SIZE_MM: [f32; 3] = [195.0, 240.0, 300.0];
 pub(crate) const FORMIGA_WALL_MARGIN_MM: f32 = 10.0;
 pub(crate) const FARSOON_WALL_MARGIN_MM: f32 = 17.0;
-pub(crate) const CURRENT_MACHINE_PRESET_VERSION: u32 = 3;
+pub(crate) const CURRENT_MACHINE_PRESET_VERSION: u32 = 4;
 
 pub(crate) fn slot_supports_no_build_zone(slot: usize) -> bool {
     slot != P100_MACHINE_SLOT
@@ -711,6 +715,9 @@ fn normalize_machine_presets(presets: &mut [MachinePresetConfig; MACHINE_SLOT_CO
                 _ => {}
             }
         }
+        if preset.version < 4 && matches!(slot, 3 | 4) && preset.z_warning_threshold_mm.is_none() {
+            preset.z_warning_threshold_mm = Some(520.0);
+        }
         preset.version = CURRENT_MACHINE_PRESET_VERSION;
     }
 }
@@ -731,6 +738,8 @@ pub(crate) struct MachinePresetConfig {
     #[serde(default = "default_preset_material_id")]
     pub(crate) material_id: String,
     #[serde(default)]
+    pub(crate) z_warning_threshold_mm: Option<f32>,
+    #[serde(default)]
     pub(crate) version: u32,
 }
 
@@ -744,6 +753,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             clearance_mm: 2.5,
             bed_origin: BedOrigin::FrontLeft,
             material_id: "pa2200".to_owned(),
+            z_warning_threshold_mm: None,
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -754,6 +764,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             clearance_mm: 2.5,
             bed_origin: BedOrigin::FrontLeft,
             material_id: "pa2200".to_owned(),
+            z_warning_threshold_mm: None,
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -764,6 +775,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             clearance_mm: 2.5,
             bed_origin: BedOrigin::FrontLeft,
             material_id: "pa3200gb".to_owned(),
+            z_warning_threshold_mm: None,
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -774,6 +786,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             clearance_mm: 2.5,
             bed_origin: BedOrigin::Center,
             material_id: "pa2200".to_owned(),
+            z_warning_threshold_mm: Some(520.0),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -784,6 +797,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             clearance_mm: 2.5,
             bed_origin: BedOrigin::Center,
             material_id: "fs3300".to_owned(),
+            z_warning_threshold_mm: Some(520.0),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -794,6 +808,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             clearance_mm: 2.5,
             bed_origin: BedOrigin::FrontLeft,
             material_id: "pa2200".to_owned(),
+            z_warning_threshold_mm: None,
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
     ]
@@ -1158,13 +1173,15 @@ impl NestCraftApp {
         let quoting_config = nestcraft_data_dir()
             .and_then(|d| load_quoting_config_from_dir(&d))
             .unwrap_or_else(|| nestcraft_core::report::QuotingConfig::for_job(&job));
+        let mut scene_cache = viewport::SceneCache::default();
+        scene_cache.z_warning_threshold_mm = p0.z_warning_threshold_mm;
         Self {
             job,
             selected: None,
             selected_set: HashSet::new(),
             selection_anchor: None,
             camera,
-            scene_cache: viewport::SceneCache::default(),
+            scene_cache,
             scene_slot: Arc::new(Mutex::new(None)),
             moving_slot: Arc::new(Mutex::new(None)),
             hl_slot: Arc::new(Mutex::new(None)),
@@ -1304,6 +1321,7 @@ impl NestCraftApp {
         self.job.clearance_mm = p.clearance_mm;
         self.job.bed_origin = p.bed_origin;
         self.job.material_id = material_id;
+        self.scene_cache.z_warning_threshold_mm = p.z_warning_threshold_mm;
         self.quoting_config.apply_machine_defaults(&self.job.machine);
         self.job.no_build_zone = load_no_build_zone_for_slot(idx);
         self.camera = self.default_camera_for_job();
@@ -1493,6 +1511,8 @@ impl NestCraftApp {
         self.custom_machine.clearance = self.job.clearance_mm;
         self.custom_machine.bed_origin = self.job.bed_origin;
         self.custom_machine.material_id = p.material_id.clone();
+        self.custom_machine.z_warning_enabled = p.z_warning_threshold_mm.is_some();
+        self.custom_machine.z_warning_threshold_mm = p.z_warning_threshold_mm.unwrap_or(520.0);
         self.custom_machine.open = true;
     }
 

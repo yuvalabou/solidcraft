@@ -138,6 +138,17 @@ impl NestCraftApp {
                         });
                 });
             }
+            row(ui, "Z Risk Warning", |ui| {
+                ui.checkbox(&mut self.custom_machine.z_warning_enabled, "Enabled");
+                if self.custom_machine.z_warning_enabled {
+                    ui.add(
+                        egui::DragValue::new(&mut self.custom_machine.z_warning_threshold_mm)
+                            .range(10.0..=2000.0)
+                            .speed(1.0)
+                            .suffix(" mm"),
+                    );
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 if button(ui, "Apply", Button::Primary).clicked() {
@@ -161,6 +172,8 @@ impl NestCraftApp {
             self.custom_machine.clearance = d.clearance_mm;
             self.custom_machine.bed_origin = d.bed_origin;
             self.custom_machine.material_id = d.material_id.clone();
+            self.custom_machine.z_warning_enabled = d.z_warning_threshold_mm.is_some();
+            self.custom_machine.z_warning_threshold_mm = d.z_warning_threshold_mm.unwrap_or(520.0);
         } else if apply {
             let clean_machine = MachineProfile::custom(&self.custom_machine.name, self.custom_machine.size_mm);
             self.machine_presets[slot] = MachinePresetConfig {
@@ -173,6 +186,10 @@ impl NestCraftApp {
                 material_id: slot_fixed_material_id(slot)
                     .map(str::to_owned)
                     .unwrap_or_else(|| self.custom_machine.material_id.clone()),
+                z_warning_threshold_mm: self
+                    .custom_machine
+                    .z_warning_enabled
+                    .then_some(self.custom_machine.z_warning_threshold_mm),
                 version: CURRENT_MACHINE_PRESET_VERSION,
             };
             if let Some(dir) = nestcraft_data_dir()
@@ -272,6 +289,17 @@ impl NestCraftApp {
                 status_line(ui, err, StatusTone::Error);
             }
 
+            row(ui, "Z Risk Warning", |ui| {
+                ui.checkbox(&mut self.custom_machine.z_warning_enabled, "Enabled");
+                if self.custom_machine.z_warning_enabled {
+                    ui.add(
+                        egui::DragValue::new(&mut self.custom_machine.z_warning_threshold_mm)
+                            .range(10.0..=2000.0)
+                            .speed(1.0)
+                            .suffix(" mm"),
+                    );
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 if button(ui, "Export to Folder...", Button::Primary).clicked() {
@@ -342,6 +370,17 @@ impl NestCraftApp {
             );
             ui.add_space(4.0);
             ui.label("Keep the imported model location, or reset Z = 0 while keeping XY?");
+            row(ui, "Z Risk Warning", |ui| {
+                ui.checkbox(&mut self.custom_machine.z_warning_enabled, "Enabled");
+                if self.custom_machine.z_warning_enabled {
+                    ui.add(
+                        egui::DragValue::new(&mut self.custom_machine.z_warning_threshold_mm)
+                            .range(10.0..=2000.0)
+                            .speed(1.0)
+                            .suffix(" mm"),
+                    );
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 if button(ui, "Reset Z = 0 (Keep XY)", Button::Primary).clicked() {

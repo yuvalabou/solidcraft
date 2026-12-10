@@ -52,6 +52,7 @@ pub struct SceneCache {
     pub collision_ids: HashSet<InstanceId>,
     pub interlock_ids: HashSet<InstanceId>,
     pub max_z_limit_mm: Option<f32>,
+    pub z_warning_threshold_mm: Option<f32>,
 }
 
 impl SceneCache {
@@ -382,6 +383,14 @@ pub fn build_gpu_scene_with_exclude(
         append_no_build_zone(&mut scene, job, tokens, cache, pal.oob);
     }
 
+    if let Some(z_warn) = cache.z_warning_threshold_mm {
+        let [_, _, h] = job.machine.size_mm();
+        if z_warn.is_finite() && z_warn >= 0.0 && h > z_warn + 0.5 {
+            let cube_tris = cache.unit_cube_tris();
+            append_z_warning_zone(&mut scene, job, z_warn, h, cube_tris);
+        }
+    }
+
     if let Some(cloud) = cache.thermal_cloud.clone()
         && !cloud.voxels.is_empty()
     {
@@ -390,6 +399,67 @@ pub fn build_gpu_scene_with_exclude(
     }
 
     scene
+}
+
+/// Render a red hatched shadow across the upper Z risk zone `[z_warn, h]`.
+fn append_z_warning_zone(
+    scene: &mut GpuScene,
+    job: &BuildJob,
+    z_warn: f32,
+    h: f32,
+    cube_tris: Arc<SharedTris>,
+) {
+    let ([x0, y0], [x1, y1]) = job.bed_xy_bounds();
+    let dx = (x1 - x0).max(0.0);
+    let dy = (y1 - y0).max(0.0);
+    let dz = (h - z_warn).max(0.0);
+    if dx <= 0.1 || dy <= 0.1 || dz <= 0.5 {
+        return;
+    }
+
+    let fill_color = scene.color([220, 48, 48, 38]);
+    let mut box_mesh = new_instanced_mesh(
+        0x5a57_4152_4e01,
+        cube_tris,
+        InstanceLook::Faded,
+        true,
+    );
+    let cx = 0.5 * (x0 + x1);
+    let cy = 0.5 * (y0 + y1);
+    let cz = 0.5 * (z_warn + h);
+    box_mesh.place(
+        [[dx, 0.0, 0.0, cx], [0.0, dy, 0.0, cy], [0.0, 0.0, dz, cz]],
+        fill_color,
+    );
+    scene.instanced.push(box_mesh);
+
+    let line_col = scene.color([220, 48, 48, 220]);
+    draw_rect_z(scene, x0, y0, x1, y1, z_warn, line_col, 1.5);
+    draw_rect_z(scene, x0, y0, x1, y1, h, line_col, 1.2);
+    for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+        scene.line([x, y, z_warn], [x, y, h], line_col, 1.2, false);
+    }
+
+    // 45-degree diagonal hatching across all 4 vertical faces of the risk zone.
+    const HATCH_STEP: f32 = 25.0;
+    let draw_hatched_u_z = |scene: &mut GpuScene, u0: f32, u1: f32, fixed: f32, is_x: bool| {
+        let mut k = u0 - h;
+        let k_max = u1 - z_warn;
+        while k <= k_max + 0.1 {
+            let v0 = z_warn.max(u0 - k);
+            let v1 = h.min(u1 - k);
+            if v1 > v0 + 0.5 {
+                let p0 = if is_x { [v0 + k, fixed, v0] } else { [fixed, v0 + k, v0] };
+                let p1 = if is_x { [v1 + k, fixed, v1] } else { [fixed, v1 + k, v1] };
+                scene.line(p0, p1, line_col, 1.0, false);
+            }
+            k += HATCH_STEP;
+        }
+    };
+    draw_hatched_u_z(scene, x0, x1, y0, true);
+    draw_hatched_u_z(scene, x0, x1, y1, true);
+    draw_hatched_u_z(scene, y0, y1, x0, false);
+    draw_hatched_u_z(scene, y0, y1, x1, false);
 }
 
 /// Append a near-transparent volumetric 3D thermal cloud of voxel cubes into `scene`.
