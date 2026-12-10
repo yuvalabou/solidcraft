@@ -123,6 +123,7 @@ impl eframe::App for NestCraftApp {
         self.draw_sinterbox_modal(&ctx);
         self.draw_labels_modal(&ctx);
         self.draw_sprue_modal(&ctx);
+        self.draw_amt_hanger_modal(&ctx);
         self.draw_measure_modal(&ctx);
         self.draw_boolean_modal(&ctx);
         self.draw_shell_modal(&ctx);

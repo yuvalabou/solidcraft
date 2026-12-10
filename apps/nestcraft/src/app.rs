@@ -555,6 +555,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) sinterbox: SinterboxDialogState,
     pub(crate) label_ui: crate::ui_modals::labels::LabelUiState,
     pub(crate) sprue_ui: crate::ui_modals::sprue::SprueUiState,
+    pub(crate) hanger_ui: crate::ui_modals::hanger::AmtHangerDialogState,
     pub(crate) measure_ui: crate::ui_modals::measure::MeasureUiState,
     pub(crate) boolean_ui: crate::ui_modals::boolean::BooleanUiState,
     pub(crate) shell_ui: crate::ui_modals::shell::ShellUiState,
@@ -1228,6 +1229,7 @@ impl NestCraftApp {
             sinterbox: SinterboxDialogState::default(),
             label_ui: crate::ui_modals::labels::LabelUiState::default(),
             sprue_ui: crate::ui_modals::sprue::SprueUiState::default(),
+            hanger_ui: crate::ui_modals::hanger::AmtHangerDialogState::default(),
             measure_ui: crate::ui_modals::measure::MeasureUiState::default(),
             boolean_ui: crate::ui_modals::boolean::BooleanUiState::default(),
             shell_ui: crate::ui_modals::shell::ShellUiState::default(),
@@ -1763,6 +1765,7 @@ impl NestCraftApp {
         let was_open = self.error_inspect.is_some()
             || self.label_ui.open
             || self.sprue_ui.open
+            || self.hanger_ui.open
             || self.measure_ui.open;
         if !was_open {
             return;
@@ -2984,6 +2987,7 @@ impl NestCraftApp {
             || self.sinterbox.open
             || self.label_ui.open
             || self.sprue_ui.open
+            || self.hanger_ui.open
             || self.measure_ui.open
             || self.boolean_ui.open
             || self.shell_ui.open

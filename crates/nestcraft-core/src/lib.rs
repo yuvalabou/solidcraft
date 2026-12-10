@@ -16,6 +16,7 @@ pub mod compact;
 pub mod cut;
 pub mod firewall;
 pub mod formula;
+pub mod hanger;
 pub mod interlock;
 pub mod io;
 pub mod label;

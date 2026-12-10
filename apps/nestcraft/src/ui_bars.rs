@@ -540,6 +540,12 @@ impl NestCraftApp {
                                 {
                                     self.open_sprue_studio();
                                 }
+                                if icon_label_button(ui, "AMT Hanger", "sls_sinterbox", !self.selected_set.is_empty(), self.hanger_ui.open)
+                                    .backing_on_hover_text("Attach an AMT blast hanger eyelet/hook or multi-part rack bar above selected part(s)")
+                                    .clicked()
+                                {
+                                    self.open_amt_hanger_dialog();
+                                }
                                 if icon_label_button(
                                     ui,
                                     "Boolean",

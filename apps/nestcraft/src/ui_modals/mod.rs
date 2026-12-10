@@ -5,6 +5,7 @@ mod cleaning_sheet;
 mod failed_print;
 pub(crate) mod firewall;
 mod gravity_settle;
+pub(crate) mod hanger;
 pub(crate) mod labels;
 mod library;
 pub(crate) mod measure;

@@ -2593,6 +2593,20 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     }
 
     #[test]
+    fn amt_hanger_modal_creates_grouped_hanger_and_undoes_cleanly() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let initial_count = app.job.instances.len();
+        app.open_amt_hanger_dialog();
+        assert!(app.hanger_ui.open);
+        assert!(app.apply_amt_hanger());
+        assert!(!app.hanger_ui.open);
+        assert_eq!(app.job.instances.len(), initial_count + 1);
+        assert!(app.undo());
+        assert_eq!(app.job.instances.len(), initial_count);
+    }
+
+    #[test]
     fn export_individual_stls_blocks_when_bed_parts_collide_on_exact_bvh() {
         let dir = std::env::temp_dir().join(format!(
             "nestcraft_export_bvh_collision_guard_{}",
