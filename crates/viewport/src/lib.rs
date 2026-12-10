@@ -4,7 +4,7 @@
 //! pictures without a GPU. Picking drawn lines: the drawn point nearest the pointer
 //! ([`nearest_drawn_point`]). The opaque, clear-coat and metallic-flake shading models and the section hatch. The
 //! grid's spacing and reach for a view ([`grid`]). It
-//! draws solidcore-tess's display meshes and knows no app's geometry crate, GPU API or UI
+//! draws the neutral display meshes (cad-mesh) and knows no app's geometry crate, GPU API or UI
 //! toolkit: the GPU pipelines are `solidcraft-viewport-gpu`, the egui glue
 //! `solidcraft-viewport-egui`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -12,6 +12,7 @@
 
 mod analysis;
 pub mod app_icon;
+pub mod arcball;
 mod camera;
 pub mod clear_coat;
 pub mod flakes;
@@ -19,6 +20,7 @@ mod footprint;
 pub mod grid;
 pub mod hatch;
 mod pick;
+pub mod point_snap;
 mod raster;
 mod scene;
 pub mod surface;
@@ -27,6 +29,7 @@ mod view_spec;
 
 pub use analysis::AnalysisMode;
 pub use analysis::SceneAnalysis;
+pub use cad_mesh::Mesh;
 pub use cad_values::Vec3;
 pub use camera::Camera;
 pub use camera::CameraAnim;
@@ -44,6 +47,7 @@ pub use camera::nearest_axis;
 pub use footprint::Footprint;
 pub use footprint::footprint;
 pub use pick::DrawnPoint;
+pub use pick::moved_past;
 pub use pick::nearest_drawn_point;
 pub use pick::nearest_on_screen_segment;
 pub use raster::Canvas;
@@ -69,5 +73,4 @@ pub use scene::section_hatch;
 pub use scene::section_hatch_line;
 pub use scene::section_hatch_of;
 pub use scene::section_plane_frame;
-pub use solidcore_tess::Mesh;
 pub use view_spec::ViewSpec;
