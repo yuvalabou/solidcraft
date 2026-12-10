@@ -738,3 +738,16 @@ fn legacy_quoting_json_deserializes_with_defaults() {
     let laser = cfg.post_process_by_id("laser_marking").expect("laser");
     assert!((laser.base_fee - 22.0).abs() < 1e-9);
 }
+
+#[test]
+fn estimate_build_hours_handles_zero_and_positive_heights() {
+    let mut cfg = QuotingConfig::default();
+    cfg.build_rate_mm_per_hr = 15.0;
+    cfg.setup_hrs = 1.5;
+
+    assert_eq!(estimate_build_hours(0.0, &cfg), 0.0);
+    assert_eq!(estimate_build_hours(-5.0, &cfg), 0.0);
+    assert_eq!(estimate_build_hours(f64::NAN, &cfg), 0.0);
+    // 45 mm / 15 mm/hr = 3.0 hr + 1.5 hr setup = 4.5 hr
+    assert!((estimate_build_hours(45.0, &cfg) - 4.5).abs() < 1e-9);
+}

@@ -860,8 +860,24 @@ impl NestCraftApp {
                         let [_, _, wz] = self.job.machine.size_mm();
                         let bed = self.job.bed_metrics();
                         let layers = (bed.max_z_mm / 0.1).ceil() as u32;
+                        let est_hours = nestcraft_core::report::estimate_build_hours(
+                            f64::from(bed.max_z_mm),
+                            &self.quoting_config,
+                        );
+                        let est_time_str = if est_hours <= 0.0 {
+                            "—".to_owned()
+                        } else {
+                            let mins = (est_hours * 60.0).round() as u32;
+                            let h = mins / 60;
+                            let m = mins % 60;
+                            if h > 0 {
+                                format!("~{h}h {m:02}m")
+                            } else {
+                                format!("~{m}m")
+                            }
+                        };
                         let metrics = format!(
-                            "Bed: {} nested ({} unique), {} outside   |   Vol: {:.2} cm³   |   Max Z: {:.1} / {:.0} mm ({layers} layers @ 0.10 mm)   |   Density: {:.2}%",
+                            "Bed: {} nested ({} unique), {} outside   |   Vol: {:.2} cm³   |   Max Z: {:.1} / {:.0} mm ({layers} layers @ 0.10 mm)   |   Est. Time: {est_time_str}   |   Density: {:.2}%",
                             bed.on_bed_count,
                             bed.on_bed_unique,
                             bed.outside_count,
@@ -872,11 +888,17 @@ impl NestCraftApp {
                         );
                         let tooltip = if bed.hidden_count > 0 {
                             format!(
-                                "On-bed build summary (visible instances inside machine envelope): nested instances (unique parts) and outside count | sintered volume on bed (cm³) | max Z on bed vs platform height (0.10 mm layers) | occupied cake density on bed = volume / (W × D × max Z)\n({} hidden instance(s) excluded)",
+                                "On-bed build summary (visible instances inside machine envelope): nested instances (unique parts) and outside count | sintered volume on bed (cm³) | max Z on bed vs platform height (0.10 mm layers) | estimated build time (Z / {:.1} mm/hr + {:.1} hr setup) | occupied cake density on bed = volume / (W × D × max Z)\n({} hidden instance(s) excluded)",
+                                self.quoting_config.build_rate_mm_per_hr,
+                                self.quoting_config.setup_hrs,
                                 bed.hidden_count
                             )
                         } else {
-                            "On-bed build summary (visible instances inside machine envelope): nested instances (unique parts) and outside count | sintered volume on bed (cm³) | max Z on bed vs platform height (0.10 mm layers) | occupied cake density on bed = volume / (W × D × max Z)".to_owned()
+                            format!(
+                                "On-bed build summary (visible instances inside machine envelope): nested instances (unique parts) and outside count | sintered volume on bed (cm³) | max Z on bed vs platform height (0.10 mm layers) | estimated build time (Z / {:.1} mm/hr + {:.1} hr setup) | occupied cake density on bed = volume / (W × D × max Z)",
+                                self.quoting_config.build_rate_mm_per_hr,
+                                self.quoting_config.setup_hrs,
+                            )
                         };
                         ui.label(egui::RichText::new(metrics).size(t.font_small).color(t.text))
                             .backing_on_hover_text(tooltip);

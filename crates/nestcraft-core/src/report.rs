@@ -2192,6 +2192,18 @@ pub fn allocate_part_base_unit_costs_entry(
         .collect()
 }
 
+/// Estimate total build time in hours for a given Z height `z_mm`
+/// (`ROUND(z_mm / build_rate_mm_per_hr, 1) + setup_hrs`, or `0.0` when `z_mm <= 0`).
+#[must_use]
+pub fn estimate_build_hours(z_mm: f64, cfg: &QuotingConfig) -> f64 {
+    if !z_mm.is_finite() || z_mm <= 0.0 {
+        return 0.0;
+    }
+    let t_build_raw = z_mm / cfg.build_rate_mm_per_hr.max(0.5);
+    let t_build_rounded = (t_build_raw * 10.0).round() / 10.0;
+    t_build_rounded + cfg.setup_hrs.max(0.0)
+}
+
 /// Evaluate the Pentaho `.prpt` dual-column (`Build` vs. `Parts`) pricing model.
 pub fn compute_pentaho_pricing(
     part_count: usize,
@@ -2277,9 +2289,11 @@ pub fn compute_pentaho_pricing_entry(
     let handling_cost = rounded_per_part.max(cfg.handling_min_per_part) * (part_count as f64);
 
     // Build time: FIXED((Z / 10) / (rate / 10), 1) + setup_hrs
-    let t_build_raw = outbox_z / cfg.build_rate_mm_per_hr.max(0.5);
-    let t_build_rounded = (t_build_raw * 10.0).round() / 10.0;
-    let est_build_hours = t_build_rounded + cfg.setup_hrs.max(0.0);
+    let est_build_hours = if outbox_z > 0.0 {
+        estimate_build_hours(outbox_z, cfg)
+    } else {
+        cfg.setup_hrs.max(0.0)
+    };
 
     let printing_build_cost = est_build_hours * cfg.machine_cost_per_hr;
     let footprint_ratio = ((outbox_mm[0].max(0.0) * outbox_mm[1].max(0.0)) / bed_area_mm2).clamp(0.0, 1.0);
