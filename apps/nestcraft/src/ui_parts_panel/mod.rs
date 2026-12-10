@@ -64,6 +64,7 @@ pub(crate) enum InstanceContextAction {
     ToggleLock(InstanceId, bool),
     SetColor(InstanceId, Option<[u8; 3]>),
     PickColor(InstanceId),
+    SelectAllInstances(PartId),
     GroupSelected(InstanceId),
     UngroupSelected(InstanceId),
     SetGroup(InstanceId, Option<GroupId>),
@@ -172,6 +173,9 @@ pub(crate) fn draw_shared_instance_context_menu(
                     ColorMenuChoice::Set(c) => InstanceContextAction::SetColor(info.id, c),
                 },
             );
+        }
+        if ui.button("Select All Instances").clicked() {
+            emit(ui, InstanceContextAction::SelectAllInstances(info.part_id));
         }
         if ui.button("Group Selected").clicked() {
             emit(ui, InstanceContextAction::GroupSelected(info.id));
@@ -560,6 +564,18 @@ impl NestCraftApp {
             InstanceContextAction::PickColor(id) => {
                 self.ensure_instance_selected(id);
                 self.open_color_picker();
+            }
+            InstanceContextAction::SelectAllInstances(pid) => {
+                let ids: Vec<InstanceId> = self
+                    .job
+                    .instances
+                    .iter()
+                    .filter(|i| i.part_id == pid)
+                    .map(|i| i.id)
+                    .collect();
+                let count = ids.len();
+                self.select_instances(&ids);
+                self.status = format!("Selected all {count} instance(s) of part");
             }
             InstanceContextAction::GroupSelected(id) => {
                 self.ensure_instance_selected(id);

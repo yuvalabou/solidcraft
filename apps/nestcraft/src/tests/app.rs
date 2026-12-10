@@ -2483,6 +2483,25 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     }
 
     #[test]
+    fn select_all_instances_context_action_selects_matching_part_id_only() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        app.duplicate_selected();
+        let pid_a = app.job.instances[0].part_id;
+        app.add_sample_part();
+        let pid_b = app.job.instances[2].part_id;
+        assert_ne!(pid_a, pid_b);
+
+        app.apply_instance_context_action(
+            crate::ui_parts_panel::InstanceContextAction::SelectAllInstances(pid_a),
+        );
+        assert_eq!(app.selected_set.len(), 2);
+        assert!(app.selected_set.contains(&app.job.instances[0].id));
+        assert!(app.selected_set.contains(&app.job.instances[1].id));
+        assert!(!app.selected_set.contains(&app.job.instances[2].id));
+    }
+
+    #[test]
     fn export_individual_stls_blocks_when_bed_parts_collide_on_exact_bvh() {
         let dir = std::env::temp_dir().join(format!(
             "nestcraft_export_bvh_collision_guard_{}",
