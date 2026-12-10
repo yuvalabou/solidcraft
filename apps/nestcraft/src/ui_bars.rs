@@ -699,6 +699,22 @@ impl NestCraftApp {
                                 self.toggle_stair_highlight();
                             }
 
+                            let z_warn_configured = self.active_machine_z_warning_threshold().is_some();
+                            if icon_label_button(
+                                ui,
+                                "Z Risk Zone",
+                                "sls_slice_z",
+                                z_warn_configured,
+                                z_warn_configured && self.show_z_warning_zone,
+                            )
+                            .backing_on_hover_text(
+                                "Toggle the red hatched Z-height risk zone shadow in the 3D viewport",
+                            )
+                            .clicked()
+                            {
+                                self.toggle_z_warning_zone();
+                            }
+
                             let has_sel = !self.selected_set.is_empty();
                             let measure_active = self.measure_ui.open
                                 && self.measure_ui.mode

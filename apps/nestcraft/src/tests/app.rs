@@ -640,6 +640,17 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         let scene_warn = crate::viewport::build_gpu_scene(&app.job, &selected, &tokens, &mut app.scene_cache);
         assert!(scene_warn.instanced.iter().any(|m| m.key == 0x5a57_4152_4e01));
 
+        // Toggling off hides the Z-warning zone; toggling back on restores it.
+        app.toggle_z_warning_zone();
+        assert!(!app.show_z_warning_zone);
+        let scene_hidden = crate::viewport::build_gpu_scene(&app.job, &selected, &tokens, &mut app.scene_cache);
+        assert!(!scene_hidden.instanced.iter().any(|m| m.key == 0x5a57_4152_4e01));
+
+        app.toggle_z_warning_zone();
+        assert!(app.show_z_warning_zone);
+        let scene_restored = crate::viewport::build_gpu_scene(&app.job, &selected, &tokens, &mut app.scene_cache);
+        assert!(scene_restored.instanced.iter().any(|m| m.key == 0x5a57_4152_4e01));
+
         // Raising threshold above machine height suppresses the risk zone.
         app.scene_cache.z_warning_threshold_mm = Some(650.0);
         let scene_safe = crate::viewport::build_gpu_scene(&app.job, &selected, &tokens, &mut app.scene_cache);

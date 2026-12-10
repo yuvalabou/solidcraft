@@ -595,6 +595,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) slice_dist: SliceDistPanelState,
     pub(crate) thermal_map_open: bool,
     pub(crate) thermal_cloud_visible: bool,
+    pub(crate) show_z_warning_zone: bool,
     pub(crate) thermal_report: Option<nestcraft_core::thermal::ThermalMapReport>,
     pub(crate) collision_check_active: bool,
     pub(crate) collision_cache: nestcraft_core::collision::CollisionCache,
@@ -1271,6 +1272,7 @@ impl NestCraftApp {
             slice_dist: SliceDistPanelState::default(),
             thermal_map_open: false,
             thermal_cloud_visible: true,
+            show_z_warning_zone: true,
             thermal_report: None,
             collision_check_active: false,
             collision_cache: nestcraft_core::collision::CollisionCache::new(),
@@ -1356,7 +1358,7 @@ impl NestCraftApp {
         self.job.clearance_mm = p.clearance_mm;
         self.job.bed_origin = p.bed_origin;
         self.job.material_id = material_id;
-        self.scene_cache.z_warning_threshold_mm = p.z_warning_threshold_mm;
+        self.sync_z_warning_cache();
         self.quoting_config.apply_machine_defaults(&self.job.machine);
         self.job.no_build_zone = load_no_build_zone_for_slot(idx);
         self.camera = self.default_camera_for_job();
@@ -4232,6 +4234,31 @@ impl NestCraftApp {
         self.rebuild_analysis_overlay();
     }
 
+    pub(crate) fn active_machine_z_warning_threshold(&self) -> Option<f32> {
+        self.machine_presets
+            .get(self.active_machine_slot)
+            .and_then(|p| p.z_warning_threshold_mm)
+    }
+
+    pub(crate) fn sync_z_warning_cache(&mut self) {
+        self.scene_cache.z_warning_threshold_mm = if self.show_z_warning_zone {
+            self.active_machine_z_warning_threshold()
+        } else {
+            None
+        };
+    }
+
+    pub(crate) fn toggle_z_warning_zone(&mut self) {
+        self.show_z_warning_zone = !self.show_z_warning_zone;
+        self.sync_z_warning_cache();
+        self.mark_dirty();
+        self.status = if self.show_z_warning_zone {
+            "Z-height risk zone overlay enabled".to_owned()
+        } else {
+            "Z-height risk zone overlay hidden".to_owned()
+        };
+    }
+
     pub(crate) fn toggle_stair_highlight(&mut self) {
         self.stair.open = !self.stair.open;
         if self.stair.open {
@@ -4467,6 +4494,7 @@ impl NestCraftApp {
         self.select_instances(&[]);
         self.euler_edit.clear();
         self.scene_cache = viewport::SceneCache::default();
+        self.sync_z_warning_cache();
         self.drag_state = None;
         self.drag_zone = None;
         self.moving_target = None;
