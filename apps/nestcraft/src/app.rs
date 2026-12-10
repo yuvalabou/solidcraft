@@ -1391,11 +1391,24 @@ impl NestCraftApp {
     }
 
     pub(crate) fn start_cleaning_sheet_generation(&mut self, save_path: Option<PathBuf>) {
-        let job = self.job.clone();
-        let selected = self.selected_set.clone();
-        let cfg = self.cleaning_sheet_config.clone();
+        self.start_cleaning_sheet_generation_for(
+            self.job.clone(),
+            self.selected_set.clone(),
+            self.cleaning_sheet_job_title(),
+            self.cleaning_sheet_config.clone(),
+            save_path,
+        );
+    }
+
+    pub(crate) fn start_cleaning_sheet_generation_for(
+        &mut self,
+        job: BuildJob,
+        selected: HashSet<InstanceId>,
+        job_title: String,
+        cfg: nestcraft_core::cleaning_sheet::CleaningSheetConfig,
+        save_path: Option<PathBuf>,
+    ) {
         let mat_name = self.quoting_config.material_entry_by_id(&job.material_id).name;
-        let job_title = self.cleaning_sheet_job_title();
         let capturer = self.capturer.clone();
         let cam_angles = (self.camera.yaw, self.camera.pitch);
         self.spawn_calc_task("Generating Cleaning Sheet", true, move |c, t| {

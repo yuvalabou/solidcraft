@@ -14,6 +14,7 @@ impl NestCraftApp {
         let mut select_reprint = false;
         let mut load_reprint_job = false;
         let mut export_csv = false;
+        let mut export_success_sheet = false;
         let mut close_now = false;
         let t = Tokens::get();
 
@@ -194,6 +195,12 @@ impl NestCraftApp {
                     {
                         export_csv = true;
                     }
+                    if report.completed_count > 0
+                        && self.calc_task.is_none()
+                        && button(ui, "Successful Cleaning Sheet...", Button::Small).clicked()
+                    {
+                        export_success_sheet = true;
+                    }
                     if button(ui, "Close", Button::Small).clicked() {
                         close_now = true;
                     }
@@ -256,6 +263,24 @@ impl NestCraftApp {
                 Ok(()) => self.status = format!("Exported and opened reprint CSV {}", path.display()),
                 Err(e) => self.status = format!("Reprint CSV export failed: {e}"),
             }
+        } else if export_success_sheet
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("HTML Cleaning Sheet", &["html"])
+                .set_file_name("successful_parts_cleaning_sheet.html")
+                .save_file()
+        {
+            let completed_set: std::collections::HashSet<nestcraft_core::model::InstanceId> =
+                report.completed_instance_ids().into_iter().collect();
+            let target_job = self
+                .failed_print
+                .external_job
+                .as_ref()
+                .unwrap_or(&self.job)
+                .clone();
+            let mut cfg = self.cleaning_sheet_config.clone();
+            cfg.scope = nestcraft_core::cleaning_sheet::CleaningSheetScope::Selected;
+            let title = format!("{} (Successful Parts)", self.failed_print.source_label);
+            self.start_cleaning_sheet_generation_for(target_job, completed_set, title, cfg, Some(path));
         }
 
         if close_now || !open {

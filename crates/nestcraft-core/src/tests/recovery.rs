@@ -54,4 +54,15 @@ fn classifies_completed_partial_and_not_started_and_builds_reprint_job() {
 
     let reprint = build_reprint_job(&job, 15.0);
     assert_eq!(reprint.instances.len(), 2);
+
+    let completed: std::collections::HashSet<_> = rep.completed_instance_ids().into_iter().collect();
+    assert_eq!(completed.len(), 1);
+    let sheet = crate::cleaning_sheet::CleaningSheet::collect(
+        &job,
+        &completed,
+        "Successful".to_owned(),
+        crate::cleaning_sheet::CleaningSheetConfig::default(),
+    );
+    assert_eq!(sheet.total_instances, 1);
+    assert_eq!(sheet.items[0].name, "Cube10");
 }

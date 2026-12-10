@@ -121,6 +121,15 @@ impl FailedPrintReport {
             .collect()
     }
 
+    /// Return the instance IDs of all parts that completed before the failure Z height.
+    pub fn completed_instance_ids(&self) -> Vec<InstanceId> {
+        self.rows
+            .iter()
+            .filter(|r| !r.needs_reprint())
+            .map(|r| r.instance_id)
+            .collect()
+    }
+
     /// Export a CSV list of parts that need to be reprinted.
     pub fn to_reprint_csv(&self) -> String {
         let mut out = format!(
