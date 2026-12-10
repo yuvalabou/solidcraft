@@ -397,12 +397,14 @@ impl NestCraftApp {
                 let scroll_h = (avail_h - details_h - t.space_12).max(60.0);
                 ui.spacing_mut().item_spacing.y = t.space_4;
 
+                let scroll_to_id = self.scroll_tree_to_selection.take();
                 let rc = TreeRenderCtx {
                     ctx,
                     t,
                     selected_set: &self.selected_set,
                     part_thumbs: &self.part_thumbs,
                     groups: &self.job.groups,
+                    scroll_to_id,
                 };
                 draw_parts_tree(ui, scroll_h, &cache, &rc, &mut actions, &mut toggle_expand);
 

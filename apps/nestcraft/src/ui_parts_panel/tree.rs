@@ -346,6 +346,7 @@ pub(super) struct TreeRenderCtx<'a> {
     pub selected_set: &'a HashSet<InstanceId>,
     pub part_thumbs: &'a HashMap<PartId, egui::TextureHandle>,
     pub groups: &'a [PartGroup],
+    pub scroll_to_id: Option<InstanceId>,
 }
 
 pub(super) fn draw_parts_tree(
@@ -466,6 +467,9 @@ pub(super) fn draw_parts_tree(
                                 lbl
                             })
                             .inner;
+                        if rc.scroll_to_id == Some(inst.id) {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
                         handle_instance_click(&resp, ui, inst.id, actions);
                         draw_instance_context_menu(&resp, rc, inst, is_sel, actions);
                     }
@@ -508,6 +512,9 @@ pub(super) fn draw_parts_tree(
                             .inner;
                         if let Some(tip) = &inst.tooltip {
                             resp = resp.backing_on_hover_text(tip);
+                        }
+                        if rc.scroll_to_id == Some(inst.id) {
+                            resp.scroll_to_me(Some(egui::Align::Center));
                         }
                         handle_instance_click(&resp, ui, inst.id, actions);
                         draw_instance_context_menu(&resp, rc, inst, is_sel, actions);
@@ -572,6 +579,9 @@ pub(super) fn draw_parts_tree(
                                 ui.selectable_label(is_sel, rich)
                             })
                             .inner;
+                        if rc.scroll_to_id == Some(inst.id) {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
                         handle_instance_click(&resp, ui, inst.id, actions);
                         draw_instance_context_menu(&resp, rc, inst, is_sel, actions);
                     }

@@ -629,6 +629,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) manifold_cache: HashMap<PartId, ManifoldReport>,
     pub(crate) part_thumbs: HashMap<PartId, egui::TextureHandle>,
     pub(crate) expanded_parts: HashSet<PartId>,
+    pub(crate) scroll_tree_to_selection: Option<InstanceId>,
     pub(crate) active_machine_slot: usize,
     pub(crate) machine_presets: [MachinePresetConfig; MACHINE_SLOT_COUNT],
     pub(crate) custom_machine: CustomMachineDialogState,
@@ -1303,6 +1304,7 @@ impl NestCraftApp {
             manifold_cache: HashMap::new(),
             part_thumbs: HashMap::new(),
             expanded_parts: HashSet::new(),
+            scroll_tree_to_selection: None,
             active_machine_slot: 0,
             machine_presets,
             custom_machine: CustomMachineDialogState::default(),
@@ -1950,6 +1952,18 @@ impl NestCraftApp {
         proto.mesh.transformed(&inst.transform).ok()
     }
 
+    /// Expand any collapsed prototype headers for the current selection and queue tree scroll-to.
+    pub(crate) fn reveal_selection_in_tree(&mut self) {
+        for inst in &self.job.instances {
+            if self.selected_set.contains(&inst.id) || self.selected == Some(inst.id) {
+                self.expanded_parts.insert(inst.part_id);
+            }
+        }
+        self.scroll_tree_to_selection = self
+            .selected
+            .or_else(|| self.selected_set.iter().copied().next());
+    }
+
     /// Replace the active selection with `ids`, setting primary & anchor to `ids.last()`.
     pub(crate) fn select_instances(&mut self, ids: &[InstanceId]) {
         self.selected_set.clear();
@@ -1964,6 +1978,7 @@ impl NestCraftApp {
         {
             self.euler_edit.insert(iid, inst.euler_deg());
         }
+        self.reveal_selection_in_tree();
         self.mark_dirty();
     }
 
