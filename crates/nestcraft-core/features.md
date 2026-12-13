@@ -60,8 +60,16 @@ Refined feature list and bug fixes for **NestCraft** (`crates/nestcraft-core` + 
 
 ## P3 — Large / Strategic Initiatives
 
-28. **Release pipeline & update notifications:** Set up a release pipeline with in-app update notifications (matching SolidCraft's updater) for deploying across multiple shop/job computers.
-29. **Move Face for insert holes:** Add a **Move Face** tool with multi-hole selection to resize bores/bosses to standard threaded-insert table diameters.
-30. ~~**Volumetric 3D thermal map cloud:**~~ *(Implemented)* Visualize the thermal map as a bed-filling, near-transparent cloud of ~`2×2` mm voxels where each part's thermal weight is driven by its mass/volume and surrounding powder voids cool off gradually with distance.
-31. **Per-machine licensing:** Add per-machine license binding to prevent unauthorized redistribution outside authorized computers.
-32. **SLA quoting system:** Dedicated quoting engine for SLA resin builds (resin volume, support material/removal, and post-cure/finishing pricing).
+28. **Move Face for insert holes:** Add a **Move Face** tool with multi-hole selection to resize bores/bosses to standard threaded-insert table diameters.
+29. **Per-machine licensing:** Add per-machine license binding to prevent unauthorized redistribution outside authorized computers.
+30. **SLA quoting system:** Dedicated quoting engine for SLA resin builds (resin volume, support material/removal, and post-cure/finishing pricing).
+
+
+
+
+---
+# raw ideas
+
+- ui changes
+- improved context menu
+- 
