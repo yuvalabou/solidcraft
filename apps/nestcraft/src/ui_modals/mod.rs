@@ -13,8 +13,9 @@ mod nest2d;
 mod nest3d;
 pub(crate) mod nest3d_profiler;
 mod overlays;
-pub(crate) mod quoting_db;
+pub(crate) mod preview;
 pub(crate) mod quote_search;
+pub(crate) mod quoting_db;
 mod report;
 pub(crate) mod shell;
 mod sinterbox;
@@ -27,6 +28,27 @@ use nestcraft_core::label::GlobalAxisSide;
 use crate::app::distribute_compact_grid;
 use solidcraft_ui_kit::container::{Container, Surface};
 use solidcraft_ui_kit::{Button, Segments, StatusTone, button, checkbox_row, row, segmented, status_line};
+
+fn unified_popup_frame(ctx: &egui::Context) -> egui::Frame {
+    let t = solidcraft_theme::Tokens::get();
+    Container::new(ctx, Surface::Window)
+        .edge_frame(t.panel)
+        .stroke(egui::Stroke::new(1.0, t.border))
+        .corner_radius(t.radius_xl)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+}
+
+fn unified_popup_title(title: impl Into<egui::WidgetText>) -> egui::WidgetText {
+    let t = solidcraft_theme::Tokens::get();
+    match title.into() {
+        egui::WidgetText::RichText(rt) => egui::WidgetText::RichText(rt),
+        other => egui::RichText::new(other.text())
+            .strong()
+            .size(t.font_subtitle)
+            .color(t.form_ink)
+            .into(),
+    }
+}
 
 pub(super) fn centered_modal_window<'a>(
     ctx: &egui::Context,
@@ -44,13 +66,56 @@ pub(crate) fn floating_tool_window<'a>(
 ) -> egui::Window<'a> {
     let content = ctx.content_rect();
     Container::new(ctx, Surface::Window)
-        .window(title)
+        .window(unified_popup_title(title))
+        .frame(unified_popup_frame(ctx))
         .open(open)
         .collapsible(false)
         .resizable(false)
+        .title_bar(true)
         .movable(true)
         .pivot(egui::Align2::RIGHT_TOP)
         .default_pos(egui::pos2(content.right() - 16.0, content.top() + top_offset))
+}
+
+/// Standardized dialog button bar: separator + right-aligned Primary action and secondary Cancel/Close.
+pub(super) fn modal_action_footer(
+    ui: &mut egui::Ui,
+    primary_label: &str,
+    primary_enabled: bool,
+    cancel_label: &str,
+) -> (bool, bool) {
+    let mut primary = false;
+    let mut cancel = false;
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui
+            .add_enabled_ui(primary_enabled, |ui| button(ui, primary_label, Button::Primary))
+            .inner
+            .clicked()
+        {
+            primary = true;
+        }
+        if button(ui, cancel_label, Button::Small).clicked() {
+            cancel = true;
+        }
+    });
+    (primary, cancel)
+}
+
+/// Standardized single-button Close footer for read-only or list modals.
+pub(super) fn modal_close_footer(ui: &mut egui::Ui, label: &str) -> bool {
+    let mut closed = false;
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if button(ui, label, Button::Small).clicked() {
+            closed = true;
+        }
+    });
+    closed
 }
 
 pub(crate) fn dense_segmented_row(
@@ -469,7 +534,8 @@ pub(super) fn centered_progress_window(
     title: impl Into<egui::WidgetText>,
 ) -> egui::Window<'static> {
     Container::new(ctx, Surface::Window)
-        .window(title)
+        .window(unified_popup_title(title))
+        .frame(unified_popup_frame(ctx))
         .collapsible(false)
         .resizable(false)
         .title_bar(true)

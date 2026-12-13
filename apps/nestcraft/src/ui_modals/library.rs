@@ -1,4 +1,8 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use super::centered_modal_window;
+use super::preview::{draw_preview_box, render_mesh_preview};
 use crate::app::*;
 use solidcraft_ui_kit::container::BackingTooltipExt as _;
 use solidcraft_ui_kit::{Button, Segments, StatusTone, button, row, segmented, status_line};
@@ -154,7 +158,8 @@ impl NestCraftApp {
                         }
                     }
 
-                    let default_name = self.library.current_shape().default_name();
+                    let shape = self.library.current_shape();
+                    let default_name = shape.default_name();
                     row(ui, "Part Name", |ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.library.custom_name)
@@ -162,6 +167,40 @@ impl NestCraftApp {
                                 .desired_width(240.0),
                         );
                     });
+
+                    ui.add_space(4.0);
+                    {
+                        let mut h = DefaultHasher::new();
+                        format!("{shape:?}").hash(&mut h);
+                        let content_key = h.finish();
+                        let preview_w = ui.available_width().clamp(180.0, 426.0);
+                        let caption = format!("{default_name} — drag to orbit");
+                        draw_preview_box(
+                            ui,
+                            "nestcraft_library_param_preview",
+                            egui::vec2(preview_w, 136.0),
+                            &mut self.library.preview,
+                            content_key,
+                            &caption,
+                            |w, h, yaw, pitch, bg| {
+                                match nestcraft_core::primitives::generate_primitive_mesh(&shape) {
+                                    Ok(mesh) => render_mesh_preview(
+                                        &mesh,
+                                        w,
+                                        h,
+                                        yaw,
+                                        pitch,
+                                        bg,
+                                        crate::viewport::DEFAULT_PART_RGB,
+                                    ),
+                                    Err(_) => egui::ColorImage::new(
+                                        [w, h],
+                                        vec![egui::Color32::from_rgb(bg[0], bg[1], bg[2]); w * h],
+                                    ),
+                                }
+                            },
+                        );
+                    }
 
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -215,15 +254,69 @@ impl NestCraftApp {
                             StatusTone::Dim,
                         );
                     } else {
+                        let sel_idx = self
+                            .library
+                            .selected_entry_idx
+                            .filter(|&i| i < self.library.entries.len())
+                            .unwrap_or(0);
+                        self.library.selected_entry_idx = Some(sel_idx);
+                        if let Some(entry) = self.library.entries.get(sel_idx).cloned() {
+                            let need_load = self
+                                .library
+                                .cached_stl_preview
+                                .as_ref()
+                                .is_none_or(|(p, _)| p != &entry.path);
+                            if need_load
+                                && let Ok(bytes) = std::fs::read(&entry.path)
+                                && let Ok(mesh) = nestcraft_core::io::stl::parse_stl(&bytes)
+                            {
+                                self.library.cached_stl_preview =
+                                    Some((entry.path.clone(), std::sync::Arc::new(mesh)));
+                            }
+                            if let Some((_, mesh)) = self.library.cached_stl_preview.clone() {
+                                let mut h = DefaultHasher::new();
+                                entry.path.hash(&mut h);
+                                let content_key = h.finish();
+                                let preview_w = ui.available_width().clamp(180.0, 426.0);
+                                let caption = format!("{} — drag to orbit", entry.name);
+                                draw_preview_box(
+                                    ui,
+                                    "nestcraft_library_stl_preview",
+                                    egui::vec2(preview_w, 132.0),
+                                    &mut self.library.preview,
+                                    content_key,
+                                    &caption,
+                                    |w, h, yaw, pitch, bg| {
+                                        render_mesh_preview(
+                                            &mesh,
+                                            w,
+                                            h,
+                                            yaw,
+                                            pitch,
+                                            bg,
+                                            crate::viewport::DEFAULT_PART_RGB,
+                                        )
+                                    },
+                                );
+                                ui.add_space(6.0);
+                            }
+                        }
+
                         egui::ScrollArea::vertical()
                             .id_salt("library_saved_stls_scroll")
-                            .max_height(260.0)
+                            .max_height(210.0)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 for (idx, entry) in self.library.entries.iter().enumerate() {
+                                    let is_selected = self.library.selected_entry_idx == Some(idx);
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
-                                            ui.label(&entry.name);
+                                            if ui
+                                                .selectable_label(is_selected, &entry.name)
+                                                .clicked()
+                                            {
+                                                self.library.selected_entry_idx = Some(idx);
+                                            }
                                             ui.small(format!(
                                                 "{:.1} × {:.1} × {:.1} mm • {} tris",
                                                 entry.dims_mm[0],
@@ -249,12 +342,9 @@ impl NestCraftApp {
                             });
                     }
 
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if button(ui, "Close", Button::Small).clicked() {
-                            close_now = true;
-                        }
-                    });
+                    if super::modal_close_footer(ui, "Close") {
+                        close_now = true;
+                    }
                 }
             });
 

@@ -290,15 +290,9 @@ impl NestCraftApp {
                 status_line(ui, err, StatusTone::Error);
             }
 
-            ui.separator();
-            ui.horizontal(|ui| {
-                if button(ui, "Export to Folder...", Button::Primary).clicked() {
-                    do_export = true;
-                }
-                if button(ui, "Cancel", Button::Small).clicked() {
-                    cancel = true;
-                }
-            });
+            let (p, c) = super::modal_action_footer(ui, "Export to Folder...", true, "Cancel");
+            do_export = p;
+            cancel = c;
         });
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -318,9 +312,8 @@ impl NestCraftApp {
                 Ok(()) => {
                     self.export_stl.collision_error = None;
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        match self.export_individual_stls_verified(&dir) {
-                            Ok(n) => {
-                                self.status = format!("Exported {n} STL file(s) to {}", dir.display());
+                        match self.start_export_individual_stls(dir, ctx) {
+                            Ok(()) => {
                                 self.export_stl.open = false;
                             }
                             Err(e) => {
@@ -459,18 +452,47 @@ impl NestCraftApp {
         let Some(task) = &self.load_task else {
             return;
         };
-        let frac = if task.total > 0 {
-            (task.completed as f32 / task.total as f32).clamp(0.0, 1.0)
+        let global_frac = if task.total > 0 {
+            let partial = if task.completed < task.total {
+                task.file_progress.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ((task.completed as f32 + partial) / task.total as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        draw_progress_modal(
+        draw_two_tier_progress_modal(
             ctx,
-            "Loading",
-            &task.current_label,
-            frac,
-            true,
-            Some(&format!("{} of {} file(s) processed", task.completed, task.total)),
+            "Importing Parts",
+            &format!("Overall: {} of {} file(s)", task.completed, task.total),
+            global_frac,
+            &task.file_stage,
+            task.file_progress.clamp(0.0, 1.0),
+        );
+    }
+
+    pub(crate) fn draw_export_stl_progress_modal(&self, ctx: &egui::Context) {
+        let Some(task) = &self.export_stl_task else {
+            return;
+        };
+        let global_frac = if task.total > 0 {
+            let partial = if task.completed < task.total {
+                task.file_progress.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ((task.completed as f32 + partial) / task.total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        draw_two_tier_progress_modal(
+            ctx,
+            "Exporting STLs",
+            &format!("Overall: {} of {} file(s)", task.completed, task.total),
+            global_frac,
+            &task.file_stage,
+            task.file_progress.clamp(0.0, 1.0),
         );
     }
 
@@ -588,6 +610,37 @@ impl NestCraftApp {
             None,
         );
     }
+}
+
+fn draw_two_tier_progress_modal(
+    ctx: &egui::Context,
+    title: &str,
+    global_label: &str,
+    global_frac: f32,
+    file_label: &str,
+    file_frac: f32,
+) {
+    let width = 340.0;
+    centered_progress_window(ctx, title).show(ctx, |ui| {
+        ui.set_min_width(width);
+        ui.label(global_label);
+        ui.add_space(4.0);
+        ui.add(
+            egui::ProgressBar::new(global_frac)
+                .show_percentage()
+                .animate(true)
+                .desired_width(width),
+        );
+        ui.add_space(8.0);
+        status_line(ui, file_label, StatusTone::Dim);
+        ui.add_space(4.0);
+        ui.add(
+            egui::ProgressBar::new(file_frac)
+                .show_percentage()
+                .animate(true)
+                .desired_width(width),
+        );
+    });
 }
 
 fn draw_progress_modal(

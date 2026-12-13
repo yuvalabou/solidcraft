@@ -242,15 +242,9 @@ impl NestCraftApp {
                 );
             }
 
-            ui.separator();
-            ui.horizontal(|ui| {
-                if button(ui, "Create Sinterbox", Button::Primary).clicked() {
-                    apply = true;
-                }
-                if button(ui, "Cancel", Button::Small).clicked() {
-                    cancel = true;
-                }
-            });
+            let (p, c) = super::modal_action_footer(ui, "Create Sinterbox", true, "Cancel");
+            apply = p;
+            cancel = c;
         });
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

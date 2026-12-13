@@ -85,6 +85,8 @@ pub(crate) struct LoadProgressMsg {
     pub(crate) completed: usize,
     pub(crate) total: usize,
     pub(crate) current_label: String,
+    pub(crate) file_progress: f32,
+    pub(crate) file_stage: String,
     pub(crate) outcome: Option<BackgroundLoadOutcome>,
 }
 
@@ -93,12 +95,31 @@ pub(crate) struct ActiveLoadTask {
     pub(crate) completed: usize,
     pub(crate) total: usize,
     pub(crate) current_label: String,
+    pub(crate) file_progress: f32,
+    pub(crate) file_stage: String,
     pub(crate) imported_files: usize,
     pub(crate) imported_items: usize,
     pub(crate) below_zero_instances: Vec<(InstanceId, f32)>,
     pub(crate) thin_wall_instances: Vec<(InstanceId, String, f32)>,
     pub(crate) pushed_undo: bool,
     pub(crate) errors: Vec<String>,
+}
+
+pub(crate) struct ExportStlProgressMsg {
+    pub(crate) completed: usize,
+    pub(crate) total: usize,
+    pub(crate) file_progress: f32,
+    pub(crate) file_stage: String,
+    pub(crate) finished: Option<Result<usize, String>>,
+}
+
+pub(crate) struct ActiveExportStlTask {
+    pub(crate) rx: Receiver<ExportStlProgressMsg>,
+    pub(crate) completed: usize,
+    pub(crate) total: usize,
+    pub(crate) file_progress: f32,
+    pub(crate) file_stage: String,
+    pub(crate) dir: PathBuf,
 }
 
 pub(crate) enum CalcOutcome {
@@ -227,7 +248,16 @@ pub(crate) struct UndoSnapshot {
     pub(crate) selection_anchor: Option<InstanceId>,
 }
 
-pub(crate) fn load_single_file_outcome(path: &Path) -> BackgroundLoadOutcome {
+pub(crate) fn load_single_file_outcome_with_progress(
+    path: &Path,
+    on_progress: &mut dyn FnMut(f32, String),
+) -> BackgroundLoadOutcome {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_owned();
+    on_progress(0.10, format!("Reading {file_name}..."));
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => return BackgroundLoadOutcome::Failed(format!("Failed to read {}: {e}", path.display())),
@@ -238,26 +268,42 @@ pub(crate) fn load_single_file_outcome(path: &Path) -> BackgroundLoadOutcome {
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     if ext == "nestc" {
+        on_progress(0.50, format!("Opening project {file_name}..."));
         match nestc::read_nestc(&bytes) {
-            Ok(job) => BackgroundLoadOutcome::OpenedBed {
-                job: Box::new(job),
-                path: Some(path.to_path_buf()),
-                path_display: path.display().to_string(),
-            },
+            Ok(job) => {
+                on_progress(1.0, format!("Opened {file_name}"));
+                BackgroundLoadOutcome::OpenedBed {
+                    job: Box::new(job),
+                    path: Some(path.to_path_buf()),
+                    path_display: path.display().to_string(),
+                }
+            }
             Err(e) => BackgroundLoadOutcome::Failed(format!("Open bed error: {e}")),
         }
     } else if ext == "3mf" {
+        on_progress(0.35, format!("Parsing 3MF {file_name}..."));
         match threemf::read_threemf(&bytes) {
             Ok(items) => {
+                let n_items = items.len().max(1);
                 let mut tris_by_ptr: HashMap<usize, Arc<SharedTris>> = HashMap::new();
                 let prepared = items
                     .into_iter()
-                    .map(|item| {
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        let frac = 0.55 + 0.40 * ((idx + 1) as f32 / n_items as f32);
+                        on_progress(
+                            frac,
+                            format!(
+                                "Checking manifold & thin walls ({file_name} {}/{n_items})...",
+                                idx + 1
+                            ),
+                        );
                         let key = Arc::as_ptr(&item.mesh) as usize;
                         let tris = tris_by_ptr
                             .entry(key)
                             .or_insert_with(|| viewport::mesh_to_shared_tris(&item.mesh))
                             .clone();
+                        let _ = nestcraft_core::manifold::analyze_mesh(&item.mesh);
                         let thin_wall = nestcraft_core::measure::detect_thin_walls_below(
                             &item.mesh,
                             &item.transform,
@@ -266,23 +312,23 @@ pub(crate) fn load_single_file_outcome(path: &Path) -> BackgroundLoadOutcome {
                         (item, tris, thin_wall)
                     })
                     .collect();
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("file")
-                    .to_owned();
+                on_progress(1.0, format!("Loaded {file_name}"));
                 BackgroundLoadOutcome::Imported {
-                    name,
+                    name: file_name,
                     kind: ImportedKind::ThreeMf(prepared),
                 }
             }
             Err(e) => BackgroundLoadOutcome::Failed(format!("3MF import error: {e}")),
         }
     } else if ext == "stl" {
+        on_progress(0.35, format!("Parsing STL {file_name}..."));
         match stl::parse_stl(&bytes) {
             Ok(mesh) => {
                 let mesh = Arc::new(mesh);
+                on_progress(0.60, format!("Building normals ({file_name})..."));
                 let tris = viewport::mesh_to_shared_tris(&mesh);
+                on_progress(0.82, format!("Checking manifold & thin walls ({file_name})..."));
+                let _ = nestcraft_core::manifold::analyze_mesh(&mesh);
                 let thin_wall = nestcraft_core::measure::detect_thin_walls_below(
                     &mesh,
                     &IDENTITY_TRANSFORM,
@@ -293,6 +339,7 @@ pub(crate) fn load_single_file_outcome(path: &Path) -> BackgroundLoadOutcome {
                     .and_then(|s| s.to_str())
                     .unwrap_or("part")
                     .to_owned();
+                on_progress(1.0, format!("Loaded {file_name}"));
                 BackgroundLoadOutcome::Imported {
                     name: stem,
                     kind: ImportedKind::Stl(mesh, tris, thin_wall),
@@ -616,6 +663,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) zoom_rect: Option<(egui::Pos2, egui::Pos2)>,
     pub(crate) viewport_aspect: f64,
     pub(crate) load_task: Option<ActiveLoadTask>,
+    pub(crate) export_stl_task: Option<ActiveExportStlTask>,
     pub(crate) save_task: Option<ActiveSaveTask>,
     pub(crate) save_hint: Option<(String, bool, std::time::Instant)>,
     pub(crate) current_bed_path: Option<PathBuf>,
@@ -1339,6 +1387,7 @@ impl NestCraftApp {
             zoom_rect: None,
             viewport_aspect: 16.0 / 9.0,
             load_task: None,
+            export_stl_task: None,
             save_task: None,
             save_hint: None,
             current_bed_path: None,
@@ -4708,6 +4757,8 @@ impl NestCraftApp {
             completed: 0,
             total,
             current_label: format!("Starting import ({total} file(s))..."),
+            file_progress: 0.0,
+            file_stage: "Preparing...".to_owned(),
             imported_files: 0,
             imported_items: 0,
             below_zero_instances: Vec::new(),
@@ -4739,12 +4790,28 @@ impl NestCraftApp {
                         .and_then(|s| s.to_str())
                         .unwrap_or("file")
                         .to_owned();
-                    let outcome = load_single_file_outcome(&path);
+                    let outcome = load_single_file_outcome_with_progress(
+                        &path,
+                        &mut |file_frac, stage| {
+                            let done_now = completed.load(Ordering::Relaxed);
+                            let _ = tx.send(LoadProgressMsg {
+                                completed: done_now,
+                                total,
+                                current_label: format!("Importing {file_name}"),
+                                file_progress: file_frac.clamp(0.0, 1.0),
+                                file_stage: stage,
+                                outcome: None,
+                            });
+                            ctx_bg.request_repaint();
+                        },
+                    );
                     let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                     let _ = tx.send(LoadProgressMsg {
                         completed: done,
                         total,
                         current_label: format!("Loaded {file_name}"),
+                        file_progress: 1.0,
+                        file_stage: format!("Finished {file_name}"),
                         outcome: Some(outcome),
                     });
                     ctx_bg.request_repaint();
@@ -4803,6 +4870,8 @@ impl NestCraftApp {
                     }
                     task.total = msg.total;
                     task.current_label = msg.current_label;
+                    task.file_progress = msg.file_progress;
+                    task.file_stage = msg.file_stage;
                     if let Some(outcome) = msg.outcome {
                         match outcome {
                             BackgroundLoadOutcome::Imported { name, kind } => {
@@ -4998,6 +5067,7 @@ impl NestCraftApp {
         self.export_individual_stls_verified(dir)
     }
 
+    #[cfg(test)]
     pub(crate) fn export_individual_stls_verified(&self, dir: &Path) -> Result<usize, String> {
         let instances: Vec<&nestcraft_core::model::PartInstance> = self
             .job
@@ -5043,6 +5113,184 @@ impl NestCraftApp {
             count += 1;
         }
         Ok(count)
+    }
+
+    /// Launch asynchronous multi-file STL export with two-tier (Global + Per-File) progress reporting.
+    pub(crate) fn start_export_individual_stls(
+        &mut self,
+        dir: PathBuf,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        let mut plan: Vec<(
+            Arc<nestcraft_core::model::TriMesh>,
+            Option<nestcraft_core::model::Transform3x4>,
+            String,
+        )> = Vec::new();
+        let mut used_names: HashSet<String> = HashSet::new();
+        for inst in &self.job.instances {
+            if !self.export_instance_included(inst, self.export_stl.selected_only) {
+                continue;
+            }
+            let Some(proto) = self.job.part(inst.part_id) else {
+                continue;
+            };
+            let mut stem = format_export_stl_stem(
+                &self.export_stl.prefix,
+                &proto.name,
+                inst.id.0,
+                self.export_stl.include_id,
+                &self.export_stl.suffix,
+            );
+            if !used_names.insert(stem.to_ascii_lowercase()) {
+                let mut n = 2usize;
+                loop {
+                    let candidate = format!("{stem}_{n}");
+                    if used_names.insert(candidate.to_ascii_lowercase()) {
+                        stem = candidate;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            let tf = self.export_stl.apply_transform.then_some(inst.transform);
+            plan.push((Arc::clone(&proto.mesh), tf, stem));
+        }
+        if plan.is_empty() {
+            return Err("No matching parts to export".to_owned());
+        }
+        let total = plan.len();
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        let dir_bg = dir.clone();
+        self.export_stl_task = Some(ActiveExportStlTask {
+            rx,
+            completed: 0,
+            total,
+            file_progress: 0.0,
+            file_stage: format!("Preparing export ({total} file(s))..."),
+            dir,
+        });
+        std::thread::spawn(move || {
+            if let Err(e) = std::fs::create_dir_all(&dir_bg) {
+                let _ = tx.send(ExportStlProgressMsg {
+                    completed: 0,
+                    total,
+                    file_progress: 0.0,
+                    file_stage: "Export failed".to_owned(),
+                    finished: Some(Err(format!("Failed to create {}: {e}", dir_bg.display()))),
+                });
+                ctx_bg.request_repaint();
+                return;
+            }
+            let mut count = 0usize;
+            for (mesh, tf, stem) in plan {
+                let file_name = format!("{stem}.stl");
+                let _ = tx.send(ExportStlProgressMsg {
+                    completed: count,
+                    total,
+                    file_progress: 0.20,
+                    file_stage: format!("Encoding {file_name}..."),
+                    finished: None,
+                });
+                ctx_bg.request_repaint();
+                let bytes = match stl::write_binary_stl(&mesh, tf.as_ref()) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = tx.send(ExportStlProgressMsg {
+                            completed: count,
+                            total,
+                            file_progress: 0.0,
+                            file_stage: "Export failed".to_owned(),
+                            finished: Some(Err(format!("STL write error ({file_name}): {e}"))),
+                        });
+                        ctx_bg.request_repaint();
+                        return;
+                    }
+                };
+                let _ = tx.send(ExportStlProgressMsg {
+                    completed: count,
+                    total,
+                    file_progress: 0.75,
+                    file_stage: format!("Writing {file_name}..."),
+                    finished: None,
+                });
+                ctx_bg.request_repaint();
+                let out_path = dir_bg.join(&file_name);
+                if let Err(e) = std::fs::write(&out_path, bytes) {
+                    let _ = tx.send(ExportStlProgressMsg {
+                        completed: count,
+                        total,
+                        file_progress: 0.0,
+                        file_stage: "Export failed".to_owned(),
+                        finished: Some(Err(format!("Failed to write {}: {e}", out_path.display()))),
+                    });
+                    ctx_bg.request_repaint();
+                    return;
+                }
+                count += 1;
+                let _ = tx.send(ExportStlProgressMsg {
+                    completed: count,
+                    total,
+                    file_progress: 1.0,
+                    file_stage: format!("Exported {file_name}"),
+                    finished: None,
+                });
+                ctx_bg.request_repaint();
+            }
+            let _ = tx.send(ExportStlProgressMsg {
+                completed: count,
+                total,
+                file_progress: 1.0,
+                file_stage: format!("Exported {count} STL file(s)"),
+                finished: Some(Ok(count)),
+            });
+            ctx_bg.request_repaint();
+        });
+        Ok(())
+    }
+
+    pub(crate) fn poll_export_stl_task(&mut self, ctx: &egui::Context) {
+        let Some(mut task) = self.export_stl_task.take() else {
+            return;
+        };
+        let mut finished: Option<Result<usize, String>> = None;
+        let mut disconnected = false;
+        loop {
+            match task.rx.try_recv() {
+                Ok(msg) => {
+                    task.completed = msg.completed.min(msg.total);
+                    task.total = msg.total;
+                    task.file_progress = msg.file_progress;
+                    task.file_stage = msg.file_stage;
+                    if let Some(res) = msg.finished {
+                        finished = Some(res);
+                        break;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if let Some(res) = finished {
+            match res {
+                Ok(n) => {
+                    let msg = format!("Exported {n} STL file(s) to {}", task.dir.display());
+                    self.status = msg.clone();
+                    self.save_hint = Some((msg, false, std::time::Instant::now()));
+                }
+                Err(e) => {
+                    self.status = e.clone();
+                    self.save_hint = Some((e, true, std::time::Instant::now()));
+                }
+            }
+            ctx.request_repaint();
+        } else if !disconnected {
+            self.export_stl_task = Some(task);
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+        }
     }
 
     pub(crate) fn clear_no_build_zone(&mut self) {

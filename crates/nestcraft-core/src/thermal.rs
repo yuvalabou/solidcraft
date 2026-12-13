@@ -63,52 +63,36 @@ pub struct ThermalMapReport {
     pub cloud: ThermalCloud,
 }
 
-/// Map normalized volumetric cloud heat (`0.0..=1.0`) to a near-transparent RGBA color.
+const THERMAL_STOPS: [(f32, [f32; 4]); 5] = [
+    (0.00, [59.0, 130.0, 246.0, 255.0]),
+    (0.25, [20.0, 184.0, 166.0, 255.0]),
+    (0.50, [34.0, 197.0, 94.0, 255.0]),
+    (0.75, [245.0, 158.0, 11.0, 255.0]),
+    (1.00, [239.0, 68.0, 68.0, 255.0]),
+];
+
+/// Map normalized volumetric cloud heat (`0.0..=1.0`) to a smooth near-transparent RGBA color.
 pub fn thermal_cloud_rgba(heat: f32, max_alpha: u8) -> [u8; 4] {
     let t = if heat.is_finite() { heat.clamp(0.0, 1.0) } else { 0.0 };
-    let (c0, c1, u) = if t < 0.35 {
-        ([59.0_f32, 130.0, 246.0], [34.0_f32, 197.0, 94.0], t / 0.35)
-    } else if t < 0.68 {
-        ([34.0_f32, 197.0, 94.0], [245.0_f32, 158.0, 11.0], (t - 0.35) / 0.33)
-    } else {
-        ([245.0_f32, 158.0, 11.0], [239.0_f32, 68.0, 68.0], (t - 0.68) / 0.32)
-    };
-    let alpha = if max_alpha == 0 {
+    let mut rgba = crate::stair::sample_smooth_gradient(&THERMAL_STOPS, t);
+    rgba[3] = if max_alpha == 0 {
         0
     } else {
         let hi = f32::from(max_alpha);
         let lo = 4.0_f32.min(hi);
         (t.powf(0.85) * hi).round().clamp(lo, hi) as u8
     };
-    [
-        (c0[0] + (c1[0] - c0[0]) * u).round() as u8,
-        (c0[1] + (c1[1] - c0[1]) * u).round() as u8,
-        (c0[2] + (c1[2] - c0[2]) * u).round() as u8,
-        alpha,
-    ]
+    rgba
 }
 
-/// Map a local sintered density percentage (`0..=100`) to an RGBA color ramp.
+/// Map a local sintered density percentage (`0..=100`) to a smooth continuous RGBA color ramp.
 pub fn thermal_rgba(density_pct: f32) -> [u8; 4] {
     let t = if density_pct.is_finite() {
         (density_pct / 35.0).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    // 0.0 -> blue, 0.43 (~15%) -> green, 0.71 (~25%) -> amber, 1.0 (35%+) -> red
-    let (c0, c1, u) = if t < 0.43 {
-        ([59.0_f32, 130.0, 246.0], [34.0_f32, 197.0, 94.0], t / 0.43)
-    } else if t < 0.71 {
-        ([34.0_f32, 197.0, 94.0], [245.0_f32, 158.0, 11.0], (t - 0.43) / 0.28)
-    } else {
-        ([245.0_f32, 158.0, 11.0], [239.0_f32, 68.0, 68.0], (t - 0.71) / 0.29)
-    };
-    [
-        (c0[0] + (c1[0] - c0[0]) * u).round() as u8,
-        (c0[1] + (c1[1] - c0[1]) * u).round() as u8,
-        (c0[2] + (c1[2] - c0[2]) * u).round() as u8,
-        255,
-    ]
+    crate::stair::sample_smooth_gradient(&THERMAL_STOPS, t)
 }
 
 impl ThermalMapReport {

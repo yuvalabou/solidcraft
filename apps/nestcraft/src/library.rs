@@ -54,6 +54,9 @@ pub(crate) struct LibraryState {
     pub(crate) dogbone_thickness: f32,
     // Saved STLs
     pub(crate) entries: Vec<LibraryPartEntry>,
+    pub(crate) selected_entry_idx: Option<usize>,
+    pub(crate) cached_stl_preview: Option<(PathBuf, Arc<TriMesh>)>,
+    pub(crate) preview: crate::ui_modals::preview::MeshPreviewState,
     pub(crate) loaded: bool,
     pub(crate) last_error: Option<String>,
 }
@@ -87,6 +90,9 @@ impl Default for LibraryState {
             dogbone_radius: 60.0,
             dogbone_thickness: 4.0,
             entries: Vec::new(),
+            selected_entry_idx: None,
+            cached_stl_preview: None,
+            preview: crate::ui_modals::preview::MeshPreviewState::default(),
             loaded: false,
             last_error: None,
         }

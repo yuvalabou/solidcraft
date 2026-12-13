@@ -97,6 +97,7 @@ impl eframe::App for NestCraftApp {
         let t = Tokens::get();
 
         self.poll_load_task(&ctx);
+        self.poll_export_stl_task(&ctx);
         self.poll_save_task(&ctx);
         self.poll_calc_task(&ctx);
         self.poll_nest3d_task(&ctx);
@@ -145,6 +146,7 @@ impl eframe::App for NestCraftApp {
         self.draw_thin_wall_warning_banner(&ctx, &t);
         self.draw_keep_delete_modal(&ctx);
         self.draw_load_progress_modal(&ctx);
+        self.draw_export_stl_progress_modal(&ctx);
         self.draw_save_progress_modal(&ctx, &t);
         self.draw_calc_progress_modal(&ctx);
         self.draw_update_modal(&ctx);

@@ -2977,3 +2977,85 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         app.drop_selected_to_floor();
         assert_eq!(app.job.instances[0].translation(), before);
     }
+
+    #[test]
+    fn dye_color_preview_resolves_ral_hex_and_plain_names_and_rejects_unknown() {
+        use crate::ui_parts_panel::inspector::resolve_color_preview;
+        assert_eq!(resolve_color_preview("RAL 9005"), Some([10, 10, 10]));
+        assert_eq!(resolve_color_preview("ral5015"), Some([34, 113, 179]));
+        assert_eq!(resolve_color_preview("3020"), Some([204, 6, 5]));
+        assert_eq!(resolve_color_preview("Black"), Some([20, 20, 22]));
+        assert_eq!(resolve_color_preview("forest-green"), Some([22, 78, 44]));
+        assert_eq!(resolve_color_preview("#ff8800"), Some([255, 136, 0]));
+        assert_eq!(resolve_color_preview("#0f0"), Some([0, 255, 0]));
+        assert_eq!(resolve_color_preview("unrecognized_custom_dye"), None);
+        assert_eq!(resolve_color_preview("   "), None);
+    }
+
+    #[test]
+    fn preview_renderers_produce_non_background_pixels_for_mesh_and_tpms_cutaway() {
+        use crate::ui_modals::preview::{render_mesh_preview, render_shell_cutaway_preview};
+        use crate::ui_modals::shell::ShellMode;
+        let bg = [24_u8, 24, 28];
+        let bg_col = egui::Color32::from_rgb(bg[0], bg[1], bg[2]);
+
+        let mesh = nestcraft_core::primitives::generate_primitive_mesh(
+            &nestcraft_core::primitives::ParametricShape::dogbone_iso527_1b(),
+        )
+        .expect("dogbone");
+        let img = render_mesh_preview(&mesh, 120, 90, 0.65, 0.48, bg, [180, 185, 192]);
+        assert_eq!(img.size, [120, 90]);
+        assert!(img.pixels.iter().any(|&p| p != bg_col), "primitive preview must render mesh");
+
+        let shell_img = render_shell_cutaway_preview(
+            ShellMode::Tpms,
+            nestcraft_core::shell::TpmsType::Gyroid,
+            2.0,
+            8.0,
+            1.2,
+            0.0,
+            false,
+            120,
+            90,
+            0.65,
+            0.48,
+            bg,
+        );
+        assert_eq!(shell_img.size, [120, 90]);
+        assert!(
+            shell_img.pixels.iter().any(|&p| p != bg_col),
+            "shell cutaway preview must render geometry"
+        );
+    }
+
+    #[test]
+    fn async_export_individual_stls_tracks_two_tier_progress_and_writes_files() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        app.add_sample_part();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!(
+            "nestcraft_async_export_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.export_stl.selected_only = false;
+        app.start_export_individual_stls(dir.clone(), &ctx)
+            .expect("start async export");
+        assert!(app.export_stl_task.is_some());
+        for _ in 0..200 {
+            app.poll_export_stl_task(&ctx);
+            if app.export_stl_task.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.export_stl_task.is_none(), "async STL export should complete");
+        let count = std::fs::read_dir(&dir)
+            .expect("export dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("stl"))
+            .count();
+        assert_eq!(count, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

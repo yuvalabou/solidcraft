@@ -382,16 +382,21 @@ impl NestCraftApp {
                             }
                             if q.dye_dipping {
                                 row(ui, "Dye Color", |ui| {
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut q.dye_color)
-                                                .hint_text("e.g. Black")
-                                                .desired_width(130.0),
-                                        )
-                                        .changed()
-                                    {
-                                        edits.push(PostProcessEdit::SetDyeColor(q.dye_color.clone()));
-                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut q.dye_color)
+                                                    .hint_text("e.g. Black, RAL 5015")
+                                                    .desired_width(130.0),
+                                            )
+                                            .changed()
+                                        {
+                                            edits.push(PostProcessEdit::SetDyeColor(q.dye_color.clone()));
+                                        }
+                                        if let Some(rgb) = resolve_color_preview(&q.dye_color) {
+                                            draw_inline_color_swatch(ui, rgb, t);
+                                        }
+                                    });
                                 });
                             }
 
@@ -420,7 +425,7 @@ impl NestCraftApp {
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(color)
-                                                    .hint_text("e.g. Black, Red")
+                                                    .hint_text("e.g. Black, RAL 3020")
                                                     .desired_width(130.0),
                                             )
                                             .changed()
@@ -429,6 +434,9 @@ impl NestCraftApp {
                                                 index: idx,
                                                 color: color.clone(),
                                             });
+                                        }
+                                        if let Some(rgb) = resolve_color_preview(color) {
+                                            draw_inline_color_swatch(ui, rgb, t);
                                         }
                                         if button(ui, "×", Button::Small).clicked() {
                                             edits.push(PostProcessEdit::RemovePaintColor(idx));
@@ -726,4 +734,336 @@ pub(crate) enum PostProcessEdit {
     },
     RemoveInsert(usize),
     SetShopNotes(String),
+}
+
+fn draw_inline_color_swatch(ui: &mut egui::Ui, rgb: [u8; 3], t: &Tokens) {
+    let size = egui::vec2(18.0, 18.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let fill = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    ui.painter().rect(
+        rect,
+        t.radius_sm,
+        fill,
+        egui::Stroke::new(1.0, t.border),
+        egui::StrokeKind::Inside,
+    );
+    resp.backing_on_hover_text(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]));
+}
+
+/// Resolve a RAL Classic code (e.g. `"RAL 9005"`, `"ral5015"`, `"3020"`), hex code
+/// (`"#1e40af"`), or plain-English color name (`"black"`, `"forest green"`, `"navy"`)
+/// into an sRGB triplet. Returns `None` when unrecognized so no swatch is shown.
+pub(crate) fn resolve_color_preview(input: &str) -> Option<[u8; 3]> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 1. Hex (#RGB or #RRGGBB)
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some([r, g, b]);
+        }
+        if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            return Some([r * 17, g * 17, b * 17]);
+        }
+    }
+    // 2. RAL Classic 4-digit code ("RAL 9005", "ral-5015", "ral5015", or bare "9005")
+    let lower = trimmed.to_ascii_lowercase();
+    let ral_digits = lower
+        .strip_prefix("ral")
+        .map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-' || c == '_'))
+        .unwrap_or(lower.as_str());
+    let ral_token = ral_digits.split_whitespace().next().unwrap_or("");
+    if ral_token.len() == 4
+        && ral_token.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(code) = ral_token.parse::<u16>()
+        && let Some(rgb) = lookup_ral_classic(code)
+    {
+        return Some(rgb);
+    }
+    // 3. Plain-English color names (normalized spaces/hyphens/underscores)
+    let norm: String = lower
+        .chars()
+        .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    lookup_plain_color_name(&norm)
+}
+
+fn lookup_plain_color_name(name: &str) -> Option<[u8; 3]> {
+    match name {
+        "black" | "jet black" | "matte black" | "onyx" => Some([20, 20, 22]),
+        "white" | "pure white" | "signal white" => Some([244, 244, 242]),
+        "natural" | "raw" | "off white" | "cream" | "ivory" => Some([232, 227, 214]),
+        "grey" | "gray" | "medium grey" | "medium gray" => Some([128, 132, 136]),
+        "light grey" | "light gray" | "silver" => Some([192, 196, 200]),
+        "dark grey" | "dark gray" | "charcoal" | "anthracite" | "graphite" => Some([64, 68, 72]),
+        "red" | "signal red" | "bright red" => Some([204, 34, 34]),
+        "dark red" | "crimson" | "maroon" | "burgundy" | "wine" => Some([128, 22, 32]),
+        "light red" | "coral" | "salmon" => Some([235, 108, 96]),
+        "orange" | "safety orange" | "signal orange" => Some([232, 106, 23]),
+        "dark orange" | "burnt orange" | "rust" => Some([186, 74, 18]),
+        "yellow" | "signal yellow" | "bright yellow" => Some([240, 198, 24]),
+        "gold" | "golden" | "amber" | "ochre" | "mustard" => Some([214, 162, 32]),
+        "green" | "signal green" => Some([38, 138, 62]),
+        "dark green" | "forest green" | "hunter green" | "british racing green" => Some([22, 78, 44]),
+        "light green" | "lime" | "lime green" | "neon green" => Some([116, 198, 56]),
+        "olive" | "olive green" | "olive drab" | "army green" | "khaki" => Some([104, 114, 58]),
+        "mint" | "mint green" | "sage" => Some([140, 206, 168]),
+        "teal" | "petrol" | "blue green" => Some([18, 128, 128]),
+        "cyan" | "aqua" | "turquoise" => Some([36, 184, 198]),
+        "blue" | "signal blue" | "cobalt" | "cobalt blue" => Some([28, 96, 186]),
+        "dark blue" | "navy" | "navy blue" | "midnight blue" => Some([22, 44, 92]),
+        "royal blue" => Some([42, 82, 190]),
+        "light blue" | "sky blue" | "baby blue" | "azure" => Some([96, 168, 228]),
+        "indigo" => Some([64, 48, 148]),
+        "purple" | "violet" => Some([118, 54, 164]),
+        "dark purple" | "plum" | "eggplant" => Some([78, 30, 96]),
+        "lavender" | "lilac" => Some([182, 148, 214]),
+        "magenta" | "fuchsia" => Some([204, 38, 138]),
+        "pink" | "hot pink" | "rose" => Some([232, 114, 164]),
+        "light pink" => Some([244, 182, 202]),
+        "brown" | "chocolate" | "mahogany" => Some([112, 66, 38]),
+        "dark brown" | "espresso" => Some([68, 40, 24]),
+        "tan" | "beige" | "sand" | "desert tan" | "coyote" | "fde" => Some([198, 174, 134]),
+        "copper" | "bronze" => Some([176, 110, 66]),
+        _ => None,
+    }
+}
+
+/// Standard RAL Classic industrial color table (approximate sRGB).
+fn lookup_ral_classic(code: u16) -> Option<[u8; 3]> {
+    match code {
+        // 1xxx Yellows & Beiges
+        1000 => Some([205, 186, 136]),
+        1001 => Some([208, 176, 132]),
+        1002 => Some([210, 170, 109]),
+        1003 => Some([249, 168, 0]),
+        1004 => Some([228, 158, 0]),
+        1005 => Some([203, 142, 0]),
+        1006 => Some([226, 144, 0]),
+        1007 => Some([232, 140, 0]),
+        1011 => Some([175, 128, 79]),
+        1012 => Some([221, 175, 39]),
+        1013 => Some([227, 217, 198]),
+        1014 => Some([221, 196, 154]),
+        1015 => Some([230, 210, 181]),
+        1016 => Some([241, 221, 56]),
+        1017 => Some([246, 169, 80]),
+        1018 => Some([248, 243, 43]),
+        1019 => Some([158, 151, 100]),
+        1020 => Some([153, 153, 80]),
+        1021 => Some([243, 218, 11]),
+        1023 => Some([250, 210, 1]),
+        1024 => Some([174, 160, 75]),
+        1026 => Some([255, 255, 0]),
+        1027 => Some([157, 145, 1]),
+        1028 => Some([244, 169, 0]),
+        1032 => Some([214, 174, 1]),
+        1033 => Some([243, 165, 5]),
+        1034 => Some([239, 169, 74]),
+        1035 => Some([106, 93, 77]),
+        1036 => Some([112, 83, 53]),
+        1037 => Some([243, 159, 24]),
+        // 2xxx Oranges
+        2000 => Some([237, 118, 14]),
+        2001 => Some([201, 60, 32]),
+        2002 => Some([203, 40, 33]),
+        2003 => Some([255, 117, 20]),
+        2004 => Some([244, 70, 17]),
+        2005 => Some([255, 35, 1]),
+        2007 => Some([255, 164, 32]),
+        2008 => Some([247, 94, 37]),
+        2009 => Some([245, 64, 33]),
+        2010 => Some([216, 75, 32]),
+        2011 => Some([236, 124, 38]),
+        2012 => Some([229, 81, 55]),
+        2013 => Some([195, 88, 49]),
+        // 3xxx Reds
+        3000 => Some([175, 43, 30]),
+        3001 => Some([165, 32, 25]),
+        3002 => Some([162, 35, 29]),
+        3003 => Some([155, 17, 30]),
+        3004 => Some([117, 21, 30]),
+        3005 => Some([94, 33, 41]),
+        3007 => Some([65, 34, 39]),
+        3009 => Some([100, 36, 36]),
+        3011 => Some([120, 31, 25]),
+        3012 => Some([193, 135, 107]),
+        3013 => Some([161, 35, 18]),
+        3014 => Some([211, 110, 112]),
+        3015 => Some([234, 137, 154]),
+        3016 => Some([179, 40, 33]),
+        3017 => Some([230, 50, 68]),
+        3018 => Some([213, 48, 50]),
+        3020 => Some([204, 6, 5]),
+        3022 => Some([217, 80, 48]),
+        3024 => Some([248, 0, 0]),
+        3026 => Some([254, 0, 0]),
+        3027 => Some([197, 29, 52]),
+        3028 => Some([203, 50, 52]),
+        3031 => Some([179, 36, 40]),
+        3032 => Some([114, 20, 34]),
+        3033 => Some([180, 76, 67]),
+        // 4xxx Violets
+        4001 => Some([109, 63, 91]),
+        4002 => Some([146, 43, 62]),
+        4003 => Some([222, 76, 138]),
+        4004 => Some([110, 28, 52]),
+        4005 => Some([108, 70, 117]),
+        4006 => Some([160, 52, 114]),
+        4007 => Some([74, 25, 44]),
+        4008 => Some([146, 78, 125]),
+        4009 => Some([161, 133, 148]),
+        4010 => Some([207, 52, 118]),
+        4011 => Some([134, 115, 161]),
+        4012 => Some([108, 104, 129]),
+        // 5xxx Blues
+        5000 => Some([53, 77, 115]),
+        5001 => Some([31, 52, 56]),
+        5002 => Some([32, 33, 79]),
+        5003 => Some([29, 30, 51]),
+        5004 => Some([24, 23, 28]),
+        5005 => Some([30, 45, 110]),
+        5007 => Some([62, 95, 138]),
+        5008 => Some([38, 37, 45]),
+        5009 => Some([2, 86, 105]),
+        5010 => Some([14, 41, 75]),
+        5011 => Some([35, 26, 36]),
+        5012 => Some([59, 131, 189]),
+        5013 => Some([30, 33, 61]),
+        5014 => Some([96, 110, 140]),
+        5015 => Some([34, 113, 179]),
+        5017 => Some([6, 57, 113]),
+        5018 => Some([63, 136, 143]),
+        5019 => Some([27, 85, 131]),
+        5020 => Some([29, 51, 74]),
+        5021 => Some([37, 109, 123]),
+        5022 => Some([37, 40, 80]),
+        5023 => Some([73, 103, 141]),
+        5024 => Some([93, 155, 155]),
+        5025 => Some([42, 100, 120]),
+        5026 => Some([16, 44, 84]),
+        // 6xxx Greens
+        6000 => Some([49, 102, 80]),
+        6001 => Some([40, 114, 51]),
+        6002 => Some([45, 87, 44]),
+        6003 => Some([66, 70, 50]),
+        6004 => Some([31, 58, 61]),
+        6005 => Some([47, 69, 56]),
+        6006 => Some([62, 59, 50]),
+        6007 => Some([52, 59, 41]),
+        6008 => Some([57, 53, 42]),
+        6009 => Some([49, 55, 43]),
+        6010 => Some([53, 104, 45]),
+        6011 => Some([88, 114, 70]),
+        6012 => Some([52, 62, 64]),
+        6013 => Some([108, 113, 86]),
+        6014 => Some([71, 64, 46]),
+        6015 => Some([59, 60, 54]),
+        6016 => Some([30, 89, 69]),
+        6017 => Some([76, 145, 65]),
+        6018 => Some([87, 166, 57]),
+        6019 => Some([189, 236, 182]),
+        6020 => Some([46, 58, 35]),
+        6021 => Some([137, 172, 118]),
+        6022 => Some([37, 34, 27]),
+        6024 => Some([48, 132, 70]),
+        6025 => Some([61, 100, 45]),
+        6026 => Some([1, 93, 82]),
+        6027 => Some([132, 195, 190]),
+        6028 => Some([44, 85, 69]),
+        6029 => Some([32, 96, 61]),
+        6032 => Some([49, 127, 67]),
+        6033 => Some([73, 126, 118]),
+        6034 => Some([127, 181, 181]),
+        6035 => Some([28, 84, 45]),
+        6036 => Some([25, 55, 55]),
+        6037 => Some([0, 143, 57]),
+        6038 => Some([0, 187, 45]),
+        // 7xxx Greys
+        7000 => Some([120, 133, 139]),
+        7001 => Some([138, 149, 151]),
+        7002 => Some([126, 123, 82]),
+        7003 => Some([108, 112, 89]),
+        7004 => Some([150, 153, 146]),
+        7005 => Some([100, 107, 99]),
+        7006 => Some([109, 101, 82]),
+        7008 => Some([106, 95, 49]),
+        7009 => Some([77, 86, 69]),
+        7010 => Some([76, 81, 74]),
+        7011 => Some([67, 75, 77]),
+        7012 => Some([78, 87, 84]),
+        7013 => Some([70, 69, 49]),
+        7015 => Some([67, 71, 80]),
+        7016 => Some([41, 49, 51]),
+        7021 => Some([35, 40, 43]),
+        7022 => Some([51, 47, 44]),
+        7023 => Some([104, 108, 94]),
+        7024 => Some([71, 74, 81]),
+        7026 => Some([47, 53, 59]),
+        7030 => Some([139, 140, 122]),
+        7031 => Some([71, 75, 78]),
+        7032 => Some([184, 183, 153]),
+        7033 => Some([125, 132, 113]),
+        7034 => Some([143, 139, 102]),
+        7035 => Some([215, 215, 215]),
+        7036 => Some([127, 118, 121]),
+        7037 => Some([125, 127, 125]),
+        7038 => Some([181, 184, 177]),
+        7039 => Some([108, 105, 96]),
+        7040 => Some([157, 161, 170]),
+        7042 => Some([141, 148, 141]),
+        7043 => Some([78, 84, 82]),
+        7044 => Some([202, 196, 176]),
+        7045 => Some([144, 144, 144]),
+        7046 => Some([130, 137, 143]),
+        7047 => Some([208, 208, 208]),
+        7048 => Some([137, 129, 118]),
+        // 8xxx Browns
+        8000 => Some([130, 108, 52]),
+        8001 => Some([149, 95, 32]),
+        8002 => Some([108, 59, 42]),
+        8003 => Some([115, 66, 34]),
+        8004 => Some([142, 64, 42]),
+        8007 => Some([89, 53, 31]),
+        8008 => Some([111, 79, 40]),
+        8011 => Some([91, 58, 41]),
+        8012 => Some([89, 35, 33]),
+        8014 => Some([56, 44, 30]),
+        8015 => Some([99, 58, 52]),
+        8016 => Some([76, 47, 39]),
+        8017 => Some([69, 50, 46]),
+        8019 => Some([64, 58, 58]),
+        8022 => Some([33, 33, 33]),
+        8023 => Some([166, 94, 46]),
+        8024 => Some([121, 85, 61]),
+        8025 => Some([117, 92, 72]),
+        8028 => Some([78, 59, 49]),
+        8029 => Some([118, 60, 40]),
+        // 9xxx Whites & Blacks
+        9001 => Some([253, 244, 227]),
+        9002 => Some([231, 235, 218]),
+        9003 => Some([244, 244, 244]),
+        9004 => Some([40, 40, 40]),
+        9005 => Some([10, 10, 10]),
+        9006 => Some([165, 165, 165]),
+        9007 => Some([143, 143, 143]),
+        9010 => Some([255, 255, 255]),
+        9011 => Some([28, 28, 28]),
+        9016 => Some([246, 246, 246]),
+        9017 => Some([30, 30, 30]),
+        9018 => Some([215, 215, 215]),
+        9022 => Some([156, 156, 156]),
+        9023 => Some([130, 130, 130]),
+        _ => None,
+    }
 }

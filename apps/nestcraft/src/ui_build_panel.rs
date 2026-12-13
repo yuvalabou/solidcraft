@@ -16,6 +16,59 @@ fn color_swatch(ui: &mut egui::Ui, color: egui::Color32) {
     ui.painter().rect_filled(dot, 2.0, color);
 }
 
+fn draw_gradient_legend(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    labels: &[&str],
+    sample: impl Fn(f32) -> [u8; 4],
+) {
+    const SEGMENTS: usize = 32;
+    let width = ui.available_width().clamp(120.0, 260.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 10.0), egui::Sense::hover());
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=SEGMENTS {
+        let u = i as f32 / SEGMENTS as f32;
+        let x = rect.left() + rect.width() * u;
+        let [r, g, b, _] = sample(u);
+        let col = egui::Color32::from_rgb(r, g, b);
+        mesh.colored_vertex(egui::pos2(x, rect.top()), col);
+        mesh.colored_vertex(egui::pos2(x, rect.bottom()), col);
+        if i < SEGMENTS {
+            let base = (i * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+    ui.painter().rect_stroke(
+        rect,
+        t.radius_sm,
+        egui::Stroke::new(1.0, t.border),
+        egui::StrokeKind::Inside,
+    );
+    if !labels.is_empty() {
+        let (label_rect, _) = ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::hover());
+        let font = egui::FontId::proportional(t.font_small);
+        let n = labels.len();
+        for (idx, lbl) in labels.iter().enumerate() {
+            let (x, align) = if n == 1 {
+                (label_rect.center().x, egui::Align2::CENTER_CENTER)
+            } else if idx == 0 {
+                (label_rect.left(), egui::Align2::LEFT_CENTER)
+            } else if idx + 1 == n {
+                (label_rect.right(), egui::Align2::RIGHT_CENTER)
+            } else {
+                (
+                    label_rect.left() + label_rect.width() * (idx as f32 / (n - 1) as f32),
+                    egui::Align2::CENTER_CENTER,
+                )
+            };
+            ui.painter()
+                .text(egui::pos2(x, label_rect.center().y), align, *lbl, font.clone(), t.text_dim);
+        }
+    }
+}
+
 fn draw_analysis_sidebar(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -622,14 +675,13 @@ impl NestCraftApp {
                         );
                     }
 
-                    // Compact 4-stop color legend
-                    ui.horizontal(|ui| {
-                        for (label, pct) in [("Cool", 5.0_f32), ("15%", 15.0), ("25%", 25.0), ("35%+", 35.0)] {
-                            let [r, g, b, _] = nestcraft_core::thermal::thermal_rgba(pct);
-                            color_swatch(ui, egui::Color32::from_rgb(r, g, b));
-                            ui.label(egui::RichText::new(label).small().color(t.text_dim));
-                        }
-                    });
+                    // Smooth continuous thermal gradient legend
+                    draw_gradient_legend(
+                        ui,
+                        t,
+                        &["Cool", "15%", "25%", "35%+"],
+                        |u| nestcraft_core::thermal::thermal_rgba(u * 35.0),
+                    );
 
                     ui.separator();
                     if rep.parts.is_empty() {
@@ -811,14 +863,13 @@ impl NestCraftApp {
                         );
                     }
 
-                    // Compact 3-stop severity legend
-                    ui.horizontal(|ui| {
-                        for (label, sev) in [("Mild", 0.0_f32), ("Moderate", 0.5), ("Severe", 1.0)] {
-                            let [r, g, b, _] = nestcraft_core::stair::stair_rgba(sev);
-                            color_swatch(ui, egui::Color32::from_rgb(r, g, b));
-                            ui.label(egui::RichText::new(label).small().color(t.text_dim));
-                        }
-                    });
+                    // Smooth continuous severity gradient legend
+                    draw_gradient_legend(
+                        ui,
+                        t,
+                        &["Mild", "Moderate", "Severe"],
+                        nestcraft_core::stair::stair_rgba,
+                    );
 
                     ui.separator();
                     if rep.parts.is_empty() {

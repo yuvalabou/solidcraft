@@ -406,26 +406,13 @@ impl NestCraftApp {
                     status_line(ui, err, StatusTone::Error);
                 }
 
-                ui.separator();
-
                 // 6. Footer buttons
                 let can_apply = !busy
                     && self.boolean_ui.target_id.is_some()
                     && !self.boolean_ui.tool_ids.is_empty();
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled_ui(can_apply, |ui| {
-                            button(ui, "Apply Boolean", Button::Primary)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        trigger_apply = true;
-                    }
-                    if button(ui, "Close", Button::Small).clicked() {
-                        close_clicked = true;
-                    }
-                });
+                let (p, c) = super::modal_action_footer(ui, "Apply Boolean", can_apply, "Close");
+                trigger_apply = p;
+                close_clicked = c;
             });
 
         if close_clicked {

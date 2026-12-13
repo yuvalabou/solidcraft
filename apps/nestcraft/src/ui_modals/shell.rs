@@ -1,14 +1,17 @@
 //! Floating Shell modal: hollow shell or TPMS (gyroid, diamond, ...) shell of one part,
 //! running on a background worker.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 
 use nestcraft_core::model::InstanceId;
 use nestcraft_core::shell::{
     GradingMode, ShellKind, ShellOptions, TpmsType, shell_mesh, validate_shell, voxel_pitch,
 };
-use solidcraft_ui_kit::{Button, Segments, StatusTone, button, checkbox_row, row, status_line};
+use solidcraft_ui_kit::{Segments, StatusTone, checkbox_row, row, status_line};
 
+use super::preview::{MeshPreviewState, draw_preview_box, render_shell_cutaway_preview};
 use super::{floating_tool_window, segmented_enum};
 use crate::app::{CalcOutcome, NestCraftApp};
 
@@ -50,6 +53,7 @@ pub(crate) struct ShellUiState {
     pub(crate) grade_cell_end: f32,
     pub(crate) keep_original: bool,
     pub(crate) last_error: Option<String>,
+    pub(crate) preview: MeshPreviewState,
 }
 
 impl Default for ShellUiState {
@@ -65,6 +69,7 @@ impl Default for ShellUiState {
             grade_cell_end: 12.0,
             keep_original: false,
             last_error: None,
+            preview: MeshPreviewState::default(),
         }
     }
 }
@@ -143,6 +148,40 @@ impl NestCraftApp {
                         "Keep the external geometry; remove sealed internal cavities (mesh based, lossless)"
                     }
                 });
+                ui.add_space(4.0);
+                {
+                    let mut h = DefaultHasher::new();
+                    (st.mode as u8).hash(&mut h);
+                    (st.tpms as u8).hash(&mut h);
+                    st.opts.wall_mm.to_bits().hash(&mut h);
+                    st.opts.cell_mm.to_bits().hash(&mut h);
+                    st.opts.strut_mm.to_bits().hash(&mut h);
+                    st.opts.bias.to_bits().hash(&mut h);
+                    st.opts.skeletal.hash(&mut h);
+                    let content_key = h.finish();
+                    let mode = st.mode;
+                    let tpms = st.tpms;
+                    let wall_mm = st.opts.wall_mm;
+                    let cell_mm = st.opts.cell_mm;
+                    let strut_mm = st.opts.strut_mm;
+                    let bias = st.opts.bias;
+                    let skeletal = st.opts.skeletal;
+                    let preview_w = ui.available_width().clamp(160.0, 316.0);
+                    draw_preview_box(
+                        ui,
+                        "nestcraft_shell_preview",
+                        egui::vec2(preview_w, 132.0),
+                        &mut st.preview,
+                        content_key,
+                        "3D cutaway preview — drag to orbit",
+                        |w, h, yaw, pitch, bg| {
+                            render_shell_cutaway_preview(
+                                mode, tpms, wall_mm, cell_mm, strut_mm, bias, skeletal, w, h, yaw,
+                                pitch, bg,
+                            )
+                        },
+                    );
+                }
                 ui.separator();
                 if st.mode != ShellMode::Fill {
                     mm_row(ui, "Wall", &mut st.opts.wall_mm, 0.2..=50.0);
@@ -236,19 +275,10 @@ impl NestCraftApp {
                 if let Some(err) = &self.shell_ui.last_error {
                     status_line(ui, err, StatusTone::Error);
                 }
-                ui.horizontal(|ui| {
-                    let can = !busy && target.is_some();
-                    if ui
-                        .add_enabled_ui(can, |ui| button(ui, "Apply Shell", Button::Primary))
-                        .inner
-                        .clicked()
-                    {
-                        apply = true;
-                    }
-                    if button(ui, "Close", Button::Small).clicked() {
-                        close = true;
-                    }
-                });
+                let can = !busy && target.is_some();
+                let (p, c) = super::modal_action_footer(ui, "Apply Shell", can, "Close");
+                apply = p;
+                close = c;
             });
 
         self.shell_ui.open = open && !close;

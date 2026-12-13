@@ -47,13 +47,13 @@ Refined feature list and bug fixes for **NestCraft** (`crates/nestcraft-core` + 
 
 20. **Z-compensation (`crates/nestcraft-core/src/compensate.rs`):** Trim bottom-layer laser over-cure growth on down-facing surfaces.
 21. **`.STEP` / `.STP` file support:** Import STEP CAD files into `TriMesh` (leveraging SolidCraft's STEP/kernel tessellation pipeline).
-22. **Two-tier import/export progress bars:** Display stacked **Global** (overall batch) and **Per-File** progress bars during multi-file STL export and parallel part import (covering both import and manifold-check phases).
-23. **RAL & plain-word color preview for Dye Dipping (`apps/nestcraft/src/ui_parts_panel/inspector.rs`):** Show an inline color swatch preview (like `@palettebro/color-picker`) when entering a RAL code or plain color name (`black`, `green`, `blue`, `red`, etc.) in Dye Dipping; show no swatch if unrecognized.
-24. **Smoother color grading:** Replace stepped/banded color ramps with smooth continuous gradients across all analysis overlays (stair-step highlight, wall-thickness heatmap, thermal map, etc.).
-25. **Preview windows for Shell & Library/Primitives:**
+- [x] 22. **Two-tier import/export progress bars:** Display stacked **Global** (overall batch) and **Per-File** progress bars during multi-file STL export and parallel part import (covering both import and manifold-check phases).
+- [x] 23. **RAL & plain-word color preview for Dye Dipping (`apps/nestcraft/src/ui_parts_panel/inspector.rs`):** Show an inline color swatch preview (like `@palettebro/color-picker`) when entering a RAL code or plain color name (`black`, `green`, `blue`, `red`, etc.) in Dye Dipping; show no swatch if unrecognized.
+- [x] 24. **Smoother color grading:** Replace stepped/banded color ramps with smooth continuous gradients across all analysis overlays (stair-step highlight, wall-thickness heatmap, thermal map, etc.).
+- [x] 25. **Preview windows for Shell & Library/Primitives:**
     - Add an interactive 3D preview window inside the **Shell / TPMS** modal (`apps/nestcraft/src/ui_modals/shell.rs`).
     - Add a 3D mesh preview for **Primitives** and **Parts Library** entries (`apps/nestcraft/src/ui_modals/library.rs`).
-26. **Unified pop-up style:** Standardize all modals and floating tool windows (`apps/nestcraft/src/ui_modals/`) to a single consistent layout, header, and button-bar style.
+- [x] 26. **Unified pop-up style:** Standardize all modals and floating tool windows (`apps/nestcraft/src/ui_modals/`) to a single consistent layout, header, and button-bar style.
 27. **Icons & UI aeration:** Refresh/unify icons (`apps/nestcraft/src/icons.rs`) and improve spacing/padding across panels, bars, and inspectors.
 
 ---

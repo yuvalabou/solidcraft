@@ -11,8 +11,8 @@ use std::collections::HashSet;
 
 use crate::model::{BuildJob, InstanceId, clamp_finite, transform_point};
 
-/// Number of discrete severity color bands shared by heatmap / overlay analyses.
-pub(crate) const SEVERITY_BANDS: usize = 8;
+/// Number of continuous-gradient severity color levels shared by heatmap / overlay analyses.
+pub(crate) const SEVERITY_BANDS: usize = 64;
 
 /// Number of discrete severity color bands emitted for viewport highlighting.
 pub const STAIR_BANDS: usize = SEVERITY_BANDS;
@@ -135,29 +135,47 @@ pub(crate) fn severity_band(t: f32) -> usize {
     ((clamped * (SEVERITY_BANDS - 1) as f32).round() as usize).min(SEVERITY_BANDS - 1)
 }
 
-/// Map normalized severity `t` in `[0.0, 1.0]` to a 2-stop amber -> orange -> crimson RGBA color.
+/// Map normalized severity `t` in `[0.0, 1.0]` to a smooth continuous amber -> orange -> crimson RGBA gradient.
 ///
-/// - `0.0` (mild): warm amber `[255, 215, 50, 215]`
-/// - `0.5` (moderate): vivid orange `[255, 125, 20, 225]`
-/// - `1.0` (severe): deep crimson `[235, 35, 35, 235]`
+/// Uses smoothstep-eased multi-stop interpolation so transitions across faces have no visible banding.
 #[must_use]
 pub(crate) fn severity_rgba(severity: f32) -> [u8; 4] {
-    let t = clamp_finite(severity, 0.0, 0.0, 1.0);
-    let (c0, c1, u) = if t < 0.5 {
-        ([255.0_f32, 215.0, 50.0, 215.0], [255.0_f32, 125.0, 20.0, 225.0], t * 2.0)
-    } else {
-        (
-            [255.0_f32, 125.0, 20.0, 225.0],
-            [235.0_f32, 35.0, 35.0, 235.0],
-            (t - 0.5) * 2.0,
-        )
-    };
-    let lerp = |a: f32, b: f32| (a + (b - a) * u).round().clamp(0.0, 255.0) as u8;
+    const STOPS: [(f32, [f32; 4]); 5] = [
+        (0.00, [255.0, 224.0, 72.0, 215.0]),
+        (0.25, [255.0, 178.0, 36.0, 220.0]),
+        (0.50, [255.0, 122.0, 20.0, 225.0]),
+        (0.75, [244.0, 68.0, 28.0, 230.0]),
+        (1.00, [220.0, 28.0, 36.0, 238.0]),
+    ];
+    sample_smooth_gradient(&STOPS, severity)
+}
+
+/// Evaluate a smoothstep-eased multi-stop RGBA gradient at `t` in `[0.0, 1.0]`.
+#[must_use]
+pub(crate) fn sample_smooth_gradient(stops: &[(f32, [f32; 4])], t: f32) -> [u8; 4] {
+    let t = clamp_finite(t, 0.0, 0.0, 1.0);
+    for pair in stops.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t <= t1 || t1 >= 1.0 {
+            let span = (t1 - t0).max(1e-6);
+            let lin = ((t - t0) / span).clamp(0.0, 1.0);
+            let u = lin * lin * (3.0 - 2.0 * lin);
+            let lerp = |a: f32, b: f32| (a + (b - a) * u).round().clamp(0.0, 255.0) as u8;
+            return [
+                lerp(c0[0], c1[0]),
+                lerp(c0[1], c1[1]),
+                lerp(c0[2], c1[2]),
+                lerp(c0[3], c1[3]),
+            ];
+        }
+    }
+    let last = stops.last().map_or([255.0; 4], |s| s.1);
     [
-        lerp(c0[0], c1[0]),
-        lerp(c0[1], c1[1]),
-        lerp(c0[2], c1[2]),
-        lerp(c0[3], c1[3]),
+        last[0].round().clamp(0.0, 255.0) as u8,
+        last[1].round().clamp(0.0, 255.0) as u8,
+        last[2].round().clamp(0.0, 255.0) as u8,
+        last[3].round().clamp(0.0, 255.0) as u8,
     ]
 }
 
