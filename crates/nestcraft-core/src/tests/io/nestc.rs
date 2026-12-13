@@ -1,3 +1,5 @@
+use std::io::Read as _;
+
 use super::*;
 use crate::model::{meshes_bit_equal, transform_from_translation_euler_deg};
 

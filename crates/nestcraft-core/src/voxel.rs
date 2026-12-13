@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::model::{
-    Aabb, RotationConstraint, Transform3x4, TriMesh, aabbs_overlap, transform_point,
-    tri_aabb, tri_tri_closest_points, tri_tri_intersect_segment,
+    Aabb, RotationConstraint, Transform3x4, TriMesh, aabbs_overlap, transform_aabb,
+    transform_point, tri_aabb, tri_tri_closest_points, tri_tri_intersect_segment,
 };
 use crate::{NestCraftError, Result};
 
@@ -20,12 +20,16 @@ pub fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
-fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+pub(crate) fn check_cancel_with(cancel: Option<&AtomicBool>, message: &str) -> Result<()> {
     if is_cancelled(cancel) {
-        Err(NestCraftError::InvalidInput("operation cancelled".to_owned()))
+        Err(NestCraftError::InvalidInput(message.to_owned()))
     } else {
         Ok(())
     }
+}
+
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    check_cancel_with(cancel, "operation cancelled")
 }
 
 /// CPU worker thread budget preset (spares cores so OS & 60 FPS viewport never hang).
@@ -405,6 +409,126 @@ fn split_shift(mw: u64, bit_shift: u32) -> (u64, u64) {
         (mw, 0)
     } else {
         (mw << bit_shift, mw >> (64 - bit_shift))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SparseWord {
+    iz: u16,
+    iy: u16,
+    wx: u16,
+    mw: u64,
+}
+
+/// Compact sparse list of non-zero 64-bit words of a [`BitGrid3D`] for `O(occupied_words)`
+/// unsigned and signed overlap checks (shared by 3D nesting and interlocking/peeling).
+#[derive(Debug, Clone)]
+pub struct SparseBitGrid3D {
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    words: Vec<SparseWord>,
+}
+
+impl SparseBitGrid3D {
+    /// Extract all non-zero 64-bit words from `mask` for fast repeated overlap queries.
+    pub fn from_grid(mask: &BitGrid3D) -> Self {
+        let mut words = Vec::new();
+        for iz in 0..mask.nz {
+            let z_off = iz * mask.ny;
+            for iy in 0..mask.ny {
+                let row = (z_off + iy) * mask.words_x;
+                for wx in 0..mask.words_x {
+                    let mw = mask.words[row + wx];
+                    if mw != 0 {
+                        words.push(SparseWord {
+                            iz: iz as u16,
+                            iy: iy as u16,
+                            wx: wx as u16,
+                            mw,
+                        });
+                    }
+                }
+            }
+        }
+        Self {
+            nx: mask.nx,
+            ny: mask.ny,
+            nz: mask.nz,
+            words,
+        }
+    }
+
+    /// Unsigned fast-path overlap check against `tray` (out-of-bounds counts as overlapping).
+    #[inline]
+    pub fn overlaps_at(&self, tray: &BitGrid3D, ox: usize, oy: usize, oz: usize) -> bool {
+        if ox + self.nx > tray.nx || oy + self.ny > tray.ny || oz + self.nz > tray.nz {
+            return true;
+        }
+        let word_off = ox >> 6;
+        let bit_shift = (ox & 63) as u32;
+        let t_ny = tray.ny;
+        let t_wx = tray.words_x;
+        let t_words = &tray.words;
+        for w in &self.words {
+            let idx = ((oz + usize::from(w.iz)) * t_ny + (oy + usize::from(w.iy))) * t_wx
+                + word_off
+                + usize::from(w.wx);
+            if (t_words[idx] & (w.mw << bit_shift)) != 0 {
+                return true;
+            }
+            if bit_shift != 0 {
+                let hi = w.mw >> (64 - bit_shift);
+                if hi != 0
+                    && word_off + usize::from(w.wx) + 1 < t_wx
+                    && (t_words[idx + 1] & hi) != 0
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Signed bounds-checked overlap check against `tray` (out-of-bounds words are ignored,
+    /// used for ray-sweep and BFS escape checks).
+    #[inline]
+    pub fn overlaps_at_signed(&self, tray: &BitGrid3D, ox: isize, oy: isize, oz: isize) -> bool {
+        let tnz = tray.nz as isize;
+        let tny = tray.ny as isize;
+        let twx = tray.words_x as isize;
+        for w in &self.words {
+            let tz = oz + w.iz as isize;
+            if tz < 0 || tz >= tnz {
+                continue;
+            }
+            let ty = oy + w.iy as isize;
+            if ty < 0 || ty >= tny {
+                continue;
+            }
+            let bit_x = ox + (w.wx as isize * 64);
+            let word_idx = bit_x.div_euclid(64);
+            let bit_shift = bit_x.rem_euclid(64) as u32;
+            let s_row = (tz as usize * tray.ny + ty as usize) * tray.words_x;
+            if word_idx >= 0
+                && word_idx < twx
+                && (tray.words[s_row + word_idx as usize] & (w.mw << bit_shift)) != 0
+            {
+                return true;
+            }
+            if bit_shift != 0 {
+                let hi_idx = word_idx + 1;
+                let hi = w.mw >> (64 - bit_shift);
+                if hi != 0
+                    && hi_idx >= 0
+                    && hi_idx < twx
+                    && (tray.words[s_row + hi_idx as usize] & hi) != 0
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -2310,25 +2434,7 @@ fn build_bvh_rec(
 
 #[inline]
 fn world_aabb_of_box(local: Aabb, m: &Transform3x4) -> Aabb {
-    let center = [
-        0.5 * (local[0][0] + local[1][0]),
-        0.5 * (local[0][1] + local[1][1]),
-        0.5 * (local[0][2] + local[1][2]),
-    ];
-    let half = [
-        0.5 * (local[1][0] - local[0][0]),
-        0.5 * (local[1][1] - local[0][1]),
-        0.5 * (local[1][2] - local[0][2]),
-    ];
-    let wc = transform_point(m, center);
-    let mut wh = [0.0_f32; 3];
-    for r in 0..3 {
-        wh[r] = m[r][0].abs() * half[0] + m[r][1].abs() * half[1] + m[r][2].abs() * half[2];
-    }
-    [
-        [wc[0] - wh[0], wc[1] - wh[1], wc[2] - wh[2]],
-        [wc[0] + wh[0], wc[1] + wh[1], wc[2] + wh[2]],
-    ]
+    transform_aabb(local, m)
 }
 
 #[inline]

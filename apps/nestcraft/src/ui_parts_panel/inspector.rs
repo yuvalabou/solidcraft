@@ -165,7 +165,7 @@ impl NestCraftApp {
             row(ui, "Color", |ui| {
                 ui.horizontal(|ui| {
                     let mut rgb = part_color_opt.unwrap_or(crate::viewport::DEFAULT_PART_RGB);
-                    if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    if solidcraft_ui_kit::color_field(ui, &mut rgb).changed() {
                         color_action = Some(Some(rgb));
                     }
                     if part_color_opt.is_some()

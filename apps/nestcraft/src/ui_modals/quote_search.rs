@@ -30,19 +30,11 @@ pub(crate) struct QuoteSearchState {
 const QUOTE_SEARCH_DIRS_FILE: &str = "quote_search_dirs.json";
 
 pub(crate) fn load_quote_search_dirs_from_dir(dir: &Path) -> Vec<PathBuf> {
-    let path = dir.join(QUOTE_SEARCH_DIRS_FILE);
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<Vec<PathBuf>>(&bytes).unwrap_or_default()
+    load_json_from_dir(dir, QUOTE_SEARCH_DIRS_FILE).unwrap_or_default()
 }
 
 pub(crate) fn save_quote_search_dirs_to_dir(dir: &Path, dirs: &[PathBuf]) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
-    let json = serde_json::to_string_pretty(dirs)
-        .map_err(|e| format!("Failed to serialize quote search dirs: {e}"))?;
-    write_bytes_atomic(&dir.join(QUOTE_SEARCH_DIRS_FILE), json.as_bytes())
-        .map_err(|e| format!("Failed to save quote search dirs: {e}"))
+    save_json_atomic(dir, QUOTE_SEARCH_DIRS_FILE, dirs)
 }
 
 /// Search configured `dirs` (up to 3 levels deep) for quote/order folders matching `query`.

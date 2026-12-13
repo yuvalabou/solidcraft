@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -556,19 +556,7 @@ fn write_zip_entry_chunked(
     Ok(())
 }
 
-fn read_zip_entry_capped<R: Read>(reader: R, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    reader
-        .take(max_bytes + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| NestCraftError::InvalidInput(format!("failed to read {label}: {e}")))?;
-    if (buf.len() as u64) > max_bytes {
-        return Err(NestCraftError::InvalidInput(format!(
-            "{label} exceeds size limit ({max_bytes} bytes)"
-        )));
-    }
-    Ok(buf)
-}
+use super::read_zip_entry_capped;
 
 /// Deserialize a `.nestc` project archive (v1 inline JSON or v2 hybrid binary) into a [`BuildJob`].
 pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {

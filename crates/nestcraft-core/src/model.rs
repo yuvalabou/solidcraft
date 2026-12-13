@@ -853,19 +853,25 @@ impl NoBuildZone {
     }
 }
 
+#[inline]
 pub fn transform_aabb(bounds: Aabb, m: &Transform3x4) -> Aabb {
     let [lo, hi] = bounds;
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for sx in [lo[0], hi[0]] {
-        for sy in [lo[1], hi[1]] {
-            for sz in [lo[2], hi[2]] {
-                let p = transform_point(m, [sx, sy, sz]);
-                for k in 0..3 {
-                    min[k] = min[k].min(p[k]);
-                    max[k] = max[k].max(p[k]);
-                }
-            }
+    if lo[0] > hi[0]
+        || lo[1] > hi[1]
+        || lo[2] > hi[2]
+        || !lo.iter().all(|v| v.is_finite())
+        || !hi.iter().all(|v| v.is_finite())
+    {
+        return [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+    }
+    let mut min = [m[0][3], m[1][3], m[2][3]];
+    let mut max = min;
+    for r in 0..3 {
+        for c in 0..3 {
+            let a = m[r][c] * lo[c];
+            let b = m[r][c] * hi[c];
+            min[r] += a.min(b);
+            max[r] += a.max(b);
         }
     }
     [min, max]

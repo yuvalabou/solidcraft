@@ -852,19 +852,47 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    if let Err(_e) = std::fs::rename(&tmp, path) {
+        #[cfg(windows)]
+        let rename_res = {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+        };
+        #[cfg(not(windows))]
+        let rename_res = Err(_e);
+        if let Err(err) = rename_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
     }
     Ok(())
 }
 
+/// Serialize `value` as pretty JSON and write it atomically to `dir/filename`.
+pub(crate) fn save_json_atomic<T: serde::Serialize + ?Sized>(
+    dir: &Path,
+    filename: &str,
+    value: &T,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("Failed to serialize {filename}: {e}"))?;
+    write_bytes_atomic(&dir.join(filename), json.as_bytes())
+        .map_err(|e| format!("Failed to write {filename}: {e}"))
+}
+
+/// Read and deserialize JSON from `dir/filename`, returning `None` if missing or invalid.
+pub(crate) fn load_json_from_dir<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    filename: &str,
+) -> Option<T> {
+    let bytes = std::fs::read(dir.join(filename)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 pub(crate) fn save_recent_jobs_to_dir(dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
-    let json = serde_json::to_string_pretty(paths)
-        .map_err(|e| format!("Failed to serialize recent jobs: {e}"))?;
-    std::fs::write(dir.join(RECENT_JOBS_FILE), json)
-        .map_err(|e| format!("Failed to save recent jobs: {e}"))
+    save_json_atomic(dir, RECENT_JOBS_FILE, paths)
 }
 
 pub(crate) fn nestcraft_data_dir() -> Option<PathBuf> {
@@ -881,37 +909,28 @@ pub(crate) fn save_machine_presets_to_dir(
     dir: &Path,
     presets: &[MachinePresetConfig; MACHINE_SLOT_COUNT],
 ) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
-    let json = serde_json::to_string_pretty(presets).map_err(|e| format!("Serialize error: {e}"))?;
-    write_bytes_atomic(&dir.join("machines.json"), json.as_bytes())
-        .map_err(|e| format!("Failed to write machines.json: {e}"))
+    save_json_atomic(dir, "machines.json", presets)
 }
 
 pub(crate) fn save_quoting_config_to_dir(
     dir: &Path,
     cfg: &nestcraft_core::report::QuotingConfig,
 ) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("Serialize error: {e}"))?;
-    write_bytes_atomic(&dir.join("quoting.json"), json.as_bytes())
-        .map_err(|e| format!("Failed to write quoting.json: {e}"))
+    save_json_atomic(dir, "quoting.json", cfg)
 }
 
 pub(crate) fn load_quoting_config_from_dir(
     dir: &Path,
 ) -> Option<nestcraft_core::report::QuotingConfig> {
-    let bytes = std::fs::read(dir.join("quoting.json")).ok()?;
-    serde_json::from_slice::<nestcraft_core::report::QuotingConfig>(&bytes)
-        .ok()
+    load_json_from_dir::<nestcraft_core::report::QuotingConfig>(dir, "quoting.json")
         .map(|c| c.sanitized())
 }
 
 pub(crate) fn load_machine_presets_from_dir(
     dir: &Path,
 ) -> Option<[MachinePresetConfig; MACHINE_SLOT_COUNT]> {
-    let bytes = std::fs::read(dir.join("machines.json")).ok()?;
     let mut presets =
-        serde_json::from_slice::<[MachinePresetConfig; MACHINE_SLOT_COUNT]>(&bytes).ok()?;
+        load_json_from_dir::<[MachinePresetConfig; MACHINE_SLOT_COUNT]>(dir, "machines.json")?;
     normalize_machine_presets(&mut presets);
     Some(presets)
 }
@@ -1109,11 +1128,8 @@ pub(crate) fn format_export_stl_stem(
 }
 
 pub(crate) fn save_no_build_zone_config_to_dir(dir: &Path, zone: &NoBuildZone) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     let cfg = NoBuildZoneConfig::from(zone);
-    let json = serde_json::to_string_pretty(&cfg).map_err(|e| format!("Serialize error: {e}"))?;
-    std::fs::write(dir.join("config.json"), json)
-        .map_err(|e| format!("Failed to write no-build zone config: {e}"))
+    save_json_atomic(dir, "config.json", &cfg)
 }
 
 pub(crate) fn load_no_build_zone_from_dir(dir: &Path) -> Option<NoBuildZone> {
@@ -1233,8 +1249,7 @@ impl NestCraftApp {
             .map(|d| load_recent_jobs_from_dir(&d))
             .unwrap_or_default();
         let updater = crate::update::Updater::with_data_dir(nestcraft_data_dir());
-        let mut scene_cache = viewport::SceneCache::default();
-        scene_cache.z_warning_threshold_mm = p0.z_warning_threshold_mm;
+        let scene_cache = viewport::SceneCache::default();
         Self {
             job,
             selected: None,
@@ -1304,7 +1319,7 @@ impl NestCraftApp {
             slice_dist: SliceDistPanelState::default(),
             thermal_map_open: false,
             thermal_cloud_visible: true,
-            show_z_warning_zone: true,
+            show_z_warning_zone: false,
             thermal_report: None,
             collision_check_active: false,
             collision_cache: nestcraft_core::collision::CollisionCache::new(),

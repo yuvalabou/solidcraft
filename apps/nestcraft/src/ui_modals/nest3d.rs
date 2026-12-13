@@ -59,60 +59,22 @@ impl NestCraftApp {
                             &mut self.nest3d_config.selected_only,
                             has_selection,
                         );
-                        if solidcraft_ui_kit::with_row_label_tooltip(
+                        super::tooltip_toggle_row(
                             ui,
+                            "nest3d_keep_in_bounds",
+                            "Keep Parts Inside Build Volume Fixed",
                             "Never move, rotate, or re-pack parts already inside the raw machine build envelope",
-                            |ui| {
-                                checkbox_row(
-                                    ui,
-                                    "nest3d_keep_in_bounds",
-                                    "Keep Parts Inside Build Volume Fixed",
-                                    self.nest3d_config.keep_in_bounds_fixed,
-                                )
-                            },
-                        ) {
-                            self.nest3d_config.keep_in_bounds_fixed =
-                                !self.nest3d_config.keep_in_bounds_fixed;
-                        }
+                            &mut self.nest3d_config.keep_in_bounds_fixed,
+                        );
 
-                        row(ui, "Min Distance", |ui| {
-                            ui.horizontal(|ui| {
-                                let min_drag = ui.add(
-                                    egui::DragValue::new(&mut self.nest3d_config.min_distance_mm)
-                                        .range(0.0..=25.0)
-                                        .speed(0.25)
-                                        .suffix(" mm"),
-                                );
-                                if min_drag.changed() {
-                                    self.nest3d_config.preset = Nest3dPreset::Custom;
-                                    if self.nest3d_config.adaptive_max_distance_mm
-                                        < self.nest3d_config.min_distance_mm
-                                    {
-                                        self.nest3d_config.adaptive_max_distance_mm =
-                                            self.nest3d_config.min_distance_mm;
-                                    }
-                                }
-                                if self.nest3d_config.clearance_mode
-                                    == ClearanceMode::AdaptiveByPartMass
-                                {
-                                    ui.label("↔ Max");
-                                    let min_d = self.nest3d_config.min_distance_mm;
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(
-                                                &mut self.nest3d_config.adaptive_max_distance_mm,
-                                            )
-                                            .range(min_d..=25.0)
-                                            .speed(0.25)
-                                            .suffix(" mm"),
-                                        )
-                                        .changed()
-                                    {
-                                        self.nest3d_config.preset = Nest3dPreset::Custom;
-                                    }
-                                }
-                            });
-                        });
+                        if super::adaptive_clearance_row(
+                            ui,
+                            self.nest3d_config.clearance_mode,
+                            &mut self.nest3d_config.min_distance_mm,
+                            &mut self.nest3d_config.adaptive_max_distance_mm,
+                        ) {
+                            self.nest3d_config.preset = Nest3dPreset::Custom;
+                        }
 
                         row(ui, "Resolution", |ui| {
                             ui.horizontal(|ui| {
@@ -152,31 +114,18 @@ impl NestCraftApp {
                             });
                         });
 
-                        row(ui, "Z Ceiling", |ui| {
-                            ui.horizontal(|ui| {
-                                let mut has_cap = self.nest3d_config.max_z_limit_mm.is_some();
-                                if ui.checkbox(&mut has_cap, "Limit Max Z").changed() {
-                                    self.nest3d_config.max_z_limit_mm = if has_cap {
-                                        Some(max_z_ceiling)
-                                    } else {
-                                        None
-                                    };
-                                    self.sync_nest3d_ceiling_overlay();
-                                }
-                                if let Some(ref mut cap) = self.nest3d_config.max_z_limit_mm
-                                    && ui
-                                        .add(
-                                            egui::DragValue::new(cap)
-                                                .range((min_z_floor + 1.0)..=max_z_ceiling)
-                                                .speed(1.0)
-                                                .suffix(" mm"),
-                                        )
-                                        .changed()
-                                {
-                                    self.sync_nest3d_ceiling_overlay();
-                                }
-                            });
-                        });
+                        if super::optional_some_drag_row(
+                            ui,
+                            "Z Ceiling",
+                            "Limit Max Z",
+                            &mut self.nest3d_config.max_z_limit_mm,
+                            max_z_ceiling,
+                            (min_z_floor + 1.0)..=max_z_ceiling,
+                            1.0,
+                            " mm",
+                        ) {
+                            self.sync_nest3d_ceiling_overlay();
+                        }
 
                         if solidcraft_ui_kit::with_row_label_tooltip(
                             ui,

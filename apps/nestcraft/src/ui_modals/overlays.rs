@@ -2,9 +2,10 @@ use super::{centered_modal_window, centered_progress_window, segmented_enum};
 use crate::app::*;
 use nestcraft_core::model::{BedOrigin, MachineProfile};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
+use solidcraft_ui_kit::toast::{self, Extras as ToastExtras, Lead as ToastLead, Place as ToastPlace};
 use solidcraft_ui_kit::{
-    Button, Segments, StatusTone, button, checkbox_row, row, status_line, value_row,
+    Action as KitAction, BackingTooltipExt as _, Button, Confirm, Segments, StatusTone,
+    Tone as ConfirmTone, button, checkbox_row, row, status_line, value_row,
 };
 
 impl NestCraftApp {
@@ -347,11 +348,14 @@ impl NestCraftApp {
             .map(|(_, z)| *z)
             .fold(f32::INFINITY, f32::min);
 
-        let mut open = true;
-        let mut reset_zero = false;
-        let mut keep_location = false;
-
-        centered_modal_window(ctx, "Imported Part(s) Below Z = 0", &mut open).show(ctx, |ui| {
+        let (closed, action) = Confirm::new(
+            egui::Id::unique("sls_below_zero_import_confirm"),
+            "warning",
+            "Imported Part(s) Below Z = 0",
+        )
+        .tone(ConfirmTone::Warning)
+        .actions("Reset Z = 0 (Keep XY)", "Keep Model Location", None)
+        .show(ctx, true, |ui| {
             status_line(
                 ui,
                 &format!("{count} imported part(s) extend below Z = 0 (lowest Z: {lowest_z:.2} mm)."),
@@ -359,26 +363,19 @@ impl NestCraftApp {
             );
             ui.add_space(4.0);
             ui.label("Keep the imported model location, or reset Z = 0 while keeping XY?");
-            ui.separator();
-            ui.horizontal(|ui| {
-                if button(ui, "Reset Z = 0 (Keep XY)", Button::Primary).clicked() {
-                    reset_zero = true;
-                }
-                if button(ui, "Keep Model Location", Button::Small).clicked() {
-                    keep_location = true;
-                }
-            });
         });
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            keep_location = true;
-        }
-
-        if reset_zero {
-            self.reset_below_zero_imported_parts();
-        } else if keep_location || !open {
-            self.below_zero_import_dialog.clear();
-            self.status = format!("Kept imported model location for {count} part(s) below Z = 0");
+        match action {
+            KitAction::Ok => self.reset_below_zero_imported_parts(),
+            KitAction::Cancel => {
+                self.below_zero_import_dialog.clear();
+                self.status = format!("Kept imported model location for {count} part(s) below Z = 0");
+            }
+            _ if closed => {
+                self.below_zero_import_dialog.clear();
+                self.status = format!("Kept imported model location for {count} part(s) below Z = 0");
+            }
+            _ => {}
         }
     }
 
@@ -467,26 +464,17 @@ impl NestCraftApp {
         } else {
             0.0
         };
-        centered_progress_window(ctx, "Loading").show(ctx, |ui| {
-            ui.set_min_width(320.0);
-            ui.label(&task.current_label);
-            ui.add_space(6.0);
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .show_percentage()
-                    .animate(true)
-                    .desired_width(320.0),
-            );
-            ui.add_space(4.0);
-            status_line(
-                ui,
-                &format!("{} of {} file(s) processed", task.completed, task.total),
-                StatusTone::Dim,
-            );
-        });
+        draw_progress_modal(
+            ctx,
+            "Loading",
+            &task.current_label,
+            frac,
+            true,
+            Some(&format!("{} of {} file(s) processed", task.completed, task.total)),
+        );
     }
 
-    pub(crate) fn draw_save_progress_modal(&self, ctx: &egui::Context, t: &Tokens) {
+    pub(crate) fn draw_save_progress_modal(&self, ctx: &egui::Context, _t: &Tokens) {
         if let Some(task) = &self.save_task {
             let permille = task
                 .progress_permille
@@ -499,39 +487,31 @@ impl NestCraftApp {
                 .ok()
                 .map(|s| s.clone())
                 .unwrap_or_else(|| "Saving...".to_owned());
-            centered_progress_window(ctx, "Saving Job").show(ctx, |ui| {
-                ui.set_min_width(320.0);
-                ui.label(&stage);
-                ui.add_space(6.0);
-                ui.add(
-                    egui::ProgressBar::new(frac)
-                        .show_percentage()
-                        .animate(true)
-                        .desired_width(320.0),
-                );
-                ui.add_space(4.0);
-                status_line(ui, &task.file_name, StatusTone::Dim);
-            });
+            draw_progress_modal(ctx, "Saving Job", &stage, frac, true, Some(&task.file_name));
         } else if let Some((msg, is_error, at)) = &self.save_hint {
             let ttl = std::time::Duration::from_millis(2500);
             let elapsed = at.elapsed();
             if elapsed < ttl {
                 ctx.request_repaint_after(ttl - elapsed);
-                let stroke_color = if *is_error { t.form_error } else { t.accent };
-                Container::new(ctx, Surface::Toast)
-                    .area(egui::Id::unique("sls_save_hint"))
-                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -40.0))
+                let screen = ctx.content_rect();
+                let free = egui::Rect::from_min_max(
+                    screen.min,
+                    egui::pos2(screen.max.x, (screen.max.y - 40.0).max(screen.min.y)),
+                );
+                egui::Area::new(egui::Id::unique("sls_save_hint"))
+                    .fixed_pos(free.min)
                     .interactable(false)
                     .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
-                        let frame = Container::new(ctx, Surface::Toast)
-                            .edge_frame(t.panel)
-                            .stroke(egui::Stroke::new(1.0, stroke_color))
-                            .corner_radius(t.radius_md)
-                            .inner_margin(egui::Margin::symmetric(14, 8));
-                        Container::show_backing(ui, frame, |ui| {
-                            ui.label(egui::RichText::new(msg).color(t.text).strong());
-                        });
+                        let _ = toast::show(
+                            ui,
+                            free,
+                            ToastPlace::Centre,
+                            msg.clone(),
+                            ToastLead::Dot(*is_error),
+                            &[],
+                            ToastExtras::default(),
+                        );
                     });
             }
         }
@@ -557,32 +537,35 @@ impl NestCraftApp {
                 ),
             ),
         };
-        let mut open = true;
-        let mut choice: Option<bool> = None;
-        let mut cancel = false;
-        centered_modal_window(ctx, title, &mut open).show(ctx, |ui| {
+        let (closed, kit_action) = Confirm::new(
+            egui::Id::unique("sls_keep_delete_confirm"),
+            "mesh_body",
+            title,
+        )
+        .tone(ConfirmTone::Info)
+        .actions("Keep Original", "Cancel", Some("Delete Original"))
+        .secondary_left()
+        .show(ctx, true, |ui| {
             ui.label(summary);
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if button(ui, "Keep Original", Button::Primary).clicked() {
-                    choice = Some(true);
-                }
-                if button(ui, "Delete Original", Button::Small).clicked() {
-                    choice = Some(false);
-                }
-                if button(ui, "Cancel", Button::Small).clicked() {
-                    cancel = true;
-                }
-            });
         });
-        if let Some(keep) = choice {
-            self.pending_keep_delete = None;
-            match action {
-                KeepOrDeleteAction::SplitShells(ids) => self.shells_to_parts_for_with_keep(ids, keep),
-                KeepOrDeleteAction::MergeSelected(ids) => self.merge_selected_parts_with_keep(&ids, keep),
+        match kit_action {
+            KitAction::Ok => {
+                self.pending_keep_delete = None;
+                match action {
+                    KeepOrDeleteAction::SplitShells(ids) => self.shells_to_parts_for_with_keep(ids, true),
+                    KeepOrDeleteAction::MergeSelected(ids) => self.merge_selected_parts_with_keep(&ids, true),
+                }
             }
-        } else if cancel || !open {
-            self.pending_keep_delete = None;
+            KitAction::Apply => {
+                self.pending_keep_delete = None;
+                match action {
+                    KeepOrDeleteAction::SplitShells(ids) => self.shells_to_parts_for_with_keep(ids, false),
+                    KeepOrDeleteAction::MergeSelected(ids) => self.merge_selected_parts_with_keep(&ids, false),
+                }
+            }
+            KitAction::Cancel => self.pending_keep_delete = None,
+            _ if closed => self.pending_keep_delete = None,
+            _ => {}
         }
     }
 
@@ -596,9 +579,40 @@ impl NestCraftApp {
         let total = task.total.load(std::sync::atomic::Ordering::Relaxed).max(1);
         let done = task.completed.load(std::sync::atomic::Ordering::Relaxed).min(total);
         let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
-        centered_progress_window(ctx, &task.title).show(ctx, |ui| {
-            ui.label(format!("Calculating... {done}/{total} ({:.0}%)", frac * 100.0));
-            ui.add(egui::ProgressBar::new(frac).animate(true).desired_width(280.0));
-        });
+        draw_progress_modal(
+            ctx,
+            &task.title,
+            &format!("Calculating... {done}/{total} ({:.0}%)", frac * 100.0),
+            frac,
+            false,
+            None,
+        );
     }
+}
+
+fn draw_progress_modal(
+    ctx: &egui::Context,
+    title: &str,
+    label: &str,
+    frac: f32,
+    show_percentage: bool,
+    subtitle: Option<&str>,
+) {
+    let width = if subtitle.is_some() { 320.0 } else { 280.0 };
+    centered_progress_window(ctx, title).show(ctx, |ui| {
+        ui.set_min_width(width);
+        ui.label(label);
+        ui.add_space(6.0);
+        let mut bar = egui::ProgressBar::new(frac)
+            .animate(true)
+            .desired_width(width);
+        if show_percentage {
+            bar = bar.show_percentage();
+        }
+        ui.add(bar);
+        if let Some(sub) = subtitle {
+            ui.add_space(4.0);
+            status_line(ui, sub, StatusTone::Dim);
+        }
+    });
 }

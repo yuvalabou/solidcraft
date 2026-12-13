@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use quick_xml::Reader;
@@ -261,15 +261,7 @@ fn read_zip_text(
         .map_err(|e| NestCraftError::InvalidInput(format!("missing 3MF part '{norm}': {e}")))?;
     let remaining = MAX_3MF_TOTAL_XML_BYTES.saturating_sub(*total_xml_bytes);
     let cap = MAX_3MF_XML_BYTES.min(remaining);
-    let mut buf = Vec::new();
-    file.take(cap.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| NestCraftError::InvalidInput(format!("unreadable 3MF part '{norm}': {e}")))?;
-    if (buf.len() as u64) > cap {
-        return Err(NestCraftError::InvalidInput(format!(
-            "3MF part '{norm}' exceeds XML size limit"
-        )));
-    }
+    let buf = super::read_zip_entry_capped(file, cap, &format!("3MF part '{norm}'"))?;
     *total_xml_bytes = total_xml_bytes.saturating_add(buf.len() as u64);
     String::from_utf8(buf)
         .map_err(|e| NestCraftError::InvalidInput(format!("3MF part '{norm}' is not valid UTF-8: {e}")))

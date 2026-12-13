@@ -255,16 +255,14 @@ pub fn shell_mesh(
 fn signed_volume(mesh: &TriMesh) -> f64 {
     let mut v6 = 0.0_f64;
     for &[i0, i1, i2] in &mesh.indices {
-        let (Some(a), Some(b), Some(c)) = (
+        let (Some(&a), Some(&b), Some(&c)) = (
             mesh.positions.get(i0 as usize),
             mesh.positions.get(i1 as usize),
             mesh.positions.get(i2 as usize),
         ) else {
             continue;
         };
-        let (a, b, c) = (a.map(f64::from), b.map(f64::from), c.map(f64::from));
-        v6 += a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
-            + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        v6 += crate::model::signed_tetra_vol6(a, b, c);
     }
     v6 / 6.0
 }

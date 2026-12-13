@@ -199,6 +199,100 @@ pub(super) fn toggle_row(ui: &mut egui::Ui, id: &str, label: &str, val: &mut boo
     }
 }
 
+pub(super) fn tooltip_toggle_row(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    tooltip: &str,
+    val: &mut bool,
+) -> bool {
+    if solidcraft_ui_kit::with_row_label_tooltip(ui, tooltip, |ui| checkbox_row(ui, id, label, *val))
+    {
+        *val = !*val;
+        true
+    } else {
+        false
+    }
+}
+
+/// Shared Min Distance / Adaptive Max Distance row used by 3D nesting and gravity settle.
+pub(super) fn adaptive_clearance_row(
+    ui: &mut egui::Ui,
+    clearance_mode: nestcraft_core::nest3d::ClearanceMode,
+    min_distance_mm: &mut f32,
+    adaptive_max_distance_mm: &mut f32,
+) -> bool {
+    let mut changed = false;
+    row(ui, "Min Distance", |ui| {
+        ui.horizontal(|ui| {
+            let min_drag = ui.add(
+                egui::DragValue::new(min_distance_mm)
+                    .range(0.0..=25.0)
+                    .speed(0.25)
+                    .suffix(" mm"),
+            );
+            if min_drag.changed() {
+                changed = true;
+                if *adaptive_max_distance_mm < *min_distance_mm {
+                    *adaptive_max_distance_mm = *min_distance_mm;
+                }
+            }
+            if clearance_mode == nestcraft_core::nest3d::ClearanceMode::AdaptiveByPartMass {
+                ui.label("↔ Max");
+                let min_d = *min_distance_mm;
+                if ui
+                    .add(
+                        egui::DragValue::new(adaptive_max_distance_mm)
+                            .range(min_d..=25.0)
+                            .speed(0.25)
+                            .suffix(" mm"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
+}
+
+/// Checkbox + `DragValue` row backed by `Option<f32>`. Returns `true` if toggled or edited.
+pub(super) fn optional_some_drag_row(
+    ui: &mut egui::Ui,
+    row_label: &str,
+    check_label: &str,
+    value: &mut Option<f32>,
+    default_when_enabled: f32,
+    range: std::ops::RangeInclusive<f32>,
+    speed: f64,
+    suffix: &str,
+) -> bool {
+    let mut changed = false;
+    row(ui, row_label, |ui| {
+        ui.horizontal(|ui| {
+            let mut enabled = value.is_some();
+            if ui.checkbox(&mut enabled, check_label).changed() {
+                *value = enabled.then_some(default_when_enabled);
+                changed = true;
+            }
+            if let Some(v) = value.as_mut()
+                && ui
+                    .add(
+                        egui::DragValue::new(v)
+                            .range(range)
+                            .speed(speed)
+                            .suffix(suffix),
+                    )
+                    .changed()
+            {
+                changed = true;
+            }
+        });
+    });
+    changed
+}
+
 pub(super) fn scope_segmented_row(
     ui: &mut egui::Ui,
     id_salt: &str,
