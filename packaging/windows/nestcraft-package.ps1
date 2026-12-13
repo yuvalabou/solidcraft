@@ -1,0 +1,81 @@
+<#
+.SYNOPSIS
+  Build and package NestCraft for Windows x64.
+
+.DESCRIPTION
+  Produces, in $env:DIST (default: dist/nestcraft):
+    nestcraft-<version>-windows-x64-portable.zip  nestcraft.exe + licences
+    nestcraft-windows-x64-portable.zip            unversioned alias for stable links
+    nestcraft-<version>-windows-x64.exe           standalone executable
+    SHA256SUMS.txt                                SHA-256 checksums for all artifacts
+#>
+param(
+  [switch] $SkipBuild
+)
+$ErrorActionPreference = 'Stop'
+$Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+
+function Invoke-Native([string] $What, [scriptblock] $Block) {
+  Write-Output "==> $What"
+  & $Block
+  if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE" }
+}
+
+$Version = $env:NESTCRAFT_VERSION
+if (-not $Version) {
+  $inPkg = $false
+  foreach ($line in Get-Content (Join-Path $Root 'Cargo.toml')) {
+    if ($line -match '^\s*\[') { $inPkg = ($line.Trim() -eq '[workspace.package]'); continue }
+    if ($inPkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $Version = $Matches[1]; break }
+  }
+}
+if (-not $Version) { throw 'could not read [workspace.package] version from Cargo.toml' }
+$Version = $Version.TrimStart('v')
+$env:NESTCRAFT_VERSION = $Version
+
+$Target = 'x86_64-pc-windows-msvc'
+$Dist = if ($env:DIST) { $env:DIST } else { Join-Path $Root 'dist\nestcraft' }
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
+New-Item -ItemType Directory -Force -Path $Dist | Out-Null
+
+Write-Output "NestCraft $Version for Windows x64 ($Target)"
+
+if (-not $SkipBuild) {
+  $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+  Invoke-Native "cargo build --release --locked -p nestcraft --target $Target" {
+    cargo build --release --locked -p nestcraft --target $Target
+  }
+}
+
+$Bin = Join-Path $TargetDir "$Target\release\nestcraft.exe"
+if (-not (Test-Path $Bin)) { throw "missing built binary at $Bin" }
+
+$Stage = Join-Path $TargetDir 'nestcraft-windows-package\x64'
+Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+
+Copy-Item $Bin (Join-Path $Stage 'nestcraft.exe')
+foreach ($doc in @('LICENSE', 'THIRD-PARTY-LICENSES.txt')) {
+  $p = Join-Path $Root $doc
+  if (Test-Path $p) { Copy-Item $p $Stage }
+}
+
+$StandaloneExe = Join-Path $Dist "nestcraft-$Version-windows-x64.exe"
+Copy-Item $Bin $StandaloneExe -Force
+
+$PortableZip = Join-Path $Dist "nestcraft-$Version-windows-x64-portable.zip"
+$AliasZip = Join-Path $Dist 'nestcraft-windows-x64-portable.zip'
+Remove-Item -Force $PortableZip, $AliasZip -ErrorAction SilentlyContinue
+Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath $PortableZip
+Copy-Item $PortableZip $AliasZip -Force
+
+$SumsPath = Join-Path $Dist 'SHA256SUMS.txt'
+$Files = Get-ChildItem -Path $Dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name
+$Lines = foreach ($f in $Files) {
+  $hash = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
+  "$hash  $($f.Name)"
+}
+Set-Content -Path $SumsPath -Value $Lines -Encoding Ascii
+
+Write-Output "Packaged artifacts in ${Dist}:"
+Get-ChildItem -Path $Dist -File | ForEach-Object { Write-Output "  $($_.Name) ($($_.Length) bytes)" }

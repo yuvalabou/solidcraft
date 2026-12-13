@@ -1,0 +1,97 @@
+name: NestCraft Release
+
+on:
+  push:
+    tags:
+      - 'nestcraft-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'NestCraft version (e.g. 0.2.0); defaults to Cargo.toml workspace version'
+        type: string
+        default: ''
+      draft:
+        description: 'Create the GitHub Release as a draft'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nestcraft-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ inputs.version }}"
+          if (-not $v -and "${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}" -replace '^nestcraft-v', ''
+          }
+          if (-not $v) {
+            $inPkg = $false
+            foreach ($line in Get-Content Cargo.toml) {
+              if ($line -match '^\s*\[') { $inPkg = ($line.Trim() -eq '[workspace.package]'); continue }
+              if ($inPkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $v = $Matches[1]; break }
+            }
+          }
+          $v = $v.TrimStart('v')
+          if ($v -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid NestCraft version: $v"
+          }
+          $tag = "nestcraft-v$v"
+          $prerelease = if ($v -match '-') { 'true' } else { 'false' }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$v"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "prerelease=$prerelease"
+
+      - name: Test nestcraft-core and nestcraft
+        shell: pwsh
+        env:
+          NESTCRAFT_VERSION: ${{ steps.ver.outputs.version }}
+        run: cargo test --locked -p nestcraft-core -p nestcraft
+
+      - name: Package Windows x64
+        shell: pwsh
+        env:
+          NESTCRAFT_VERSION: ${{ steps.ver.outputs.version }}
+          DIST: ${{ github.workspace }}\dist\nestcraft
+        run: pwsh packaging/windows/nestcraft-package.ps1
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $title = "NestCraft ${{ steps.ver.outputs.version }}"
+          $draftFlag = if ("${{ inputs.draft }}" -eq "true") { "--draft" } else { "" }
+          $preFlag = if ("${{ steps.ver.outputs.prerelease }}" -eq "true") { "--prerelease" } else { "" }
+          $files = Get-ChildItem -Path "${{ github.workspace }}\dist\nestcraft" -File | ForEach-Object { $_.FullName }
+
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            $args = @("release", "create", $tag, "--title", $title, "--generate-notes")
+            if ($draftFlag) { $args += $draftFlag }
+            if ($preFlag) { $args += $preFlag }
+            $args += $files
+            & gh @args
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

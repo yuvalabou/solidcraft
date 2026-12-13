@@ -4100,8 +4100,11 @@ dependencies = [
  "fontdb",
  "nestcraft-core",
  "rfd",
+ "rustls",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "solidcraft-look",
  "solidcraft-theme",
  "solidcraft-ui-kit",
@@ -4109,6 +4112,8 @@ dependencies = [
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
  "sysinfo",
+ "ureq",
+ "zip",
 ]
 
 [[package]]

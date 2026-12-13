@@ -21,6 +21,7 @@ mod sinterbox;
 pub(crate) mod split;
 pub(crate) mod sprue;
 mod transform;
+mod update;
 
 use nestcraft_core::label::GlobalAxisSide;
 use crate::app::distribute_compact_grid;

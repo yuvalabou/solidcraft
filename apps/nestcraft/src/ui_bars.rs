@@ -280,6 +280,20 @@ impl NestCraftApp {
                                  Arrows / PgUp/PgDn: Nudge 1 mm (Shift: 10 mm, Ctrl: 0.1 mm)\n\
                                  1 / 3 / 7 / 0 / F: Front / Right / Top / Iso / Fit View",
                             );
+                            if let Some(rel) = self.updater.offered() {
+                                let label = format!("Update to {}", rel.version);
+                                if button(ui, &label, Button::Primary)
+                                    .backing_on_hover_text("A new NestCraft version is available — click to view release notes and update")
+                                    .clicked()
+                                {
+                                    self.updater.open = !self.updater.open;
+                                }
+                            } else if button(ui, "Updates", Button::Small)
+                                .backing_on_hover_text("Check for NestCraft updates and configure update settings")
+                                .clicked()
+                            {
+                                self.updater.check_now(ctx);
+                            }
         });
     }
 

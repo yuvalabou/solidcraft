@@ -573,6 +573,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) quoting_config: nestcraft_core::report::QuotingConfig,
     pub(crate) quote_search: crate::ui_modals::quote_search::QuoteSearchState,
     pub(crate) recent_jobs: Vec<PathBuf>,
+    pub(crate) updater: crate::update::Updater,
     pub(crate) cleaning_sheet_dialog_open: bool,
     pub(crate) cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig,
     pub(crate) capturer: Option<Arc<solidcraft_viewport_gpu::capture::Capturer>>,
@@ -1202,6 +1203,7 @@ impl NestCraftApp {
         let recent_jobs = nestcraft_data_dir()
             .map(|d| load_recent_jobs_from_dir(&d))
             .unwrap_or_default();
+        let updater = crate::update::Updater::with_data_dir(nestcraft_data_dir());
         let mut scene_cache = viewport::SceneCache::default();
         scene_cache.z_warning_threshold_mm = p0.z_warning_threshold_mm;
         Self {
@@ -1250,6 +1252,7 @@ impl NestCraftApp {
                 ..Default::default()
             },
             recent_jobs,
+            updater,
             cleaning_sheet_dialog_open: false,
             cleaning_sheet_config: nestcraft_core::cleaning_sheet::CleaningSheetConfig::default(),
             capturer,

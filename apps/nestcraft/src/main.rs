@@ -24,6 +24,7 @@ mod ui_build_panel;
 mod ui_modals;
 mod ui_parts_panel;
 mod ui_viewport;
+mod update;
 mod viewport;
 
 use std::io::Write as _;
@@ -99,6 +100,7 @@ impl eframe::App for NestCraftApp {
         self.poll_save_task(&ctx);
         self.poll_calc_task(&ctx);
         self.poll_nest3d_task(&ctx);
+        self.updater.tick(&ctx);
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
         self.draw_top_bar(ui, &ctx, &t);
@@ -145,7 +147,14 @@ impl eframe::App for NestCraftApp {
         self.draw_load_progress_modal(&ctx);
         self.draw_save_progress_modal(&ctx, &t);
         self.draw_calc_progress_modal(&ctx);
+        self.draw_update_modal(&ctx);
         self.draw_drop_overlay(&ctx, window_rect, &t);
+    }
+
+    fn on_exit(&mut self) {
+        if let Some(program) = self.updater.take_relaunch() {
+            let _ = std::process::Command::new(program).spawn();
+        }
     }
 }
 
