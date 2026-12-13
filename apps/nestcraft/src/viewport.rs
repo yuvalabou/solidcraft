@@ -416,9 +416,21 @@ pub fn build_gpu_scene_with_exclude(
         };
         entry.place(inst.transform, color);
 
-        if is_selected {
+        if is_selected && selected.len() == 1 {
             draw_box_wireframe(&mut scene, wb[0], wb[1], if valid { pal.selected } else { pal.oob }, 1.6);
         }
+    }
+
+    if selected.len() > 1
+        && let Some([lo, hi]) = combined_world_bounds(job, selected)
+    {
+        let all_valid = job.instances.iter().filter(|i| selected.contains(&i.id) && job.is_instance_visible(i)).all(|i| {
+            job.part(i.part_id).is_some_and(|p| {
+                let wb = i.mesh_world_bounds(&p.mesh);
+                job.world_bounds_above_floor(wb) && !job.instance_in_no_build_zone(i)
+            })
+        });
+        draw_box_wireframe(&mut scene, lo, hi, if all_valid { pal.selected } else { pal.oob }, 1.6);
     }
 
     scene.instanced = per_part.into_values().collect();
@@ -573,9 +585,20 @@ pub fn build_moving_scene(
                 let is_selected = selected.contains(&inst.id);
                 let color = pal.instance_color(&mut scene, inst.color, valid, is_selected, inst.transparent);
                 entry.place(inst.transform, color);
-                if is_selected {
+                if is_selected && selected.len() == 1 {
                     draw_box_wireframe(&mut scene, wb[0], wb[1], if valid { pal.selected } else { pal.oob }, 1.6);
                 }
+            }
+            if selected.len() > 1
+                && let Some([lo, hi]) = combined_world_bounds(job, selected)
+            {
+                let all_valid = job.instances.iter().filter(|i| selected.contains(&i.id) && job.is_instance_visible(i)).all(|i| {
+                    job.part(i.part_id).is_some_and(|p| {
+                        let wb = i.mesh_world_bounds(&p.mesh);
+                        job.world_bounds_above_floor(wb) && !job.instance_in_no_build_zone(i)
+                    })
+                });
+                draw_box_wireframe(&mut scene, lo, hi, if all_valid { pal.selected } else { pal.oob }, 1.6);
             }
             scene.instanced = per_part.into_values().collect();
         }

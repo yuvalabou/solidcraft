@@ -44,22 +44,39 @@ impl CachedInspectorMetrics {
         } else {
             0.0
         };
-        self.above_floor = job.is_instance_above_floor(sel_id);
-        self.in_nbz = job.is_instance_in_no_build_zone(sel_id);
+        self.above_floor = selected_set.iter().all(|&id| job.is_instance_above_floor(id));
+        self.in_nbz = selected_set.iter().any(|&id| job.is_instance_in_no_build_zone(id));
 
-        if let Some(inst) = job.instances.iter().find(|i| i.id == sel_id)
-            && let Some(p) = job.part(inst.part_id)
-        {
-            let wb = inst.mesh_world_bounds(&p.mesh);
-            self.dims = Some([
-                wb[1][0] - wb[0][0],
-                wb[1][1] - wb[0][1],
-                wb[1][2] - wb[0][2],
-            ]);
-            self.min_z = wb[0][2];
-            self.max_z = wb[1][2];
-            self.vol_cm3 = p.mesh.volume_mm3 / 1000.0;
-            self.area_cm2 = p.mesh.surface_area_mm2 / 100.0;
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        let mut vol_mm3 = 0.0_f64;
+        let mut area_mm2 = 0.0_f64;
+        let mut any = false;
+        let target_ids: Vec<InstanceId> = if selected_set.len() > 1 {
+            selected_set.iter().copied().collect()
+        } else {
+            vec![sel_id]
+        };
+        for id in target_ids {
+            if let Some(inst) = job.instances.iter().find(|i| i.id == id)
+                && let Some(p) = job.part(inst.part_id)
+            {
+                let wb = inst.mesh_world_bounds(&p.mesh);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(wb[0][k]);
+                    hi[k] = hi[k].max(wb[1][k]);
+                }
+                vol_mm3 += p.mesh.volume_mm3;
+                area_mm2 += p.mesh.surface_area_mm2;
+                any = true;
+            }
+        }
+        if any {
+            self.dims = Some([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
+            self.min_z = lo[2];
+            self.max_z = hi[2];
+            self.vol_cm3 = vol_mm3 / 1000.0;
+            self.area_cm2 = area_mm2 / 100.0;
         } else {
             self.dims = None;
         }
@@ -74,25 +91,21 @@ fn compute_inspector_fingerprint(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     sel_id.0.hash(&mut hasher);
     selected_set.len().hash(&mut hasher);
-    if selected_set.len() > 1 {
-        let mut sel_xor = 0u64;
-        for id in selected_set {
-            sel_xor ^= u64::from(id.0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-        sel_xor.hash(&mut hasher);
-    }
-    if let Some(inst) = job.instances.iter().find(|i| i.id == sel_id) {
-        inst.part_id.0.hash(&mut hasher);
-        for v in inst.translation() {
-            v.to_bits().hash(&mut hasher);
-        }
-        for v in inst.euler_deg() {
-            v.to_bits().hash(&mut hasher);
-        }
-        if let Some(p) = job.part(inst.part_id) {
-            p.mesh.indices.len().hash(&mut hasher);
-            p.mesh.volume_mm3.to_bits().hash(&mut hasher);
-            p.mesh.surface_area_mm2.to_bits().hash(&mut hasher);
+    for inst in &job.instances {
+        if inst.id == sel_id || selected_set.contains(&inst.id) {
+            inst.id.0.hash(&mut hasher);
+            inst.part_id.0.hash(&mut hasher);
+            for v in inst.translation() {
+                v.to_bits().hash(&mut hasher);
+            }
+            for v in inst.euler_deg() {
+                v.to_bits().hash(&mut hasher);
+            }
+            if let Some(p) = job.part(inst.part_id) {
+                p.mesh.indices.len().hash(&mut hasher);
+                p.mesh.volume_mm3.to_bits().hash(&mut hasher);
+                p.mesh.surface_area_mm2.to_bits().hash(&mut hasher);
+            }
         }
     }
     super::hash_no_build_zone(job, &mut hasher);
@@ -144,17 +157,6 @@ impl NestCraftApp {
             ui.ctx()
                 .data_mut(|d| *d.get_temp_mut_or_default::<CachedInspectorMetrics>(cache_id) = metrics);
 
-            let current_euler = self
-                .job
-                .instances
-                .iter()
-                .find(|i| i.id == sel_id)
-                .map(|i| i.euler_deg());
-
-            let mut drop_floor = false;
-            let mut center_xy = false;
-            let mut rot_step: Option<usize> = None;
-
             let part_color_opt = self
                 .job
                 .instances
@@ -196,11 +198,13 @@ impl NestCraftApp {
                 self.color_picker.undo_pushed = false;
             }
 
-            let mut rot_world_delta: Option<(usize, f32, bool)> = None;
-            let mut inspector_dirty = false;
-            if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == sel_id) {
+            let mut pos_delta: Option<[f32; 3]> = None;
+            let mut new_constraint: Option<RotationConstraint> = None;
+            let mut new_locked: Option<bool> = None;
+            if let Some(inst) = self.job.instances.iter().find(|i| i.id == sel_id) {
                 let locked = inst.locked;
-                let mut pos = inst.translation();
+                let orig_pos = inst.translation();
+                let mut pos = orig_pos;
                 let mut changed = false;
                 ui.add_enabled_ui(!locked, |ui| {
                     row(ui, "Position", |ui| {
@@ -216,74 +220,21 @@ impl NestCraftApp {
                                 .changed();
                         });
                     });
-
-                    row(ui, "Quick Place", |ui| {
-                        ui.horizontal(|ui| {
-                            if button(ui, "Drop Z=0", Button::Small)
-                                .backing_on_hover_text("Align lowest vertex to build floor (Z = 0)")
-                                .clicked()
-                            {
-                                drop_floor = true;
-                            }
-                            if button(ui, "Center XY", Button::Small)
-                                .backing_on_hover_text("Center instance horizontally in chamber")
-                                .clicked()
-                            {
-                                center_xy = true;
-                            }
-                        });
-                    });
                 });
-
-                let euler = self
-                    .euler_edit
-                    .entry(sel_id)
-                    .or_insert_with(|| current_euler.unwrap_or([0.0, 0.0, 0.0]));
-                ui.add_enabled_ui(!locked, |ui| {
-                    row(ui, "Rotation", |ui| {
-                        ui.horizontal(|ui| {
-                            for axis in 0..3 {
-                                let prev = euler[axis];
-                                let r = ui.add(
-                                    egui::DragValue::new(&mut euler[axis])
-                                        .speed(1.0)
-                                        .suffix("°"),
-                                );
-                                if r.changed() {
-                                    let delta = euler[axis] - prev;
-                                    if delta.abs() > 1e-4 {
-                                        rot_world_delta =
-                                            Some((axis, delta, !r.dragged() || r.drag_started()));
-                                    }
-                                }
-                            }
-                        });
-                    });
-
-                    row(ui, "Step +90°", |ui| {
-                        ui.horizontal(|ui| {
-                            if button(ui, "+90° X", Button::Small).clicked() {
-                                rot_step = Some(0);
-                            }
-                            if button(ui, "+90° Y", Button::Small).clicked() {
-                                rot_step = Some(1);
-                            }
-                            if button(ui, "+90° Z", Button::Small).clicked() {
-                                rot_step = Some(2);
-                            }
-                        });
-                    });
-                });
-
                 if !locked && changed {
-                    inst.set_translation(pos);
+                    pos_delta = Some([
+                        pos[0] - orig_pos[0],
+                        pos[1] - orig_pos[1],
+                        pos[2] - orig_pos[2],
+                    ]);
                 }
 
-                row(ui, "Orientation", |ui| {
+                let mut constraint = inst.constraint;
+                let orient_changed = row(ui, "Orientation", |ui| {
                     ui.push_id("orient_seg", |ui| {
                         crate::ui_modals::segmented_enum(
                             ui,
-                            &mut inst.constraint,
+                            &mut constraint,
                             &[
                                 (RotationConstraint::Free, "Free"),
                                 (RotationConstraint::ZOnly, "Z-Only"),
@@ -297,9 +248,12 @@ impl NestCraftApp {
                     })
                     .inner
                 });
+                if orient_changed {
+                    new_constraint = Some(constraint);
+                }
 
-                if checkbox_row(ui, "lock_inst", "Lock Placement", inst.locked) {
-                    inst.locked = !inst.locked;
+                if checkbox_row(ui, "lock_inst", "Lock Placement", locked) {
+                    new_locked = Some(!locked);
                 }
 
                 status_line(
@@ -317,24 +271,40 @@ impl NestCraftApp {
                         StatusTone::Error
                     },
                 );
-
-                inspector_dirty = changed;
             }
 
-            if let Some((axis, delta_deg, push_undo)) = rot_world_delta {
-                self.rotate_selected_by_world(axis, delta_deg, push_undo);
+            let mut inspector_dirty = false;
+            if let Some(delta) = pos_delta {
+                let move_ids = self.effective_transform_ids();
+                for inst in &mut self.job.instances {
+                    if move_ids.contains(&inst.id) && !inst.locked {
+                        let mut p = inst.translation();
+                        p[0] += delta[0];
+                        p[1] += delta[1];
+                        p[2] += delta[2];
+                        inst.set_translation(p);
+                        inspector_dirty = true;
+                    }
+                }
             }
-            if drop_floor {
-                inspector_dirty |= self.job.drop_instance_to_floor(sel_id);
+            if let Some(c) = new_constraint {
+                for id in self.selected_set.iter().copied() {
+                    if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == id) {
+                        inst.constraint = c;
+                    }
+                }
+                inspector_dirty = true;
             }
-            if center_xy {
-                inspector_dirty |= self.job.center_instance_xy(sel_id);
+            if let Some(l) = new_locked {
+                for id in self.selected_set.iter().copied() {
+                    if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == id) {
+                        inst.locked = l;
+                    }
+                }
+                inspector_dirty = true;
             }
             if inspector_dirty {
                 self.mark_dirty();
-            }
-            if let Some(axis) = rot_step {
-                self.rotate_selected_90(axis);
             }
 
             // Per-part post-processing, threaded inserts, and shop notes.

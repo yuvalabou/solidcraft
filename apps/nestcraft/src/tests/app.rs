@@ -3059,3 +3059,110 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(count, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn rotation_gizmo_ring_hit_test_picks_ring_and_axis_tip() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let gizmo = crate::viewport::project_rotation_gizmo(
+            &app.job,
+            &app.selected_set,
+            &app.camera,
+            rect,
+            false,
+        )
+        .expect("rotation gizmo projected");
+        assert_eq!(gizmo.rings.len(), 3);
+        for ring in &gizmo.rings {
+            let pt = ring.screen_points[ring.screen_points.len() / 4];
+            assert!(
+                crate::ui_viewport::pick_gizmo_ring(&gizmo, pt, 12.0).is_some(),
+                "ring {} should be pickable at its projected point",
+                ring.axis
+            );
+            if let Some(tip) = ring.axis_tip {
+                assert_eq!(
+                    crate::ui_viewport::pick_gizmo_ring(&gizmo, tip, 12.0),
+                    Some(ring.axis),
+                    "axis {} tip should be pickable",
+                    ring.axis
+                );
+            }
+        }
+        assert_eq!(
+            crate::ui_viewport::pick_gizmo_ring(&gizmo, egui::pos2(5.0, 5.0), 12.0),
+            None
+        );
+    }
+
+    #[test]
+    fn fixed_rotation_blocks_key_and_min_bbox_rotations() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let iid = app.job.instances[0].id;
+        app.job.instances[0].constraint = nestcraft_core::model::RotationConstraint::Fixed;
+        app.select_instance(Some(iid));
+        let before = app.job.instances[0].transform;
+
+        app.rotate_selected_90(0);
+        app.rotate_selected_by(1, 45.0);
+        app.rotate_selected_90(2);
+        app.orient_selected_to_min_bbox();
+        assert_eq!(
+            app.job.instances[0].transform, before,
+            "Fixed rotation part must never be rotated by keys or min-bbox"
+        );
+    }
+
+    #[test]
+    fn grouped_parts_select_move_and_rotate_together_as_rigid_unit() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let i1 = app.selected.expect("i1");
+        app.add_sample_part();
+        let i2 = app.selected.expect("i2");
+        app.job.instances[1].set_translation([40.0, 0.0, 0.0]);
+        app.select_instances(&[i1, i2]);
+        app.group_selected_parts("Sinterbox".to_owned());
+
+        // Selecting one member via select_instance_or_group selects the entire group.
+        app.select_instance_or_group(Some(i1));
+        assert_eq!(app.selected_set.len(), 2);
+
+        // Even if only one member is in selected_set (e.g. tree click), nudge/move/rotate moves the whole group.
+        app.select_instance(Some(i1));
+        let p1_before = app.job.instances[0].translation();
+        let p2_before = app.job.instances[1].translation();
+        app.nudge_selected([10.0, 5.0, 0.0]);
+        assert_eq!(app.job.instances[0].translation()[0], p1_before[0] + 10.0);
+        assert_eq!(app.job.instances[1].translation()[0], p2_before[0] + 10.0);
+        assert_eq!(app.job.instances[1].translation()[1], p2_before[1] + 5.0);
+    }
+
+    #[test]
+    fn multi_selection_renders_single_combined_inclusion_bbox() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let i1 = app.selected.expect("i1");
+        app.add_sample_part();
+        let i2 = app.selected.expect("i2");
+        app.job.instances[1].set_translation([80.0, 0.0, 0.0]);
+        app.select_instances(&[i1, i2]);
+
+        let tokens = solidcraft_theme::Tokens::dark();
+        let scene_one = crate::viewport::build_gpu_scene(
+            &app.job,
+            &HashSet::from([i1]),
+            &tokens,
+            &mut app.scene_cache,
+        );
+        let scene_two = crate::viewport::build_gpu_scene(
+            &app.job,
+            &app.selected_set,
+            &tokens,
+            &mut app.scene_cache,
+        );
+        // Both single and multi-selection emit exactly 1 wireframe box (12 edges), not 2 boxes (24 edges).
+        assert_eq!(scene_two.lines.len(), scene_one.lines.len());
+    }

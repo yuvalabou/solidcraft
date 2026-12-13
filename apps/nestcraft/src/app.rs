@@ -1678,8 +1678,19 @@ impl NestCraftApp {
     }
 
     pub(crate) fn orient_selected_to_min_bbox(&mut self) {
-        let ids = self.ordered_selected_ids();
+        let ids: Vec<InstanceId> = self
+            .ordered_selected_ids()
+            .into_iter()
+            .filter(|&iid| {
+                self.job.instance(iid).is_some_and(|i| {
+                    !i.locked && i.constraint != nestcraft_core::model::RotationConstraint::Fixed
+                })
+            })
+            .collect();
         if ids.is_empty() {
+            if !self.selected_set.is_empty() {
+                self.status = "Selected part(s) have Fixed rotation or locked placement".to_owned();
+            }
             return;
         }
         self.push_undo();
@@ -2169,6 +2180,53 @@ impl NestCraftApp {
         }
     }
 
+    /// Select `id` and, if it belongs to a group (e.g. Sinterbox, AMT Hanger, Sprue),
+    /// select all members of that group together.
+    pub(crate) fn select_instance_or_group(&mut self, id: Option<InstanceId>) {
+        let Some(iid) = id else {
+            self.select_instances(&[]);
+            return;
+        };
+        if let Some(gid) = self.job.instance(iid).and_then(|i| i.group_id) {
+            let mut group_ids: Vec<InstanceId> = self
+                .job
+                .instances
+                .iter()
+                .filter(|i| i.group_id == Some(gid))
+                .map(|i| i.id)
+                .collect();
+            // Keep the clicked instance as primary (`last()`).
+            if let Some(pos) = group_ids.iter().position(|&x| x == iid) {
+                group_ids.remove(pos);
+                group_ids.push(iid);
+            }
+            self.select_instances(&group_ids);
+        } else {
+            self.select_instances(&[iid]);
+        }
+    }
+
+    /// Return the active selection expanded to include all siblings of any selected group member
+    /// so grouped assemblies (Sinterbox, AMT Hanger, Sprue, Firewall) transform as a rigid unit.
+    pub(crate) fn effective_transform_ids(&self) -> HashSet<InstanceId> {
+        let mut out = self.selected_set.clone();
+        let group_ids: HashSet<GroupId> = self
+            .job
+            .instances
+            .iter()
+            .filter(|i| self.selected_set.contains(&i.id))
+            .filter_map(|i| i.group_id)
+            .collect();
+        if !group_ids.is_empty() {
+            for inst in &self.job.instances {
+                if inst.group_id.is_some_and(|g| group_ids.contains(&g)) {
+                    out.insert(inst.id);
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn select_all_visible(&mut self) {
         let visible_ids: Vec<InstanceId> = self
             .job
@@ -2235,11 +2293,28 @@ impl NestCraftApp {
     }
 
     pub(crate) fn rotate_selected_by_world(&mut self, axis: usize, deg: f32, push_undo: bool) {
-        let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
-        if ids.is_empty() {
+        let transform_set = self.effective_transform_ids();
+        if transform_set.is_empty() {
             return;
         }
-        let Some([lo, hi]) = viewport::combined_world_bounds(&self.job, &self.selected_set) else {
+        let ids: Vec<InstanceId> = transform_set
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.job.instance(*id).is_some_and(|i| {
+                    !i.locked
+                        && i.constraint != nestcraft_core::model::RotationConstraint::Fixed
+                        && (i.constraint != nestcraft_core::model::RotationConstraint::ZOnly
+                            || axis == 2)
+                })
+            })
+            .collect();
+        if ids.is_empty() {
+            self.status = "Selected part(s) have Fixed rotation or locked placement".to_owned();
+            return;
+        }
+        let rot_set: HashSet<InstanceId> = ids.iter().copied().collect();
+        let Some([lo, hi]) = viewport::combined_world_bounds(&self.job, &rot_set) else {
             return;
         };
         // World-axis rotation about the shared group centerpoint (rigid for multi-selection).
@@ -2253,15 +2328,31 @@ impl NestCraftApp {
         if push_undo {
             self.push_undo();
         }
-        for sel_id in ids {
-            if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == sel_id) {
-                if inst.locked {
-                    continue;
-                }
+        for sel_id in &ids {
+            if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == *sel_id) {
                 inst.transform = rotate_transform_around_pivot(inst.transform, pivot, w_axis, angle);
-                self.euler_edit.insert(sel_id, inst.euler_deg());
+                self.euler_edit.insert(*sel_id, inst.euler_deg());
             }
-            self.job.clamp_instance_above_floor(sel_id);
+        }
+        // Keep grouped/multi-selected parts rigid if lifting above the floor.
+        let floor_z = self.job.min_z_mm.max(0.0);
+        let min_z = ids
+            .iter()
+            .filter_map(|id| {
+                let inst = self.job.instance(*id)?;
+                let proto = self.job.part(inst.part_id)?;
+                Some(inst.mesh_world_bounds(&proto.mesh)[0][2])
+            })
+            .fold(f32::INFINITY, f32::min);
+        if min_z.is_finite() && min_z < floor_z {
+            let dz = floor_z - min_z;
+            for sel_id in &ids {
+                if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == *sel_id) {
+                    let mut tr = inst.translation();
+                    tr[2] += dz;
+                    inst.set_translation(tr);
+                }
+            }
         }
         self.mark_dirty();
     }
@@ -2364,8 +2455,8 @@ impl NestCraftApp {
         if self.selected_set.is_empty() {
             return;
         }
-        let ids: Vec<InstanceId> = self
-            .selected_set
+        let transform_set = self.effective_transform_ids();
+        let ids: Vec<InstanceId> = transform_set
             .iter()
             .copied()
             .filter(|id| {
@@ -2939,8 +3030,8 @@ impl NestCraftApp {
         if self.selected_set.is_empty() {
             return;
         }
-        let ids: Vec<InstanceId> = self
-            .selected_set
+        let transform_set = self.effective_transform_ids();
+        let ids: Vec<InstanceId> = transform_set
             .iter()
             .copied()
             .filter(|id| {
@@ -2975,8 +3066,8 @@ impl NestCraftApp {
         if self.selected_set.is_empty() {
             return;
         }
-        let ids: Vec<InstanceId> = self
-            .selected_set
+        let transform_set = self.effective_transform_ids();
+        let ids: Vec<InstanceId> = transform_set
             .iter()
             .copied()
             .filter(|id| {

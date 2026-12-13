@@ -23,9 +23,10 @@ impl NestCraftApp {
     ) {
         let floor_z = self.job.min_z_mm.max(0.0);
         let mut min_allowed_dz = f32::NEG_INFINITY;
+        let transform_set = self.effective_transform_ids();
         let mut drag_instances = Vec::new();
         for i in &self.job.instances {
-            if self.selected_set.contains(&i.id) && !i.locked {
+            if transform_set.contains(&i.id) && !i.locked {
                 drag_instances.push((i.id, i.translation()));
                 if let Some(proto) = self.job.part(i.part_id) {
                     let cur_min_z = i.mesh_world_bounds(&proto.mesh)[0][2];
@@ -108,29 +109,18 @@ impl NestCraftApp {
             let pointer_hover = resp.hover_pos().filter(|_| {
                 !isolated_view && !over_compass && !over_view_bar && self.align_face_target.is_none() && !self.zoom_rect_mode
             });
-            let hovered_rot = rot_handle.filter(|(p, _)| pointer_hover.is_some_and(|hp| hp.distance(*p) <= 12.0));
+            let hovered_rot = rot_handle.filter(|(p, _)| pointer_hover.is_some_and(|hp| hp.distance(*p) <= 14.0));
             let hovered_ring_axis: Option<usize> = if hovered_rot.is_none()
                 && let (Some(g), Some(hp)) = (&gizmo, pointer_hover)
             {
-                g.rings
-                    .iter()
-                    .filter_map(|ring| {
-                        let min_d = ring
-                            .screen_points
-                            .windows(2)
-                            .map(|w| point_segment_distance(hp, w[0], w[1]))
-                            .fold(f32::INFINITY, f32::min);
-                        (min_d <= 8.0).then_some((ring.axis, min_d))
-                    })
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(axis, _)| axis)
+                pick_gizmo_ring(g, hp, 12.0)
             } else {
                 None
             };
             let hovered_center = if hovered_rot.is_none() && hovered_ring_axis.is_none() {
                 centerpoints
                     .iter()
-                    .find(|c| pointer_hover.is_some_and(|hp| hp.distance(c.screen_pos) <= 9.0))
+                    .find(|c| pointer_hover.is_some_and(|hp| hp.distance(c.screen_pos) <= 11.0))
                     .copied()
             } else {
                 None
@@ -190,13 +180,30 @@ impl NestCraftApp {
                 && let Some(pos) = resp.interact_pointer_pos()
             {
                 let start_pos = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-                if let (Some(axis), Some(g)) = (hovered_ring_axis, &gizmo) {
+                let drag_over_rot = rot_handle.is_some_and(|(p, _)| start_pos.distance(p) <= 14.0);
+                let drag_ring_axis = if !drag_over_rot {
+                    gizmo
+                        .as_ref()
+                        .and_then(|g| pick_gizmo_ring(g, start_pos, 12.0).or_else(|| pick_gizmo_ring(g, pos, 12.0)))
+                } else {
+                    None
+                };
+                let drag_center = if !drag_over_rot && drag_ring_axis.is_none() {
+                    centerpoints
+                        .iter()
+                        .find(|c| start_pos.distance(c.screen_pos) <= 11.0)
+                        .copied()
+                } else {
+                    None
+                };
+                if let (Some(axis), Some(g)) = (drag_ring_axis, &gizmo) {
+                    let transform_set = self.effective_transform_ids();
                     let rot_instances: Vec<(InstanceId, [[f32; 4]; 3])> = self
                         .job
                         .instances
                         .iter()
                         .filter(|i| {
-                            self.selected_set.contains(&i.id)
+                            transform_set.contains(&i.id)
                                 && !i.locked
                                 && i.constraint != RotationConstraint::Fixed
                                 && (i.constraint != RotationConstraint::ZOnly || axis == 2)
@@ -239,9 +246,9 @@ impl NestCraftApp {
                         });
                         self.start_moving_layer(viewport::DragExclude::Instances(rot_ids));
                     }
-                } else if hovered_rot.is_some() {
+                } else if drag_over_rot {
                     // Clicking the rotation toggle handle is handled on click, not drag.
-                } else if let Some(ch) = hovered_center {
+                } else if let Some(ch) = drag_center {
                     self.start_instance_drag(ch.id, rect, start_pos, ch.world_pos);
                 } else {
                     let hit = viewport::pick_instance(&self.job, &self.camera, rect, start_pos).or_else(|| {
@@ -333,11 +340,11 @@ impl NestCraftApp {
                     let angle_rad = rd.angle_rad;
                     let by_id: std::collections::HashMap<InstanceId, [[f32; 4]; 3]> =
                         rd.instances.iter().copied().collect();
-                    self.for_each_selected_mut(|inst| {
+                    for inst in &mut self.job.instances {
                         if let Some(orig) = by_id.get(&inst.id) {
                             inst.transform = rotate_transform_around_pivot(*orig, pivot, w_axis, angle_rad);
                         }
-                    });
+                    }
                     for id in by_id.keys() {
                         self.euler_edit.remove(id);
                     }
@@ -384,7 +391,7 @@ impl NestCraftApp {
                         }
                         let by_id: std::collections::HashMap<InstanceId, [f32; 3]> =
                             ds.instances.iter().copied().collect();
-                        self.for_each_selected_mut(|inst| {
+                        for inst in &mut self.job.instances {
                             if let Some(start_tr) = by_id.get(&inst.id) {
                                 inst.set_translation([
                                     start_tr[0] + delta[0],
@@ -392,7 +399,7 @@ impl NestCraftApp {
                                     start_tr[2] + delta[2],
                                 ]);
                             }
-                        });
+                        }
                         if self.collision_check_active && resp.drag_delta().length_sq() > 0.01 {
                             self.update_live_drag_collision();
                         }
@@ -607,21 +614,34 @@ impl NestCraftApp {
                     // Isolated viewport (Part Repair / Label Studio): ignore build-chamber part selection clicks.
                 } else if let Some(target_id) = self.align_face_target {
                     if let Some(pick) = viewport::pick_face(&self.job, &self.camera, rect, pos, Some(target_id)) {
-                        self.push_undo();
-                        self.job.align_instance_face_to_neg_z(pick.instance_id, pick.local_normal);
-                        self.job.clamp_instance_above_floor(pick.instance_id);
-                        self.euler_edit.remove(&pick.instance_id);
-                        self.mark_dirty();
+                        let can_rotate = self.job.instance(pick.instance_id).is_some_and(|i| {
+                            !i.locked && i.constraint != RotationConstraint::Fixed
+                        });
+                        if can_rotate {
+                            self.push_undo();
+                            self.job.align_instance_face_to_neg_z(pick.instance_id, pick.local_normal);
+                            self.job.clamp_instance_above_floor(pick.instance_id);
+                            self.euler_edit.remove(&pick.instance_id);
+                            self.mark_dirty();
+                            self.status = "Aligned selected face to -Z".to_owned();
+                        } else {
+                            self.status = "Part has Fixed rotation or locked placement".to_owned();
+                        }
                         self.clear_align_face_mode();
-                        self.status = "Aligned selected face to -Z".to_owned();
                     }
-                } else if hovered_rot.is_some() {
+                } else if rot_handle.is_some_and(|(p, _)| pos.distance(p) <= 14.0) {
                     self.rotate_gizmo_open = !self.rotate_gizmo_open;
                     self.status = if self.rotate_gizmo_open {
                         "Rotation gizmo opened (drag X/Y/Z ring, Esc or click handle to close)".to_owned()
                     } else {
                         "Rotation gizmo closed".to_owned()
                     };
+                } else if gizmo
+                    .as_ref()
+                    .and_then(|g| pick_gizmo_ring(g, pos, 12.0))
+                    .is_some()
+                {
+                    // Keep the rotation gizmo open when clicking directly on a ring without dragging.
                 } else {
                     let hit = viewport::pick_instance(&self.job, &self.camera, rect, pos);
                     if ui.input(|i| i.modifiers.command) {
@@ -629,7 +649,7 @@ impl NestCraftApp {
                             self.toggle_select_instance(iid);
                         }
                     } else {
-                        self.select_instance(hit);
+                        self.select_instance_or_group(hit);
                     }
                 }
             }
@@ -1569,6 +1589,31 @@ fn draw_studio_hud(
         },
     );
     (hud_resp.inner.rect, exit_clicked)
+}
+
+/// Hit-test `pos` against projected rotation gizmo rings (and axis tips) within `tol` pixels.
+pub(crate) fn pick_gizmo_ring(
+    gizmo: &viewport::RotationGizmo,
+    pos: egui::Pos2,
+    tol: f32,
+) -> Option<usize> {
+    gizmo
+        .rings
+        .iter()
+        .filter_map(|ring| {
+            let seg_d = ring
+                .screen_points
+                .windows(2)
+                .map(|w| point_segment_distance(pos, w[0], w[1]))
+                .fold(f32::INFINITY, f32::min);
+            let tip_d = ring
+                .axis_tip
+                .map_or(f32::INFINITY, |tip| pos.distance(tip));
+            let min_d = seg_d.min(tip_d);
+            (min_d <= tol).then_some((ring.axis, min_d))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(axis, _)| axis)
 }
 
 /// Shortest Euclidean distance from point `p` to 2D line segment `a`–`b`.
