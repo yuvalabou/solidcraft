@@ -150,36 +150,51 @@ pub fn run(
 pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
     match method {
         Method::Exe(exe) if is_zip(package) => {
-            let new = sibling(exe, ".new")?;
-            if !unzip_one(package, "nestcraft.exe", &new)? {
-                return Err("the portable zip has no nestcraft.exe".into());
-            }
-            let _ = std::fs::remove_file(package);
-            swap(exe, &new).inspect_err(|_| {
-                let _ = std::fs::remove_file(&new);
-            })?;
-            Ok(Outcome::Restart(exe.clone()))
+            apply_zip(exe, package, ".new", &["nestcraft.exe"], "the portable zip has no nestcraft.exe")
         }
         Method::Exe(exe) => {
             swap(exe, package)?;
-            Ok(Outcome::Restart(exe.clone()))
+            Ok(Outcome::Restart(exe.to_path_buf()))
         }
         Method::PortableZip(exe) => {
             let exe_name = exe
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "nestcraft.exe".into());
-            let new = sibling(exe, ".update")?;
-            if !unzip_one(package, &exe_name, &new)? && !unzip_one(package, "nestcraft.exe", &new)? {
-                return Err(format!("the portable zip has no {exe_name}"));
-            }
-            let _ = std::fs::remove_file(package);
-            swap(exe, &new).inspect_err(|_| {
-                let _ = std::fs::remove_file(&new);
-            })?;
-            Ok(Outcome::Restart(exe.clone()))
+            apply_zip(
+                exe,
+                package,
+                ".update",
+                &[&exe_name, "nestcraft.exe"],
+                &format!("the portable zip has no {exe_name}"),
+            )
         }
     }
+}
+
+fn apply_zip(
+    exe: &Path,
+    package: &Path,
+    suffix: &str,
+    candidates: &[&str],
+    missing_err: &str,
+) -> Result<Outcome, String> {
+    let new = sibling(exe, suffix)?;
+    let mut extracted = false;
+    for name in candidates {
+        if unzip_one(package, name, &new)? {
+            extracted = true;
+            break;
+        }
+    }
+    if !extracted {
+        return Err(missing_err.to_owned());
+    }
+    let _ = std::fs::remove_file(package);
+    swap(exe, &new).inspect_err(|_| {
+        let _ = std::fs::remove_file(&new);
+    })?;
+    Ok(Outcome::Restart(exe.to_path_buf()))
 }
 
 fn sibling(path: &Path, suffix: &str) -> Result<PathBuf, String> {

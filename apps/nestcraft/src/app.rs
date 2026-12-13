@@ -830,6 +830,34 @@ pub(crate) fn load_recent_jobs_from_dir(dir: &Path) -> Vec<PathBuf> {
     serde_json::from_slice::<Vec<PathBuf>>(&bytes).unwrap_or_default()
 }
 
+/// Write `bytes` to `path` via a sibling temporary file and atomic rename so a mid-write failure never truncates an existing file.
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return std::fs::write(path, bytes);
+    };
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    let tmp = parent.join(format!(".{stem}.tmp.{}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub(crate) fn save_recent_jobs_to_dir(dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
     let json = serde_json::to_string_pretty(paths)
@@ -2532,9 +2560,20 @@ impl NestCraftApp {
         }
     }
 
-    pub(crate) fn push_undo(&mut self) {
-        self.undo_stack.push(self.snapshot());
+    const MAX_UNDO_STEPS: usize = 40;
+
+    pub(crate) fn push_undo_snapshot(&mut self, snap: UndoSnapshot) {
+        self.undo_stack.push(snap);
+        if self.undo_stack.len() > Self::MAX_UNDO_STEPS {
+            let excess = self.undo_stack.len() - Self::MAX_UNDO_STEPS;
+            self.undo_stack.drain(..excess);
+        }
         self.redo_stack.clear();
+    }
+
+    pub(crate) fn push_undo(&mut self) {
+        let snap = self.snapshot();
+        self.push_undo_snapshot(snap);
     }
 
     pub(crate) fn restore_snapshot(&mut self, snap: UndoSnapshot) {
@@ -3786,8 +3825,7 @@ impl NestCraftApp {
         if let Some(msg) = finished {
             match msg {
                 Nest3dMsg::Finished { job, result } => {
-                    self.undo_stack.push(task.pre_nest_snapshot);
-                    self.redo_stack.clear();
+                    self.push_undo_snapshot(task.pre_nest_snapshot);
                     self.job = *job;
                     let nested_candidates: Vec<InstanceId> = self
                         .job
@@ -3814,8 +3852,7 @@ impl NestCraftApp {
                     self.nest3d_last_result = Some(result);
                 }
                 Nest3dMsg::SettleFinished { job, result } => {
-                    self.undo_stack.push(task.pre_nest_snapshot);
-                    self.redo_stack.clear();
+                    self.push_undo_snapshot(task.pre_nest_snapshot);
                     self.job = *job;
                     self.euler_edit.clear();
                     self.mark_dirty();
@@ -4400,7 +4437,7 @@ impl NestCraftApp {
                     }
                     p_bg.store(960, Ordering::Relaxed);
                     ctx_bg.request_repaint();
-                    match std::fs::write(&path, bytes) {
+                    match write_bytes_atomic(&path, &bytes) {
                         Ok(()) => {
                             p_bg.store(1000, Ordering::Relaxed);
                             SaveOutcome::Saved {

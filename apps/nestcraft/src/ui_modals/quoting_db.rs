@@ -922,21 +922,31 @@ impl NestCraftApp {
                     .add_filter("Quoting DB JSON", &["json"])
                     .set_file_name("quoting.json")
                     .save_file()
-                && let Ok(json) = serde_json::to_string_pretty(&self.quoting_config)
             {
-                let _ = std::fs::write(&path, json);
-                self.status = format!("Exported Quoting DB to {}", path.display());
+                match serde_json::to_string_pretty(&self.quoting_config)
+                    .map_err(std::io::Error::other)
+                    .and_then(|json| std::fs::write(&path, json))
+                {
+                    Ok(()) => self.status = format!("Exported Quoting DB to {}", path.display()),
+                    Err(e) => self.status = format!("Export Quoting DB failed: {e}"),
+                }
             }
             if button(ui, "Import Quoting DB (JSON)...", Button::Small).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Quoting DB JSON", &["json"])
                     .pick_file()
-                && let Ok(bytes) = std::fs::read(&path)
-                && let Ok(loaded) = serde_json::from_slice::<nestcraft_core::report::QuotingConfig>(&bytes)
             {
-                self.quoting_config = loaded.sanitized();
-                changed = true;
-                self.status = format!("Imported Quoting DB from {}", path.display());
+                match std::fs::read(&path).and_then(|bytes| {
+                    serde_json::from_slice::<nestcraft_core::report::QuotingConfig>(&bytes)
+                        .map_err(std::io::Error::other)
+                }) {
+                    Ok(loaded) => {
+                        self.quoting_config = loaded.sanitized();
+                        changed = true;
+                        self.status = format!("Imported Quoting DB from {}", path.display());
+                    }
+                    Err(e) => self.status = format!("Import Quoting DB failed: {e}"),
+                }
             }
             if button(ui, "Reset Everything to Defaults", Button::Small).clicked() {
                 self.quoting_config = nestcraft_core::report::QuotingConfig::for_job(&self.job);

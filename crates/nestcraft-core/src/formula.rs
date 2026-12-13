@@ -334,7 +334,14 @@ impl<'a> Parser<'a> {
         let base = self.parse_unary()?;
         if matches!(self.peek(), Some(Token::Caret)) {
             self.next();
-            let exp = self.parse_power()?;
+            self.depth += 1;
+            if self.depth > MAX_PARSE_DEPTH {
+                self.depth -= 1;
+                return Err("Expression too deeply nested".to_owned());
+            }
+            let exp_res = self.parse_power();
+            self.depth -= 1;
+            let exp = exp_res?;
             let res = base.powf(exp);
             if !res.is_finite() {
                 return Err("Power produced non-finite value".to_owned());
@@ -345,17 +352,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> std::result::Result<f64, String> {
-        match self.peek() {
-            Some(Token::Plus) => {
-                self.next();
-                self.parse_unary()
+        let mut neg = false;
+        while let Some(tok) = self.peek() {
+            match tok {
+                Token::Plus => {
+                    self.next();
+                }
+                Token::Minus => {
+                    self.next();
+                    neg = !neg;
+                }
+                _ => break,
             }
-            Some(Token::Minus) => {
-                self.next();
-                Ok(-self.parse_unary()?)
-            }
-            _ => self.parse_primary(),
         }
+        let val = self.parse_primary()?;
+        Ok(if neg { -val } else { val })
     }
 
     fn parse_primary(&mut self) -> std::result::Result<f64, String> {

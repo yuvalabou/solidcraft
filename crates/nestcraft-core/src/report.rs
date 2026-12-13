@@ -2556,10 +2556,15 @@ pub(crate) fn escape_xml(s: &str) -> String {
 }
 
 pub(crate) fn csv_cell(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let safe = if s.trim_start().starts_with(['=', '+', '-', '@']) {
+        format!("'{s}")
     } else {
         s.to_owned()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 

@@ -44,7 +44,7 @@ fn build_agent(timeout: Duration, https_only: bool) -> ureq::Agent {
         .http_status_as_error(false)
         .timeout_global(Some(timeout))
         .timeout_connect(Some(CONNECT_TIMEOUT))
-        .user_agent(concat!("NestCraft/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("NestCraft/{}", super::current_version()))
         .build()
         .into()
 }

@@ -18,6 +18,8 @@ pub(crate) struct QuoteSearchState {
     pub(crate) dirs: Vec<PathBuf>,
     pub(crate) results: Vec<QuoteFolderMatch>,
     pub(crate) dirty: bool,
+    pub(crate) generation: u64,
+    pub(crate) rx: Option<std::sync::mpsc::Receiver<(u64, Vec<QuoteFolderMatch>)>>,
 }
 
 const QUOTE_SEARCH_DIRS_FILE: &str = "quote_search_dirs.json";
@@ -124,18 +126,61 @@ impl NestCraftApp {
         self.quote_search.dirty = true;
     }
 
-    pub(crate) fn refresh_quote_search_results(&mut self) {
-        self.quote_search.results =
-            search_quote_order_dirs(&self.quote_search.dirs, &self.quote_search.query, 80);
+    fn start_quote_search(&mut self, ctx: &egui::Context) {
         self.quote_search.dirty = false;
+        self.quote_search.generation = self.quote_search.generation.wrapping_add(1);
+        let search_gen = self.quote_search.generation;
+        if self.quote_search.dirs.is_empty() {
+            self.quote_search.results.clear();
+            self.quote_search.rx = None;
+            return;
+        }
+        let dirs = self.quote_search.dirs.clone();
+        let query = self.quote_search.query.clone();
+        let ctx_bg = ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.quote_search.rx = Some(rx);
+        if std::thread::Builder::new()
+            .name("nestcraft-quote-search".into())
+            .spawn(move || {
+                let res = search_quote_order_dirs(&dirs, &query, 80);
+                let _ = tx.send((search_gen, res));
+                ctx_bg.request_repaint();
+            })
+            .is_err()
+        {
+            self.quote_search.rx = None;
+            self.quote_search.results =
+                search_quote_order_dirs(&self.quote_search.dirs, &self.quote_search.query, 80);
+        }
+    }
+
+    fn poll_quote_search(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.quote_search.rx else {
+            return;
+        };
+        ctx.request_repaint();
+        match rx.try_recv() {
+            Ok((search_gen, results)) => {
+                if search_gen == self.quote_search.generation {
+                    self.quote_search.results = results;
+                    self.quote_search.rx = None;
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.quote_search.rx = None;
+            }
+        }
     }
 
     pub(crate) fn draw_quote_search_modal(&mut self, ctx: &egui::Context) {
         if !self.quote_search.open {
             return;
         }
+        self.poll_quote_search(ctx);
         if self.quote_search.dirty {
-            self.refresh_quote_search_results();
+            self.start_quote_search(ctx);
         }
         let mut open = self.quote_search.open;
         let mut add_dir = false;
@@ -189,6 +234,11 @@ impl NestCraftApp {
                         "Add one or more quote/order root folders above to search.",
                         StatusTone::Dim,
                     );
+                } else if self.quote_search.rx.is_some() && self.quote_search.results.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Searching folders...");
+                    });
                 } else if self.quote_search.results.is_empty() {
                     status_line(ui, "No matching quote/order folders found.", StatusTone::Dim);
                 } else {
