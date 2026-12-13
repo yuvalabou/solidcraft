@@ -79,6 +79,7 @@ pub(crate) enum InstanceContextAction {
     OpenBoolean,
     OpenSinterbox(InstanceId),
     OpenSprue(InstanceId),
+    OpenAmtHanger(InstanceId),
     ExportParts(InstanceId),
     CleaningSheet(InstanceId),
     Delete(InstanceId),
@@ -257,6 +258,9 @@ pub(crate) fn draw_shared_instance_context_menu(
                 .clicked()
         {
             emit(ui, InstanceContextAction::OpenSprue(info.id));
+        }
+        if icon_label_button(ui, "AMT Blast Hanger...", "sls_sinterbox", true, false).clicked() {
+            emit(ui, InstanceContextAction::OpenAmtHanger(info.id));
         }
         let export_count = if info.is_selected {
             info.selected_count
@@ -647,6 +651,10 @@ impl NestCraftApp {
             InstanceContextAction::OpenSprue(id) => {
                 self.ensure_instance_selected(id);
                 self.open_sprue_studio();
+            }
+            InstanceContextAction::OpenAmtHanger(id) => {
+                self.ensure_instance_selected(id);
+                self.open_amt_hanger_dialog();
             }
             InstanceContextAction::ExportParts(id) => {
                 self.ensure_instance_selected(id);

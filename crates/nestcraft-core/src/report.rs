@@ -783,7 +783,8 @@ impl QuotingConfig {
         let inserts = if self.inserts.is_empty() {
             default_insert_catalog()
         } else {
-            self.inserts
+            let mut list: Vec<InsertCatalogItem> = self
+                .inserts
                 .iter()
                 .map(|i| InsertCatalogItem {
                     id: i.id.trim().to_owned(),
@@ -794,7 +795,19 @@ impl QuotingConfig {
                     enabled: i.enabled,
                     qty_decay_enabled: i.qty_decay_enabled,
                 })
-                .collect()
+                .collect();
+            // Backfill newly added standard insert sizes (e.g. M1.6) into older saved configs.
+            for def in default_insert_catalog() {
+                if def.id.eq_ignore_ascii_case("m1.6")
+                    && !list.iter().any(|i| {
+                        i.id.eq_ignore_ascii_case(&def.id)
+                            || i.thread.eq_ignore_ascii_case(&def.thread)
+                    })
+                {
+                    list.insert(0, def);
+                }
+            }
+            list
         };
         let amt_base = clamp(self.amt_base_fee, 20.0, 0.0, 10_000.0);
         let amt_area = clamp(self.amt_area_rate, 0.12, 0.0, 1_000.0);

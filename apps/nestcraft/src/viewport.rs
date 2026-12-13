@@ -211,8 +211,8 @@ fn pbr_part_color(scene: &mut GpuScene, rgba: [u8; 4]) -> PaletteIndex {
         Material {
             base,
             metallic: 0.0,
-            roughness: 0.85,
-            ior: 1.35,
+            roughness: 0.90,
+            ior: 1.25,
             pbr: true,
             two_sided: false,
             turn: None,
@@ -721,13 +721,13 @@ pub fn build_label_studio_scene(
     let fill_rgba = part_color
         .map(|[r, g, b]| [r, g, b, 255])
         .unwrap_or([186, 196, 210, 255]);
-    let part_col = scene.color(fill_rgba);
+    let part_col = pbr_part_color(&mut scene, fill_rgba);
 
     let tris = cache.part_tris(proto.id, &proto.mesh);
     scene.instanced.push(single_instance_mesh(
         u64::from(proto.id.0),
         tris,
-        InstanceLook::Opaque,
+        InstanceLook::Pbr,
         false,
         transform,
         part_col,
@@ -743,12 +743,12 @@ pub fn build_label_studio_scene(
         } else {
             tokens.accent.to_array()
         };
-        let preview_col = scene.color(preview_rgba);
+        let preview_col = pbr_part_color(&mut scene, preview_rgba);
         let text_tris = mesh_to_shared_tris(text_mesh);
         scene.instanced.push(single_instance_mesh(
             0x4C41_4245_4C50_5256,
             text_tris,
-            InstanceLook::Opaque,
+            InstanceLook::Pbr,
             false,
             IDENTITY_TRANSFORM,
             preview_col,
@@ -778,11 +778,11 @@ pub fn build_sprue_studio_scene(
         fill_rgba[2].saturating_sub(10),
         255,
     ];
-    let primary_col = scene.color(fill_rgba);
-    let copy_col = scene.color(copy_rgba);
+    let primary_col = pbr_part_color(&mut scene, fill_rgba);
+    let copy_col = pbr_part_color(&mut scene, copy_rgba);
 
     let tris = cache.part_tris(proto.id, &proto.mesh);
-    let mut part_mesh = new_instanced_mesh(u64::from(proto.id.0), tris, InstanceLook::Opaque, false);
+    let mut part_mesh = new_instanced_mesh(u64::from(proto.id.0), tris, InstanceLook::Pbr, false);
 
     if let Some(prev) = preview
         && show_full_cluster
@@ -806,12 +806,12 @@ pub fn build_sprue_studio_scene(
 
     // Render live 3D sprue branches / spine / hub / label tag mesh.
     if let Some(prev) = preview {
-        let sprue_col = scene.color(tokens.accent.to_array());
+        let sprue_col = pbr_part_color(&mut scene, tokens.accent.to_array());
         let sprue_tris = mesh_to_shared_tris(&prev.sprue_mesh);
         scene.instanced.push(single_instance_mesh(
             0x5350_5255_4550_5256,
             sprue_tris,
-            InstanceLook::Opaque,
+            InstanceLook::Pbr,
             false,
             IDENTITY_TRANSFORM,
             sprue_col,
@@ -992,7 +992,7 @@ pub fn build_measure_studio_scene(
     let look = if state.xray_parts {
         InstanceLook::Faded
     } else {
-        InstanceLook::Opaque
+        InstanceLook::Pbr
     };
 
     let mut lo = [f32::INFINITY; 3];
@@ -1010,7 +1010,11 @@ pub fn build_measure_studio_scene(
             .color
             .map(|[r, g, b]| [r, g, b, if state.xray_parts { 115 } else { 255 }])
             .unwrap_or([186, 196, 210, if state.xray_parts { 115 } else { 255 }]);
-        let part_col = scene.color(fill_rgba);
+        let part_col = if state.xray_parts {
+            scene.color(fill_rgba)
+        } else {
+            pbr_part_color(&mut scene, fill_rgba)
+        };
         let tris = cache.part_tris(proto.id, &proto.mesh);
         scene.instanced.push(single_instance_mesh(
             u64::from(proto.id.0) ^ (u64::from(iid.0) << 32),
@@ -2298,7 +2302,7 @@ pub fn instances_in_screen_rect(
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        let mut any_projected = false;
+        let mut all_projected = true;
         for sx in [lo[0], hi[0]] {
             for sy in [lo[1], hi[1]] {
                 for sz in [lo[2], hi[2]] {
@@ -2307,12 +2311,13 @@ pub fn instances_in_screen_rect(
                         min_y = min_y.min(sp.y);
                         max_x = max_x.max(sp.x);
                         max_y = max_y.max(sp.y);
-                        any_projected = true;
+                    } else {
+                        all_projected = false;
                     }
                 }
             }
         }
-        if any_projected {
+        if all_projected {
             let proj_rect = egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y));
             if sel_rect.contains_rect(proj_rect) {
                 hits.push(inst.id);

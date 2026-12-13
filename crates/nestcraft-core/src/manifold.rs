@@ -452,6 +452,9 @@ fn repair_mesh_with_weld(mesh: &TriMesh, weld_eps: f64) -> Result<(TriMesh, Repa
     // Pass 5: Hole filling with pinch-vertex decomposition and non-convex ear-clipping.
     let filled_hole_tris = fill_holes(&mut positions, &mut indices);
 
+    // Pass 5b: Split any remaining non-manifold (bowtie/pinch) vertices into separate 2-manifold fans.
+    split_non_manifold_vertices(&mut positions, &mut indices);
+
     // Pass 6: Global outward orientation on closed shells only.
     flipped_tris += fix_shell_orientation(&positions, &mut indices);
 
@@ -733,6 +736,95 @@ fn resolve_non_manifold_edges(positions: &[[f32; 3]], indices: Vec<[u32; 3]>) ->
         .filter_map(|(ti, tri)| alive.get(ti).copied().unwrap_or(false).then_some(tri))
         .collect();
     (kept, removed)
+}
+
+/// Pass 3b: Split non-manifold (bowtie/pinch) vertices whose incident triangles form
+/// multiple disconnected edge-adjacent fans, duplicating the vertex position per extra fan.
+fn split_non_manifold_vertices(positions: &mut Vec<[f32; 3]>, indices: &mut [[u32; 3]]) -> usize {
+    let orig_verts = positions.len();
+    if orig_verts == 0 || indices.is_empty() {
+        return 0;
+    }
+
+    let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); orig_verts];
+    for (ti, tri) in indices.iter().enumerate() {
+        for &vi in tri {
+            if let Some(list) = vert_tris.get_mut(vi as usize) {
+                list.push(ti);
+            }
+        }
+    }
+
+    let mut splits = 0usize;
+    for (vi, inc_tris) in vert_tris.iter().enumerate() {
+        if inc_tris.len() <= 1 {
+            continue;
+        }
+        let v_u32 = vi as u32;
+        let n_inc = inc_tris.len();
+        let mut visited = vec![false; n_inc];
+        let mut fans: Vec<Vec<usize>> = Vec::new();
+
+        for start in 0..n_inc {
+            if visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            let mut fan = vec![inc_tris[start]];
+            let mut queue = VecDeque::new();
+            queue.push_back(start);
+
+            while let Some(cur) = queue.pop_front() {
+                let cur_tri = indices[inc_tris[cur]];
+                // Other two vertices of `cur_tri` besides `v_u32`.
+                let mut cur_other = [u32::MAX; 2];
+                let mut k = 0;
+                for &u in &cur_tri {
+                    if u != v_u32 && k < 2 {
+                        cur_other[k] = u;
+                        k += 1;
+                    }
+                }
+                for next in 0..n_inc {
+                    if visited[next] {
+                        continue;
+                    }
+                    let next_tri = indices[inc_tris[next]];
+                    let shares_edge = cur_other[..k].iter().any(|&o| next_tri.contains(&o));
+                    if shares_edge {
+                        visited[next] = true;
+                        fan.push(inc_tris[next]);
+                        queue.push_back(next);
+                    }
+                }
+            }
+            fans.push(fan);
+        }
+
+        if fans.len() <= 1 {
+            continue;
+        }
+        let Some(&pos) = positions.get(vi) else {
+            continue;
+        };
+        // Keep the first fan on `v_u32`; duplicate the vertex for each additional fan.
+        for extra_fan in fans.iter().skip(1) {
+            let new_vi = positions.len() as u32;
+            positions.push(pos);
+            for &ti in extra_fan {
+                if let Some(tri) = indices.get_mut(ti) {
+                    for slot in tri.iter_mut() {
+                        if *slot == v_u32 {
+                            *slot = new_vi;
+                        }
+                    }
+                }
+            }
+            splits += 1;
+        }
+    }
+
+    splits
 }
 
 /// Pass 4: Enforce consistent local winding across 2-manifold edges via BFS per connected component.
@@ -1194,6 +1286,56 @@ fn triangulate_hole_loop(
                 added_tris.extend(fan_tris);
                 added_edges.extend(fan_edges);
                 return Some((added_tris, added_edges, Some(centroid_f32)));
+            }
+
+            // Fallback for highly non-planar 3D holes where 2D projection & star-fan stall:
+            // clip the shortest-diagonal non-degenerate ear that does not duplicate an existing edge.
+            let mut best_3d_ear: Option<(usize, f64)> = None;
+            for i in 0..m {
+                let prev_i = (i + m - 1) % m;
+                let next_i = (i + 1) % m;
+                let vp = active_verts[prev_i];
+                let vc = active_verts[i];
+                let vn = active_verts[next_i];
+                if vp == vn || vp == vc || vc == vn {
+                    continue;
+                }
+                let diag = edge_key(vp, vn);
+                if existing_edges.contains(&diag) || local_edges.contains(&diag) {
+                    continue;
+                }
+                let p_prev = pos_f64(positions, vp);
+                let p_curr = pos_f64(positions, vc);
+                let p_next = pos_f64(positions, vn);
+                let cross_len = (p_curr - p_prev).cross(p_next - p_prev).length();
+                if cross_len <= 2.0 * DEGENERATE_AREA_EPS {
+                    continue;
+                }
+                let diag_len_sq = (p_next - p_prev).length_squared();
+                if best_3d_ear.is_none_or(|(_, best_d)| diag_len_sq < best_d) {
+                    best_3d_ear = Some((i, diag_len_sq));
+                }
+            }
+            if let Some((ear_i, _)) = best_3d_ear {
+                let prev_i = (ear_i + m - 1) % m;
+                let next_i = (ear_i + 1) % m;
+                let vp = active_verts[prev_i];
+                let vc = active_verts[ear_i];
+                let vn = active_verts[next_i];
+                let diag = edge_key(vp, vn);
+                let p_prev = pos_f64(positions, vp);
+                let p_curr = pos_f64(positions, vc);
+                let p_next = pos_f64(positions, vn);
+                let tri_n = (p_curr - p_prev)
+                    .cross(p_next - p_prev)
+                    .normalize_or_zero();
+                added_tris.push([vp, vc, vn]);
+                added_edges.push(diag);
+                local_edges.insert(diag);
+                active_normals[prev_i] = tri_n.to_array();
+                active_verts.remove(ear_i);
+                active_normals.remove(ear_i);
+                continue;
             }
             // Abort filling this loop cleanly without polluting the mesh.
             return None;

@@ -1269,6 +1269,9 @@ impl BuildJob {
                         transform[1][3] += dy;
                         transform[2][3] += dz;
                         let id = self.add_instance(src.part_id, transform)?;
+                        if let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) {
+                            inst.quoting = src.quoting.clone();
+                        }
                         self.clamp_instance_above_floor(id);
                         created.push(id);
                     }
@@ -1660,12 +1663,7 @@ impl BuildJob {
     #[must_use]
     pub fn sinterbox_group_summaries(&self) -> std::collections::HashMap<GroupId, SinterboxGroupSummary> {
         let mut by_group: std::collections::HashMap<GroupId, (Option<InstanceId>, usize)> =
-            std::collections::HashMap::new();
-        for g in &self.groups {
-            if g.name.trim_start().to_ascii_lowercase().starts_with("sinterbox") {
-                by_group.insert(g.id, (None, 0));
-            }
-        }
+            self.groups.iter().map(|g| (g.id, (None, 0))).collect();
         if by_group.is_empty() {
             return std::collections::HashMap::new();
         }

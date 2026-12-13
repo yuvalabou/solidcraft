@@ -6,40 +6,40 @@ Refined feature list and bug fixes for **NestCraft** (`crates/nestcraft-core` + 
 
 ## P0 — Do First (High Impact, Prevent Mistakes & Daily Friction)
 
-1. **Safe export defaults (`apps/nestcraft/src/app.rs`):** Default STL and 3MF exports to **Selected** or **Nested / Inside Machine** parts only—never "All Visible", so staging-area or off-bed parts are not exported accidentally.
-2. **Date-aware Save As:** Trigger **Save As** (prompting for a new dated filename) whenever the calendar date has changed since the opened `.nestc` file's date—not only when machine/material parameters changed—so resuming a job on a later day with leftover parts does not overwrite the previous day's file.
-3. **Require prior selection before dragging:** Dragging in the viewport must not move an unselected part directly—parts must be selected first, after which they can be moved by dragging either the selected part(s) or their centerpoint handle. Dragging starting on an unselected part initiates marquee selection instead, avoiding conflicts when selecting shadowed parts.
-4. **Non-blocking No-Build Zone:** Ensure the `NoBuildZone` mesh never blocks click or marquee selection of parts behind/near it (only pickable when explicitly editing the NBZ).
-5. **World-axis rotation around centerpoint:** Selected models always rotate about the **world coordinate axes** (`X/Y/Z`), never local axes—spinning in place around **their own centerpoint** (never orbiting around the world origin `(0, 0, 0)`). When multiple models are selected, they rotate together as a single rigid group around the **shared group centerpoint**.
-6. **Enclosed-only marquee selection:** Selection drag box selects only parts **fully enclosed** within the drag rectangle, making it easy to select small parts shadowed by or nested inside larger parts.
-7. **Staging area for imported parts:** Place newly imported parts in a dedicated off-bed staging area (using `(0, 0, 0)` only when the bed is empty, or offsetting clear of existing on-bed parts so imports never land on top of already-nested parts).
-8. **Firewall mesh & voxel merging fixes (`crates/nestcraft-core/src/firewall.rs`):** Fix mesh generation errors in Farsoon Firewalls and merge adjacent voxel columns into clean single planar walls.
-9. **Improved mesh error fixing (`crates/nestcraft-core/src/manifold.rs`):** Strengthen automated repair for complex non-manifold geometry, stubborn holes, and edge cases.
+- [x] 1. **Safe export defaults (`apps/nestcraft/src/app.rs`):** Default STL and 3MF exports to **Selected** or **Nested / Inside Machine** parts only—never "All Visible", so staging-area or off-bed parts are not exported accidentally.
+- [x] 2. **Date-aware Save As:** Trigger **Save As** (prompting for a new dated filename) whenever the calendar date has changed since the opened `.nestc` file's date—not only when machine/material parameters changed—so resuming a job on a later day with leftover parts does not overwrite the previous day's file.
+- [x] 3. **Require prior selection before dragging:** Dragging in the viewport must not move an unselected part directly—parts must be selected first, after which they can be moved by dragging either the selected part(s) or their centerpoint handle. Dragging starting on an unselected part initiates marquee selection instead, avoiding conflicts when selecting shadowed parts.
+- [x] 4. **Non-blocking No-Build Zone:** Ensure the `NoBuildZone` mesh never blocks click or marquee selection of parts behind/near it (only pickable when explicitly editing the NBZ).
+- [x] 5. **World-axis rotation around centerpoint:** Selected models always rotate about the **world coordinate axes** (`X/Y/Z`), never local axes—spinning in place around **their own centerpoint** (never orbiting around the world origin `(0, 0, 0)`). When multiple models are selected, they rotate together as a single rigid group around the **shared group centerpoint**.
+- [x] 6. **Enclosed-only marquee selection:** Selection drag box selects only parts **fully enclosed** within the drag rectangle, making it easy to select small parts shadowed by or nested inside larger parts.
+- [x] 7. **Staging area for imported parts:** Place newly imported parts in a dedicated off-bed staging area (using `(0, 0, 0)` only when the bed is empty, or offsetting clear of existing on-bed parts so imports never land on top of already-nested parts).
+- [x] 8. **Firewall mesh & voxel merging fixes (`crates/nestcraft-core/src/firewall.rs`):** Fix mesh generation errors in Farsoon Firewalls and merge adjacent voxel columns into clean single planar walls.
+- [x] 9. **Improved mesh error fixing (`crates/nestcraft-core/src/manifold.rs`):** Strengthen automated repair for complex non-manifold geometry, stubborn holes, and edge cases.
 
 ---
 
 ## P1 — High-Value Shop Workflow & Quick Wins
 
-10. **M1.6 threaded insert:** Add `M1.6` to `ThreadedInsertCatalogEntry` in `crates/nestcraft-core/src/model.rs`.
-11. **Drop "Scope" from Cleaning Sheets:** Remove the `Scope` selector and `Scope:` header row from `apps/nestcraft/src/ui_modals/cleaning_sheet.rs` and `crates/nestcraft-core/src/cleaning_sheet.rs`.
-12. **Thin-wall warning on import:** Warn on STL/3MF import when a part has walls thinner than `0.6 mm` (surfacing a non-blocking warning and linking to Wall Heatmap in Measure Studio).
-13. **Build time estimator:** Add an estimated build time readout to the bottom status bar alongside build height (`max_z_mm`) and layer count (`apps/nestcraft/src/ui_bars.rs`).
-14. **Configurable Z-height risk zone (red hatched shadow):** Add a per-machine configurable Z-height warning threshold (e.g., `520 mm` on Farsoon); when the build bed/height extends above this threshold, render a **red hatched shadow** across the upper Z zone in the 3D viewport to visually flag the risky print region.
-15. **Automatic Sinterbox grouping & quantity reporting:** Automatically group a Sinterbox cage and its enclosed parts as a single unit/part, and display the enclosed part quantity (`×Qty`) in quotes/reports and cleaning sheets.
-16. **Per-instance post-process / finishing settings:** Allow different instances of the same part in the same batch to have distinct post-processing settings (e.g., 1 Black dye, 1 White/Natural) rather than forcing one `PartQuotingParams` per `PartPrototype`.
-17. **Post-process checkboxes for serviceability tag & inspections:** Add checkboxes in the post-process / finishing section for **Serviceability Tag** and **Inspections**.
-17. **Cleaning sheet for successful parts on failed print report:** When loading a failed print report, add an option to export a cleaning sheet covering only the successful parts.
-18. **"Select All Instances" context menu:** Add a **Select All Instances** action (selecting all instances of the clicked `PartId`) to both the 3D viewport and project tree context menus.
-19. **Less reflective, higher-contrast part shading (`apps/nestcraft/src/viewport.rs`):** Reduce excessive specular reflectivity on parts and make surfaces/edges more pronounced for clearer visual inspection.
-20. **Integrated directory searchbox for quotes/orders:** Add an integrated searchbox to search configured directories for quote/order folders and jump directly to or open the matching quote/order.
-21. **Recent jobs quick open:** Add a quick-open list/menu of recently opened `.nestc` jobs for fast one-click reopening.
-22. **Dogbone (ISO 527) tensile specimen generator:** Add a built-in dogbone specimen generator based on `C:\Users\Degamim-I9\Desktop\SLS_wiki\raw\tools\iso527_generator`.
-23. **Focus tree on selected part(s):** Automatically scroll/expand the project tree to reveal and highlight the currently selected part(s).
-24. **Minimum bounding-box orientation in context menu:** Add an action in the part context menu to rotate the selected part(s) into their minimum-volume/height bounding-box orientation.
-25. **AMT blast hanger generator:** Add an AMT blast hanger design tool similar to the sprue and Sinterbox generators.
-26. **AMT blast pricing & volume rules:** Update AMT blast cost calculations to account for part/batch volume and a minimum order price (not only per-part minimum).
-27. **Dye dipping color-based pricing:** Differentiate dye dipping pricing between **Black** and **any other color**.
-28. **Exclude paint color from automated pricing:** List paint color as a post-process item in the quote/order breakdown, but exclude it from automated price calculations since paint pricing is subjective.
+- [x] 10. **M1.6 threaded insert:** Add `M1.6` to `ThreadedInsertCatalogEntry` in `crates/nestcraft-core/src/model.rs`.
+- [x] 11. **Drop "Scope" from Cleaning Sheets:** Remove the `Scope` selector and `Scope:` header row from `apps/nestcraft/src/ui_modals/cleaning_sheet.rs` and `crates/nestcraft-core/src/cleaning_sheet.rs`.
+- [x] 12. **Thin-wall warning on import:** Warn on STL/3MF import when a part has walls thinner than `0.6 mm` (surfacing a non-blocking warning and linking to Wall Heatmap in Measure Studio).
+- [x] 13. **Build time estimator:** Add an estimated build time readout to the bottom status bar alongside build height (`max_z_mm`) and layer count (`apps/nestcraft/src/ui_bars.rs`).
+- [x] 14. **Configurable Z-height risk zone (red hatched shadow):** Add a per-machine configurable Z-height warning threshold (e.g., `520 mm` on Farsoon); when the build bed/height extends above this threshold, render a **red hatched shadow** across the upper Z zone in the 3D viewport to visually flag the risky print region.
+- [x] 15. **Automatic Sinterbox grouping & quantity reporting:** Automatically group a Sinterbox cage and its enclosed parts as a single unit/part, and display the enclosed part quantity (`×Qty`) in quotes/reports and cleaning sheets.
+- [x] 16. **Per-instance post-process / finishing settings:** Allow different instances of the same part in the same batch to have distinct post-processing settings (e.g., 1 Black dye, 1 White/Natural) rather than forcing one `PartQuotingParams` per `PartPrototype`.
+- [x] 17. **Post-process checkboxes for serviceability tag & inspections:** Add checkboxes in the post-process / finishing section for **Serviceability Tag** and **Inspections**.
+- [x] 18. **Cleaning sheet for successful parts on failed print report:** When loading a failed print report, add an option to export a cleaning sheet covering only the successful parts.
+- [x] 19. **"Select All Instances" context menu:** Add a **Select All Instances** action (selecting all instances of the clicked `PartId`) to both the 3D viewport and project tree context menus.
+- [x] 20. **Less reflective, higher-contrast part shading (`apps/nestcraft/src/viewport.rs`):** Reduce excessive specular reflectivity on parts and make surfaces/edges more pronounced for clearer visual inspection.
+- [x] 21. **Integrated directory searchbox for quotes/orders:** Add an integrated searchbox to search configured directories for quote/order folders and jump directly to or open the matching quote/order.
+- [x] 22. **Recent jobs quick open:** Add a quick-open list/menu of recently opened `.nestc` jobs for fast one-click reopening.
+- [x] 23. **Dogbone (ISO 527) tensile specimen generator:** Add a built-in dogbone specimen generator based on `C:\Users\Degamim-I9\Desktop\SLS_wiki\raw\tools\iso527_generator`.
+- [x] 24. **Focus tree on selected part(s):** Automatically scroll/expand the project tree to reveal and highlight the currently selected part(s).
+- [x] 25. **Minimum bounding-box orientation in context menu:** Add an action in the part context menu to rotate the selected part(s) into their minimum-volume/height bounding-box orientation.
+- [x] 26. **AMT blast hanger generator:** Add an AMT blast hanger design tool similar to the sprue and Sinterbox generators.
+- [x] 27. **AMT blast pricing & volume rules:** Update AMT blast cost calculations to account for part/batch volume and a minimum order price (not only per-part minimum).
+- [x] 28. **Dye dipping color-based pricing:** Differentiate dye dipping pricing between **Black** and **any other color**.
+- [x] 29. **Exclude paint color from automated pricing:** List paint color as a post-process item in the quote/order breakdown, but exclude it from automated price calculations since paint pricing is subjective.
 
 ---
 

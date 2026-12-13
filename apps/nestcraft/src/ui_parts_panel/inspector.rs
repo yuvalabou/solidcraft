@@ -7,7 +7,7 @@ use crate::app::NestCraftApp;
 use nestcraft_core::model::{
     BuildJob, InstanceId, PartId, RotationConstraint, ThreadedInsertSpec,
 };
-use nestcraft_core::report::{compute_part_addons_cost, format_money_1dp};
+use nestcraft_core::report::{compute_part_addon_items_with_context, format_money_1dp};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::BackingTooltipExt as _;
 use solidcraft_ui_kit::{Button, Segments, StatusTone, button, checkbox_row, row, section, status_line, value_row};
@@ -152,7 +152,6 @@ impl NestCraftApp {
                 .map(|i| i.euler_deg());
 
             let mut drop_floor = false;
-            let mut clamp_floor = false;
             let mut center_xy = false;
             let mut rot_step: Option<usize> = None;
 
@@ -197,7 +196,7 @@ impl NestCraftApp {
                 self.color_picker.undo_pushed = false;
             }
 
-            let mut applied_euler = None;
+            let mut rot_world_delta: Option<(usize, f32, bool)> = None;
             let mut inspector_dirty = false;
             if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == sel_id) {
                 let locked = inst.locked;
@@ -240,19 +239,24 @@ impl NestCraftApp {
                     .euler_edit
                     .entry(sel_id)
                     .or_insert_with(|| current_euler.unwrap_or([0.0, 0.0, 0.0]));
-                let mut rot_changed = false;
                 ui.add_enabled_ui(!locked, |ui| {
                     row(ui, "Rotation", |ui| {
                         ui.horizontal(|ui| {
-                            rot_changed |= ui
-                                .add(egui::DragValue::new(&mut euler[0]).speed(1.0).suffix("°"))
-                                .changed();
-                            rot_changed |= ui
-                                .add(egui::DragValue::new(&mut euler[1]).speed(1.0).suffix("°"))
-                                .changed();
-                            rot_changed |= ui
-                                .add(egui::DragValue::new(&mut euler[2]).speed(1.0).suffix("°"))
-                                .changed();
+                            for axis in 0..3 {
+                                let prev = euler[axis];
+                                let r = ui.add(
+                                    egui::DragValue::new(&mut euler[axis])
+                                        .speed(1.0)
+                                        .suffix("°"),
+                                );
+                                if r.changed() {
+                                    let delta = euler[axis] - prev;
+                                    if delta.abs() > 1e-4 {
+                                        rot_world_delta =
+                                            Some((axis, delta, !r.dragged() || r.drag_started()));
+                                    }
+                                }
+                            }
                         });
                     });
 
@@ -271,11 +275,7 @@ impl NestCraftApp {
                     });
                 });
 
-                if !locked && rot_changed {
-                    applied_euler = Some(*euler);
-                    clamp_floor = true;
-                    changed = true;
-                } else if !locked && changed {
+                if !locked && changed {
                     inst.set_translation(pos);
                 }
 
@@ -321,14 +321,11 @@ impl NestCraftApp {
                 inspector_dirty = changed;
             }
 
-            if let Some(new_euler) = applied_euler {
-                inspector_dirty |= self.job.set_instance_euler_around_center(sel_id, new_euler);
+            if let Some((axis, delta_deg, push_undo)) = rot_world_delta {
+                self.rotate_selected_by_world(axis, delta_deg, push_undo);
             }
             if drop_floor {
                 inspector_dirty |= self.job.drop_instance_to_floor(sel_id);
-            }
-            if clamp_floor {
-                inspector_dirty |= self.job.clamp_instance_above_floor(sel_id);
             }
             if center_xy {
                 inspector_dirty |= self.job.center_instance_xy(sel_id);
@@ -562,9 +559,42 @@ impl NestCraftApp {
                                 }
                             });
 
-                            let (fin_cost, ins_cost) =
-                                compute_part_addons_cost(area_cm2, eff_q, &cfg_snapshot);
-                            let total_addon = fin_cost + ins_cost;
+                            let vol_cm3 = proto.mesh.volume_mm3 / 1000.0;
+                            let b = proto.mesh.bounds;
+                            let size_mm = [
+                                (b[1][0] - b[0][0]).max(0.0),
+                                (b[1][1] - b[0][1]).max(0.0),
+                                (b[1][2] - b[0][2]).max(0.0),
+                            ];
+                            let build_qty = self
+                                .job
+                                .instances
+                                .iter()
+                                .filter(|i| self.job.is_instance_visible(i))
+                                .count()
+                                .max(1);
+                            let part_qty = self
+                                .job
+                                .instances
+                                .iter()
+                                .filter(|i| {
+                                    self.job.is_instance_visible(i)
+                                        && i.part_id == part_id
+                                        && self.job.effective_instance_quoting(i) == Some(eff_q)
+                                })
+                                .count()
+                                .max(1);
+                            let addon_items = compute_part_addon_items_with_context(
+                                area_cm2,
+                                vol_cm3,
+                                size_mm,
+                                part_qty,
+                                build_qty,
+                                eff_q,
+                                &cfg_snapshot,
+                            );
+                            let total_addon: f64 =
+                                addon_items.iter().map(|(_, cost, _)| *cost).sum();
                             if total_addon > 0.005 {
                                 value_row(
                                     ui,

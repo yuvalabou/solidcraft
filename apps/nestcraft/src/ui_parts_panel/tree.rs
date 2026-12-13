@@ -372,10 +372,24 @@ pub(super) fn draw_parts_tree(
     }
 
     let row_height = ui.spacing().interact_size.y.max(20.0);
-    egui::ScrollArea::vertical()
+    let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("sls_parts_tree_scroll")
-        .max_height(scroll_h)
-        .show_rows(ui, row_height, cache.rows.len(), |ui, row_range| {
+        .max_height(scroll_h);
+    if let Some(target_id) = rc.scroll_to_id
+        && let Some(row_idx) = cache.rows.iter().position(|row| {
+            matches!(
+                row,
+                TreeRow::GroupMember(r) | TreeRow::SinglePart(r) | TreeRow::ProtoInstance(r)
+                    if r.id == target_id
+            )
+        })
+    {
+        let row_stride = row_height + ui.spacing().item_spacing.y;
+        let target_y = (row_idx as f32) * row_stride;
+        let offset = (target_y - (scroll_h - row_height) * 0.5).max(0.0);
+        scroll_area = scroll_area.vertical_scroll_offset(offset);
+    }
+    scroll_area.show_rows(ui, row_height, cache.rows.len(), |ui, row_range| {
             let Some(visible_rows) = cache.rows.get(row_range) else {
                 return;
             };

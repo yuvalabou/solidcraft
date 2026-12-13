@@ -508,12 +508,24 @@ fn mul_3x4(a: &Transform3x4, b: &Transform3x4) -> Transform3x4 {
 }
 
 fn build_model_xml(job: &BuildJob, only: Option<&std::collections::HashSet<crate::model::InstanceId>>) -> String {
+    let filtered_instances: Vec<_> = job
+        .instances
+        .iter()
+        .filter(|i| only.is_none_or(|s| s.contains(&i.id)))
+        .collect();
+    let used_parts: Option<std::collections::HashSet<crate::model::PartId>> = only.map(|_| {
+        filtered_instances.iter().map(|i| i.part_id).collect()
+    });
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n\
          <resources>\n",
     );
-    for part in &job.parts {
+    for part in job
+        .parts
+        .iter()
+        .filter(|p| used_parts.as_ref().is_none_or(|s| s.contains(&p.id)))
+    {
         let _ = writeln!(xml, "  <object id=\"{}\" name=\"{}\" type=\"model\">", part.id.0, crate::report::escape_xml(&part.name));
         xml.push_str("    <mesh>\n      <vertices>\n");
         for v in &part.mesh.positions {
@@ -526,7 +538,7 @@ fn build_model_xml(job: &BuildJob, only: Option<&std::collections::HashSet<crate
         xml.push_str("      </triangles>\n    </mesh>\n  </object>\n");
     }
     xml.push_str("</resources>\n<build>\n");
-    for inst in job.instances.iter().filter(|i| only.is_none_or(|s| s.contains(&i.id))) {
+    for inst in filtered_instances {
         let xform = format_threemf_transform(&inst.transform);
         let _ = writeln!(xml, "  <item objectid=\"{}\" transform=\"{}\"/>", inst.part_id.0, xform);
     }

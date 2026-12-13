@@ -655,9 +655,14 @@ impl NestCraftApp {
 
             if let Some(ctx_id) = self.viewport_ctx_menu {
                 let target_inst = self
-                    .selected
-                    .and_then(|id| self.job.instances.iter().find(|i| i.id == id))
-                    .or_else(|| self.job.instances.iter().find(|i| i.id == ctx_id));
+                    .job
+                    .instances
+                    .iter()
+                    .find(|i| i.id == ctx_id)
+                    .or_else(|| {
+                        self.selected
+                            .and_then(|id| self.job.instances.iter().find(|i| i.id == id))
+                    });
                 if let Some(inst) = target_inst {
                     let info = InstanceContextMenuInfo {
                         id: inst.id,

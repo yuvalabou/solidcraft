@@ -233,13 +233,7 @@ impl NestCraftApp {
             }
         } else if select_reprint {
             let ids = report.reprint_instance_ids();
-            self.selected_set.clear();
-            for &id in &ids {
-                self.selected_set.insert(id);
-            }
-            self.selected = ids.last().copied();
-            self.selection_anchor = self.selected;
-            self.mark_dirty();
+            self.select_instances(&ids);
             self.status = format!("Selected {} part(s) needing reprint", ids.len());
         } else if load_reprint_job {
             let reprint_job = {

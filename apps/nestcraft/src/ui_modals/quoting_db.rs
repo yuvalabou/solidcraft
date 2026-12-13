@@ -223,7 +223,10 @@ impl NestCraftApp {
             ui.label(egui::RichText::new("Post-Processing & Finishing Options").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if button(ui, "Reset Defaults", Button::Small).clicked() {
+                    let defaults = nestcraft_core::report::QuotingConfig::default();
                     self.quoting_config.post_processes = default_post_processes();
+                    self.quoting_config.dye_other_color_surcharge =
+                        defaults.dye_other_color_surcharge;
                     self.quoting_config.paint_finish_surcharges = Default::default();
                     changed = true;
                 }
@@ -265,6 +268,22 @@ impl NestCraftApp {
                         .changed()
                     {
                         changed = true;
+                    }
+                    if pp.id == "paint_coating" {
+                        ui.label(
+                            egui::RichText::new("Manual quote (excluded)")
+                                .small()
+                                .italics()
+                                .color(t.text_dim),
+                        );
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.end_row();
+                        continue;
                     }
                     if ui
                         .add(
@@ -367,7 +386,7 @@ impl NestCraftApp {
 
         ui.add_space(8.0);
         ui.separator();
-        ui.label(egui::RichText::new("Dye Color & Paint Finish Surcharges").strong());
+        ui.label(egui::RichText::new("Dye Color Surcharge").strong());
         ui.horizontal(|ui| {
             ui.label("Dye Other Color (non-Black):");
             if ui
@@ -382,44 +401,13 @@ impl NestCraftApp {
                 changed = true;
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Shiny:");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.quoting_config.paint_finish_surcharges.shiny_surcharge)
-                        .speed(0.5)
-                        .range(0.0..=5_000.0)
-                        .suffix(format!(" {cur}")),
-                )
-                .changed()
-            {
-                changed = true;
-            }
-            ui.label("Matt:");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.quoting_config.paint_finish_surcharges.matt_surcharge)
-                        .speed(0.5)
-                        .range(0.0..=5_000.0)
-                        .suffix(format!(" {cur}")),
-                )
-                .changed()
-            {
-                changed = true;
-            }
-            ui.label("Silk Matt:");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.quoting_config.paint_finish_surcharges.silk_matt_surcharge)
-                        .speed(0.5)
-                        .range(0.0..=5_000.0)
-                        .suffix(format!(" {cur}")),
-                )
-                .changed()
-            {
-                changed = true;
-            }
-        });
+        ui.label(
+            egui::RichText::new(
+                "Spray Paint / UV Coat is listed in quote breakdowns but excluded from automated pricing.",
+            )
+            .small()
+            .color(t.text_dim),
+        );
 
         changed
     }
@@ -1064,6 +1052,23 @@ impl NestCraftApp {
         ui.horizontal_wrapped(|ui| {
             q_edited |= ui.checkbox(&mut q_params.amt_blast, "AMT").changed();
             q_edited |= ui.checkbox(&mut q_params.dye_dipping, "Dye").changed();
+            if q_params.dye_dipping {
+                let mut is_other_color = {
+                    let c = q_params.dye_color.trim();
+                    !c.is_empty()
+                        && !c.eq_ignore_ascii_case("black")
+                        && !c.eq_ignore_ascii_case("ral 9005")
+                        && !c.eq_ignore_ascii_case("ral9005")
+                };
+                if ui.checkbox(&mut is_other_color, "Non-Black").changed() {
+                    q_params.dye_color = if is_other_color {
+                        "Blue".to_owned()
+                    } else {
+                        "Black".to_owned()
+                    };
+                    q_edited = true;
+                }
+            }
             q_edited |= ui.checkbox(&mut q_params.paint_coating, "Paint").changed();
             q_edited |= ui.checkbox(&mut q_params.laser_marking, "Laser").changed();
             q_edited |= ui

@@ -483,7 +483,7 @@ impl CleaningSheet {
         };
 
         let empty_notice = if self.items.is_empty() {
-            "<p class=\"empty-msg\">No parts matched the selected cleaning sheet scope.</p>"
+            "<p class=\"empty-msg\">No parts available for the cleaning sheet.</p>"
         } else {
             ""
         };

@@ -152,7 +152,7 @@ impl NestCraftApp {
             if row_count == 0 {
                 status_line(
                     ui,
-                    "No parts match the selected scope.",
+                    "No parts available for the cleaning sheet.",
                     StatusTone::Warning,
                 );
             } else if self.cleaning_sheet_config.group_identical {

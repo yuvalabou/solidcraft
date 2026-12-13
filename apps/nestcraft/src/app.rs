@@ -2136,6 +2136,7 @@ impl NestCraftApp {
             }
         }
         self.selection_anchor = Some(id);
+        self.reveal_selection_in_tree();
         self.mark_dirty();
     }
 
@@ -2166,6 +2167,10 @@ impl NestCraftApp {
     }
 
     pub(crate) fn rotate_selected_by(&mut self, axis: usize, deg: f32) {
+        self.rotate_selected_by_world(axis, deg, true);
+    }
+
+    pub(crate) fn rotate_selected_by_world(&mut self, axis: usize, deg: f32, push_undo: bool) {
         let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
         if ids.is_empty() {
             return;
@@ -2181,7 +2186,9 @@ impl NestCraftApp {
         ];
         let w_axis = world_axis(axis);
         let angle = deg.to_radians();
-        self.push_undo();
+        if push_undo {
+            self.push_undo();
+        }
         for sel_id in ids {
             if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == sel_id) {
                 if inst.locked {
@@ -2374,6 +2381,7 @@ impl NestCraftApp {
         }
         self.selected = members.first().copied();
         self.selection_anchor = self.selected;
+        self.reveal_selection_in_tree();
         self.mark_dirty();
         self.status = format!("Selected {} part(s) in group", members.len());
     }
@@ -4473,11 +4481,17 @@ impl NestCraftApp {
     pub(crate) fn quick_save_target(&self) -> Option<PathBuf> {
         let path = self.current_bed_path.as_ref()?;
         let saved = self.last_saved_config.as_ref()?;
+        let today = today_yyyymmdd();
+        if let Some(stem_day) = yyyymmdd_from_filename(path)
+            && stem_day != today
+        {
+            return None;
+        }
         let file_day = std::fs::metadata(path)
             .and_then(|m| m.modified())
             .ok()
             .map(yyyymmdd_from_system_time);
-        if saved == &SavedBedConfig::from_job(&self.job) && file_day.is_none_or(|d| d == today_yyyymmdd()) {
+        if saved == &SavedBedConfig::from_job(&self.job) && file_day.is_none_or(|d| d == today) {
             Some(path.clone())
         } else {
             None
@@ -4724,17 +4738,21 @@ impl NestCraftApp {
         }
     }
 
-    /// Right-most X of existing instances, or `None` when the bed is empty
-    /// (so the first import can land at the origin).
+    /// Right-most X of the staging anchor (at least the right edge of the build bed)
+    /// when the bed already has parts, or `None` when empty so the first import lands
+    /// at its original coordinates.
     fn staging_max_x(&self) -> Option<f32> {
-        self.job
+        let existing_max_x = self
+            .job
             .instances
             .iter()
             .filter_map(|inst| {
                 let proto = self.job.part(inst.part_id)?;
                 Some(inst.mesh_world_bounds(&proto.mesh)[1][0])
             })
-            .reduce(f32::max)
+            .reduce(f32::max)?;
+        let bed_max_x = self.job.bed_xy_bounds().1[0];
+        Some(existing_max_x.max(bed_max_x))
     }
 
     /// Shift a freshly imported instance in X so it sits clear of all existing parts.
@@ -4804,13 +4822,26 @@ impl NestCraftApp {
                                         }
                                     }
                                     ImportedKind::ThreeMf(items) => {
+                                        let staging_dx = self.staging_max_x().and_then(|max_x| {
+                                            let batch_min_x = items
+                                                .iter()
+                                                .map(|(item, _, _)| {
+                                                    item.mesh.world_bounds(&item.transform)[0][0]
+                                                })
+                                                .reduce(f32::min)?;
+                                            Some(max_x + 20.0 - batch_min_x)
+                                        });
                                         for (item, shared_tris, thin_wall) in items {
                                             let part_name = item.name.clone();
                                             let (pid, created) = self.job.add_or_reuse_part(item.name, item.mesh);
                                             if created || !self.scene_cache.parts.contains_key(&pid) {
                                                 self.scene_cache.parts.insert(pid, shared_tris);
                                             }
-                                            if let Ok(iid) = self.job.add_instance(pid, item.transform) {
+                                            let mut tf = item.transform;
+                                            if let Some(dx) = staging_dx {
+                                                tf[0][3] += dx;
+                                            }
+                                            if let Ok(iid) = self.job.add_instance(pid, tf) {
                                                 if let Some(min_z) = self.job.instance_min_z(iid)
                                                     && min_z < -1e-4
                                                 {
@@ -5285,6 +5316,33 @@ pub(crate) fn yyyymmdd_from_system_time(t: std::time::SystemTime) -> String {
     let days = (secs / 86_400) as i64;
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}{month:02}{day:02}")
+}
+
+/// Extract a leading `YYYYMMDD` or `YYYY-MM-DD` date prefix from a `.nestc` filename, if present.
+pub(crate) fn yyyymmdd_from_filename(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 8 && bytes[..8].iter().all(u8::is_ascii_digit) {
+        let month: u32 = stem[4..6].parse().ok()?;
+        let day: u32 = stem[6..8].parse().ok()?;
+        if (1..=12).contains(&month) && (1..=31).contains(&day) {
+            return Some(stem[..8].to_owned());
+        }
+    }
+    if bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        let month: u32 = stem[5..7].parse().ok()?;
+        let day: u32 = stem[8..10].parse().ok()?;
+        if (1..=12).contains(&month) && (1..=31).contains(&day) {
+            return Some(format!("{}{}{}", &stem[..4], &stem[5..7], &stem[8..10]));
+        }
+    }
+    None
 }
 
 fn sanitize_slug(s: &str, fallback: &str) -> String {
