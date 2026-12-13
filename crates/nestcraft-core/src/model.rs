@@ -494,13 +494,6 @@ impl ThreadedInsertSpec {
             use_db_pricing: true,
         }
     }
-
-    /// Total cost per part for this insert row (`qty × (hw + labor)`).
-    pub fn cost_per_part(&self) -> f64 {
-        let hw = if self.unit_hw_cost.is_finite() { self.unit_hw_cost.max(0.0) } else { 0.0 };
-        let labor = if self.unit_labor_cost.is_finite() { self.unit_labor_cost.max(0.0) } else { 0.0 };
-        f64::from(self.qty_per_part) * (hw + labor)
-    }
 }
 
 /// Per-part post-processing, hardware assembly, and shop-floor instructions.
@@ -710,7 +703,7 @@ impl PartInstance {
         let (rx, rz) = if ry.cos().abs() > 1e-5 {
             (m[2][1].atan2(m[2][2]), m[1][0].atan2(m[0][0]))
         } else {
-            (m[1][2].atan2(m[1][1]), 0.0)
+            ((-m[1][2]).atan2(m[1][1]), 0.0)
         };
         [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
     }
@@ -1187,7 +1180,7 @@ impl BuildJob {
 
     /// Duplicate an existing instance `count` times with a small X-step offset.
     pub fn duplicate_instance(&mut self, source_id: InstanceId, count: usize) -> Result<Vec<InstanceId>> {
-        self.duplicate_instance_grid(source_id, [count + 1, 1, 1], [self.clearance_mm; 3], None)
+        self.duplicate_instance_grid(source_id, [count.saturating_add(1), 1, 1], [self.clearance_mm; 3], None)
     }
 
     /// Duplicate an existing instance into a compact 3D grid of `counts = [nx, ny, nz]`
@@ -1253,8 +1246,9 @@ impl BuildJob {
         let nx = counts[0].max(1);
         let ny = counts[1].max(1);
         let nz = counts[2].max(1);
-        let target_new_sets = max_new_sets.unwrap_or_else(|| nx.saturating_mul(ny).saturating_mul(nz).saturating_sub(1));
-        let mut created = Vec::with_capacity(target_new_sets.saturating_mul(sources.len()));
+        let grid_max = nx.saturating_mul(ny).saturating_mul(nz).saturating_sub(1);
+        let target_new_sets = max_new_sets.map_or(grid_max, |m| m.min(grid_max));
+        let mut created = Vec::with_capacity(target_new_sets.saturating_mul(sources.len()).min(65_536));
         let mut sets_created = 0usize;
 
         'outer: for iz in 0..nz {
@@ -1864,6 +1858,10 @@ impl BuildJob {
             .collect();
         let scaled_mesh = Arc::new(TriMesh::from_indexed(scaled_positions, proto.mesh.indices.clone())?);
         let target_part_id = self.add_part(proto.name, scaled_mesh);
+        if let Some(new_proto) = self.parts.iter_mut().find(|p| p.id == target_part_id) {
+            new_proto.default_constraint = proto.default_constraint;
+            new_proto.quoting = proto.quoting;
+        }
         if let Some(inst) = self.instances.iter_mut().find(|i| i.id == inst_id) {
             inst.part_id = target_part_id;
         }
@@ -1899,6 +1897,10 @@ impl BuildJob {
         for (idx, shell_mesh) in shells.into_iter().enumerate() {
             let name = format!("{} [Shell {}]", proto.name, idx + 1);
             let pid = self.add_part(name, Arc::new(shell_mesh));
+            if let Some(new_proto) = self.parts.iter_mut().find(|p| p.id == pid) {
+                new_proto.default_constraint = proto.default_constraint;
+                new_proto.quoting = proto.quoting.clone();
+            }
             let new_id = self.add_instance(pid, src.transform)?;
             if let Some(new_inst) = self.instances.iter_mut().find(|i| i.id == new_id) {
                 new_inst.constraint = src.constraint;

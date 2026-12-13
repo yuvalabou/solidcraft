@@ -15,7 +15,7 @@ use crate::cleaning_sheet::encode_base64;
 use crate::formula::{FormulaContext, FormulaTemplate};
 use crate::manifold;
 use crate::model::{
-    Aabb, BedMetadata, BuildJob, InsertCatalogItem, MachineProfile, PaintFinish, PartQuotingParams,
+    Aabb, BedMetadata, BuildJob, InsertCatalogItem, MachineProfile, PartQuotingParams,
     default_insert_catalog,
 };
 
@@ -393,17 +393,6 @@ impl Default for PaintFinishSurcharges {
             matt_surcharge: 0.0,
             silk_matt_surcharge: 0.0,
         }
-    }
-}
-
-impl PaintFinishSurcharges {
-    pub fn for_finish(&self, finish: PaintFinish) -> f64 {
-        let v = match finish {
-            PaintFinish::Shiny => self.shiny_surcharge,
-            PaintFinish::Matt => self.matt_surcharge,
-            PaintFinish::SilkMatt => self.silk_matt_surcharge,
-        };
-        if v.is_finite() { v.max(0.0) } else { 0.0 }
     }
 }
 
@@ -1164,6 +1153,9 @@ impl BuildReport {
                             g.part_id = inst.part_id.0;
                             g.size_mm = inst_size;
                             g.quoting = eff_quoting.clone();
+                            let mut badges = eff_quoting.badges();
+                            badges.push(format!("×{} enclosed", sb.enclosed_count));
+                            g.finishing_badges = badges;
                         }
                     }
                     (existing_idx, false)
@@ -1221,18 +1213,6 @@ impl BuildReport {
                 (new_idx, true)
             };
 
-            for ins in &eff_quoting.inserts {
-                if ins.qty_per_part > 0 {
-                    let key = if ins.thread.trim().is_empty() {
-                        "Custom".to_owned()
-                    } else {
-                        ins.thread.trim().to_owned()
-                    };
-                    let entry = insert_totals.entry(key).or_insert(0);
-                    *entry = entry.saturating_add(ins.qty_per_part);
-                }
-            }
-
             total_part_volume_cm3 += vol_cm3;
             total_surface_area_cm2 += area_cm2;
             build_max_z_mm = build_max_z_mm.max(f64::from(wb[1][2]));
@@ -1258,6 +1238,34 @@ impl BuildReport {
                     unit_price: 0.0,
                 });
                 included_part_group_indices.push(idx);
+            }
+        }
+
+        // Sync Sinterbox rows with their finalized group aggregates (size, volume, area, badges),
+        // and tally hardware procurement from finalized groups so procurement matches pricing.
+        for (row, &g_idx) in included_parts.iter_mut().zip(&included_part_group_indices) {
+            if let Some(group) = part_groups.get(g_idx)
+                && sinterbox_index.values().any(|&si| si == g_idx)
+            {
+                row.size_mm = group.size_mm;
+                row.volume_cm3 = group.volume_cm3;
+                row.area_cm2 = group.area_cm2;
+                row.is_manifold = group.is_manifold;
+                row.finishing_badges = group.finishing_badges.clone();
+            }
+        }
+        for group in &part_groups {
+            for ins in &group.quoting.inserts {
+                if ins.qty_per_part > 0 {
+                    let key = if ins.thread.trim().is_empty() {
+                        "Custom".to_owned()
+                    } else {
+                        ins.thread.trim().to_owned()
+                    };
+                    let add = ins.qty_per_part.saturating_mul(group.qty as u32);
+                    let entry = insert_totals.entry(key).or_insert(0);
+                    *entry = entry.saturating_add(add);
+                }
             }
         }
 
@@ -1379,9 +1387,8 @@ impl BuildReport {
             let base_cost = group_base_costs.get(g_idx).copied().unwrap_or(0.0);
             let qty = part_groups.get(g_idx).map_or(1, |g| g.qty);
             let decay_mult = config.part_qty_decay.multiplier_for_qty(qty);
-            row.unit_price = ((base_cost * config.part_margin) * decay_mult
-                + row.addons_cost * config.part_margin)
-                .max(config.part_min_price);
+            let base_unit = ((base_cost * config.part_margin) * decay_mult).max(config.part_min_price);
+            row.unit_price = base_unit + row.addons_cost * config.part_margin;
         }
 
         // Consolidate quote lines per part prototype; always itemize each post-process / insert

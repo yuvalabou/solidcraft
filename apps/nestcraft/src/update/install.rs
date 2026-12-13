@@ -136,11 +136,17 @@ pub fn run(
     }
 
     let actual = sha256_file(&part).map_err(cleanup)?;
+    if progress.cancel.load(Ordering::Acquire) {
+        return Err(cleanup("cancelled".into()));
+    }
     if actual != expected {
         return Err(cleanup(format!(
             "{} failed SHA-256 verification (got {actual}, expected {expected}); deleted",
             asset.name
         )));
+    }
+    if progress.cancel.load(Ordering::Acquire) {
+        return Err(cleanup("cancelled".into()));
     }
 
     apply(method, &part).map_err(cleanup)

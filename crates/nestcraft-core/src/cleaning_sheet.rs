@@ -209,6 +209,13 @@ impl CleaningSheet {
                             existing.representative_transform = inst.transform;
                             existing.size_mm = size_mm;
                             existing.color_rgb = inst.color;
+                            let mut badges = eff_quoting.badges();
+                            badges.push(format!("×{} enclosed", sb.enclosed_count));
+                            existing.finishing_badges = badges;
+                            existing.shop_notes = eff_quoting.shop_notes.trim().to_owned();
+                            if let Some(q) = item_quotings.get_mut(idx) {
+                                *q = eff_quoting.clone();
+                            }
                         }
                     }
                     continue;

@@ -2955,3 +2955,21 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(fw_inst.group_id, Some(fw_group.id));
         assert_eq!(app.job.part(fw_inst.part_id).unwrap().name, "firewall");
     }
+
+    #[test]
+    fn locked_parts_ignore_nudge_move_and_drop_to_floor() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let iid = app.job.instances[0].id;
+        app.job.instances[0].set_translation([10.0, 20.0, 30.0]);
+        app.job.instances[0].locked = true;
+        app.select_instance(Some(iid));
+        let before = app.job.instances[0].translation();
+
+        app.nudge_selected([5.0, -5.0, 2.0]);
+        assert_eq!(app.job.instances[0].translation(), before);
+        app.apply_move_selection(false, [10.0, 0.0, 0.0]);
+        assert_eq!(app.job.instances[0].translation(), before);
+        app.drop_selected_to_floor();
+        assert_eq!(app.job.instances[0].translation(), before);
+    }

@@ -1,4 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use super::centered_modal_window;
 use crate::app::*;
@@ -18,7 +21,9 @@ pub(crate) struct QuoteSearchState {
     pub(crate) dirs: Vec<PathBuf>,
     pub(crate) results: Vec<QuoteFolderMatch>,
     pub(crate) dirty: bool,
+    pub(crate) dirty_since: Option<Instant>,
     pub(crate) generation: u64,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
     pub(crate) rx: Option<std::sync::mpsc::Receiver<(u64, Vec<QuoteFolderMatch>)>>,
 }
 
@@ -36,7 +41,7 @@ pub(crate) fn save_quote_search_dirs_to_dir(dir: &Path, dirs: &[PathBuf]) -> Res
     std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
     let json = serde_json::to_string_pretty(dirs)
         .map_err(|e| format!("Failed to serialize quote search dirs: {e}"))?;
-    std::fs::write(dir.join(QUOTE_SEARCH_DIRS_FILE), json)
+    write_bytes_atomic(&dir.join(QUOTE_SEARCH_DIRS_FILE), json.as_bytes())
         .map_err(|e| format!("Failed to save quote search dirs: {e}"))
 }
 
@@ -46,6 +51,15 @@ pub(crate) fn search_quote_order_dirs(
     query: &str,
     max_results: usize,
 ) -> Vec<QuoteFolderMatch> {
+    search_quote_order_dirs_cancellable(dirs, query, max_results, None)
+}
+
+fn search_quote_order_dirs_cancellable(
+    dirs: &[PathBuf],
+    query: &str,
+    max_results: usize,
+    cancel: Option<&AtomicBool>,
+) -> Vec<QuoteFolderMatch> {
     let tokens: Vec<String> = query
         .split_whitespace()
         .map(|s| s.to_ascii_lowercase())
@@ -53,10 +67,13 @@ pub(crate) fn search_quote_order_dirs(
         .collect();
     let mut matches = Vec::new();
     for root in dirs {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
         if !root.is_dir() {
             continue;
         }
-        collect_matching_folders(root, 0, 3, &tokens, max_results, &mut matches);
+        collect_matching_folders(root, 0, 3, &tokens, max_results, cancel, &mut matches);
         if matches.len() >= max_results {
             break;
         }
@@ -71,16 +88,20 @@ fn collect_matching_folders(
     max_depth: usize,
     tokens: &[String],
     max_results: usize,
+    cancel: Option<&AtomicBool>,
     out: &mut Vec<QuoteFolderMatch>,
 ) {
-    if depth >= max_depth || out.len() >= max_results {
+    if depth >= max_depth
+        || out.len() >= max_results
+        || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if out.len() >= max_results {
+        if out.len() >= max_results || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
         let path = entry.path();
@@ -98,7 +119,7 @@ fn collect_matching_folders(
                 nestc_files,
             });
         }
-        collect_matching_folders(&path, depth + 1, max_depth, tokens, max_results, out);
+        collect_matching_folders(&path, depth + 1, max_depth, tokens, max_results, cancel, out);
     }
 }
 
@@ -128,6 +149,10 @@ impl NestCraftApp {
 
     fn start_quote_search(&mut self, ctx: &egui::Context) {
         self.quote_search.dirty = false;
+        self.quote_search.dirty_since = None;
+        if let Some(prev_cancel) = self.quote_search.cancel.take() {
+            prev_cancel.store(true, Ordering::Relaxed);
+        }
         self.quote_search.generation = self.quote_search.generation.wrapping_add(1);
         let search_gen = self.quote_search.generation;
         if self.quote_search.dirs.is_empty() {
@@ -138,18 +163,24 @@ impl NestCraftApp {
         let dirs = self.quote_search.dirs.clone();
         let query = self.quote_search.query.clone();
         let ctx_bg = ctx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        self.quote_search.cancel = Some(cancel);
         let (tx, rx) = std::sync::mpsc::channel();
         self.quote_search.rx = Some(rx);
         if std::thread::Builder::new()
             .name("nestcraft-quote-search".into())
             .spawn(move || {
-                let res = search_quote_order_dirs(&dirs, &query, 80);
-                let _ = tx.send((search_gen, res));
-                ctx_bg.request_repaint();
+                let res = search_quote_order_dirs_cancellable(&dirs, &query, 80, Some(&cancel_bg));
+                if !cancel_bg.load(Ordering::Relaxed) {
+                    let _ = tx.send((search_gen, res));
+                    ctx_bg.request_repaint();
+                }
             })
             .is_err()
         {
             self.quote_search.rx = None;
+            self.quote_search.cancel = None;
             self.quote_search.results =
                 search_quote_order_dirs(&self.quote_search.dirs, &self.quote_search.query, 80);
         }
@@ -159,17 +190,19 @@ impl NestCraftApp {
         let Some(rx) = &self.quote_search.rx else {
             return;
         };
-        ctx.request_repaint();
+        ctx.request_repaint_after(Duration::from_millis(80));
         match rx.try_recv() {
             Ok((search_gen, results)) => {
                 if search_gen == self.quote_search.generation {
                     self.quote_search.results = results;
                     self.quote_search.rx = None;
+                    self.quote_search.cancel = None;
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.quote_search.rx = None;
+                self.quote_search.cancel = None;
             }
         }
     }
@@ -180,7 +213,15 @@ impl NestCraftApp {
         }
         self.poll_quote_search(ctx);
         if self.quote_search.dirty {
-            self.start_quote_search(ctx);
+            let ready = self
+                .quote_search
+                .dirty_since
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(150));
+            if ready {
+                self.start_quote_search(ctx);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
         }
         let mut open = self.quote_search.open;
         let mut add_dir = false;
@@ -201,9 +242,11 @@ impl NestCraftApp {
                     );
                     if resp.changed() {
                         self.quote_search.dirty = true;
+                        self.quote_search.dirty_since = Some(Instant::now());
                     }
                     if button(ui, "Refresh", Button::Small).clicked() {
                         self.quote_search.dirty = true;
+                        self.quote_search.dirty_since = None;
                     }
                 });
 

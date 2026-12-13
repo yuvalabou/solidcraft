@@ -196,16 +196,22 @@ impl NestCraftApp {
                 });
             });
 
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
         if changed {
             self.quoting_config.sync_flat_fees_from_post_processes();
             self.quoting_config = self.quoting_config.sanitized();
-            self.persist_quoting_config();
+            if !pointer_down {
+                self.persist_quoting_config();
+            }
             if self.report_dialog_open {
                 self.regenerate_report_preview();
             }
         }
         if close_now {
             open = false;
+        }
+        if !open {
+            self.persist_quoting_config();
         }
         self.quoting_db_dialog_open = open;
     }

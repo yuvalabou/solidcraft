@@ -1148,6 +1148,7 @@ fn place_single_item(
     tray_solid: &mut BitGrid3D,
     placed: &mut Vec<PlacedNeighbor>,
     placed_tray_solids: &mut Vec<TraySolidPart>,
+    oz_floor_cache: &mut HashMap<(CatalogKey, usize), usize>,
     parallel_pool: Option<&rayon::ThreadPool>,
     cancel: Option<&AtomicBool>,
     stop_and_apply: Option<&AtomicBool>,
@@ -1192,10 +1193,13 @@ fn place_single_item(
     let coarse_tray_ref: &CoarseGrid3D = coarse_tray;
     let tray_solid_ref: &BitGrid3D = tray_solid;
     let placed_tray_solids_ref: &[TraySolidPart] = placed_tray_solids;
+    let oz_floor_ref: &HashMap<(CatalogKey, usize), usize> = oz_floor_cache;
 
     let probe_indices: Vec<usize> = (0..catalog.len()).collect();
-    let shared_best_z_top = AtomicUsize::new(usize::MAX);
-    let shared_best_oz = AtomicUsize::new(usize::MAX);
+    let pack_best_z = |z_top: usize, oz: usize| -> u64 {
+        ((z_top.min(u32::MAX as usize) as u64) << 32) | (oz.min(u32::MAX as usize) as u64)
+    };
+    let shared_best_key = std::sync::atomic::AtomicU64::new(u64::MAX);
     let deadline_hit = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
 
     struct OrientEvalOutcome {
@@ -1234,7 +1238,10 @@ fn place_single_item(
 
         let ox_min = (env.tray_pad[0] as isize - s_lo[0] as isize).max(0) as usize;
         let oy_min = (env.tray_pad[1] as isize - s_lo[1] as isize).max(0) as usize;
-        let oz_min = (env.tray_pad[2] as isize - s_lo[2] as isize).max(0) as usize;
+        let oz_min = (env.tray_pad[2] as isize - s_lo[2] as isize)
+            .max(0)
+            .max(oz_floor_ref.get(&(item.catalog_key, orient_idx)).copied().unwrap_or(0) as isize)
+            as usize;
         let ox_max = (env.tray_pad[0] + env.usable_nx)
             .saturating_sub(s_hi[0])
             .min(env.tray_nx.saturating_sub(entry.clearance_mask.nx));
@@ -1248,8 +1255,8 @@ fn place_single_item(
             return empty_orient;
         }
 
-        let cur_shared_z = shared_best_z_top.load(Ordering::Relaxed);
-        if cur_shared_z < usize::MAX && oz_min + s_hi[2] > cur_shared_z {
+        let cur_shared_key = shared_best_key.load(Ordering::Relaxed);
+        if cur_shared_key < u64::MAX && pack_best_z(oz_min + s_hi[2], oz_min) > cur_shared_key {
             return empty_orient;
         }
 
@@ -1277,11 +1284,9 @@ fn place_single_item(
                 break;
             }
             let z_top = oz + s_hi[2];
-            let cur_best_z = shared_best_z_top.load(Ordering::Relaxed);
-            if cur_best_z < usize::MAX && z_top > cur_best_z {
-                break;
-            }
-            if z_top == cur_best_z && oz > shared_best_oz.load(Ordering::Relaxed) {
+            let cand_key = pack_best_z(z_top, oz);
+            let cur_best_key = shared_best_key.load(Ordering::Relaxed);
+            if cur_best_key < u64::MAX && cand_key > cur_best_key {
                 break;
             }
 
@@ -1388,12 +1393,7 @@ fn place_single_item(
                     }
 
                     // First-Fit win for this orientation!
-                    let prev_z = shared_best_z_top.fetch_min(z_top, Ordering::Relaxed);
-                    if z_top < prev_z {
-                        shared_best_oz.store(oz, Ordering::Relaxed);
-                    } else if z_top == prev_z {
-                        shared_best_oz.fetch_min(oz, Ordering::Relaxed);
-                    }
+                    shared_best_key.fetch_min(pack_best_z(z_top, oz), Ordering::Relaxed);
                     let solid_aabb = [
                         [ox + s_lo[0], oy + s_lo[1], oz + s_lo[2]],
                         [ox + s_hi[0], oy + s_hi[1], oz + s_hi[2]],
@@ -1455,6 +1455,10 @@ fn place_single_item(
     if let Some(winner) = best {
         let entry = &catalog[winner.orient_idx];
         let [ox, oy, oz] = winner.origin;
+        let floor_entry = oz_floor_cache
+            .entry((item.catalog_key, winner.orient_idx))
+            .or_insert(0);
+        *floor_entry = (*floor_entry).max(oz);
         tray_clearance.stamp_at(&entry.clearance_mask, ox, oy, oz);
         coarse_tray.update_from_stamp(tray_clearance, &entry.clearance_mask, ox, oy, oz);
         tray_solid.stamp_at(&entry.solid_mask, ox, oy, oz);
@@ -2217,6 +2221,7 @@ pub fn nest_3d_with_callbacks(
         let mut total_placed_vol_mm3 = fixed_vol_mm3;
         let mut interlock_rejections = 0_usize;
         let mut stopped = false;
+        let mut oz_floor_cache: HashMap<(CatalogKey, usize), usize> = HashMap::new();
 
         for (step_idx, &item_pos) in perm.iter().enumerate() {
             let done_now = stage1_steps_done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2241,6 +2246,7 @@ pub fn nest_3d_with_callbacks(
                 &mut tray_solid,
                 &mut placed,
                 &mut placed_tray_solids,
+                &mut oz_floor_cache,
                 item_pool,
                 cancel,
                 stop_and_apply,
@@ -2668,8 +2674,14 @@ pub fn nest_3d_with_callbacks(
 
     let exact_gate_repairs = gate_repairs.len();
     if !gate_repairs.is_empty() {
-        place_overflow_strip(&gate_repairs, &mut applied_tf, job, cfg, bx1, by0, by1);
-        for &idx in &gate_repairs {
+        let all_overflow_indices: Vec<usize> = scope
+            .movable_indices
+            .iter()
+            .copied()
+            .filter(|&idx| job.instances.get(idx).is_some_and(|i| overflow_id_set.contains(&i.id)))
+            .collect();
+        place_overflow_strip(&all_overflow_indices, &mut applied_tf, job, cfg, bx1, by0, by1);
+        for &idx in &all_overflow_indices {
             if let (Some(inst), Some(tf)) = (job.instances.get_mut(idx), applied_tf.get(&idx).copied()) {
                 inst.transform = tf;
             }

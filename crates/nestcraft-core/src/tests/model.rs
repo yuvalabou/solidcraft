@@ -537,3 +537,41 @@ fn bed_metrics_only_counts_visible_on_bed_instances() {
     assert_eq!(m2.outside_count, 2);
     assert_eq!(m2.hidden_count, 1);
 }
+
+#[test]
+fn euler_deg_gimbal_lock_and_scale_preserves_quoting_and_grid_cap() {
+    let tf = transform_from_translation_euler_deg([0.0; 3], [30.0, 90.0, 0.0]);
+    let inst = PartInstance {
+        id: InstanceId(1),
+        part_id: PartId(1),
+        transform: tf,
+        constraint: RotationConstraint::Free,
+        locked: false,
+        hidden: false,
+        transparent: false,
+        color: None,
+        group_id: None,
+        quoting: None,
+    };
+    let [rx, ry, _rz] = inst.euler_deg();
+    assert!((rx - 30.0).abs() < 1e-3, "expected rx ~30°, got {rx}");
+    assert!((ry - 90.0).abs() < 1e-3, "expected ry ~90°, got {ry}");
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Box", unit_cube());
+    if let Some(p) = job.parts.iter_mut().find(|p| p.id == pid) {
+        p.quoting.amt_blast = true;
+        p.default_constraint = RotationConstraint::ZOnly;
+    }
+    let iid = job.add_instance(pid, IDENTITY_TRANSFORM).unwrap();
+    // Huge max_new_sets must not panic with capacity overflow.
+    let duped = job
+        .duplicate_instances_grid(&[iid], [2, 1, 1], [1.0; 3], Some(usize::MAX))
+        .unwrap();
+    assert_eq!(duped.len(), 1);
+    // Scaling must preserve prototype quoting and default_constraint.
+    let new_pid = job.scale_instance(iid, [1.5, 1.5, 1.5]).unwrap();
+    let new_proto = job.part(new_pid).unwrap();
+    assert!(new_proto.quoting.amt_blast);
+    assert_eq!(new_proto.default_constraint, RotationConstraint::ZOnly);
+}

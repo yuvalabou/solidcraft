@@ -304,7 +304,17 @@ impl Memo {
     pub fn save_to_dir(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create dir: {e}"))?;
         let json = serde_json::to_string_pretty(self).map_err(|e| format!("serialize: {e}"))?;
-        std::fs::write(dir.join(UPDATE_MEMO_FILE), json).map_err(|e| format!("write: {e}"))
+        let dest = dir.join(UPDATE_MEMO_FILE);
+        let tmp = dir.join(format!("{UPDATE_MEMO_FILE}.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&dest);
+            if let Err(e2) = std::fs::rename(&tmp, &dest) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("rename: {e} / {e2}"));
+            }
+        }
+        Ok(())
     }
 
     pub fn due(&self, now: f64, at_launch: bool) -> bool {
@@ -585,12 +595,23 @@ impl Updater {
             return;
         }
         let kind = self.kind().clone();
-        let allow_http = self.memo.custom_feed_url.is_some() || self.feed_file.is_some();
+        let allow_http = self.feed_file.is_some()
+            || self
+                .memo
+                .custom_feed_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|u| u.starts_with("http://"));
         let progress = Arc::new(install::Progress::default());
         let (tx, rx) = std::sync::mpsc::channel();
         self.installed = None;
         self.job = Some((rx, progress.clone()));
-        let staging = std::env::temp_dir().join("nestcraft-update");
+        static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let staging = std::env::temp_dir().join(format!(
+            "nestcraft-update-{}-{seq}",
+            std::process::id()
+        ));
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("nestcraft-update-install".into())
@@ -617,9 +638,8 @@ impl Updater {
         if let Some((_, progress)) = &self.job {
             progress
                 .cancel
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+                .store(true, std::sync::atomic::Ordering::Release);
         }
-        self.job = None;
         self.installed = None;
     }
 
@@ -676,7 +696,8 @@ fn fetch_latest(
         return Release::parse_single(&body, Some("http://localhost/")).map(Some);
     }
     if let Some(url) = custom_url {
-        let body = http::get(url, true)?;
+        let allow_http = url.trim().starts_with("http://");
+        let body = http::get(url, allow_http)?;
         return Release::parse_single(&body, Some(url)).map(Some);
     }
     let body = http::get(RELEASES_API, false)?;

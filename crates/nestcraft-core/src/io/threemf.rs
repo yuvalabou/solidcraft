@@ -14,7 +14,9 @@ use crate::model::{BuildJob, IDENTITY_TRANSFORM, Transform3x4, TriMesh};
 use crate::{NestCraftError, Result};
 
 const MAX_3MF_XML_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_3MF_TOTAL_XML_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_3MF_COMPONENT_DEPTH: usize = 64;
+const MAX_3MF_ITEMS: usize = 100_000;
 
 /// One object + placement extracted from a 3MF archive.
 #[derive(Debug, Clone)]
@@ -34,7 +36,8 @@ pub fn read_threemf(bytes: &[u8]) -> Result<Vec<ThreeMfLoadedItem>> {
 
     let root_path = find_root_model_path(&mut archive)?;
     let mut model_cache: HashMap<String, ParsedModel> = HashMap::new();
-    let root_xml = read_zip_text(&mut archive, &root_path)?;
+    let mut total_xml_bytes = 0_u64;
+    let root_xml = read_zip_text(&mut archive, &root_path, &mut total_xml_bytes)?;
     let root_model = parse_model_xml(&root_xml)?;
     model_cache.insert(normalize_part_path(&root_path), root_model.clone());
 
@@ -46,7 +49,7 @@ pub fn read_threemf(bytes: &[u8]) -> Result<Vec<ThreeMfLoadedItem>> {
             .as_deref()
             .map(normalize_part_path)
             .unwrap_or_else(|| normalize_part_path(&root_path));
-        ensure_model_cached(&model_key, &mut archive, &mut model_cache)?;
+        ensure_model_cached(&model_key, &mut archive, &mut model_cache, &mut total_xml_bytes)?;
         if let Some(model) = model_cache.get(&model_key).cloned() {
             collect_object_meshes(
                 &model,
@@ -55,6 +58,7 @@ pub fn read_threemf(bytes: &[u8]) -> Result<Vec<ThreeMfLoadedItem>> {
                 build_item.transform,
                 &mut archive,
                 &mut model_cache,
+                &mut total_xml_bytes,
                 &mut active,
                 0,
                 &mut items,
@@ -138,9 +142,10 @@ fn ensure_model_cached(
     path: &str,
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     cache: &mut HashMap<String, ParsedModel>,
+    total_xml_bytes: &mut u64,
 ) -> Result<()> {
     if !cache.contains_key(path) {
-        let xml = read_zip_text(archive, path)?;
+        let xml = read_zip_text(archive, path, total_xml_bytes)?;
         let parsed = parse_model_xml(&xml)?;
         cache.insert(path.to_owned(), parsed);
     }
@@ -155,6 +160,7 @@ fn collect_object_meshes(
     parent_xform: Transform3x4,
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     cache: &mut HashMap<String, ParsedModel>,
+    total_xml_bytes: &mut u64,
     active: &mut HashSet<(String, u32)>,
     depth: usize,
     out: &mut Vec<ThreeMfLoadedItem>,
@@ -176,6 +182,11 @@ fn collect_object_meshes(
             return Ok(());
         };
         if let Some(mesh) = &obj.mesh {
+            if out.len() >= MAX_3MF_ITEMS {
+                return Err(NestCraftError::InvalidInput(format!(
+                    "3MF expanded item count exceeds limit ({MAX_3MF_ITEMS})"
+                )));
+            }
             out.push(ThreeMfLoadedItem {
                 name: obj.name.clone(),
                 mesh: mesh.clone(),
@@ -188,8 +199,13 @@ fn collect_object_meshes(
                 .as_deref()
                 .map(normalize_part_path)
                 .unwrap_or_else(|| current_path.to_owned());
-            ensure_model_cached(&target_path, archive, cache)?;
+            ensure_model_cached(&target_path, archive, cache, total_xml_bytes)?;
             let child_xform = mul_3x4(&parent_xform, &comp.transform);
+            if !child_xform.iter().flatten().all(|v| v.is_finite()) {
+                return Err(NestCraftError::InvalidInput(
+                    "composed 3MF component transform is non-finite".to_owned(),
+                ));
+            }
             if let Some(target_model) = cache.get(&target_path).cloned() {
                 collect_object_meshes(
                     &target_model,
@@ -198,6 +214,7 @@ fn collect_object_meshes(
                     child_xform,
                     archive,
                     cache,
+                    total_xml_bytes,
                     active,
                     depth + 1,
                     out,
@@ -233,22 +250,41 @@ fn normalize_part_path(path: &str) -> String {
     path.trim_start_matches('/').to_owned()
 }
 
-fn read_zip_text(archive: &mut ZipArchive<Cursor<&[u8]>>, path: &str) -> Result<String> {
+fn read_zip_text(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    path: &str,
+    total_xml_bytes: &mut u64,
+) -> Result<String> {
     let norm = normalize_part_path(path);
     let file = archive
         .by_name(&norm)
         .map_err(|e| NestCraftError::InvalidInput(format!("missing 3MF part '{norm}': {e}")))?;
+    let remaining = MAX_3MF_TOTAL_XML_BYTES.saturating_sub(*total_xml_bytes);
+    let cap = MAX_3MF_XML_BYTES.min(remaining);
     let mut buf = Vec::new();
-    file.take(MAX_3MF_XML_BYTES + 1)
+    file.take(cap.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| NestCraftError::InvalidInput(format!("unreadable 3MF part '{norm}': {e}")))?;
-    if (buf.len() as u64) > MAX_3MF_XML_BYTES {
+    if (buf.len() as u64) > cap {
         return Err(NestCraftError::InvalidInput(format!(
-            "3MF part '{norm}' exceeds size limit ({MAX_3MF_XML_BYTES} bytes)"
+            "3MF part '{norm}' exceeds XML size limit"
         )));
     }
+    *total_xml_bytes = total_xml_bytes.saturating_add(buf.len() as u64);
     String::from_utf8(buf)
         .map_err(|e| NestCraftError::InvalidInput(format!("3MF part '{norm}' is not valid UTF-8: {e}")))
+}
+
+fn unit_scale_to_mm(unit: &str) -> f32 {
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "micron" => 0.001,
+        "millimeter" | "" => 1.0,
+        "centimeter" => 10.0,
+        "inch" => 25.4,
+        "foot" => 304.8,
+        "meter" => 1000.0,
+        _ => 1.0,
+    }
 }
 
 fn parse_model_xml(xml: &str) -> Result<ParsedModel> {
@@ -257,6 +293,7 @@ fn parse_model_xml(xml: &str) -> Result<ParsedModel> {
 
     let mut objects: HashMap<u32, ParsedObject> = HashMap::new();
     let mut build_items = Vec::new();
+    let mut unit_scale = 1.0_f32;
 
     let mut cur_obj_id: Option<u32> = None;
     let mut cur_obj_name = String::new();
@@ -267,10 +304,23 @@ fn parse_model_xml(xml: &str) -> Result<ParsedModel> {
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let is_empty = matches!(ev, Event::Empty(_));
+                let (Event::Start(ref e) | Event::Empty(ref e)) = ev else {
+                    continue;
+                };
                 let local = e.local_name();
                 match local.as_ref() {
-                    b"object" => {
+                    b"model" => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == b"unit"
+                                && let Ok(u) = std::str::from_utf8(&attr.value)
+                            {
+                                unit_scale = unit_scale_to_mm(u);
+                            }
+                        }
+                    }
+                    b"object" if !is_empty => {
                         let mut id: Option<u32> = None;
                         let mut name = None;
                         for attr in e.attributes().flatten() {
@@ -288,46 +338,62 @@ fn parse_model_xml(xml: &str) -> Result<ParsedModel> {
                             cur_components.clear();
                         }
                     }
-                    b"mesh" => {
+                    b"mesh" if !is_empty => {
                         in_mesh = true;
                     }
                     b"vertex" if in_mesh => {
-                        let mut x = 0.0_f32;
-                        let mut y = 0.0_f32;
-                        let mut z = 0.0_f32;
+                        let mut x: Option<f32> = None;
+                        let mut y: Option<f32> = None;
+                        let mut z: Option<f32> = None;
                         for attr in e.attributes().flatten() {
                             let val = std::str::from_utf8(&attr.value).ok().and_then(|s| s.parse::<f32>().ok());
                             match attr.key.local_name().as_ref() {
-                                b"x" => if let Some(v) = val { x = v; },
-                                b"y" => if let Some(v) = val { y = v; },
-                                b"z" => if let Some(v) = val { z = v; },
+                                b"x" => x = val,
+                                b"y" => y = val,
+                                b"z" => z = val,
                                 _ => {}
                             }
                         }
-                        cur_positions.push([x, y, z]);
+                        let (Some(x), Some(y), Some(z)) = (x, y, z) else {
+                            return Err(NestCraftError::InvalidInput(
+                                "3MF <vertex> missing or invalid x/y/z coordinate".to_owned(),
+                            ));
+                        };
+                        cur_positions.push([x * unit_scale, y * unit_scale, z * unit_scale]);
                     }
                     b"triangle" if in_mesh => {
-                        let mut v1 = 0_u32;
-                        let mut v2 = 0_u32;
-                        let mut v3 = 0_u32;
+                        let mut v1: Option<u32> = None;
+                        let mut v2: Option<u32> = None;
+                        let mut v3: Option<u32> = None;
                         for attr in e.attributes().flatten() {
                             let val = std::str::from_utf8(&attr.value).ok().and_then(|s| s.parse::<u32>().ok());
                             match attr.key.local_name().as_ref() {
-                                b"v1" => if let Some(v) = val { v1 = v; },
-                                b"v2" => if let Some(v) = val { v2 = v; },
-                                b"v3" => if let Some(v) = val { v3 = v; },
+                                b"v1" => v1 = val,
+                                b"v2" => v2 = val,
+                                b"v3" => v3 = val,
                                 _ => {}
                             }
                         }
+                        let (Some(v1), Some(v2), Some(v3)) = (v1, v2, v3) else {
+                            return Err(NestCraftError::InvalidInput(
+                                "3MF <triangle> missing or invalid v1/v2/v3 index".to_owned(),
+                            ));
+                        };
                         cur_indices.push([v1, v2, v3]);
                     }
                     b"component" if cur_obj_id.is_some() => {
-                        if let Some(obj_ref) = parse_object_ref(e)? {
+                        if let Some(mut obj_ref) = parse_object_ref(e)? {
+                            obj_ref.transform[0][3] *= unit_scale;
+                            obj_ref.transform[1][3] *= unit_scale;
+                            obj_ref.transform[2][3] *= unit_scale;
                             cur_components.push(obj_ref);
                         }
                     }
                     b"item" => {
-                        if let Some(obj_ref) = parse_object_ref(e)? {
+                        if let Some(mut obj_ref) = parse_object_ref(e)? {
+                            obj_ref.transform[0][3] *= unit_scale;
+                            obj_ref.transform[1][3] *= unit_scale;
+                            obj_ref.transform[2][3] *= unit_scale;
                             build_items.push(obj_ref);
                         }
                     }

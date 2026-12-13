@@ -66,3 +66,30 @@ fn classifies_completed_partial_and_not_started_and_builds_reprint_job() {
     assert_eq!(sheet.total_instances, 1);
     assert_eq!(sheet.items[0].name, "Cube10");
 }
+
+#[test]
+fn build_reprint_job_preserves_quoting_groups_locks_and_metadata() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    job.metadata.order_number = "JOB-42".to_owned();
+    let gid = job.create_group("Batch A");
+    let pid = job.add_part("Bracket", cube_mesh(10.0));
+    if let Some(p) = job.parts.iter_mut().find(|p| p.id == pid) {
+        p.quoting.amt_blast = true;
+    }
+    let iid = job
+        .add_instance(pid, [[1.0, 0.0, 0.0, 20.0], [0.0, 1.0, 0.0, 20.0], [0.0, 0.0, 1.0, 20.0]])
+        .expect("inst");
+    if let Some(inst) = job.instances.iter_mut().find(|i| i.id == iid) {
+        inst.locked = true;
+        inst.group_id = Some(gid);
+    }
+
+    let reprint = build_reprint_job(&job, 10.0);
+    assert_eq!(reprint.metadata.order_number, "JOB-42");
+    assert_eq!(reprint.groups.len(), 1);
+    assert_eq!(reprint.groups[0].name, "Batch A");
+    assert_eq!(reprint.instances.len(), 1);
+    assert!(reprint.instances[0].locked);
+    assert_eq!(reprint.instances[0].group_id, Some(reprint.groups[0].id));
+    assert!(reprint.parts[0].quoting.amt_blast);
+}

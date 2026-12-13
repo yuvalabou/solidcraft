@@ -289,17 +289,6 @@ impl NestCraftApp {
                 status_line(ui, err, StatusTone::Error);
             }
 
-            row(ui, "Z Risk Warning", |ui| {
-                ui.checkbox(&mut self.custom_machine.z_warning_enabled, "Enabled");
-                if self.custom_machine.z_warning_enabled {
-                    ui.add(
-                        egui::DragValue::new(&mut self.custom_machine.z_warning_threshold_mm)
-                            .range(10.0..=2000.0)
-                            .speed(1.0)
-                            .suffix(" mm"),
-                    );
-                }
-            });
             ui.separator();
             ui.horizontal(|ui| {
                 if button(ui, "Export to Folder...", Button::Primary).clicked() {
@@ -328,7 +317,7 @@ impl NestCraftApp {
                 Ok(()) => {
                     self.export_stl.collision_error = None;
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        match self.export_individual_stls(&dir) {
+                        match self.export_individual_stls_verified(&dir) {
                             Ok(n) => {
                                 self.status = format!("Exported {n} STL file(s) to {}", dir.display());
                                 self.export_stl.open = false;
@@ -370,17 +359,6 @@ impl NestCraftApp {
             );
             ui.add_space(4.0);
             ui.label("Keep the imported model location, or reset Z = 0 while keeping XY?");
-            row(ui, "Z Risk Warning", |ui| {
-                ui.checkbox(&mut self.custom_machine.z_warning_enabled, "Enabled");
-                if self.custom_machine.z_warning_enabled {
-                    ui.add(
-                        egui::DragValue::new(&mut self.custom_machine.z_warning_threshold_mm)
-                            .range(10.0..=2000.0)
-                            .speed(1.0)
-                            .suffix(" mm"),
-                    );
-                }
-            });
             ui.separator();
             ui.horizontal(|ui| {
                 if button(ui, "Reset Z = 0 (Keep XY)", Button::Primary).clicked() {

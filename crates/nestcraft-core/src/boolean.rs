@@ -177,6 +177,38 @@ pub fn mesh_boolean_local(part: &TriMesh, tool: &TriMesh, op: BooleanOp) -> Resu
     }
 
     if local_part.is_empty() || local_tool.is_empty() {
+        if aabbs_overlap(part_aabb, tool_aabb) {
+            let tool_in_part = tool.positions.first().is_some_and(|&tp| {
+                let part_bvh = MeshBvh::build(part);
+                part_bvh.point_inside_3ray(part, tp)
+            });
+            let part_in_tool = !tool_in_part
+                && part.positions.first().is_some_and(|&pp| {
+                    let tool_bvh = MeshBvh::build(tool);
+                    tool_bvh.point_inside_3ray(tool, pp)
+                });
+            if tool_in_part {
+                return match op {
+                    BooleanOp::Union => Ok(part.clone()),
+                    BooleanOp::Intersection => Ok(tool.clone()),
+                    BooleanOp::Difference => {
+                        let flipped_indices: Vec<[u32; 3]> =
+                            tool.indices.iter().map(|&[a, b, c]| [a, c, b]).collect();
+                        let flipped_tool = TriMesh::from_indexed(tool.positions.clone(), flipped_indices)?;
+                        merge_meshes_fast(part, &flipped_tool)
+                    }
+                };
+            }
+            if part_in_tool {
+                return match op {
+                    BooleanOp::Union => Ok(tool.clone()),
+                    BooleanOp::Intersection => Ok(part.clone()),
+                    BooleanOp::Difference => Err(NestCraftError::InvalidInput(
+                        "Boolean difference removed the entire part".to_owned(),
+                    )),
+                };
+            }
+        }
         return match op {
             BooleanOp::Difference => Ok(part.clone()),
             BooleanOp::Union => merge_meshes_fast(part, tool),

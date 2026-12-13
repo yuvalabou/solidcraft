@@ -1053,7 +1053,7 @@ impl NestCraftApp {
                 self.view_bar_rect = None;
             }
 
-            let faulty_ids = self.faulty_placed_instance_ids();
+            let faulty_ids = self.faulty_placed_instance_ids_cached();
             if !isolated_view && !faulty_ids.is_empty() && rect.width() >= 180.0 && rect.height() >= 120.0 {
                 let badge_max_rect = egui::Rect::from_min_max(
                     rect.right_bottom() - egui::vec2(220.0, 52.0),

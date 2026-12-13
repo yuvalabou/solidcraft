@@ -421,6 +421,9 @@ fn eval_function(name: &str, args: &[f64]) -> std::result::Result<f64, String> {
         "floor" if args.len() == 1 => Ok(args[0].floor()),
         "abs" if args.len() == 1 => Ok(args[0].abs()),
         "clamp" if args.len() == 3 => {
+            if args.iter().any(|v| !v.is_finite()) {
+                return Err("Non-finite argument to 'clamp'".to_owned());
+            }
             let lo = args[1].min(args[2]);
             let hi = args[1].max(args[2]);
             Ok(args[0].clamp(lo, hi))

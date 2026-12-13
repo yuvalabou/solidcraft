@@ -488,11 +488,8 @@ impl NestCraftApp {
                                 if icon_label_button(ui, "Drop Z=0", "sls_orient_lock", self.selected.is_some(), false)
                                     .backing_on_hover_text("Drop selected part to the build floor (Ctrl+Down)")
                                     .clicked()
-                                    && let Some(sel) = self.selected
-                                    && self.job.drop_instance_to_floor(sel)
                                 {
-                                    self.mark_dirty();
-                                    self.status = "Dropped part to Z = 0".to_owned();
+                                    self.drop_selected_to_floor();
                                 }
                                 if icon_label_button(ui, "Delete", "delete", self.selected.is_some(), true)
                                     .backing_on_hover_text("Remove selected instance from build (Del)")

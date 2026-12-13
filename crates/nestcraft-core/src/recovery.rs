@@ -171,8 +171,10 @@ pub fn build_reprint_job(source: &BuildJob, failed_z_mm: f32) -> BuildJob {
     out.min_z_mm = source.min_z_mm;
     out.bed_origin = source.bed_origin;
     out.material_id = source.material_id.clone();
+    out.metadata = source.metadata.clone();
     out.no_build_zone = source.no_build_zone.clone();
 
+    let mut group_map: HashMap<crate::model::GroupId, crate::model::GroupId> = HashMap::new();
     let mut part_map: HashMap<PartId, PartId> = HashMap::new();
     for inst in &source.instances {
         if !reprint_ids.contains(&inst.id) {
@@ -181,15 +183,35 @@ pub fn build_reprint_job(source: &BuildJob, failed_z_mm: f32) -> BuildJob {
         let Some(proto) = source.part(inst.part_id) else {
             continue;
         };
-        let new_pid = *part_map
-            .entry(proto.id)
-            .or_insert_with(|| out.add_part(proto.name.clone(), proto.mesh.clone()));
+        let new_pid = *part_map.entry(proto.id).or_insert_with(|| {
+            let pid = out.add_part(proto.name.clone(), proto.mesh.clone());
+            if let Some(new_proto) = out.parts.iter_mut().find(|p| p.id == pid) {
+                new_proto.default_constraint = proto.default_constraint;
+                new_proto.quoting = proto.quoting.clone();
+            }
+            pid
+        });
+        let new_gid = inst.group_id.and_then(|old_gid| {
+            if let Some(&mapped) = group_map.get(&old_gid) {
+                return Some(mapped);
+            }
+            let src_grp = source.groups.iter().find(|g| g.id == old_gid)?;
+            let gid = out.create_group(src_grp.name.clone());
+            if let Some(new_grp) = out.groups.iter_mut().find(|g| g.id == gid) {
+                new_grp.hidden = src_grp.hidden;
+            }
+            group_map.insert(old_gid, gid);
+            Some(gid)
+        });
         if let Ok(new_iid) = out.add_instance(new_pid, inst.transform)
             && let Some(new_inst) = out.instances.iter_mut().find(|i| i.id == new_iid)
         {
             new_inst.constraint = inst.constraint;
             new_inst.color = inst.color;
             new_inst.transparent = inst.transparent;
+            new_inst.locked = inst.locked;
+            new_inst.group_id = new_gid;
+            new_inst.quoting = inst.quoting.clone();
         }
     }
     out

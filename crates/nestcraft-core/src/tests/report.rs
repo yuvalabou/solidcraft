@@ -642,6 +642,7 @@ fn formula_template_and_custom_expression_eval_and_fallback() {
     // Hostile / invalid expression never panics and falls back to Standard.
     assert!(validate_formula("1 / 0").is_err());
     assert!(validate_formula("unknown_var + 1").is_err());
+    assert!(eval_formula("clamp(1, 10^308*10 - 10^308*10, 10^308*10 - 10^308*10)", &ctx).is_err());
     let fallback = FormulaTemplate::Custom("1 / 0".to_owned()).evaluate(&ctx);
     assert!((fallback - 70.0).abs() < 1e-9);
 }

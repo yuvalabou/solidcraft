@@ -2634,9 +2634,18 @@ fn bvh_clearance_violation_rec(
                         return true;
                     }
                 } else {
-                    let dx = if req_xy > 1e-4 { (pa[0] - pb[0]) / req_xy } else { 0.0 };
-                    let dy = if req_xy > 1e-4 { (pa[1] - pb[1]) / req_xy } else { 0.0 };
-                    let dz = if req_z > 1e-4 { (pa[2] - pb[2]) / req_z } else { 0.0 };
+                    let adx = (pa[0] - pb[0]).abs();
+                    let ady = (pa[1] - pb[1]).abs();
+                    let adz = (pa[2] - pb[2]).abs();
+                    if req_xy <= 1e-4 && (adx > 1e-3 || ady > 1e-3) {
+                        continue;
+                    }
+                    if req_z <= 1e-4 && adz > 1e-3 {
+                        continue;
+                    }
+                    let dx = if req_xy > 1e-4 { adx / req_xy } else { 0.0 };
+                    let dy = if req_xy > 1e-4 { ady / req_xy } else { 0.0 };
+                    let dz = if req_z > 1e-4 { adz / req_z } else { 0.0 };
                     if (dx * dx + dy * dy + dz * dz) <= 1.0 + 1e-3 {
                         return true;
                     }

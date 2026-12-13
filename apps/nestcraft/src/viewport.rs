@@ -1691,9 +1691,13 @@ pub fn intersect_vertical_plane(
 fn ray_pick_mesh(origin: [f32; 3], dir: [f32; 3], mesh: &TriMesh) -> Option<(f32, usize)> {
     let mut best: Option<(f32, usize)> = None;
     for (tri_i, tri) in mesh.indices.iter().enumerate() {
-        let a = mesh.positions[tri[0] as usize];
-        let b = mesh.positions[tri[1] as usize];
-        let c = mesh.positions[tri[2] as usize];
+        let (Some(&a), Some(&b), Some(&c)) = (
+            mesh.positions.get(tri[0] as usize),
+            mesh.positions.get(tri[1] as usize),
+            mesh.positions.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
         if let Some(t) = ray_triangle_intersect(origin, dir, a, b, c)
             && best.is_none_or(|(best_t, _)| t < best_t)
         {
@@ -1776,7 +1780,8 @@ pub fn pick_face(
     ];
     let world_point = transform_point(&inst.transform, local_hit);
     let local_n = proto.mesh.tri_normals.get(hit_tri).copied().unwrap_or([0.0, 0.0, 1.0]);
-    let hit_v0 = proto.mesh.positions[proto.mesh.indices[hit_tri][0] as usize];
+    let hit_tri_idx = *proto.mesh.indices.get(hit_tri)?;
+    let hit_v0 = *proto.mesh.positions.get(hit_tri_idx[0] as usize)?;
     let hit_d = local_n[0] * hit_v0[0] + local_n[1] * hit_v0[1] + local_n[2] * hit_v0[2];
 
     let mut world_tris = Vec::new();
@@ -1786,23 +1791,35 @@ pub fn pick_face(
         if dot < 0.998 {
             continue;
         }
-        let v0 = proto.mesh.positions[tri[0] as usize];
+        let (Some(&v0), Some(&v1), Some(&v2)) = (
+            proto.mesh.positions.get(tri[0] as usize),
+            proto.mesh.positions.get(tri[1] as usize),
+            proto.mesh.positions.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
         let d = local_n[0] * v0[0] + local_n[1] * v0[1] + local_n[2] * v0[2];
         if (d - hit_d).abs() > 0.05 {
             continue;
         }
         world_tris.push([
             transform_point(&inst.transform, v0),
-            transform_point(&inst.transform, proto.mesh.positions[tri[1] as usize]),
-            transform_point(&inst.transform, proto.mesh.positions[tri[2] as usize]),
+            transform_point(&inst.transform, v1),
+            transform_point(&inst.transform, v2),
         ]);
     }
     if world_tris.is_empty() {
-        let tri = proto.mesh.indices[hit_tri];
+        let (Some(&v0), Some(&v1), Some(&v2)) = (
+            proto.mesh.positions.get(hit_tri_idx[0] as usize),
+            proto.mesh.positions.get(hit_tri_idx[1] as usize),
+            proto.mesh.positions.get(hit_tri_idx[2] as usize),
+        ) else {
+            return None;
+        };
         world_tris.push([
-            transform_point(&inst.transform, proto.mesh.positions[tri[0] as usize]),
-            transform_point(&inst.transform, proto.mesh.positions[tri[1] as usize]),
-            transform_point(&inst.transform, proto.mesh.positions[tri[2] as usize]),
+            transform_point(&inst.transform, v0),
+            transform_point(&inst.transform, v1),
+            transform_point(&inst.transform, v2),
         ]);
     }
     let m = &inst.transform;
@@ -2150,10 +2167,17 @@ pub fn append_firewall_preview(
         let pos = &cand.mesh.positions;
         let norms = &cand.mesh.tri_normals;
         for (ti, &[ia, ib, ic]) in cand.mesh.indices.iter().enumerate() {
+            let (Some(&pa), Some(&pb), Some(&pc)) = (
+                pos.get(ia as usize),
+                pos.get(ib as usize),
+                pos.get(ic as usize),
+            ) else {
+                continue;
+            };
             let n = norms.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
-            scene.trans_tri(pos[ia as usize], n, fill_col);
-            scene.trans_tri(pos[ib as usize], n, fill_col);
-            scene.trans_tri(pos[ic as usize], n, fill_col);
+            scene.trans_tri(pa, n, fill_col);
+            scene.trans_tri(pb, n, fill_col);
+            scene.trans_tri(pc, n, fill_col);
         }
 
         let [bmin, bmax] = cand.bounds;

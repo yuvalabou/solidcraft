@@ -598,6 +598,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) thermal_cloud_visible: bool,
     pub(crate) show_z_warning_zone: bool,
     pub(crate) thermal_report: Option<nestcraft_core::thermal::ThermalMapReport>,
+    pub(crate) thermal_dirty: bool,
     pub(crate) collision_check_active: bool,
     pub(crate) collision_cache: nestcraft_core::collision::CollisionCache,
     pub(crate) collision_report: Option<nestcraft_core::collision::CollisionReport>,
@@ -882,7 +883,7 @@ pub(crate) fn save_machine_presets_to_dir(
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     let json = serde_json::to_string_pretty(presets).map_err(|e| format!("Serialize error: {e}"))?;
-    std::fs::write(dir.join("machines.json"), json)
+    write_bytes_atomic(&dir.join("machines.json"), json.as_bytes())
         .map_err(|e| format!("Failed to write machines.json: {e}"))
 }
 
@@ -892,7 +893,7 @@ pub(crate) fn save_quoting_config_to_dir(
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("Serialize error: {e}"))?;
-    std::fs::write(dir.join("quoting.json"), json)
+    write_bytes_atomic(&dir.join("quoting.json"), json.as_bytes())
         .map_err(|e| format!("Failed to write quoting.json: {e}"))
 }
 
@@ -1312,6 +1313,7 @@ impl NestCraftApp {
             interlock_check_active: false,
             interlock_report: None,
             interlock_dirty: false,
+            thermal_dirty: false,
             stair: StairPanelState::default(),
             drag_state: None,
             rotate_gizmo_open: false,
@@ -1363,6 +1365,20 @@ impl NestCraftApp {
         Some(report)
     }
 
+    pub(crate) fn faulty_placed_instance_ids_cached(&self) -> Vec<InstanceId> {
+        self.job
+            .instances
+            .iter()
+            .filter_map(|inst| {
+                self.manifold_cache
+                    .get(&inst.part_id)
+                    .filter(|r| !r.is_watertight_manifold())
+                    .map(|_| inst.id)
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn faulty_placed_instance_ids(&mut self) -> Vec<InstanceId> {
         let pairs: Vec<(InstanceId, PartId)> = self.job.instances.iter().map(|i| (i.id, i.part_id)).collect();
         pairs
@@ -1916,6 +1932,9 @@ impl NestCraftApp {
             self.status = "Selected part(s) have only 1 shell.".to_owned();
             return;
         }
+        if !keep_source {
+            self.purge_unused_part_caches();
+        }
         self.select_instances(&created_all);
         self.status = format!(
             "Split {split_sources} part(s) into {} shell parts{}.",
@@ -1945,6 +1964,7 @@ impl NestCraftApp {
                     for id in ids {
                         self.euler_edit.remove(id);
                     }
+                    self.purge_unused_part_caches();
                 }
                 self.select_instance(Some(merged_id));
                 self.mark_dirty();
@@ -2252,7 +2272,9 @@ impl NestCraftApp {
                     scaled += 1;
                 }
                 Err(e) => {
-                    self.undo_stack.pop();
+                    if let Some(snap) = self.undo_stack.pop() {
+                        self.restore_snapshot(snap);
+                    }
                     self.status = format!("Scale failed: {e}");
                     return;
                 }
@@ -2268,12 +2290,31 @@ impl NestCraftApp {
     }
 
     pub(crate) fn apply_move_selection(&mut self, absolute: bool, xyz: [f32; 3]) {
-        let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
+        if self.selected_set.is_empty() {
+            return;
+        }
+        let ids: Vec<InstanceId> = self
+            .selected_set
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.job
+                    .instances
+                    .iter()
+                    .find(|i| i.id == *id)
+                    .is_some_and(|i| !i.locked)
+            })
+            .collect();
         if ids.is_empty() {
+            self.status = "Selected part(s) are locked".to_owned();
             return;
         }
         let delta = if absolute {
-            let Some(anchor_id) = self.selected.or_else(|| ids.first().copied()) else {
+            let Some(anchor_id) = self
+                .selected
+                .filter(|id| ids.contains(id))
+                .or_else(|| ids.first().copied())
+            else {
                 return;
             };
             let Some(anchor) = self.job.instances.iter().find(|i| i.id == anchor_id) else {
@@ -2577,6 +2618,12 @@ impl NestCraftApp {
     }
 
     pub(crate) fn restore_snapshot(&mut self, snap: UndoSnapshot) {
+        let prev_meshes: HashMap<PartId, Arc<nestcraft_core::model::TriMesh>> = self
+            .job
+            .parts
+            .iter()
+            .map(|p| (p.id, Arc::clone(&p.mesh)))
+            .collect();
         self.job = snap.job;
         self.selected = snap.selected;
         self.selected_set = snap.selected_set;
@@ -2594,9 +2641,15 @@ impl NestCraftApp {
         self.clear_align_face_mode();
         self.below_zero_import_dialog.clear();
         self.thin_wall_warnings.clear();
-        self.scene_cache.parts.clear();
-        self.manifold_cache.clear();
-        self.part_thumbs.clear();
+        let unchanged = |pid: &PartId| -> bool {
+            let (Some(old), Some(cur)) = (prev_meshes.get(pid), self.job.part(*pid)) else {
+                return false;
+            };
+            Arc::ptr_eq(old, &cur.mesh)
+        };
+        self.scene_cache.parts.retain(|pid, _| unchanged(pid));
+        self.manifold_cache.retain(|pid, _| unchanged(pid));
+        self.part_thumbs.retain(|pid, _| unchanged(pid));
         self.refresh_error_inspection();
         self.mark_dirty();
     }
@@ -2811,8 +2864,23 @@ impl NestCraftApp {
     }
 
     pub(crate) fn nudge_selected(&mut self, delta: [f32; 3]) {
-        let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
+        if self.selected_set.is_empty() {
+            return;
+        }
+        let ids: Vec<InstanceId> = self
+            .selected_set
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.job
+                    .instances
+                    .iter()
+                    .find(|i| i.id == *id)
+                    .is_some_and(|i| !i.locked)
+            })
+            .collect();
         if ids.is_empty() {
+            self.status = "Selected part(s) are locked".to_owned();
             return;
         }
         self.push_undo();
@@ -2829,6 +2897,35 @@ impl NestCraftApp {
             }
         }
         self.mark_dirty();
+    }
+
+    pub(crate) fn drop_selected_to_floor(&mut self) {
+        if self.selected_set.is_empty() {
+            return;
+        }
+        let ids: Vec<InstanceId> = self
+            .selected_set
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.job
+                    .instances
+                    .iter()
+                    .find(|i| i.id == *id)
+                    .is_some_and(|i| !i.locked)
+            })
+            .collect();
+        if ids.is_empty() {
+            self.status = "Selected part(s) are locked".to_owned();
+            return;
+        }
+        self.push_undo();
+        if self.job.drop_instances_to_floor_as_group(&ids) {
+            self.mark_dirty();
+            self.status = "Dropped selection to Min Z".to_owned();
+        } else {
+            self.undo_stack.pop();
+        }
     }
 
     fn toggle_selected_flag(
@@ -3054,7 +3151,7 @@ impl NestCraftApp {
             || self.pending_keep_delete.is_some()
             || self.load_task.is_some()
             || self.save_task.is_some()
-            || self.calc_task.is_some()
+            || self.calc_task.as_ref().is_some_and(|t| t.show_progress)
     }
 
     fn handle_camera_shortcuts(&mut self, i: &egui::InputState) -> bool {
@@ -3159,16 +3256,7 @@ impl NestCraftApp {
                 self.delete_selected();
             }
             if cmd && !shift && !alt && i.key_pressed(egui::Key::ArrowDown) {
-                let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
-                if !ids.is_empty() {
-                    self.push_undo();
-                    if self.job.drop_instances_to_floor_as_group(&ids) {
-                        self.mark_dirty();
-                        self.status = "Dropped selection to Min Z".to_owned();
-                    } else {
-                        self.undo_stack.pop();
-                    }
-                }
+                self.drop_selected_to_floor();
                 return;
             }
             let rot_step_45 = if shift { -45.0 } else { 45.0 };
@@ -3184,12 +3272,16 @@ impl NestCraftApp {
             if !cmd && !alt && i.key_pressed(egui::Key::C)
                 && let Some(sel) = self.selected
             {
-                self.push_undo();
-                if self.job.center_instance_xy(sel) {
-                    self.mark_dirty();
-                    self.status = "Centered part in XY".to_owned();
+                if self.job.instances.iter().find(|i| i.id == sel).is_some_and(|i| i.locked) {
+                    self.status = "Selected part(s) are locked".to_owned();
                 } else {
-                    self.undo_stack.pop();
+                    self.push_undo();
+                    if self.job.center_instance_xy(sel) {
+                        self.mark_dirty();
+                        self.status = "Centered part in XY".to_owned();
+                    } else {
+                        self.undo_stack.pop();
+                    }
                 }
             }
             if !cmd && i.key_pressed(egui::Key::R) {
@@ -3245,11 +3337,16 @@ impl NestCraftApp {
         if self.slice_dist.open {
             self.slice_dist.dirty = true;
         }
-        if self.thermal_map_open {
-            self.start_thermal_map();
-        }
         if self.collision_check_active {
             self.start_collision_check(false);
+        }
+        if self.thermal_map_open {
+            if self.calc_task.is_none() {
+                self.thermal_dirty = false;
+                self.start_thermal_map();
+            } else {
+                self.thermal_dirty = true;
+            }
         }
         if self.interlock_check_active {
             self.start_interlock_check(false);
@@ -3950,7 +4047,7 @@ impl NestCraftApp {
         let Some(task) = &self.calc_task else {
             return;
         };
-        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
         match task.rx.try_recv() {
             Ok(outcome) => {
                 self.calc_task = None;
@@ -4062,6 +4159,7 @@ impl NestCraftApp {
                                     for id in &source_ids {
                                         self.euler_edit.remove(id);
                                     }
+                                    self.purge_unused_part_caches();
                                 }
                                 self.boolean_ui.open = false;
                                 self.boolean_ui.last_error = None;
@@ -4113,6 +4211,7 @@ impl NestCraftApp {
                             Ok(new_id) => {
                                 if !keep_original {
                                     self.euler_edit.remove(&target_id);
+                                    self.purge_unused_part_caches();
                                 }
                                 self.shell_ui.open = false;
                                 self.shell_ui.last_error = None;
@@ -4156,6 +4255,7 @@ impl NestCraftApp {
                                     for id in &source_ids {
                                         self.euler_edit.remove(id);
                                     }
+                                    self.purge_unused_part_caches();
                                 }
                                 self.close_split_dialog();
                                 self.select_instances(&created_ids);
@@ -4199,7 +4299,10 @@ impl NestCraftApp {
                         self.status = format!("Split failed: {err}");
                     }
                 }
-                if self.interlock_check_active && self.interlock_dirty && self.calc_task.is_none() {
+                if self.thermal_map_open && self.thermal_dirty && self.calc_task.is_none() {
+                    self.thermal_dirty = false;
+                    self.start_thermal_map();
+                } else if self.interlock_check_active && self.interlock_dirty && self.calc_task.is_none() {
                     self.interlock_dirty = false;
                     self.start_interlock_check(false);
                 }
@@ -4207,7 +4310,10 @@ impl NestCraftApp {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.calc_task = None;
-                if self.interlock_check_active && self.interlock_dirty {
+                if self.thermal_map_open && self.thermal_dirty {
+                    self.thermal_dirty = false;
+                    self.start_thermal_map();
+                } else if self.interlock_check_active && self.interlock_dirty {
                     self.interlock_dirty = false;
                     self.start_interlock_check(false);
                 }
@@ -4475,7 +4581,7 @@ impl NestCraftApp {
         let Some(task) = &self.save_task else {
             return;
         };
-        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
         match task.rx.try_recv() {
             Ok(SaveOutcome::Saved {
                 path,
@@ -4657,7 +4763,11 @@ impl NestCraftApp {
         loop {
             match task.rx.try_recv() {
                 Ok(msg) => {
-                    task.completed = msg.completed.max(task.completed);
+                    if msg.outcome.is_some() {
+                        task.completed = task.completed.saturating_add(1).min(msg.total);
+                    } else {
+                        task.completed = msg.completed.max(task.completed);
+                    }
                     task.total = msg.total;
                     task.current_label = msg.current_label;
                     if let Some(outcome) = msg.outcome {
@@ -4770,7 +4880,7 @@ impl NestCraftApp {
             }
             self.load_task = None;
         } else {
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
             self.load_task = Some(task);
         }
     }
@@ -4835,7 +4945,14 @@ impl NestCraftApp {
             .is_some_and(|p| self.job.bounds_overlap_machine(inst.mesh_world_bounds(&p.mesh)))
     }
 
+    #[cfg(test)]
     pub(crate) fn export_individual_stls(&self, dir: &Path) -> Result<usize, String> {
+        self.check_export_stl_bed_collisions()
+            .map_err(|(msg, _)| msg)?;
+        self.export_individual_stls_verified(dir)
+    }
+
+    pub(crate) fn export_individual_stls_verified(&self, dir: &Path) -> Result<usize, String> {
         let instances: Vec<&nestcraft_core::model::PartInstance> = self
             .job
             .instances
@@ -4847,8 +4964,6 @@ impl NestCraftApp {
         if instances.is_empty() {
             return Err("No matching parts to export".to_owned());
         }
-        self.check_export_stl_bed_collisions()
-            .map_err(|(msg, _)| msg)?;
         std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
         let mut used_names: HashSet<String> = HashSet::new();
         let mut count = 0usize;

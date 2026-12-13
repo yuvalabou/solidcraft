@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,7 @@ const PROJECT_ENTRY: &str = "project.json";
 const NESTC_FORMAT_VERSION: u32 = 2;
 const MAX_NESTC_JSON_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_NESTC_MESH_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_NESTC_TOTAL_MESH_BYTES: u64 = 1024 * 1024 * 1024;
 
 const NMESH_MAGIC: [u8; 4] = *b"NME1";
 const NMESH_VERSION: u16 = 1;
@@ -740,11 +742,28 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
     Ok(job)
 }
 
-fn read_and_decode_mesh_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, path: &str) -> Result<Arc<TriMesh>> {
+fn read_and_decode_mesh_entry(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    path: &str,
+    total_mesh_bytes: &AtomicU64,
+) -> Result<Arc<TriMesh>> {
     let mut entry = archive
         .by_name(path)
         .map_err(|e| NestCraftError::InvalidInput(format!("missing mesh entry '{path}' in .nestc: {e}")))?;
-    let buf = read_zip_entry_capped(&mut entry, MAX_NESTC_MESH_BYTES, &format!("mesh entry '{path}'"))?;
+    let used = total_mesh_bytes.load(Ordering::Relaxed);
+    if used >= MAX_NESTC_TOTAL_MESH_BYTES {
+        return Err(NestCraftError::InvalidInput(format!(
+            ".nestc total uncompressed mesh size exceeds limit ({MAX_NESTC_TOTAL_MESH_BYTES} bytes)"
+        )));
+    }
+    let cap = MAX_NESTC_MESH_BYTES.min(MAX_NESTC_TOTAL_MESH_BYTES.saturating_sub(used));
+    let buf = read_zip_entry_capped(&mut entry, cap, &format!("mesh entry '{path}'"))?;
+    let prev = total_mesh_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+    if prev.saturating_add(buf.len() as u64) > MAX_NESTC_TOTAL_MESH_BYTES {
+        return Err(NestCraftError::InvalidInput(format!(
+            ".nestc total uncompressed mesh size exceeds limit ({MAX_NESTC_TOTAL_MESH_BYTES} bytes)"
+        )));
+    }
     Ok(Arc::new(decode_nmesh(&buf)?))
 }
 
@@ -756,9 +775,10 @@ fn decode_unique_mesh_refs(
     if unique_refs.is_empty() {
         return Ok(HashMap::new());
     }
+    let total_mesh_bytes = AtomicU64::new(0);
     if unique_refs.len() == 1 {
         let path = &unique_refs[0];
-        let mesh = read_and_decode_mesh_entry(archive, path)?;
+        let mesh = read_and_decode_mesh_entry(archive, path, &total_mesh_bytes)?;
         let mut map = HashMap::with_capacity(1);
         map.insert(path.clone(), mesh);
         return Ok(map);
@@ -772,7 +792,7 @@ fn decode_unique_mesh_refs(
                 let local_archive = local_archive
                     .as_mut()
                     .map_err(|e| NestCraftError::InvalidInput(format!("invalid .nestc archive: {e}")))?;
-                let mesh = read_and_decode_mesh_entry(local_archive, path)?;
+                let mesh = read_and_decode_mesh_entry(local_archive, path, &total_mesh_bytes)?;
                 Ok((path.clone(), mesh))
             },
         )

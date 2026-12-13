@@ -65,7 +65,7 @@ pub struct ThermalMapReport {
 
 /// Map normalized volumetric cloud heat (`0.0..=1.0`) to a near-transparent RGBA color.
 pub fn thermal_cloud_rgba(heat: f32, max_alpha: u8) -> [u8; 4] {
-    let t = heat.clamp(0.0, 1.0);
+    let t = if heat.is_finite() { heat.clamp(0.0, 1.0) } else { 0.0 };
     let (c0, c1, u) = if t < 0.35 {
         ([59.0_f32, 130.0, 246.0], [34.0_f32, 197.0, 94.0], t / 0.35)
     } else if t < 0.68 {
@@ -76,9 +76,9 @@ pub fn thermal_cloud_rgba(heat: f32, max_alpha: u8) -> [u8; 4] {
     let alpha = if max_alpha == 0 {
         0
     } else {
-        (t.powf(0.85) * f32::from(max_alpha))
-            .round()
-            .clamp(4.0, f32::from(max_alpha)) as u8
+        let hi = f32::from(max_alpha);
+        let lo = 4.0_f32.min(hi);
+        (t.powf(0.85) * hi).round().clamp(lo, hi) as u8
     };
     [
         (c0[0] + (c1[0] - c0[0]) * u).round() as u8,
@@ -90,7 +90,11 @@ pub fn thermal_cloud_rgba(heat: f32, max_alpha: u8) -> [u8; 4] {
 
 /// Map a local sintered density percentage (`0..=100`) to an RGBA color ramp.
 pub fn thermal_rgba(density_pct: f32) -> [u8; 4] {
-    let t = (density_pct / 35.0).clamp(0.0, 1.0);
+    let t = if density_pct.is_finite() {
+        (density_pct / 35.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     // 0.0 -> blue, 0.43 (~15%) -> green, 0.71 (~25%) -> amber, 1.0 (35%+) -> red
     let (c0, c1, u) = if t < 0.43 {
         ([59.0_f32, 130.0, 246.0], [34.0_f32, 197.0, 94.0], t / 0.43)

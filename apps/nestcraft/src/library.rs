@@ -184,14 +184,6 @@ fn unique_stl_path(dir: &Path, stem: &str) -> PathBuf {
     dir.join(format!("{base}_new.stl"))
 }
 
-fn mesh_dims_mm(mesh: &TriMesh) -> [f32; 3] {
-    [
-        mesh.bounds[1][0] - mesh.bounds[0][0],
-        mesh.bounds[1][1] - mesh.bounds[0][1],
-        mesh.bounds[1][2] - mesh.bounds[0][2],
-    ]
-}
-
 /// Scan `dir` for `.stl` files and return sorted [`LibraryPartEntry`] metadata.
 pub(crate) fn load_library_entries_from_dir(dir: &Path) -> Vec<LibraryPartEntry> {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
@@ -220,7 +212,7 @@ pub(crate) fn load_library_entries_from_dir(dir: &Path) -> Vec<LibraryPartEntry>
         entries.push(LibraryPartEntry {
             name,
             path,
-            dims_mm: mesh_dims_mm(&mesh),
+            dims_mm: mesh.dimensions(),
             triangle_count: mesh.indices.len(),
         });
     }
@@ -248,7 +240,7 @@ pub(crate) fn save_mesh_to_library_dir(
     Ok(LibraryPartEntry {
         name: saved_name,
         path: out_path,
-        dims_mm: mesh_dims_mm(mesh),
+        dims_mm: mesh.dimensions(),
         triangle_count: mesh.indices.len(),
     })
 }

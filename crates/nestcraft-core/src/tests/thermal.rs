@@ -144,3 +144,13 @@ fn empty_job_produces_empty_thermal_cloud() {
     let rep = ThermalMapReport::compute(&job);
     assert!(rep.cloud.voxels.is_empty());
 }
+
+#[test]
+fn thermal_color_helpers_handle_low_alpha_and_nan_without_panicking() {
+    for a in 0..=5_u8 {
+        let rgba = thermal_cloud_rgba(0.5, a);
+        assert!(rgba[3] <= a);
+    }
+    let _ = thermal_cloud_rgba(f32::NAN, 2);
+    let _ = thermal_rgba(f32::NAN);
+}

@@ -161,3 +161,18 @@ fn boolean_empty_cases_return_error() {
     assert!(mesh_boolean_local(&a, &disjoint, BooleanOp::Intersection).is_err());
     assert!(mesh_boolean_local(&a, &a, BooleanOp::Difference).is_err());
 }
+
+#[test]
+fn boolean_full_containment_carves_cavity_and_intersects() {
+    let outer = make_box([0.0, 0.0, 0.0], [40.0, 40.0, 40.0]); // 64,000 mm³
+    let inner = make_box([15.0, 15.0, 15.0], [25.0, 25.0, 25.0]); // 1,000 mm³
+
+    let diff = mesh_boolean_local(&outer, &inner, BooleanOp::Difference).expect("cavity diff");
+    assert!((diff.volume_mm3 - 63_000.0).abs() < 1.0, "got {}", diff.volume_mm3);
+
+    let inter = mesh_boolean_local(&outer, &inner, BooleanOp::Intersection).expect("inner inter");
+    assert!((inter.volume_mm3 - 1_000.0).abs() < 1.0, "got {}", inter.volume_mm3);
+
+    let uni = mesh_boolean_local(&outer, &inner, BooleanOp::Union).expect("outer union");
+    assert!((uni.volume_mm3 - 64_000.0).abs() < 1.0, "got {}", uni.volume_mm3);
+}

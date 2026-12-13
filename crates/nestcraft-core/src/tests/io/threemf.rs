@@ -117,3 +117,41 @@ fn subset_export_only_writes_requested_instances() {
     let reloaded = read_threemf_into_job(&bytes, MachineProfile::FormigaP110).expect("3mf read");
     assert_eq!(reloaded.instances.len(), 1);
 }
+
+#[test]
+fn threemf_rejects_dag_component_bomb_and_scales_units() {
+    // 20-level binary DAG = 2^20 = 1,048,576 items > MAX_3MF_ITEMS.
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="20" type="model"><mesh>
+      <vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices>
+      <triangles><triangle v1="0" v2="1" v3="2"/></triangles>
+    </mesh></object>"#,
+    );
+    for id in (1..=19).rev() {
+        let next = id + 1;
+        xml.push_str(&format!(
+            r#"<object id="{id}" type="model"><components><component objectid="{next}"/><component objectid="{next}"/></components></object>"#
+        ));
+    }
+    xml.push_str(r#"</resources><build><item objectid="1"/></build></model>"#);
+    assert!(read_threemf(&zip_single_model(&xml)).is_err());
+
+    // Inch unit scaling + self-closing <mesh/> must not corrupt subsequent object.
+    let inch_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="inch" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model"><mesh/></object>
+    <object id="2" type="model"><mesh>
+      <vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices>
+      <triangles><triangle v1="0" v2="1" v3="2"/></triangles>
+    </mesh></object>
+  </resources>
+  <build><item objectid="2"/></build>
+</model>"#;
+    let items = read_threemf(&zip_single_model(inch_xml)).expect("inch 3mf");
+    assert_eq!(items.len(), 1);
+    assert!((items[0].mesh.bounds[1][0] - 25.4).abs() < 1e-3);
+}

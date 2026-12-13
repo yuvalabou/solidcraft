@@ -179,42 +179,60 @@ impl NestCraftApp {
                 });
             });
             if let Some(new_color) = color_action {
-                self.set_selected_color(new_color);
+                let dragging = ui.ctx().input(|i| i.pointer.any_down());
+                if !dragging || !self.color_picker.undo_pushed {
+                    self.set_selected_color(new_color);
+                    if dragging {
+                        self.color_picker.undo_pushed = true;
+                    }
+                } else {
+                    for id in self.selected_set.iter().copied() {
+                        if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == id) {
+                            inst.color = new_color;
+                        }
+                    }
+                    self.mark_dirty();
+                }
+            } else if !ui.ctx().input(|i| i.pointer.any_down()) && !self.color_picker.open {
+                self.color_picker.undo_pushed = false;
             }
 
             let mut applied_euler = None;
             let mut inspector_dirty = false;
             if let Some(inst) = self.job.instances.iter_mut().find(|i| i.id == sel_id) {
+                let locked = inst.locked;
                 let mut pos = inst.translation();
                 let mut changed = false;
-                row(ui, "Position", |ui| {
-                    ui.horizontal(|ui| {
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pos[0]).speed(0.5).prefix("X "))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pos[1]).speed(0.5).prefix("Y "))
-                            .changed();
-                        changed |= ui
-                            .add(egui::DragValue::new(&mut pos[2]).speed(0.5).prefix("Z "))
-                            .changed();
+                ui.add_enabled_ui(!locked, |ui| {
+                    row(ui, "Position", |ui| {
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut pos[0]).speed(0.5).prefix("X "))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut pos[1]).speed(0.5).prefix("Y "))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut pos[2]).speed(0.5).prefix("Z "))
+                                .changed();
+                        });
                     });
-                });
 
-                row(ui, "Quick Place", |ui| {
-                    ui.horizontal(|ui| {
-                        if button(ui, "Drop Z=0", Button::Small)
-                            .backing_on_hover_text("Align lowest vertex to build floor (Z = 0)")
-                            .clicked()
-                        {
-                            drop_floor = true;
-                        }
-                        if button(ui, "Center XY", Button::Small)
-                            .backing_on_hover_text("Center instance horizontally in chamber")
-                            .clicked()
-                        {
-                            center_xy = true;
-                        }
+                    row(ui, "Quick Place", |ui| {
+                        ui.horizontal(|ui| {
+                            if button(ui, "Drop Z=0", Button::Small)
+                                .backing_on_hover_text("Align lowest vertex to build floor (Z = 0)")
+                                .clicked()
+                            {
+                                drop_floor = true;
+                            }
+                            if button(ui, "Center XY", Button::Small)
+                                .backing_on_hover_text("Center instance horizontally in chamber")
+                                .clicked()
+                            {
+                                center_xy = true;
+                            }
+                        });
                     });
                 });
 
@@ -223,39 +241,41 @@ impl NestCraftApp {
                     .entry(sel_id)
                     .or_insert_with(|| current_euler.unwrap_or([0.0, 0.0, 0.0]));
                 let mut rot_changed = false;
-                row(ui, "Rotation", |ui| {
-                    ui.horizontal(|ui| {
-                        rot_changed |= ui
-                            .add(egui::DragValue::new(&mut euler[0]).speed(1.0).suffix("°"))
-                            .changed();
-                        rot_changed |= ui
-                            .add(egui::DragValue::new(&mut euler[1]).speed(1.0).suffix("°"))
-                            .changed();
-                        rot_changed |= ui
-                            .add(egui::DragValue::new(&mut euler[2]).speed(1.0).suffix("°"))
-                            .changed();
+                ui.add_enabled_ui(!locked, |ui| {
+                    row(ui, "Rotation", |ui| {
+                        ui.horizontal(|ui| {
+                            rot_changed |= ui
+                                .add(egui::DragValue::new(&mut euler[0]).speed(1.0).suffix("°"))
+                                .changed();
+                            rot_changed |= ui
+                                .add(egui::DragValue::new(&mut euler[1]).speed(1.0).suffix("°"))
+                                .changed();
+                            rot_changed |= ui
+                                .add(egui::DragValue::new(&mut euler[2]).speed(1.0).suffix("°"))
+                                .changed();
+                        });
+                    });
+
+                    row(ui, "Step +90°", |ui| {
+                        ui.horizontal(|ui| {
+                            if button(ui, "+90° X", Button::Small).clicked() {
+                                rot_step = Some(0);
+                            }
+                            if button(ui, "+90° Y", Button::Small).clicked() {
+                                rot_step = Some(1);
+                            }
+                            if button(ui, "+90° Z", Button::Small).clicked() {
+                                rot_step = Some(2);
+                            }
+                        });
                     });
                 });
 
-                row(ui, "Step +90°", |ui| {
-                    ui.horizontal(|ui| {
-                        if button(ui, "+90° X", Button::Small).clicked() {
-                            rot_step = Some(0);
-                        }
-                        if button(ui, "+90° Y", Button::Small).clicked() {
-                            rot_step = Some(1);
-                        }
-                        if button(ui, "+90° Z", Button::Small).clicked() {
-                            rot_step = Some(2);
-                        }
-                    });
-                });
-
-                if rot_changed {
+                if !locked && rot_changed {
                     applied_euler = Some(*euler);
                     clamp_floor = true;
                     changed = true;
-                } else if changed {
+                } else if !locked && changed {
                     inst.set_translation(pos);
                 }
 
@@ -568,6 +588,7 @@ impl NestCraftApp {
     }
 
     /// Collect all unique `PartId`s for the currently selected instances.
+    #[cfg(test)]
     pub(crate) fn selected_part_ids(&self) -> Vec<PartId> {
         let mut ids = Vec::new();
         for inst in &self.job.instances {
