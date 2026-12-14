@@ -357,7 +357,7 @@ impl NestCraftApp {
                                             .add(
                                                 egui::TextEdit::singleline(&mut q.dye_color)
                                                     .hint_text("e.g. Black, RAL 5015")
-                                                    .desired_width(130.0),
+                                                    .desired_width(116.0),
                                             )
                                             .changed()
                                         {
@@ -387,43 +387,50 @@ impl NestCraftApp {
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new("Paint Colors").small().color(t.text_dim));
                                     if button(ui, "+ Add Color", Button::Small).clicked() {
-                                        edits.push(PostProcessEdit::AddPaintColor("Black".to_owned()));
+                                        edits.push(PostProcessEdit::AddPaintColor(String::new()));
                                     }
                                 });
                                 for (idx, color) in q.paint_colors.iter_mut().enumerate() {
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(color)
-                                                    .hint_text("e.g. Black, RAL 3020")
-                                                    .desired_width(130.0),
-                                            )
-                                            .changed()
-                                        {
-                                            edits.push(PostProcessEdit::UpdatePaintColor {
-                                                index: idx,
-                                                color: color.clone(),
-                                            });
-                                        }
-                                        if let Some(rgb) = resolve_color_preview(color) {
-                                            draw_inline_color_swatch(ui, rgb, t);
-                                        }
-                                        if button(ui, "×", Button::Small).clicked() {
-                                            edits.push(PostProcessEdit::RemovePaintColor(idx));
-                                        }
+                                    ui.push_id(("paint_color", part_id.0, idx), |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(color)
+                                                        .hint_text("e.g. Black, RAL 3020")
+                                                        .desired_width(130.0),
+                                                )
+                                                .changed()
+                                            {
+                                                edits.push(PostProcessEdit::UpdatePaintColor {
+                                                    index: idx,
+                                                    color: color.clone(),
+                                                });
+                                            }
+                                            if let Some(rgb) = resolve_color_preview(color) {
+                                                draw_inline_color_swatch(ui, rgb, t);
+                                            }
+                                            if button(ui, "×", Button::Small).clicked() {
+                                                edits.push(PostProcessEdit::RemovePaintColor(idx));
+                                            }
+                                        });
                                     });
                                 }
                                 row(ui, "Paint Spec", |ui| {
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut q.paint_spec)
-                                                .hint_text("Optional note / RAL")
-                                                .desired_width(130.0),
-                                        )
-                                        .changed()
-                                    {
-                                        edits.push(PostProcessEdit::SetPaintSpec(q.paint_spec.clone()));
-                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut q.paint_spec)
+                                                    .hint_text("Optional note / RAL")
+                                                    .desired_width(116.0),
+                                            )
+                                            .changed()
+                                        {
+                                            edits.push(PostProcessEdit::SetPaintSpec(q.paint_spec.clone()));
+                                        }
+                                        if let Some(rgb) = resolve_color_preview(&q.paint_spec) {
+                                            draw_inline_color_swatch(ui, rgb, t);
+                                        }
+                                    });
                                 });
                             }
 
@@ -728,34 +735,48 @@ pub(crate) fn resolve_color_preview(input: &str) -> Option<[u8; 3]> {
     if trimmed.is_empty() {
         return None;
     }
-    // 1. Hex (#RGB or #RRGGBB)
-    if let Some(hex) = trimmed.strip_prefix('#') {
-        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            return Some([r, g, b]);
-        }
-        if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
-            return Some([r * 17, g * 17, b * 17]);
+    // 1. Hex (#RGB or #RRGGBB) anywhere in the text
+    for token in trimmed.split_whitespace() {
+        let token = token.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '.'));
+        if let Some(hex) = token.strip_prefix('#') {
+            if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                return Some([r, g, b]);
+            }
+            if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+                return Some([r * 17, g * 17, b * 17]);
+            }
         }
     }
-    // 2. RAL Classic 4-digit code ("RAL 9005", "ral-5015", "ral5015", or bare "9005")
+    // 2. RAL Classic 4-digit code ("RAL 9005", "ral-5015", "ral5015", "Matte RAL 3020", or bare "9005")
     let lower = trimmed.to_ascii_lowercase();
-    let ral_digits = lower
-        .strip_prefix("ral")
-        .map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '-' || c == '_'))
-        .unwrap_or(lower.as_str());
-    let ral_token = ral_digits.split_whitespace().next().unwrap_or("");
-    if ral_token.len() == 4
-        && ral_token.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(code) = ral_token.parse::<u16>()
-        && let Some(rgb) = lookup_ral_classic(code)
-    {
-        return Some(rgb);
+    let tokens: Vec<&str> = lower
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';' | '/' | '(' | ')'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    for (i, &tok) in tokens.iter().enumerate() {
+        let candidate = if tok == "ral" {
+            tokens.get(i + 1).copied()
+        } else if let Some(rest) = tok.strip_prefix("ral") {
+            Some(rest.trim_start_matches(['-', '_']))
+        } else if tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) {
+            Some(tok)
+        } else {
+            None
+        };
+        if let Some(digits) = candidate
+            && digits.len() == 4
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(code) = digits.parse::<u16>()
+            && let Some(rgb) = lookup_ral_classic(code)
+        {
+            return Some(rgb);
+        }
     }
     // 3. Plain-English color names (normalized spaces/hyphens/underscores)
     let norm: String = lower
@@ -765,7 +786,37 @@ pub(crate) fn resolve_color_preview(input: &str) -> Option<[u8; 3]> {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    lookup_plain_color_name(&norm)
+    if let Some(rgb) = lookup_plain_color_name(&norm) {
+        return Some(rgb);
+    }
+    // Retry after stripping common paint/finish modifiers (e.g. "Matte Grey", "Glossy Red", "UV Black").
+    let stripped: String = norm
+        .split_whitespace()
+        .filter(|w| {
+            !matches!(
+                *w,
+                "matte"
+                    | "matt"
+                    | "silk"
+                    | "gloss"
+                    | "glossy"
+                    | "shiny"
+                    | "satin"
+                    | "semi"
+                    | "uv"
+                    | "spray"
+                    | "paint"
+                    | "coat"
+                    | "coating"
+                    | "finish"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !stripped.is_empty() && stripped != norm {
+        return lookup_plain_color_name(&stripped);
+    }
+    None
 }
 
 fn lookup_plain_color_name(name: &str) -> Option<[u8; 3]> {

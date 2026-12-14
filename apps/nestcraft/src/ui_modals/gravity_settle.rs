@@ -155,13 +155,13 @@ impl NestCraftApp {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(format!(
-                            "Last settle: {} moved, {} rolled back | Max Z {:.1} -> {:.1} mm (-{:.1} mm, {} ms)",
+                            "Last settle: {} moved, {} rolled back | Max Z {:.1} -> {:.1} mm (-{:.1} mm, {})",
                             res.moved_count,
                             res.rolled_back_count,
                             res.max_z_before_mm,
                             res.max_z_after_mm,
                             res.z_reduction_mm,
-                            res.elapsed_ms
+                            crate::app::format_elapsed_ms(res.elapsed_ms)
                         ))
                         .small()
                         .color(if res.rolled_back_count > 0 {

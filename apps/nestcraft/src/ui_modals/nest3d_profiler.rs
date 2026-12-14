@@ -130,7 +130,10 @@ fn draw_phase_stacked_bar(ui: &mut egui::Ui, profile: &Nest3dProfile, t: &Tokens
     ];
 
     ui.label(
-        egui::RichText::new(format!("Wall-Clock Phases ({total:.1} ms total)"))
+        egui::RichText::new(format!(
+            "Wall-Clock Phases ({} total)",
+            crate::app::format_elapsed_ms(total.max(0.0).round() as u64)
+        ))
             .small()
             .color(t.text_dim),
     );
@@ -175,7 +178,12 @@ fn draw_phase_stacked_bar(ui: &mut egui::Ui, profile: &Nest3dProfile, t: &Tokens
         for &(name, ms, srect) in &seg_rects {
             if srect.width() > 0.0 && srect.contains(pointer) {
                 let pct = if total > 1e-6 { (ms / total) * 100.0 } else { 0.0 };
-                hovered_tip = Some(format!("{name}: {ms:.2} ms ({pct:.1}%)"));
+                let fmt_ms = if ms >= 1000.0 {
+                    crate::app::format_elapsed_ms(ms.round() as u64)
+                } else {
+                    format!("{ms:.2} ms")
+                };
+                hovered_tip = Some(format!("{name}: {fmt_ms} ({pct:.1}%)"));
                 break;
             }
         }
@@ -195,8 +203,13 @@ fn draw_phase_stacked_bar(ui: &mut egui::Ui, profile: &Nest3dProfile, t: &Tokens
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                 ui.painter().rect_filled(dot_rect, 2.0, color);
+                let fmt_ms = if ms >= 1000.0 {
+                    crate::app::format_elapsed_ms(ms.round() as u64)
+                } else {
+                    format!("{ms:.1} ms")
+                };
                 ui.label(
-                    egui::RichText::new(format!("{name} {ms:.1}ms ({pct:.0}%)"))
+                    egui::RichText::new(format!("{name} {fmt_ms} ({pct:.0}%)"))
                         .small()
                         .color(t.text_dim),
                 );

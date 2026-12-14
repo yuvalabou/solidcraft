@@ -373,12 +373,12 @@ impl NestCraftApp {
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(format!(
-                            "Last run: {} placed, {} overflow | Max Z {:.1} mm | {:.2}% density ({} ms)",
+                            "Last run: {} placed, {} overflow | Max Z {:.1} mm | {:.2}% density ({})",
                             res.placed_count,
                             res.overflow_count,
                             res.max_z_mm,
                             res.packing_density_pct,
-                            res.elapsed_ms
+                            crate::app::format_elapsed_ms(res.elapsed_ms)
                         ))
                         .small()
                         .color(if res.overflow_count > 0 {

@@ -878,23 +878,56 @@ fn raycast_inward_wall_thickness(
     (area, hit)
 }
 
+/// Maximum triangles raycast during fast import thin-wall screening.
+/// High-poly meshes are evenly strided to this cap so import stays snappy;
+/// full-mesh 5-ray cone analysis remains in [`analyze_wall_thickness`].
+const MAX_IMPORT_THIN_WALL_SAMPLES: usize = 8_192;
+
 /// Detect whether `mesh` (under `tf`) has any walls thinner than `threshold_mm`.
 ///
-/// Returns `Some(min_thickness_mm)` when at least one triangle measures strictly below
-/// `threshold_mm`, or `None` otherwise.
+/// Uses a fast single-ray inward check (strided on very high-poly meshes) so
+/// import screening completes in milliseconds. Returns `Some(min_thickness_mm)`
+/// when at least one sampled triangle measures strictly below `threshold_mm`.
 #[must_use]
 pub fn detect_thin_walls_below(mesh: &TriMesh, tf: &Transform3x4, threshold_mm: f32) -> Option<f32> {
-    if mesh.indices.is_empty() || !threshold_mm.is_finite() || threshold_mm <= 0.0 {
+    let n_tris = mesh.indices.len();
+    if n_tris == 0 || !threshold_mm.is_finite() || threshold_mm <= 0.0 {
         return None;
     }
     let bvh = MeshBvh::build(mesh);
     let scale_est = transform_scale_estimate(tf).max(1e-4);
     let local_max_t = (threshold_mm / scale_est) * 1.05;
-    let min_mm = (0..mesh.indices.len())
+    let stride = (n_tris / MAX_IMPORT_THIN_WALL_SAMPLES).max(1);
+    let sample_count = n_tris.div_ceil(stride);
+    let min_mm = (0..sample_count)
         .into_par_iter()
-        .filter_map(|tri_i| {
-            let (_, hit) = raycast_inward_wall_thickness(mesh, &bvh, tri_i, tf, local_max_t);
-            hit.filter(|&mm| mm < threshold_mm)
+        .filter_map(|s| {
+            let tri_i = s * stride;
+            let &[i0, i1, i2] = mesh.indices.get(tri_i)?;
+            let (&a_loc, &b_loc, &c_loc) = (
+                mesh.positions.get(i0 as usize)?,
+                mesh.positions.get(i1 as usize)?,
+                mesh.positions.get(i2 as usize)?,
+            );
+            let local_n = Vec3::from_array(mesh.tri_normals.get(tri_i).copied().unwrap_or([0.0, 0.0, 1.0]));
+            let inward = (-local_n).normalize_or_zero();
+            if inward.length_squared() < 1e-8 {
+                return None;
+            }
+            let centroid_loc =
+                (Vec3::from_array(a_loc) + Vec3::from_array(b_loc) + Vec3::from_array(c_loc)) / 3.0;
+            let (t, _) = bvh.raycast(
+                mesh,
+                centroid_loc.to_array(),
+                inward.to_array(),
+                1e-3,
+                local_max_t,
+                Some(tri_i),
+            )?;
+            let centroid_w = Vec3::from_array(transform_point(tf, centroid_loc.to_array()));
+            let hit_w = Vec3::from_array(transform_point(tf, (centroid_loc + inward * t).to_array()));
+            let d = centroid_w.distance(hit_w);
+            (d.is_finite() && d > 1e-4 && d < threshold_mm).then_some(d)
         })
         .reduce(|| f32::INFINITY, f32::min);
     (min_mm.is_finite() && min_mm < threshold_mm).then_some(min_mm)

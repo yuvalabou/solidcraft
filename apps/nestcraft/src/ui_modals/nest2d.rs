@@ -91,8 +91,11 @@ impl NestCraftApp {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(format!(
-                        "Last run: {} placed, {} overflow, {:.1}% bed fill ({} ms)",
-                        res.placed_count, res.overflow_count, res.used_area_pct, res.elapsed_ms
+                        "Last run: {} placed, {} overflow, {:.1}% bed fill ({})",
+                        res.placed_count,
+                        res.overflow_count,
+                        res.used_area_pct,
+                        crate::app::format_elapsed_ms(res.elapsed_ms)
                     ))
                     .small()
                     .color(if res.overflow_count > 0 { t.error } else { t.accent }),

@@ -452,23 +452,20 @@ impl NestCraftApp {
         let Some(task) = &self.load_task else {
             return;
         };
-        let global_frac = if task.total > 0 {
-            let partial = if task.completed < task.total {
-                task.file_progress.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            ((task.completed as f32 + partial) / task.total as f32).clamp(0.0, 1.0)
+        let (completed, total, global_frac, file_frac, file_stage, workers) =
+            task.progress.snapshot();
+        let global_label = if workers > 1 && total > 1 {
+            format!("Overall: {completed} of {total} file(s) ({workers} threads)")
         } else {
-            0.0
+            format!("Overall: {completed} of {total} file(s)")
         };
         draw_two_tier_progress_modal(
             ctx,
             "Importing Parts",
-            &format!("Overall: {} of {} file(s)", task.completed, task.total),
+            &global_label,
             global_frac,
-            &task.file_stage,
-            task.file_progress.clamp(0.0, 1.0),
+            &file_stage,
+            file_frac,
         );
     }
 
@@ -476,23 +473,20 @@ impl NestCraftApp {
         let Some(task) = &self.export_stl_task else {
             return;
         };
-        let global_frac = if task.total > 0 {
-            let partial = if task.completed < task.total {
-                task.file_progress.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            ((task.completed as f32 + partial) / task.total as f32).clamp(0.0, 1.0)
+        let (completed, total, global_frac, file_frac, file_stage, workers) =
+            task.progress.snapshot();
+        let global_label = if workers > 1 && total > 1 {
+            format!("Overall: {completed} of {total} file(s) ({workers} threads)")
         } else {
-            0.0
+            format!("Overall: {completed} of {total} file(s)")
         };
         draw_two_tier_progress_modal(
             ctx,
             "Exporting STLs",
-            &format!("Overall: {} of {} file(s)", task.completed, task.total),
+            &global_label,
             global_frac,
-            &task.file_stage,
-            task.file_progress.clamp(0.0, 1.0),
+            &file_stage,
+            file_frac,
         );
     }
 

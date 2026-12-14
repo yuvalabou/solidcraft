@@ -834,7 +834,7 @@ impl NestCraftApp {
         let total = task.latest.total.max(1);
         let done = task.latest.done.min(total);
         let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
-        let elapsed_s = task.started_at.elapsed().as_secs_f32();
+        let elapsed = crate::app::format_elapsed_ms(task.started_at.elapsed().as_millis() as u64);
         let label = task.latest.label.clone();
         let best_max_z = task.latest.best_max_z_mm;
         let best_density = task.latest.best_density_pct;
@@ -865,7 +865,7 @@ impl NestCraftApp {
                     StageBar::separator(ui);
                     ui.label(
                         egui::RichText::new(format!(
-                            "Max Z: {best_max_z:.1} mm   |   Density: {best_density:.2}%   |   Placed: {best_placed}   |   Overflow: {best_overflow}   |   {elapsed_s:.1}s"
+                            "Max Z: {best_max_z:.1} mm   |   Density: {best_density:.2}%   |   Placed: {best_placed}   |   Overflow: {best_overflow}   |   {elapsed}"
                         ))
                         .size(t.font_small)
                         .color(t.text),
@@ -922,15 +922,11 @@ impl NestCraftApp {
             |ui| {
                 ui.horizontal_centered(|ui| {
                     if let Some(task) = &self.load_task {
-                        let frac = if task.total > 0 {
-                            (task.completed as f32 / task.total as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
+                        let (completed, total, global_frac, _, stage, _) = task.progress.snapshot();
                         ui.add(
-                            egui::ProgressBar::new(frac)
+                            egui::ProgressBar::new(global_frac)
                                 .desired_width(170.0)
-                                .text(format!("{}/{} — {}", task.completed, task.total, task.current_label)),
+                                .text(format!("{completed}/{total} — {stage}")),
                         );
                     } else {
                         ui.label(egui::RichText::new(&self.status).size(t.font_small).color(t.text_dim));

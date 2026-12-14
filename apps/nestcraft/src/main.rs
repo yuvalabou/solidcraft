@@ -97,6 +97,7 @@ impl eframe::App for NestCraftApp {
         let t = Tokens::get();
 
         self.poll_load_task(&ctx);
+        self.poll_post_import_checks(&ctx);
         self.poll_export_stl_task(&ctx);
         self.poll_save_task(&ctx);
         self.poll_calc_task(&ctx);

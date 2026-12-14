@@ -786,12 +786,14 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         app.start_import_files(vec![thin_stl], &ctx);
         for _ in 0..200 {
             app.poll_load_task(&ctx);
-            if app.load_task.is_none() {
+            app.poll_post_import_checks(&ctx);
+            if app.load_task.is_none() && app.post_import_check_task.is_none() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(app.load_task.is_none());
+        assert!(app.post_import_check_task.is_none());
         assert_eq!(app.thin_wall_warnings.len(), 1);
         assert_eq!(app.thin_wall_warnings[0].1, "thin_fin");
         assert!((app.thin_wall_warnings[0].2 - 0.4).abs() < 0.02);
@@ -2988,8 +2990,26 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(resolve_color_preview("forest-green"), Some([22, 78, 44]));
         assert_eq!(resolve_color_preview("#ff8800"), Some([255, 136, 0]));
         assert_eq!(resolve_color_preview("#0f0"), Some([0, 255, 0]));
+        assert_eq!(resolve_color_preview("Matte RAL 3020"), Some([204, 6, 5]));
+        assert_eq!(resolve_color_preview("Glossy Red"), Some([204, 34, 34]));
+        assert_eq!(resolve_color_preview("UV #ff8800"), Some([255, 136, 0]));
         assert_eq!(resolve_color_preview("unrecognized_custom_dye"), None);
         assert_eq!(resolve_color_preview("   "), None);
+    }
+
+    #[test]
+    fn format_elapsed_ms_scales_from_ms_to_seconds_to_minutes() {
+        use crate::app::format_elapsed_ms;
+        assert_eq!(format_elapsed_ms(0), "0 ms");
+        assert_eq!(format_elapsed_ms(420), "420 ms");
+        assert_eq!(format_elapsed_ms(999), "999 ms");
+        assert_eq!(format_elapsed_ms(1_000), "1.0 s");
+        assert_eq!(format_elapsed_ms(12_340), "12.3 s");
+        assert_eq!(format_elapsed_ms(59_949), "59.9 s");
+        assert_eq!(format_elapsed_ms(59_950), "1m 00s");
+        assert_eq!(format_elapsed_ms(60_000), "1m 00s");
+        assert_eq!(format_elapsed_ms(75_000), "1m 15s");
+        assert_eq!(format_elapsed_ms(125_400), "2m 05s");
     }
 
     #[test]
@@ -3165,4 +3185,33 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         );
         // Both single and multi-selection emit exactly 1 wireframe box (12 edges), not 2 boxes (24 edges).
         assert_eq!(scene_two.lines.len(), scene_one.lines.len());
+    }
+
+    #[test]
+    fn parallel_batch_progress_aggregates_concurrent_workers_monotonically() {
+        let tracker = crate::app::ParallelBatchProgress::new(4, 4, "Preparing...".to_owned());
+
+        // Worker 0 starts item 0 at 50%; Worker 1 starts item 1 at 20%.
+        tracker.set_item_progress(0, 0, 0.50, || "Worker 0: item 0".to_owned());
+        let (done, total, g1, f1, _, workers) = tracker.snapshot();
+        assert_eq!((done, total, workers), (0, 4, 4));
+        assert!((g1 - 0.125).abs() < 1e-3);
+        assert!((f1 - 0.50).abs() < 1e-3);
+
+        // Worker 1 starting a fresh file at 0.20 must advance global progress
+        // (never jump backwards) and must not clobber focused item 0's bar.
+        tracker.set_item_progress(1, 1, 0.20, || "Worker 1: item 1".to_owned());
+        let (_, _, g2, f2, stage2, _) = tracker.snapshot();
+        assert!(g2 > g1, "global progress must advance across parallel workers");
+        assert!((g2 - 0.175).abs() < 1e-3);
+        assert!((f2 - 0.50).abs() < 1e-3, "focused per-file bar must not flicker to another worker");
+        assert_eq!(stage2, "Worker 0: item 0");
+
+        // Completing item 0 switches focus to the next active item (item 1).
+        tracker.finish_item(0, 0, "Finished item 0".to_owned());
+        let (done3, _, g3, f3, stage3, _) = tracker.snapshot();
+        assert_eq!(done3, 1);
+        assert!((g3 - 0.30).abs() < 1e-3);
+        assert!((f3 - 0.20).abs() < 1e-3);
+        assert_eq!(stage3, "Worker 1: item 1");
     }

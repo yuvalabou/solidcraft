@@ -1,9 +1,9 @@
 //! NestCraft application state, I/O, and part-manipulation logic.
 
 use crate::viewport;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -58,8 +58,145 @@ pub(crate) struct BoxSelectState {
 }
 
 pub(crate) enum ImportedKind {
-    Stl(Arc<TriMesh>, Arc<SharedTris>, Option<f32>),
-    ThreeMf(Vec<(ThreeMfLoadedItem, Arc<SharedTris>, Option<f32>)>),
+    Stl(Arc<TriMesh>, Arc<SharedTris>),
+    ThreeMf(Vec<(ThreeMfLoadedItem, Arc<SharedTris>)>),
+}
+
+pub(crate) type PostImportCheckItem = (
+    InstanceId,
+    PartId,
+    String,
+    Arc<TriMesh>,
+    nestcraft_core::model::Transform3x4,
+);
+
+pub(crate) enum PostImportCheckMsg {
+    Manifold(PartId, ManifoldReport),
+    ThinWall(InstanceId, String, f32),
+    Done,
+}
+
+pub(crate) struct ActivePostImportCheckTask {
+    pub(crate) rx: Receiver<PostImportCheckMsg>,
+}
+
+/// Lock-free / wait-free progress tracker for parallel multi-file batches
+/// (part import and STL export). Workers only touch their own per-item atomic
+/// slot and update their own worker stage via `try_lock`, so dual-bar progress
+/// reporting never blocks or serializes multithreaded work.
+pub(crate) struct ParallelBatchProgress {
+    item_permille: Vec<AtomicU32>,
+    completed: AtomicUsize,
+    workers: usize,
+    worker_stages: Vec<Mutex<(usize, String)>>,
+    focused_item: AtomicUsize,
+}
+
+impl ParallelBatchProgress {
+    pub(crate) fn new(total: usize, workers: usize, initial_stage: String) -> Self {
+        let worker_slots = workers.max(1);
+        Self {
+            item_permille: (0..total).map(|_| AtomicU32::new(0)).collect(),
+            completed: AtomicUsize::new(0),
+            workers: worker_slots,
+            worker_stages: (0..worker_slots)
+                .map(|_| Mutex::new((usize::MAX, initial_stage.clone())))
+                .collect(),
+            focused_item: AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    pub(crate) fn set_item_progress(
+        &self,
+        worker_id: usize,
+        item_idx: usize,
+        frac: f32,
+        stage: impl FnOnce() -> String,
+    ) {
+        let pm = (frac.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        if let Some(slot) = self.item_permille.get(item_idx) {
+            slot.fetch_max(pm, Ordering::Relaxed);
+        }
+        if let Some(m) = self.worker_stages.get(worker_id)
+            && let Ok(mut g) = m.try_lock()
+        {
+            g.0 = item_idx;
+            g.1 = stage();
+        }
+    }
+
+    pub(crate) fn finish_item(&self, worker_id: usize, item_idx: usize, stage: String) -> usize {
+        if let Some(slot) = self.item_permille.get(item_idx) {
+            slot.store(1000, Ordering::Relaxed);
+        }
+        if let Some(m) = self.worker_stages.get(worker_id)
+            && let Ok(mut g) = m.try_lock()
+        {
+            g.0 = item_idx;
+            g.1 = stage;
+        }
+        self.completed.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Snapshot `(completed, total, global_frac, file_frac, file_stage, workers)`
+    /// for rendering the two-tier progress modal without blocking any worker.
+    pub(crate) fn snapshot(&self) -> (usize, usize, f32, f32, String, usize) {
+        let total = self.item_permille.len();
+        let completed = self.completed.load(Ordering::Relaxed).min(total);
+        if total == 0 {
+            return (0, 0, 0.0, 0.0, String::new(), self.workers);
+        }
+        let sum_pm: u64 = self
+            .item_permille
+            .iter()
+            .map(|a| u64::from(a.load(Ordering::Relaxed).min(1000)))
+            .sum();
+        let global_frac = (sum_pm as f32 / (total as f32 * 1000.0)).clamp(0.0, 1.0);
+
+        // Keep the secondary bar focused on one active item until it finishes
+        // so concurrent threads don't cause the per-file bar to flicker backwards.
+        let mut focus = self.focused_item.load(Ordering::Relaxed);
+        let focus_valid = focus < total
+            && self
+                .item_permille
+                .get(focus)
+                .is_some_and(|a| a.load(Ordering::Relaxed) < 1000);
+        if !focus_valid {
+            focus = self
+                .item_permille
+                .iter()
+                .position(|a| {
+                    let v = a.load(Ordering::Relaxed);
+                    v > 0 && v < 1000
+                })
+                .or_else(|| {
+                    self.item_permille
+                        .iter()
+                        .position(|a| a.load(Ordering::Relaxed) < 1000)
+                })
+                .unwrap_or(total - 1);
+            self.focused_item.store(focus, Ordering::Relaxed);
+        }
+
+        let file_frac = self
+            .item_permille
+            .get(focus)
+            .map_or(1.0, |a| (a.load(Ordering::Relaxed).min(1000) as f32) / 1000.0);
+
+        let mut file_stage = String::new();
+        for m in &self.worker_stages {
+            if let Ok(g) = m.try_lock() {
+                if g.0 == focus && !g.1.is_empty() {
+                    file_stage = g.1.clone();
+                    break;
+                }
+                if file_stage.is_empty() && !g.1.is_empty() {
+                    file_stage = g.1.clone();
+                }
+            }
+        }
+        (completed, total, global_frac, file_frac, file_stage, self.workers)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -81,44 +218,22 @@ pub(crate) enum BackgroundLoadOutcome {
     Failed(String),
 }
 
-pub(crate) struct LoadProgressMsg {
-    pub(crate) completed: usize,
-    pub(crate) total: usize,
-    pub(crate) current_label: String,
-    pub(crate) file_progress: f32,
-    pub(crate) file_stage: String,
-    pub(crate) outcome: Option<BackgroundLoadOutcome>,
-}
-
 pub(crate) struct ActiveLoadTask {
-    pub(crate) rx: Receiver<LoadProgressMsg>,
+    pub(crate) rx: Receiver<BackgroundLoadOutcome>,
+    pub(crate) progress: Arc<ParallelBatchProgress>,
     pub(crate) completed: usize,
     pub(crate) total: usize,
-    pub(crate) current_label: String,
-    pub(crate) file_progress: f32,
-    pub(crate) file_stage: String,
     pub(crate) imported_files: usize,
     pub(crate) imported_items: usize,
     pub(crate) below_zero_instances: Vec<(InstanceId, f32)>,
-    pub(crate) thin_wall_instances: Vec<(InstanceId, String, f32)>,
+    pub(crate) imported_for_check: Vec<PostImportCheckItem>,
     pub(crate) pushed_undo: bool,
     pub(crate) errors: Vec<String>,
 }
 
-pub(crate) struct ExportStlProgressMsg {
-    pub(crate) completed: usize,
-    pub(crate) total: usize,
-    pub(crate) file_progress: f32,
-    pub(crate) file_stage: String,
-    pub(crate) finished: Option<Result<usize, String>>,
-}
-
 pub(crate) struct ActiveExportStlTask {
-    pub(crate) rx: Receiver<ExportStlProgressMsg>,
-    pub(crate) completed: usize,
-    pub(crate) total: usize,
-    pub(crate) file_progress: f32,
-    pub(crate) file_stage: String,
+    pub(crate) rx: Receiver<Result<usize, String>>,
+    pub(crate) progress: Arc<ParallelBatchProgress>,
     pub(crate) dir: PathBuf,
 }
 
@@ -250,7 +365,8 @@ pub(crate) struct UndoSnapshot {
 
 pub(crate) fn load_single_file_outcome_with_progress(
     path: &Path,
-    on_progress: &mut dyn FnMut(f32, String),
+    inner_parallelism: usize,
+    on_progress: &(dyn Fn(f32, String) + Sync),
 ) -> BackgroundLoadOutcome {
     let file_name = path
         .file_name()
@@ -284,32 +400,71 @@ pub(crate) fn load_single_file_outcome_with_progress(
         on_progress(0.35, format!("Parsing 3MF {file_name}..."));
         match threemf::read_threemf(&bytes) {
             Ok(items) => {
-                let n_items = items.len().max(1);
-                let mut tris_by_ptr: HashMap<usize, Arc<SharedTris>> = HashMap::new();
+                let mut unique_meshes: Vec<(usize, Arc<TriMesh>)> = Vec::new();
+                let mut seen_ptrs: HashSet<usize> = HashSet::new();
+                for item in &items {
+                    let key = Arc::as_ptr(&item.mesh) as usize;
+                    if seen_ptrs.insert(key) {
+                        unique_meshes.push((key, Arc::clone(&item.mesh)));
+                    }
+                }
+                let n_unique = unique_meshes.len().max(1);
+                let mesh_workers = inner_parallelism.min(n_unique).clamp(1, 16);
+                let tris_by_ptr: HashMap<usize, Arc<SharedTris>> =
+                    if mesh_workers <= 1 || unique_meshes.len() <= 1 {
+                        unique_meshes
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (key, mesh))| {
+                                let frac = 0.55 + 0.40 * ((idx + 1) as f32 / n_unique as f32);
+                                on_progress(
+                                    frac,
+                                    format!("Building normals ({file_name} {}/{n_unique})...", idx + 1),
+                                );
+                                (key, viewport::mesh_to_shared_tris(&mesh))
+                            })
+                            .collect()
+                    } else {
+                        let next = AtomicUsize::new(0);
+                        let done_meshes = AtomicUsize::new(0);
+                        let results: Mutex<Vec<(usize, Arc<SharedTris>)>> =
+                            Mutex::new(Vec::with_capacity(unique_meshes.len()));
+                        let unique_ref = &unique_meshes;
+                        let file_name_ref = &file_name;
+                        std::thread::scope(|s| {
+                            for _ in 0..mesh_workers {
+                                s.spawn(|| {
+                                    let mut local = Vec::new();
+                                    loop {
+                                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                                        let Some((key, mesh)) = unique_ref.get(idx) else {
+                                            break;
+                                        };
+                                        local.push((*key, viewport::mesh_to_shared_tris(mesh)));
+                                        let done = done_meshes.fetch_add(1, Ordering::Relaxed) + 1;
+                                        let frac = 0.55 + 0.40 * (done as f32 / n_unique as f32);
+                                        on_progress(
+                                            frac,
+                                            format!(
+                                                "Building normals ({file_name_ref} {done}/{n_unique})..."
+                                            ),
+                                        );
+                                    }
+                                    if let Ok(mut g) = results.lock() {
+                                        g.extend(local);
+                                    }
+                                });
+                            }
+                        });
+                        results.into_inner().unwrap_or_default().into_iter().collect()
+                    };
+
                 let prepared = items
                     .into_iter()
-                    .enumerate()
-                    .map(|(idx, item)| {
-                        let frac = 0.55 + 0.40 * ((idx + 1) as f32 / n_items as f32);
-                        on_progress(
-                            frac,
-                            format!(
-                                "Checking manifold & thin walls ({file_name} {}/{n_items})...",
-                                idx + 1
-                            ),
-                        );
+                    .filter_map(|item| {
                         let key = Arc::as_ptr(&item.mesh) as usize;
-                        let tris = tris_by_ptr
-                            .entry(key)
-                            .or_insert_with(|| viewport::mesh_to_shared_tris(&item.mesh))
-                            .clone();
-                        let _ = nestcraft_core::manifold::analyze_mesh(&item.mesh);
-                        let thin_wall = nestcraft_core::measure::detect_thin_walls_below(
-                            &item.mesh,
-                            &item.transform,
-                            nestcraft_core::measure::IMPORT_THIN_WALL_THRESHOLD_MM,
-                        );
-                        (item, tris, thin_wall)
+                        let tris = tris_by_ptr.get(&key)?;
+                        Some((item, Arc::clone(tris)))
                     })
                     .collect();
                 on_progress(1.0, format!("Loaded {file_name}"));
@@ -325,15 +480,8 @@ pub(crate) fn load_single_file_outcome_with_progress(
         match stl::parse_stl(&bytes) {
             Ok(mesh) => {
                 let mesh = Arc::new(mesh);
-                on_progress(0.60, format!("Building normals ({file_name})..."));
+                on_progress(0.70, format!("Building normals ({file_name})..."));
                 let tris = viewport::mesh_to_shared_tris(&mesh);
-                on_progress(0.82, format!("Checking manifold & thin walls ({file_name})..."));
-                let _ = nestcraft_core::manifold::analyze_mesh(&mesh);
-                let thin_wall = nestcraft_core::measure::detect_thin_walls_below(
-                    &mesh,
-                    &IDENTITY_TRANSFORM,
-                    nestcraft_core::measure::IMPORT_THIN_WALL_THRESHOLD_MM,
-                );
                 let stem = path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -342,7 +490,7 @@ pub(crate) fn load_single_file_outcome_with_progress(
                 on_progress(1.0, format!("Loaded {file_name}"));
                 BackgroundLoadOutcome::Imported {
                     name: stem,
-                    kind: ImportedKind::Stl(mesh, tris, thin_wall),
+                    kind: ImportedKind::Stl(mesh, tris),
                 }
             }
             Err(e) => BackgroundLoadOutcome::Failed(format!("STL import error: {e}")),
@@ -663,6 +811,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) zoom_rect: Option<(egui::Pos2, egui::Pos2)>,
     pub(crate) viewport_aspect: f64,
     pub(crate) load_task: Option<ActiveLoadTask>,
+    pub(crate) post_import_check_task: Option<ActivePostImportCheckTask>,
     pub(crate) export_stl_task: Option<ActiveExportStlTask>,
     pub(crate) save_task: Option<ActiveSaveTask>,
     pub(crate) save_hint: Option<(String, bool, std::time::Instant)>,
@@ -1014,6 +1163,26 @@ pub(crate) fn export_part_menu_label(selected_count: usize) -> &'static str {
         "Export Parts..."
     } else {
         "Export Part..."
+    }
+}
+
+/// Format an elapsed duration in milliseconds using adaptive units:
+/// `< 1 s` in ms (`"420 ms"`), `1 s .. < 1 min` in seconds (`"12.3 s"`),
+/// and `>= 1 min` in minutes and seconds (`"2m 05s"`).
+pub(crate) fn format_elapsed_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        return format!("{ms} ms");
+    }
+    let tenths = ms.saturating_add(50) / 100;
+    if tenths < 600 {
+        let secs = tenths / 10;
+        let frac = tenths % 10;
+        format!("{secs}.{frac} s")
+    } else {
+        let total_secs = ms.saturating_add(500) / 1_000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs:02}s")
     }
 }
 
@@ -1387,6 +1556,7 @@ impl NestCraftApp {
             zoom_rect: None,
             viewport_aspect: 16.0 / 9.0,
             load_task: None,
+            post_import_check_task: None,
             export_stl_task: None,
             save_task: None,
             save_hint: None,
@@ -4099,12 +4269,12 @@ impl NestCraftApp {
                     self.mark_dirty();
                     let stopped_note = if result.stopped_early { " (stopped early)" } else { "" };
                     self.status = format!(
-                        "3D Nest{stopped_note}: {} placed, {} overflow | Max Z {:.1} mm | Density {:.2}% ({} ms)",
+                        "3D Nest{stopped_note}: {} placed, {} overflow | Max Z {:.1} mm | Density {:.2}% ({})",
                         result.placed_count,
                         result.overflow_count,
                         result.max_z_mm,
                         result.packing_density_pct,
-                        result.elapsed_ms,
+                        format_elapsed_ms(result.elapsed_ms),
                     );
                     if let Some(ref prof) = result.profile {
                         self.nest3d_profile = Some(prof.clone());
@@ -4123,13 +4293,13 @@ impl NestCraftApp {
                         String::new()
                     };
                     self.status = format!(
-                        "Gravity Settle{stopped_note}: {} moved{rb_note} | Max Z {:.1} -> {:.1} mm (-{:.1} mm, {} steps, {} ms)",
+                        "Gravity Settle{stopped_note}: {} moved{rb_note} | Max Z {:.1} -> {:.1} mm (-{:.1} mm, {} steps, {})",
                         result.moved_count,
                         result.max_z_before_mm,
                         result.max_z_after_mm,
                         result.z_reduction_mm,
                         result.steps_run,
-                        result.elapsed_ms,
+                        format_elapsed_ms(result.elapsed_ms),
                     );
                     self.gravity_settle_last_result = Some(result);
                 }
@@ -4250,8 +4420,11 @@ impl NestCraftApp {
                         self.euler_edit.clear();
                         self.mark_dirty();
                         self.status = format!(
-                            "2D Nest: {} placed, {} overflow ({:.1}% fill, {} ms)",
-                            result.placed_count, result.overflow_count, result.used_area_pct, result.elapsed_ms
+                            "2D Nest: {} placed, {} overflow ({:.1}% fill, {})",
+                            result.placed_count,
+                            result.overflow_count,
+                            result.used_area_pct,
+                            format_elapsed_ms(result.elapsed_ms),
                         );
                         self.nest2d_last_result = Some(result);
                     }
@@ -4819,6 +4992,7 @@ impl NestCraftApp {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.manifold_cache.clear();
+        self.post_import_check_task = None;
         self.part_thumbs.clear();
         self.expanded_parts.clear();
         self.collision_cache.clear();
@@ -4841,72 +5015,58 @@ impl NestCraftApp {
             return;
         }
         let total = paths.len();
+        let avail = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = avail.min(total).clamp(1, 16);
+        let inner_parallelism = (avail / workers).max(1);
+        let progress = Arc::new(ParallelBatchProgress::new(
+            total,
+            workers,
+            format!("Preparing import ({total} file(s))..."),
+        ));
         let (tx, rx) = mpsc::channel();
         let ctx_bg = ctx.clone();
         self.load_task = Some(ActiveLoadTask {
             rx,
+            progress: Arc::clone(&progress),
             completed: 0,
             total,
-            current_label: format!("Starting import ({total} file(s))..."),
-            file_progress: 0.0,
-            file_stage: "Preparing...".to_owned(),
             imported_files: 0,
             imported_items: 0,
             below_zero_instances: Vec::new(),
-            thin_wall_instances: Vec::new(),
+            imported_for_check: Vec::new(),
             pushed_undo: false,
             errors: Vec::new(),
         });
 
-        let workers = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .min(total)
-            .clamp(1, 16);
-        let queue = Arc::new(Mutex::new(VecDeque::from(paths)));
-        let completed = Arc::new(AtomicUsize::new(0));
+        let paths = Arc::new(paths);
+        let next_idx = Arc::new(AtomicUsize::new(0));
 
-        for _ in 0..workers {
-            let queue = Arc::clone(&queue);
-            let completed = Arc::clone(&completed);
+        for worker_id in 0..workers {
+            let paths = Arc::clone(&paths);
+            let next_idx = Arc::clone(&next_idx);
+            let progress = Arc::clone(&progress);
             let tx = tx.clone();
             let ctx_bg = ctx_bg.clone();
-            std::thread::spawn(move || {
-                loop {
-                    let next_path = queue.lock().ok().and_then(|mut q| q.pop_front());
-                    let Some(path) = next_path else {
-                        break;
-                    };
-                    let file_name = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("file")
-                        .to_owned();
-                    let outcome = load_single_file_outcome_with_progress(
-                        &path,
-                        &mut |file_frac, stage| {
-                            let done_now = completed.load(Ordering::Relaxed);
-                            let _ = tx.send(LoadProgressMsg {
-                                completed: done_now,
-                                total,
-                                current_label: format!("Importing {file_name}"),
-                                file_progress: file_frac.clamp(0.0, 1.0),
-                                file_stage: stage,
-                                outcome: None,
-                            });
-                            ctx_bg.request_repaint();
-                        },
-                    );
-                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = tx.send(LoadProgressMsg {
-                        completed: done,
-                        total,
-                        current_label: format!("Loaded {file_name}"),
-                        file_progress: 1.0,
-                        file_stage: format!("Finished {file_name}"),
-                        outcome: Some(outcome),
-                    });
-                    ctx_bg.request_repaint();
-                }
+            std::thread::spawn(move || loop {
+                let item_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = paths.get(item_idx) else {
+                    break;
+                };
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_owned();
+                let outcome = load_single_file_outcome_with_progress(
+                    path,
+                    inner_parallelism,
+                    &|file_frac, stage| {
+                        progress.set_item_progress(worker_id, item_idx, file_frac, || stage);
+                    },
+                );
+                progress.finish_item(worker_id, item_idx, format!("Finished {file_name}"));
+                let _ = tx.send(outcome);
+                ctx_bg.request_repaint();
             });
         }
     }
@@ -4953,97 +5113,97 @@ impl NestCraftApp {
         let mut any_imported = false;
         loop {
             match task.rx.try_recv() {
-                Ok(msg) => {
-                    if msg.outcome.is_some() {
-                        task.completed = task.completed.saturating_add(1).min(msg.total);
-                    } else {
-                        task.completed = msg.completed.max(task.completed);
-                    }
-                    task.total = msg.total;
-                    task.current_label = msg.current_label;
-                    task.file_progress = msg.file_progress;
-                    task.file_stage = msg.file_stage;
-                    if let Some(outcome) = msg.outcome {
-                        match outcome {
-                            BackgroundLoadOutcome::Imported { name, kind } => {
-                                if !task.pushed_undo {
-                                    self.push_undo();
-                                    task.pushed_undo = true;
+                Ok(outcome) => {
+                    task.completed = task.completed.saturating_add(1).min(task.total);
+                    match outcome {
+                        BackgroundLoadOutcome::Imported { name, kind } => {
+                            if !task.pushed_undo {
+                                self.push_undo();
+                                task.pushed_undo = true;
+                            }
+                            task.imported_files += 1;
+                            match kind {
+                                ImportedKind::Stl(mesh, shared_tris) => {
+                                    let part_name = name.clone();
+                                    let mesh_for_check = Arc::clone(&mesh);
+                                    let (pid, created) = self.job.add_or_reuse_part(name, mesh);
+                                    if created || !self.scene_cache.parts.contains_key(&pid) {
+                                        self.scene_cache.parts.insert(pid, shared_tris);
+                                    }
+                                    let staging_x = self.staging_max_x();
+                                    if let Ok(iid) = self.job.add_instance(pid, IDENTITY_TRANSFORM) {
+                                        if let Some(max_x) = staging_x {
+                                            self.place_in_staging(iid, max_x);
+                                        }
+                                        if let Some(min_z) = self.job.instance_min_z(iid)
+                                            && min_z < -1e-4
+                                        {
+                                            task.below_zero_instances.push((iid, min_z));
+                                        }
+                                        task.imported_for_check.push((
+                                            iid,
+                                            pid,
+                                            part_name,
+                                            mesh_for_check,
+                                            IDENTITY_TRANSFORM,
+                                        ));
+                                        last_imported_id = Some(iid);
+                                        task.imported_items += 1;
+                                        any_imported = true;
+                                    }
                                 }
-                                task.imported_files += 1;
-                                match kind {
-                                    ImportedKind::Stl(mesh, shared_tris, thin_wall) => {
-                                        let part_name = name.clone();
-                                        let (pid, created) = self.job.add_or_reuse_part(name, mesh);
+                                ImportedKind::ThreeMf(items) => {
+                                    let staging_dx = self.staging_max_x().and_then(|max_x| {
+                                        let batch_min_x = items
+                                            .iter()
+                                            .map(|(item, _)| {
+                                                item.mesh.world_bounds(&item.transform)[0][0]
+                                            })
+                                            .reduce(f32::min)?;
+                                        Some(max_x + 20.0 - batch_min_x)
+                                    });
+                                    for (item, shared_tris) in items {
+                                        let part_name = item.name.clone();
+                                        let mesh_for_check = Arc::clone(&item.mesh);
+                                        let (pid, created) = self.job.add_or_reuse_part(item.name, item.mesh);
                                         if created || !self.scene_cache.parts.contains_key(&pid) {
                                             self.scene_cache.parts.insert(pid, shared_tris);
                                         }
-                                        let staging_x = self.staging_max_x();
-                                        if let Ok(iid) = self.job.add_instance(pid, IDENTITY_TRANSFORM) {
-                                            if let Some(max_x) = staging_x {
-                                                self.place_in_staging(iid, max_x);
-                                            }
+                                        let mut tf = item.transform;
+                                        if let Some(dx) = staging_dx {
+                                            tf[0][3] += dx;
+                                        }
+                                        if let Ok(iid) = self.job.add_instance(pid, tf) {
                                             if let Some(min_z) = self.job.instance_min_z(iid)
                                                 && min_z < -1e-4
                                             {
                                                 task.below_zero_instances.push((iid, min_z));
                                             }
-                                            if let Some(min_mm) = thin_wall {
-                                                task.thin_wall_instances.push((iid, part_name, min_mm));
-                                            }
+                                            task.imported_for_check.push((
+                                                iid,
+                                                pid,
+                                                part_name,
+                                                mesh_for_check,
+                                                tf,
+                                            ));
                                             last_imported_id = Some(iid);
                                             task.imported_items += 1;
                                             any_imported = true;
                                         }
                                     }
-                                    ImportedKind::ThreeMf(items) => {
-                                        let staging_dx = self.staging_max_x().and_then(|max_x| {
-                                            let batch_min_x = items
-                                                .iter()
-                                                .map(|(item, _, _)| {
-                                                    item.mesh.world_bounds(&item.transform)[0][0]
-                                                })
-                                                .reduce(f32::min)?;
-                                            Some(max_x + 20.0 - batch_min_x)
-                                        });
-                                        for (item, shared_tris, thin_wall) in items {
-                                            let part_name = item.name.clone();
-                                            let (pid, created) = self.job.add_or_reuse_part(item.name, item.mesh);
-                                            if created || !self.scene_cache.parts.contains_key(&pid) {
-                                                self.scene_cache.parts.insert(pid, shared_tris);
-                                            }
-                                            let mut tf = item.transform;
-                                            if let Some(dx) = staging_dx {
-                                                tf[0][3] += dx;
-                                            }
-                                            if let Ok(iid) = self.job.add_instance(pid, tf) {
-                                                if let Some(min_z) = self.job.instance_min_z(iid)
-                                                    && min_z < -1e-4
-                                                {
-                                                    task.below_zero_instances.push((iid, min_z));
-                                                }
-                                                if let Some(min_mm) = thin_wall {
-                                                    task.thin_wall_instances.push((iid, part_name, min_mm));
-                                                }
-                                                last_imported_id = Some(iid);
-                                                task.imported_items += 1;
-                                                any_imported = true;
-                                            }
-                                        }
-                                    }
                                 }
                             }
-                            BackgroundLoadOutcome::OpenedBed {
-                                job,
-                                path,
-                                path_display,
-                            } => {
-                                self.apply_loaded_bed(*job, &path_display, path);
-                                opened_bed = true;
-                            }
-                            BackgroundLoadOutcome::Failed(err) => {
-                                task.errors.push(err);
-                            }
+                        }
+                        BackgroundLoadOutcome::OpenedBed {
+                            job,
+                            path,
+                            path_display,
+                        } => {
+                            self.apply_loaded_bed(*job, &path_display, path);
+                            opened_bed = true;
+                        }
+                        BackgroundLoadOutcome::Failed(err) => {
+                            task.errors.push(err);
                         }
                     }
                 }
@@ -5065,8 +5225,8 @@ impl NestCraftApp {
                 if !task.below_zero_instances.is_empty() {
                     self.below_zero_import_dialog.extend(task.below_zero_instances);
                 }
-                if !task.thin_wall_instances.is_empty() {
-                    self.thin_wall_warnings = task.thin_wall_instances;
+                if !task.imported_for_check.is_empty() {
+                    self.start_post_import_checks(task.imported_for_check, ctx);
                 }
                 if task.imported_items > 0 {
                     self.status = if task.errors.is_empty() {
@@ -5088,6 +5248,94 @@ impl NestCraftApp {
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
             self.load_task = Some(task);
+        }
+    }
+
+    /// Run manifold analysis and fast thin-wall screening in a non-blocking
+    /// background pass after imported parts are already visible in the viewport.
+    pub(crate) fn start_post_import_checks(
+        &mut self,
+        items: Vec<PostImportCheckItem>,
+        ctx: &egui::Context,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let already_cached: HashSet<PartId> = self.manifold_cache.keys().copied().collect();
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        self.post_import_check_task = Some(ActivePostImportCheckTask { rx });
+
+        std::thread::spawn(move || {
+            // 1. Deduplicate manifold analysis per unique uncached PartId.
+            let mut seen_manifold: HashSet<PartId> = already_cached;
+            let mut unique_for_manifold: Vec<(PartId, Arc<TriMesh>)> = Vec::new();
+            for (_, pid, _, mesh, _) in &items {
+                if seen_manifold.insert(*pid) {
+                    unique_for_manifold.push((*pid, Arc::clone(mesh)));
+                }
+            }
+            for (pid, mesh) in unique_for_manifold {
+                let report = manifold::analyze_mesh(&mesh);
+                let _ = tx.send(PostImportCheckMsg::Manifold(pid, report));
+                ctx_bg.request_repaint();
+            }
+
+            // 2. Deduplicate thin-wall screening per (PartId, quantized scale)
+            //    so instanced parts only build a BVH and raycast once.
+            let mut thin_cache: HashMap<(PartId, i32), Option<f32>> = HashMap::new();
+            for (iid, pid, part_name, mesh, tf) in items {
+                let sx = (tf[0][0] * tf[0][0] + tf[1][0] * tf[1][0] + tf[2][0] * tf[2][0]).sqrt();
+                let sy = (tf[0][1] * tf[0][1] + tf[1][1] * tf[1][1] + tf[2][1] * tf[2][1]).sqrt();
+                let sz = (tf[0][2] * tf[0][2] + tf[1][2] * tf[1][2] + tf[2][2] * tf[2][2]).sqrt();
+                let scale_key = (((sx + sy + sz) / 3.0) * 1000.0).round() as i32;
+                let thin_mm = *thin_cache.entry((pid, scale_key)).or_insert_with(|| {
+                    nestcraft_core::measure::detect_thin_walls_below(
+                        &mesh,
+                        &tf,
+                        nestcraft_core::measure::IMPORT_THIN_WALL_THRESHOLD_MM,
+                    )
+                });
+                if let Some(min_mm) = thin_mm {
+                    let _ = tx.send(PostImportCheckMsg::ThinWall(iid, part_name, min_mm));
+                    ctx_bg.request_repaint();
+                }
+            }
+
+            let _ = tx.send(PostImportCheckMsg::Done);
+            ctx_bg.request_repaint();
+        });
+    }
+
+    pub(crate) fn poll_post_import_checks(&mut self, ctx: &egui::Context) {
+        let Some(task) = self.post_import_check_task.take() else {
+            return;
+        };
+        let mut finished = false;
+        loop {
+            match task.rx.try_recv() {
+                Ok(PostImportCheckMsg::Manifold(pid, report)) => {
+                    if self.job.part(pid).is_some() {
+                        self.manifold_cache.entry(pid).or_insert(report);
+                    }
+                }
+                Ok(PostImportCheckMsg::ThinWall(iid, name, min_mm)) => {
+                    if self.job.instances.iter().any(|i| i.id == iid)
+                        && !self.thin_wall_warnings.iter().any(|(id, _, _)| *id == iid)
+                    {
+                        self.thin_wall_warnings.push((iid, name, min_mm));
+                    }
+                }
+                Ok(PostImportCheckMsg::Done) | Err(TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        if !finished {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            self.post_import_check_task = Some(task);
         }
     }
 
@@ -5250,113 +5498,101 @@ impl NestCraftApp {
             return Err("No matching parts to export".to_owned());
         }
         let total = plan.len();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return Err(format!("Failed to create {}: {e}", dir.display()));
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(total)
+            .clamp(1, 16);
+        let progress = Arc::new(ParallelBatchProgress::new(
+            total,
+            workers,
+            format!("Preparing export ({total} file(s))..."),
+        ));
         let (tx, rx) = mpsc::channel();
         let ctx_bg = ctx.clone();
-        let dir_bg = dir.clone();
+        let dir_bg = Arc::new(dir.clone());
         self.export_stl_task = Some(ActiveExportStlTask {
             rx,
-            completed: 0,
-            total,
-            file_progress: 0.0,
-            file_stage: format!("Preparing export ({total} file(s))..."),
+            progress: Arc::clone(&progress),
             dir,
         });
-        std::thread::spawn(move || {
-            if let Err(e) = std::fs::create_dir_all(&dir_bg) {
-                let _ = tx.send(ExportStlProgressMsg {
-                    completed: 0,
-                    total,
-                    file_progress: 0.0,
-                    file_stage: "Export failed".to_owned(),
-                    finished: Some(Err(format!("Failed to create {}: {e}", dir_bg.display()))),
-                });
-                ctx_bg.request_repaint();
-                return;
-            }
-            let mut count = 0usize;
-            for (mesh, tf, stem) in plan {
-                let file_name = format!("{stem}.stl");
-                let _ = tx.send(ExportStlProgressMsg {
-                    completed: count,
-                    total,
-                    file_progress: 0.20,
-                    file_stage: format!("Encoding {file_name}..."),
-                    finished: None,
-                });
-                ctx_bg.request_repaint();
-                let bytes = match stl::write_binary_stl(&mesh, tf.as_ref()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = tx.send(ExportStlProgressMsg {
-                            completed: count,
-                            total,
-                            file_progress: 0.0,
-                            file_stage: "Export failed".to_owned(),
-                            finished: Some(Err(format!("STL write error ({file_name}): {e}"))),
-                        });
-                        ctx_bg.request_repaint();
-                        return;
+
+        let plan = Arc::new(plan);
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let abort = Arc::new(AtomicBool::new(false));
+        let remaining_workers = Arc::new(AtomicUsize::new(workers));
+
+        for worker_id in 0..workers {
+            let plan = Arc::clone(&plan);
+            let next_idx = Arc::clone(&next_idx);
+            let abort = Arc::clone(&abort);
+            let remaining_workers = Arc::clone(&remaining_workers);
+            let progress = Arc::clone(&progress);
+            let dir_bg = Arc::clone(&dir_bg);
+            let tx = tx.clone();
+            let ctx_bg = ctx_bg.clone();
+            std::thread::spawn(move || {
+                loop {
+                    if abort.load(Ordering::Acquire) {
+                        break;
                     }
-                };
-                let _ = tx.send(ExportStlProgressMsg {
-                    completed: count,
-                    total,
-                    file_progress: 0.75,
-                    file_stage: format!("Writing {file_name}..."),
-                    finished: None,
-                });
-                ctx_bg.request_repaint();
-                let out_path = dir_bg.join(&file_name);
-                if let Err(e) = std::fs::write(&out_path, bytes) {
-                    let _ = tx.send(ExportStlProgressMsg {
-                        completed: count,
-                        total,
-                        file_progress: 0.0,
-                        file_stage: "Export failed".to_owned(),
-                        finished: Some(Err(format!("Failed to write {}: {e}", out_path.display()))),
+                    let item_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((mesh, tf, stem)) = plan.get(item_idx) else {
+                        break;
+                    };
+                    let file_name = format!("{stem}.stl");
+                    progress.set_item_progress(worker_id, item_idx, 0.20, || {
+                        format!("Encoding {file_name}...")
                     });
+                    let bytes = match stl::write_binary_stl(mesh, tf.as_ref()) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            if !abort.swap(true, Ordering::AcqRel) {
+                                let _ = tx.send(Err(format!("STL write error ({file_name}): {e}")));
+                                ctx_bg.request_repaint();
+                            }
+                            break;
+                        }
+                    };
+                    if abort.load(Ordering::Acquire) {
+                        break;
+                    }
+                    progress.set_item_progress(worker_id, item_idx, 0.75, || {
+                        format!("Writing {file_name}...")
+                    });
+                    let out_path = dir_bg.join(&file_name);
+                    if let Err(e) = std::fs::write(&out_path, bytes) {
+                        if !abort.swap(true, Ordering::AcqRel) {
+                            let _ = tx.send(Err(format!("Failed to write {}: {e}", out_path.display())));
+                            ctx_bg.request_repaint();
+                        }
+                        break;
+                    }
+                    progress.finish_item(worker_id, item_idx, format!("Exported {file_name}"));
                     ctx_bg.request_repaint();
-                    return;
                 }
-                count += 1;
-                let _ = tx.send(ExportStlProgressMsg {
-                    completed: count,
-                    total,
-                    file_progress: 1.0,
-                    file_stage: format!("Exported {file_name}"),
-                    finished: None,
-                });
-                ctx_bg.request_repaint();
-            }
-            let _ = tx.send(ExportStlProgressMsg {
-                completed: count,
-                total,
-                file_progress: 1.0,
-                file_stage: format!("Exported {count} STL file(s)"),
-                finished: Some(Ok(count)),
+                if remaining_workers.fetch_sub(1, Ordering::AcqRel) == 1 && !abort.load(Ordering::Acquire) {
+                    let _ = tx.send(Ok(total));
+                    ctx_bg.request_repaint();
+                }
             });
-            ctx_bg.request_repaint();
-        });
+        }
         Ok(())
     }
 
     pub(crate) fn poll_export_stl_task(&mut self, ctx: &egui::Context) {
-        let Some(mut task) = self.export_stl_task.take() else {
+        let Some(task) = self.export_stl_task.take() else {
             return;
         };
         let mut finished: Option<Result<usize, String>> = None;
         let mut disconnected = false;
         loop {
             match task.rx.try_recv() {
-                Ok(msg) => {
-                    task.completed = msg.completed.min(msg.total);
-                    task.total = msg.total;
-                    task.file_progress = msg.file_progress;
-                    task.file_stage = msg.file_stage;
-                    if let Some(res) = msg.finished {
-                        finished = Some(res);
-                        break;
-                    }
+                Ok(res) => {
+                    finished = Some(res);
+                    break;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
