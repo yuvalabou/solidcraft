@@ -339,10 +339,22 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
     assert_eq!(rep.post_process_breakdown.len(), 3);
     assert_eq!(rep.post_process_breakdown[0].label, "AMT BLAST");
     assert_eq!(rep.post_process_breakdown[0].part_qty, 6);
+    assert_eq!(rep.post_process_breakdown[0].insert_qty, None);
     assert_eq!(rep.post_process_breakdown[1].label, "Dye: Black");
     assert_eq!(rep.post_process_breakdown[1].part_qty, 4);
+    assert_eq!(rep.post_process_breakdown[1].insert_qty, None);
     assert_eq!(rep.post_process_breakdown[2].label, "Inserts: M3");
     assert_eq!(rep.post_process_breakdown[2].part_qty, 4);
+    assert_eq!(rep.post_process_breakdown[2].insert_qty, Some(8));
+
+    // Insert add-on line carries the multiplied total insert count (4 parts * 2 M3 = 8).
+    let m3_line = rep
+        .quote_lines
+        .iter()
+        .find(|l| l.kind == QuoteLineKind::Addon && l.finishing_label == "2x M3")
+        .expect("M3 addon line");
+    assert_eq!(m3_line.total_inserts, 8);
+    assert_eq!(m3_line.display_finishing_label(), "2x M3 (8 total)");
 
     // HTML prints parts table (no `no-print` class on `.parts-appendix`) and post-process breakdown.
     let html = rep.to_html();
@@ -354,7 +366,10 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
     assert!(html.contains("Finished Part"));
     assert!(html.contains("Base Print"));
     assert!(html.contains("Dye: Black"));
+    assert!(html.contains("2x M3 (8 total)"));
+    assert!(html.contains("8 total inserts"));
     assert!(html.contains("Post-Processing Price Breakdown"));
+    assert!(html.contains("<th class=\"num\">Inserts</th>"));
     assert!(html.contains("Inserts: M3"));
 
     let csv = rep.to_csv();
@@ -368,8 +383,10 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
     assert!(csv.contains("4,Option,Enclosure,,,,,,Dye: Black,"));
     assert!(csv.contains("4,Option,Enclosure,,,,,,2x M3,"));
     assert!(csv.contains("4,PartTotal,Enclosure,,,,,,Finished Part,"));
-    assert!(csv.contains("Post-Process,Parts,Base Cost,Quoted Price"));
-    assert!(csv.contains("AMT BLAST,6,"));
+    assert!(csv.contains("Post-Process,Parts,Inserts,Base Cost,Quoted Price"));
+    assert!(csv.contains("AMT BLAST,6,,"));
+    assert!(csv.contains("Inserts: M3,4,8,"));
+    assert!(csv.contains("Total Post-Processing,,8,"));
 }
 
 fn box_mesh(dx: f32, dy: f32, dz: f32) -> Arc<TriMesh> {
@@ -740,6 +757,26 @@ fn legacy_quoting_json_deserializes_with_defaults() {
     assert!((amt.base_fee - 42.0).abs() < 1e-9);
     let laser = cfg.post_process_by_id("laser_marking").expect("laser");
     assert!((laser.base_fee - 22.0).abs() < 1e-9);
+}
+
+#[test]
+fn sanitized_quoting_config_backfills_m1_6_and_m2_inserts_in_order() {
+    let mut cfg = QuotingConfig::default();
+    cfg.inserts.retain(|i| !i.id.eq_ignore_ascii_case("m2"));
+    assert!(cfg.insert_item_by_key("m2").is_none());
+
+    let sanitized = cfg.sanitized();
+    let threads: Vec<&str> = sanitized.inserts.iter().take(4).map(|i| i.thread.as_str()).collect();
+    assert_eq!(threads, vec!["M1.6", "M2", "M2.5", "M3"]);
+
+    // Also verify when both M1.6 and M2 are absent.
+    let mut cfg_both = QuotingConfig::default();
+    cfg_both
+        .inserts
+        .retain(|i| !i.id.eq_ignore_ascii_case("m1.6") && !i.id.eq_ignore_ascii_case("m2"));
+    let sanitized_both = cfg_both.sanitized();
+    let threads_both: Vec<&str> = sanitized_both.inserts.iter().take(4).map(|i| i.thread.as_str()).collect();
+    assert_eq!(threads_both, vec!["M1.6", "M2", "M2.5", "M3"]);
 }
 
 #[test]

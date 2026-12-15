@@ -401,7 +401,7 @@ impl NestCraftApp {
                                                 );
                                                 ui.label("");
                                                 ui.label("");
-                                                ui.label(&line.finishing_label);
+                                                ui.label(line.display_finishing_label());
                                                 ui.label(format_money_1dp(line.unit_price));
                                                 ui.label(format_money_1dp(line.line_total));
                                                 ui.label("");
@@ -437,6 +437,40 @@ impl NestCraftApp {
                                         }
                                         ui.end_row();
                                     }
+
+                                    if !rep.quote_lines.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(format!("{}", rep.included_parts.len()))
+                                                .strong(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new("Parts & Post-Processing Total").strong(),
+                                        );
+                                        ui.label("");
+                                        ui.label("");
+                                        if rep.total_inserts > 0 {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} total inserts",
+                                                    rep.total_inserts
+                                                ))
+                                                .strong(),
+                                            );
+                                        } else {
+                                            ui.label("");
+                                        }
+                                        ui.label("");
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} {cur}",
+                                                format_money_1dp(rep.parts_table_total())
+                                            ))
+                                            .strong()
+                                            .color(t.accent),
+                                        );
+                                        ui.label("");
+                                        ui.end_row();
+                                    }
                                 });
                         });
 
@@ -446,11 +480,12 @@ impl NestCraftApp {
                         ui.add_space(2.0);
                         egui::Grid::new("report_pp_breakdown_grid")
                             .striped(true)
-                            .num_columns(4)
+                            .num_columns(5)
                             .spacing([14.0, 3.0])
                             .show(ui, |ui| {
                                 ui.label(egui::RichText::new("Post-Process").small().color(t.text_dim));
                                 ui.label(egui::RichText::new("Parts").small().color(t.text_dim));
+                                ui.label(egui::RichText::new("Inserts").small().color(t.text_dim));
                                 ui.label(
                                     egui::RichText::new(format!("Base Cost ({cur})"))
                                         .small()
@@ -465,17 +500,31 @@ impl NestCraftApp {
 
                                 let mut cost_sum = 0.0_f64;
                                 let mut quoted_sum = 0.0_f64;
+                                let mut inserts_sum = 0u32;
                                 for row in &rep.post_process_breakdown {
                                     cost_sum += row.cost;
                                     quoted_sum += row.quoted_price;
+                                    if let Some(ins_qty) = row.insert_qty {
+                                        inserts_sum = inserts_sum.saturating_add(ins_qty);
+                                    }
                                     ui.label(&row.label);
                                     ui.label(format!("{}", row.part_qty));
+                                    if let Some(ins_qty) = row.insert_qty {
+                                        ui.label(format!("{ins_qty}"));
+                                    } else {
+                                        ui.label(egui::RichText::new("-").color(t.text_dim));
+                                    }
                                     ui.label(format_money_1dp(row.cost));
                                     ui.label(format_money_1dp(row.quoted_price));
                                     ui.end_row();
                                 }
                                 ui.label(egui::RichText::new("Total Post-Processing").strong());
                                 ui.label("");
+                                if inserts_sum > 0 {
+                                    ui.label(egui::RichText::new(format!("{inserts_sum}")).strong());
+                                } else {
+                                    ui.label("");
+                                }
                                 ui.label(egui::RichText::new(format_money_1dp(cost_sum)).strong());
                                 ui.label(
                                     egui::RichText::new(format!(

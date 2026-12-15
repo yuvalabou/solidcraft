@@ -123,9 +123,10 @@ fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
     assert!(page2_text.contains("Base Print"));
     assert!(page2_text.contains("AMT BLAST"));
     assert!(page2_text.contains("Dye: Black"));
-    assert!(page2_text.contains("4x M3"));
-    assert!(page2_text.contains("2x M4"));
+    assert!(page2_text.contains("4x M3 (4 total)"));
+    assert!(page2_text.contains("2x M4 (2 total)"));
     assert!(page2_text.contains("Post-Processing Price Breakdown"));
+    assert!(page2_text.contains("(Inserts)"));
     assert!(page2_text.contains("Inserts: M3"));
     assert!(page2_text.contains("Inserts: M4"));
     assert!(page2_text.contains("Page 2 / 2"));

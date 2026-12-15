@@ -571,7 +571,7 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
                     FS,
                     COL_PROC_L,
                     text_y,
-                    &truncate_to_width(&line.finishing_label, FS, COL_PROC_MAX_W),
+                    &truncate_to_width(&line.display_finishing_label(), FS, COL_PROC_MAX_W),
                 );
                 draw_text_right(
                     &mut c,
@@ -662,6 +662,16 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
         &format!("{}", rep.included_parts.len()),
     );
     draw_text_left(&mut c, b"F2", FS, COL_PART_L, tot_text_y, "Parts & Post-Processing Total");
+    if rep.total_inserts > 0 {
+        draw_text_left(
+            &mut c,
+            b"F2",
+            FS,
+            COL_PROC_L,
+            tot_text_y,
+            &truncate_to_width(&format!("{} total inserts", rep.total_inserts), FS, COL_PROC_MAX_W),
+        );
+    }
     draw_text_right(
         &mut c,
         b"F2",
@@ -675,12 +685,13 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
 
     // Aggregated Post-Processing Price Breakdown sub-table.
     if !rep.post_process_breakdown.is_empty() {
-        const PP_RIGHT: f32 = 430.0;
+        const PP_RIGHT: f32 = 480.0;
         const PP_W: f32 = PP_RIGHT - LEFT;
         const PP_PROC_L: f32 = LEFT + 4.0;
-        const PP_PROC_MAX_W: f32 = 178.0;
-        const PP_PARTS_R: f32 = 268.0;
-        const PP_COST_R: f32 = 348.0;
+        const PP_PROC_MAX_W: f32 = 165.0;
+        const PP_PARTS_R: f32 = 250.0;
+        const PP_INSERTS_R: f32 = 308.0;
+        const PP_COST_R: f32 = 392.0;
         const PP_QUOTED_R: f32 = PP_RIGHT - 4.0;
 
         let draw_pp_header = |c: &mut Content, top_y: f32| -> f32 {
@@ -694,6 +705,7 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
             c.set_fill_rgb(0.10, 0.12, 0.16);
             draw_text_left(c, b"F2", FS, PP_PROC_L, ty, "Post-Process");
             draw_text_right(c, b"F2", FS, PP_PARTS_R, ty, "Parts");
+            draw_text_right(c, b"F2", FS, PP_INSERTS_R, ty, "Inserts");
             draw_text_right(c, b"F2", FS, PP_COST_R, ty, &format!("Base Cost ({cur})"));
             draw_text_right(c, b"F2", FS, PP_QUOTED_R, ty, &format!("Quoted ({cur})"));
             bot_y
@@ -716,6 +728,7 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
 
         let mut pp_cost_sum = 0.0_f64;
         let mut pp_quoted_sum = 0.0_f64;
+        let mut pp_inserts_sum = 0u32;
         for (idx, row) in rep.post_process_breakdown.iter().enumerate() {
             if y - ROW_H < BOTTOM_Y {
                 finished_pages.push(c);
@@ -738,6 +751,11 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
                 &truncate_to_width(&row.label, FS, PP_PROC_MAX_W),
             );
             draw_text_right(&mut c, b"F1", FS, PP_PARTS_R, ty, &format!("{}", row.part_qty));
+            let ins_str = row
+                .insert_qty
+                .map(|q| q.to_string())
+                .unwrap_or_else(|| "-".to_owned());
+            draw_text_right(&mut c, b"F1", FS, PP_INSERTS_R, ty, &ins_str);
             draw_text_right(&mut c, b"F1", FS, PP_COST_R, ty, &format_money_1dp(row.cost));
             draw_text_right(
                 &mut c,
@@ -749,6 +767,9 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
             );
             pp_cost_sum += row.cost;
             pp_quoted_sum += row.quoted_price;
+            if let Some(ins_qty) = row.insert_qty {
+                pp_inserts_sum = pp_inserts_sum.saturating_add(ins_qty);
+            }
             y = bot_y;
         }
 
@@ -767,6 +788,9 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
         let ty = pp_tot_bot + 5.5;
         c.set_fill_rgb(0.06, 0.07, 0.10);
         draw_text_left(&mut c, b"F2", FS, PP_PROC_L, ty, "Total Post-Processing");
+        if pp_inserts_sum > 0 {
+            draw_text_right(&mut c, b"F2", FS, PP_INSERTS_R, ty, &format!("{pp_inserts_sum}"));
+        }
         draw_text_right(&mut c, b"F2", FS, PP_COST_R, ty, &format_money_1dp(pp_cost_sum));
         draw_text_right(
             &mut c,

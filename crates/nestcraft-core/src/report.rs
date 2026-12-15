@@ -796,15 +796,34 @@ impl QuotingConfig {
                     qty_decay_enabled: i.qty_decay_enabled,
                 })
                 .collect();
-            // Backfill newly added standard insert sizes (e.g. M1.6) into older saved configs.
+            // Backfill standard micro/fine insert sizes (M1.6, M2) into older saved configs.
             for def in default_insert_catalog() {
-                if def.id.eq_ignore_ascii_case("m1.6")
+                let is_backfill =
+                    def.id.eq_ignore_ascii_case("m1.6") || def.id.eq_ignore_ascii_case("m2");
+                if is_backfill
                     && !list.iter().any(|i| {
                         i.id.eq_ignore_ascii_case(&def.id)
                             || i.thread.eq_ignore_ascii_case(&def.thread)
                     })
                 {
-                    list.insert(0, def);
+                    let pos = if def.id.eq_ignore_ascii_case("m2") {
+                        list.iter()
+                            .position(|i| {
+                                i.id.eq_ignore_ascii_case("m1.6")
+                                    || i.thread.eq_ignore_ascii_case("M1.6")
+                            })
+                            .map(|idx| idx + 1)
+                            .or_else(|| {
+                                list.iter().position(|i| {
+                                    i.id.eq_ignore_ascii_case("m2.5")
+                                        || i.thread.eq_ignore_ascii_case("M2.5")
+                                })
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    list.insert(pos, def);
                 }
             }
             list
@@ -986,6 +1005,21 @@ pub struct QuoteLineItem {
     pub unit_price: f64,
     /// Quoted line total (`unit_price * qty`).
     pub line_total: f64,
+    /// Total insert count represented by this line (`qty_per_part * qty` for insert add-ons,
+    /// sum across insert add-ons for `PartTotal`, `0` otherwise).
+    pub total_inserts: u32,
+}
+
+impl QuoteLineItem {
+    /// Display string for the `Finishing / Inserts` column, appending the multiplied insert sum
+    /// (e.g. `"4x M3 (8 total)"`) on insert add-on rows.
+    pub fn display_finishing_label(&self) -> String {
+        if self.kind == QuoteLineKind::Addon && self.total_inserts > 0 {
+            format!("{} ({} total)", self.finishing_label, self.total_inserts)
+        } else {
+            self.finishing_label.clone()
+        }
+    }
 }
 
 /// Aggregated post-processing / hardware add-on total across all included parts.
@@ -995,6 +1029,8 @@ pub struct PostProcessBreakdownRow {
     pub label: String,
     /// Total number of part instances using this process.
     pub part_qty: usize,
+    /// Total number of inserts across all included parts for insert rows (`None` for non-insert processes).
+    pub insert_qty: Option<u32>,
     /// Total pre-margin cost across all included parts.
     pub cost: f64,
     /// Total quoted price (`cost * part_margin`) across all included parts.
@@ -1428,6 +1464,7 @@ impl BuildReport {
                     addons_cost: 0.0,
                     unit_price: base_unit,
                     line_total: base_unit * qty_f,
+                    total_inserts: 0,
                 });
             } else {
                 quote_lines.push(QuoteLineItem {
@@ -1443,24 +1480,41 @@ impl BuildReport {
                     addons_cost: 0.0,
                     unit_price: base_unit,
                     line_total: base_unit * qty_f,
+                    total_inserts: 0,
                 });
                 let mut addons_unit_sum = 0.0_f64;
+                let mut part_total_inserts = 0u32;
                 for (label, cost, is_insert) in group.addon_items {
                     let addon_unit = cost * config.part_margin;
                     addons_unit_sum += addon_unit;
-                    let summary_label = if is_insert {
+                    let (summary_label, line_insert_qty) = if is_insert {
                         match label.split_once("x ") {
-                            Some((_, thread)) if !thread.trim().is_empty() => {
-                                format!("Inserts: {}", thread.trim())
+                            Some((qty_str, thread)) => {
+                                let per_part = qty_str.trim().parse::<u32>().unwrap_or(0);
+                                let total = per_part.saturating_mul(group.qty as u32);
+                                let lbl = if !thread.trim().is_empty() {
+                                    format!("Inserts: {}", thread.trim())
+                                } else {
+                                    format!("Inserts: {label}")
+                                };
+                                (lbl, Some(total))
                             }
-                            _ => format!("Inserts: {label}"),
+                            None => (format!("Inserts: {label}"), Some(0)),
                         }
                     } else {
-                        label.clone()
+                        (label.clone(), None)
                     };
+                    if let Some(ins_qty) = line_insert_qty {
+                        part_total_inserts = part_total_inserts.saturating_add(ins_qty);
+                    }
                     if let Some(&idx) = pp_index.get(&summary_label) {
                         if let Some(row) = post_process_breakdown.get_mut(idx) {
                             row.part_qty += group.qty;
+                            if let Some(ins_qty) = line_insert_qty {
+                                row.insert_qty = Some(
+                                    row.insert_qty.unwrap_or(0).saturating_add(ins_qty),
+                                );
+                            }
                             row.cost += cost * qty_f;
                             row.quoted_price = row.cost * config.part_margin;
                         }
@@ -1471,6 +1525,7 @@ impl BuildReport {
                         post_process_breakdown.push(PostProcessBreakdownRow {
                             label: summary_label,
                             part_qty: group.qty,
+                            insert_qty: line_insert_qty,
                             cost: total_cost,
                             quoted_price: total_cost * config.part_margin,
                         });
@@ -1488,6 +1543,7 @@ impl BuildReport {
                         addons_cost: cost,
                         unit_price: addon_unit,
                         line_total: addon_unit * qty_f,
+                        total_inserts: line_insert_qty.unwrap_or(0),
                     });
                 }
                 let finished_unit = base_unit + addons_unit_sum;
@@ -1504,6 +1560,7 @@ impl BuildReport {
                     addons_cost: group.fin_cost_per_part + group.ins_cost_per_part,
                     unit_price: finished_unit,
                     line_total: finished_unit * qty_f,
+                    total_inserts: part_total_inserts,
                 });
             }
         }
@@ -1705,7 +1762,7 @@ impl BuildReport {
                         "<tr class=\"addon-row\"><td class=\"num\">{}</td><td class=\"addon-indent\">&rdsh; {}</td><td></td><td></td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td></td></tr>",
                         line.qty,
                         escape_xml(&line.name),
-                        escape_xml(&line.finishing_label),
+                        escape_xml(&line.display_finishing_label()),
                         format_money_1dp(line.unit_price),
                         format_money_1dp(line.line_total),
                     );
@@ -1744,25 +1801,39 @@ impl BuildReport {
             let mut pp_rows = String::new();
             let mut pp_cost_sum = 0.0_f64;
             let mut pp_quoted_sum = 0.0_f64;
+            let mut pp_inserts_sum = 0u32;
             for row in &self.post_process_breakdown {
                 pp_cost_sum += row.cost;
                 pp_quoted_sum += row.quoted_price;
+                if let Some(ins_qty) = row.insert_qty {
+                    pp_inserts_sum = pp_inserts_sum.saturating_add(ins_qty);
+                }
+                let ins_cell = row
+                    .insert_qty
+                    .map(|q| q.to_string())
+                    .unwrap_or_else(|| "-".to_owned());
                 let _ = writeln!(
                     pp_rows,
-                    "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                    "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
                     escape_xml(&row.label),
                     row.part_qty,
+                    ins_cell,
                     format_money_1dp(row.cost),
                     format_money_1dp(row.quoted_price),
                 );
             }
+            let pp_inserts_footer = if pp_inserts_sum > 0 {
+                pp_inserts_sum.to_string()
+            } else {
+                "-".to_owned()
+            };
             format!(
                 "<div class=\"pp-breakdown\">\n\
                    <h3>Post-Processing Price Breakdown</h3>\n\
                    <table class=\"parts-tbl pp-tbl\">\n\
-                     <thead><tr><th>Post-Process</th><th class=\"num\">Parts</th><th class=\"num\">Base Cost ({cur})</th><th class=\"num\">Quoted Price ({cur})</th></tr></thead>\n\
+                     <thead><tr><th>Post-Process</th><th class=\"num\">Parts</th><th class=\"num\">Inserts</th><th class=\"num\">Base Cost ({cur})</th><th class=\"num\">Quoted Price ({cur})</th></tr></thead>\n\
                      <tbody>{pp_rows}</tbody>\n\
-                     <tfoot><tr><td colspan=\"2\">Total Post-Processing</td><td class=\"num\">{}</td><td class=\"num\">{} {cur}</td></tr></tfoot>\n\
+                     <tfoot><tr><td colspan=\"2\">Total Post-Processing</td><td class=\"num\">{pp_inserts_footer}</td><td class=\"num\">{}</td><td class=\"num\">{} {cur}</td></tr></tfoot>\n\
                    </table>\n\
                  </div>",
                 format_money_1dp(pp_cost_sum),
@@ -1775,6 +1846,11 @@ impl BuildReport {
             let n = self.included_parts.len();
             let oob = self.excluded_oob_count;
             let total_str = format_money_1dp(parts_table_total);
+            let inserts_footer = if self.total_inserts > 0 {
+                format!("{} total inserts", self.total_inserts)
+            } else {
+                String::new()
+            };
             format!(
                 "<section class=\"parts-appendix\">\n\
                    <h2>Included Parts &amp; Post-Processing ({n} inside machine, {oob} excluded out-of-bounds)</h2>\n\
@@ -1782,7 +1858,7 @@ impl BuildReport {
                    <table class=\"parts-tbl\">\n\
                      <thead><tr><th class=\"num\">Qty</th><th>Part</th><th class=\"num\">Dimensions (mm)</th><th class=\"num\">Volume (cm&sup3;)</th><th>Finishing / Inserts</th><th class=\"num\">Unit ({cur})</th><th class=\"num\">Total ({cur})</th><th>Mesh</th></tr></thead>\n\
                      <tbody>{parts_rows}</tbody>\n\
-                     <tfoot><tr><td class=\"num\">{n}</td><td colspan=\"5\">Parts &amp; Post-Processing Total</td><td class=\"num\">{total_str} {cur}</td><td></td></tr></tfoot>\n\
+                     <tfoot><tr><td class=\"num\">{n}</td><td colspan=\"3\">Parts &amp; Post-Processing Total</td><td>{inserts_footer}</td><td></td><td class=\"num\">{total_str} {cur}</td><td></td></tr></tfoot>\n\
                    </table>\n\
                    {pp_breakdown_html}\n\
                  </section>"
@@ -1880,7 +1956,7 @@ impl BuildReport {
   table.parts-tbl td.addon-indent {{ padding-left: 18px; }}\n\
   table.parts-tbl tfoot td {{ font-weight: 700; background: #f1f5f9; border-top: 1.5px solid #94a3b8; }}\n\
   .pp-breakdown {{ margin-top: 12px; break-inside: avoid; page-break-inside: avoid; }}\n\
-  table.pp-tbl {{ max-width: 135mm; }}\n\
+  table.pp-tbl {{ max-width: 155mm; }}\n\
   @media print {{\n\
     .no-print {{ display: none !important; }}\n\
     .page {{ max-width: none; padding: 0; }}\n\
@@ -2055,17 +2131,40 @@ impl BuildReport {
             }
         }
         if !self.post_process_breakdown.is_empty() {
-            out.push_str("\nPost-Process,Parts,Base Cost,Quoted Price\n");
+            out.push_str("\nPost-Process,Parts,Inserts,Base Cost,Quoted Price\n");
+            let mut pp_cost_sum = 0.0_f64;
+            let mut pp_quoted_sum = 0.0_f64;
+            let mut pp_inserts_sum = 0u32;
             for row in &self.post_process_breakdown {
+                pp_cost_sum += row.cost;
+                pp_quoted_sum += row.quoted_price;
+                if let Some(ins_qty) = row.insert_qty {
+                    pp_inserts_sum = pp_inserts_sum.saturating_add(ins_qty);
+                }
+                let ins_cell = row
+                    .insert_qty
+                    .map(|q| q.to_string())
+                    .unwrap_or_default();
                 let _ = writeln!(
                     out,
-                    "{},{},{:.2},{:.2}",
+                    "{},{},{},{:.2},{:.2}",
                     csv_cell(&row.label),
                     row.part_qty,
+                    ins_cell,
                     row.cost,
                     row.quoted_price,
                 );
             }
+            let ins_tot = if pp_inserts_sum > 0 {
+                pp_inserts_sum.to_string()
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "Total Post-Processing,,{},{:.2},{:.2}",
+                ins_tot, pp_cost_sum, pp_quoted_sum
+            );
         }
         out
     }
