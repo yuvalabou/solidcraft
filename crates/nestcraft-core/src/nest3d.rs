@@ -1039,6 +1039,7 @@ struct PlacementEnv<'a> {
     base_items: &'a [InstanceOrderKey],
     catalogs: &'a HashMap<CatalogKey, Vec<CachedMaskEntry>>,
     bvh_map: &'a HashMap<PartId, Arc<MeshBvh>>,
+    fixed_obstacles: &'a [FixedObstacle],
     fixed_tray_solids: &'a [TraySolidPart],
     nbz_exact: &'a Option<(Arc<TriMesh>, Arc<MeshBvh>, Transform3x4, Aabb, f32)>,
     interlock_cfg: InterlockConfig,
@@ -1374,6 +1375,188 @@ fn place_single_item(
             };
             if replaces {
                 best = Some(cand);
+            }
+        }
+    }
+
+    if best.is_none() && !stopped && env.pitch >= 2.0 {
+        // Sub-voxel half-pitch XY exact-BVH fallback for coarse resolutions where conservative
+        // integer voxel dilation rejects narrow valid corridors.
+        let half_a = env.cfg.part_half_clearance_xy_z(proto.mesh.volume_mm3);
+        let step = 0.5 * env.pitch;
+        const BEPS: f32 = 1e-3;
+        let mut all_obstacles: Vec<FixedObstacle> =
+            Vec::with_capacity(env.fixed_obstacles.len() + placed.len());
+        all_obstacles.extend_from_slice(env.fixed_obstacles);
+        for pl in placed.iter() {
+            if let Some(p_inst) = env.job.instances.iter().find(|i| i.id == pl.inst_id)
+                && let Some(p_proto) = env.job.part(p_inst.part_id)
+            {
+                let p_bvh = env
+                    .bvh_map
+                    .get(&p_proto.id)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(MeshBvh::build(&p_proto.mesh)));
+                let wb = crate::model::transform_aabb(p_proto.mesh.bounds, &pl.transform);
+                all_obstacles.push(FixedObstacle {
+                    mesh: Arc::clone(&p_proto.mesh),
+                    bvh: p_bvh,
+                    transform: pl.transform,
+                    world_bounds: wb,
+                    half_xy_z: env.cfg.part_half_clearance_xy_z(p_proto.mesh.volume_mm3),
+                });
+            }
+        }
+
+        'fallback_orient: for (orient_idx, entry) in catalog.iter().enumerate() {
+            if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
+                stopped = true;
+                break;
+            }
+            let s_lo = entry.tight_solid[0];
+            let s_hi = entry.tight_solid[1];
+            let rot = if eff_fixed_rot {
+                [
+                    [inst.transform[0][0], inst.transform[0][1], inst.transform[0][2]],
+                    [inst.transform[1][0], inst.transform[1][1], inst.transform[1][2]],
+                    [inst.transform[2][0], inst.transform[2][1], inst.transform[2][2]],
+                ]
+            } else {
+                entry.rotation
+            };
+            let local_rot_wb = entry.local_rot_wb;
+            let part_dx = local_rot_wb[1][0] - local_rot_wb[0][0];
+            let part_dy = local_rot_wb[1][1] - local_rot_wb[0][1];
+            let part_dz = local_rot_wb[1][2] - local_rot_wb[0][2];
+            if part_dx > env.tray_max[0] - env.tray_min[0] + BEPS
+                || part_dy > env.tray_max[1] - env.tray_min[1] + BEPS
+                || part_dz > env.tray_max[2] - env.tray_min[2] + BEPS
+            {
+                continue;
+            }
+            let oz_min = (env.tray_pad[2] as isize - s_lo[2] as isize).max(0) as usize;
+            let oz_max = (env.tray_pad[2] + env.usable_nz)
+                .saturating_sub(s_hi[2])
+                .min(env.tray_nz.saturating_sub(entry.clearance_mask.nz));
+            if oz_min > oz_max {
+                continue;
+            }
+            let nx_steps = (((env.tray_max[0] - part_dx - env.tray_min[0]).max(0.0)) / step).floor() as usize;
+            let ny_steps = (((env.tray_max[1] - part_dy - env.tray_min[1]).max(0.0)) / step).floor() as usize;
+
+            for oz in oz_min..=oz_max {
+                if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
+                    stopped = true;
+                    break 'fallback_orient;
+                }
+                let mut tz = env.tray_world_origin[2] + (oz as f32) * env.pitch - entry.grid_origin_mm[2];
+                let min_wz = tz + local_rot_wb[0][2];
+                if min_wz < env.tray_min[2] {
+                    tz += env.tray_min[2] - min_wz;
+                }
+                if tz + local_rot_wb[1][2] > env.tray_max[2] + BEPS {
+                    break;
+                }
+                for iy in 0..=ny_steps {
+                    let wy0 = env.tray_min[1] + (iy as f32) * step;
+                    let ty = wy0 - local_rot_wb[0][1];
+                    if ty + local_rot_wb[1][1] > env.tray_max[1] + BEPS {
+                        continue;
+                    }
+                    for ix in 0..=nx_steps {
+                        let wx0 = env.tray_min[0] + (ix as f32) * step;
+                        let tx = wx0 - local_rot_wb[0][0];
+                        if tx + local_rot_wb[1][0] > env.tray_max[0] + BEPS {
+                            continue;
+                        }
+                        candidates_tested += 1;
+                        let wb = [
+                            [
+                                tx + local_rot_wb[0][0],
+                                ty + local_rot_wb[0][1],
+                                tz + local_rot_wb[0][2],
+                            ],
+                            [
+                                tx + local_rot_wb[1][0],
+                                ty + local_rot_wb[1][1],
+                                tz + local_rot_wb[1][2],
+                            ],
+                        ];
+                        let tf = [
+                            [rot[0][0], rot[0][1], rot[0][2], tx],
+                            [rot[1][0], rot[1][1], rot[1][2], ty],
+                            [rot[2][0], rot[2][1], rot[2][2], tz],
+                        ];
+                        if let Some((nbz_mesh, nbz_bvh, nbz_tf, nbz_wb, nbz_cl)) = env.nbz_exact {
+                            collision_checks += 1;
+                            if nbz_violated(&proto.mesh, &bvh, &tf, wb, nbz_mesh, nbz_bvh, nbz_tf, *nbz_wb, *nbz_cl) {
+                                continue;
+                            }
+                        }
+                        let mut collides = false;
+                        for obs in &all_obstacles {
+                            collision_checks += 1;
+                            if pair_violates_clearance(
+                                &proto.mesh,
+                                &bvh,
+                                &tf,
+                                wb,
+                                half_a,
+                                &obs.mesh,
+                                &obs.bvh,
+                                &obs.transform,
+                                obs.world_bounds,
+                                obs.half_xy_z,
+                            ) {
+                                collides = true;
+                                break;
+                            }
+                        }
+                        if collides {
+                            continue;
+                        }
+                        let ox = (((tx + entry.grid_origin_mm[0] - env.tray_world_origin[0]) / env.pitch)
+                            .round()
+                            .max(0.0) as usize)
+                            .min(env.tray_nx.saturating_sub(entry.clearance_mask.nx));
+                        let oy = (((ty + entry.grid_origin_mm[1] - env.tray_world_origin[1]) / env.pitch)
+                            .round()
+                            .max(0.0) as usize)
+                            .min(env.tray_ny.saturating_sub(entry.clearance_mask.ny));
+                        if env.cfg.prevent_interlocking {
+                            collision_checks += 1;
+                            if !can_candidate_peel_with_cluster(
+                                tray_solid_ref,
+                                &entry.solid_mask,
+                                &entry.sparse_solid,
+                                [s_lo, s_hi],
+                                [ox, oy, oz],
+                                placed_tray_solids_ref,
+                                &env.interlock_cfg,
+                                env.cfg.max_memory_bytes,
+                                cancel,
+                            )
+                            .unwrap_or(false)
+                            {
+                                interlock_rejections += 1;
+                                continue;
+                            }
+                        }
+                        let solid_aabb = [
+                            [ox + s_lo[0], oy + s_lo[1], oz + s_lo[2]],
+                            [ox + s_hi[0], oy + s_hi[1], oz + s_hi[2]],
+                        ];
+                        best = Some(BestCand {
+                            z_top: oz + s_hi[2],
+                            orient_idx,
+                            origin: [ox, oy, oz],
+                            tf,
+                            wb,
+                            solid_aabb,
+                        });
+                        break 'fallback_orient;
+                    }
+                }
             }
         }
     }
@@ -2072,6 +2255,7 @@ pub fn nest_3d_with_callbacks(
         base_items: &base_items,
         catalogs: &catalogs,
         bvh_map: &bvh_map,
+        fixed_obstacles: &fixed_obstacles,
         fixed_tray_solids: &fixed_tray_solids,
         nbz_exact: &nbz_exact,
         interlock_cfg: InterlockConfig {
