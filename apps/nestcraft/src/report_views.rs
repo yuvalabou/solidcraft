@@ -1,16 +1,17 @@
 //! Offscreen 4-view platform renderer (Isometric + Front / Top / Side) for A4 quote sheets.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use nestcraft_core::model::{BuildJob, Transform3x4, TriMesh};
-use nestcraft_core::report::{ReportViews, is_bounds_inside_machine};
+use nestcraft_core::model::{BuildJob, InstanceId, PartId, Transform3x4, TriMesh};
+use nestcraft_core::report::{BuildReport, ReportViews, is_bounds_inside_machine};
 use solidcraft_viewport::vec::{Bounds, Vec3Ops};
 use solidcraft_viewport::{Camera, Mesh as TessMesh, Rgb, Scene, SceneLine, SceneMesh, Vec3};
 use solidcraft_viewport_gpu::capture::Capturer;
 
 use crate::cleaning_sheet::{
-    ISO_PITCH_RAD, ISO_YAW_RAD, fit_ortho_camera_with_aspect, linear_det3, render_scene_png,
-    transform_world_point,
+    ISO_PITCH_RAD, ISO_YAW_RAD, fit_ortho_camera_with_aspect, linear_det3, render_part_png,
+    render_scene_png, transform_world_point,
 };
 
 const ISO_W: u32 = 960;
@@ -18,6 +19,7 @@ const ISO_H: u32 = 720;
 const ORTHO_ELEV_W: u32 = 640;
 const ORTHO_ELEV_H: u32 = 300;
 const TOP_SIZE: u32 = 640;
+const QUOTE_PART_THUMB_PX: u32 = 160;
 
 /// Print-friendly distinct part palette used when an instance has no custom RGB color.
 const PART_PALETTE: &[Rgb] = &[
@@ -249,4 +251,59 @@ pub(crate) fn render_platform_views(job: &BuildJob, capturer: Option<&Capturer>)
         top_png,
         side_png,
     }
+}
+
+/// Render crisp square isometric PNG thumbnails for each unique `part_id` in `rep.part_rows`,
+/// matching the printing orientation and color palette used on Page 1.
+pub(crate) fn render_part_thumbnails(
+    job: &BuildJob,
+    rep: &BuildReport,
+    capturer: Option<&Capturer>,
+) -> HashMap<u32, Vec<u8>> {
+    let mut thumbs: HashMap<u32, Vec<u8>> = HashMap::new();
+    if !rep.config.include_parts_table || rep.part_rows.is_empty() {
+        return thumbs;
+    }
+
+    for row in &rep.part_rows {
+        if thumbs.contains_key(&row.part_id) {
+            continue;
+        }
+        let Some(proto) = job.part(PartId(row.part_id)) else {
+            continue;
+        };
+        let rep_inst = row
+            .instance_ids
+            .first()
+            .and_then(|&id| job.instances.iter().find(|i| i.id == InstanceId(id)))
+            .or_else(|| {
+                job.instances
+                    .iter()
+                    .find(|i| i.part_id == PartId(row.part_id) && job.is_instance_visible(i))
+            });
+        let identity: Transform3x4 = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let transform = rep_inst.map_or(identity, |i| i.transform);
+        let color = rep_inst.and_then(|i| i.color).map_or_else(
+            || PART_PALETTE[(row.part_id as usize) % PART_PALETTE.len()],
+            |[r, g, b]| Rgb(r, g, b),
+        );
+        let png_bytes = render_part_png(
+            capturer,
+            &proto.mesh,
+            &transform,
+            color,
+            ISO_YAW_RAD,
+            ISO_PITCH_RAD,
+            QUOTE_PART_THUMB_PX,
+        );
+        if !png_bytes.is_empty() {
+            thumbs.insert(row.part_id, png_bytes);
+        }
+    }
+
+    thumbs
 }

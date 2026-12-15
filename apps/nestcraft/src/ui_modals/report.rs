@@ -1,6 +1,6 @@
 use super::{centered_modal_window, open_file_in_default_app};
 use crate::app::*;
-use nestcraft_core::report::{QuoteLineKind, format_money_1dp};
+use nestcraft_core::report::format_money_1dp;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::{Button, StatusTone, button, status_line};
 
@@ -25,6 +25,7 @@ impl NestCraftApp {
         let mut export_html = false;
         let mut export_csv = false;
         let mut close_now = false;
+        let mut note_edit: Option<(usize, Vec<u32>, String)> = None;
         let t = Tokens::get();
 
         if let Some(rep) = self.report_preview.clone() {
@@ -350,104 +351,84 @@ impl NestCraftApp {
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .id_salt("report_parts_table_scroll")
-                        .max_height(180.0)
+                        .max_height(210.0)
                         .show(ui, |ui| {
                             egui::Grid::new("report_parts_table")
                                 .striped(true)
-                                .num_columns(8)
+                                .num_columns(6)
                                 .spacing([10.0, 4.0])
                                 .show(ui, |ui| {
                                     ui.label(egui::RichText::new("Qty").strong());
                                     ui.label(egui::RichText::new("Part").strong());
-                                    ui.label(egui::RichText::new("Size (mm)").strong());
-                                    ui.label(egui::RichText::new("Vol (cm³)").strong());
-                                    ui.label(egui::RichText::new("Finishing / Inserts").strong());
+                                    ui.label(egui::RichText::new("Finish Summary").strong());
                                     ui.label(egui::RichText::new(format!("Unit ({cur})")).strong());
                                     ui.label(egui::RichText::new(format!("Total ({cur})")).strong());
-                                    ui.label(egui::RichText::new("Mesh").strong());
+                                    ui.label(egui::RichText::new("Notes").strong());
                                     ui.end_row();
 
-                                    for line in &rep.quote_lines {
-                                        match line.kind {
-                                            QuoteLineKind::Part => {
-                                                ui.label(format!("{}", line.qty));
-                                                ui.label(&line.name);
-                                                ui.label(format!(
-                                                    "{:.1}×{:.1}×{:.1}",
-                                                    line.size_mm[0], line.size_mm[1], line.size_mm[2]
-                                                ));
-                                                ui.label(format!("{:.2}", line.volume_cm3));
-                                                if line.finishing_label.is_empty() {
-                                                    ui.label(egui::RichText::new("-").color(t.text_dim));
-                                                } else {
-                                                    ui.label(&line.finishing_label);
-                                                }
-                                                ui.label(format_money_1dp(line.unit_price));
-                                                ui.label(format_money_1dp(line.line_total));
-                                                if line.is_manifold {
-                                                    ui.label("OK");
-                                                } else {
-                                                    ui.label(egui::RichText::new("Error").color(t.error));
-                                                }
-                                            }
-                                            QuoteLineKind::Addon => {
-                                                ui.label(
-                                                    egui::RichText::new(format!("{}", line.qty))
-                                                        .color(t.text_dim),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(format!("  ↳ {}", line.name))
-                                                        .color(t.text_dim),
-                                                );
-                                                ui.label("");
-                                                ui.label("");
-                                                ui.label(line.display_finishing_label());
-                                                ui.label(format_money_1dp(line.unit_price));
-                                                ui.label(format_money_1dp(line.line_total));
-                                                ui.label("");
-                                            }
-                                            QuoteLineKind::PartTotal => {
-                                                ui.label(
-                                                    egui::RichText::new(format!("{}", line.qty)).strong(),
-                                                );
+                                    for (row_idx, row) in rep.part_rows.iter().enumerate() {
+                                        ui.label(format!("{}", row.qty));
+                                        ui.vertical(|ui| {
+                                            ui.label(egui::RichText::new(&row.name).strong());
+                                            ui.horizontal(|ui| {
                                                 ui.label(
                                                     egui::RichText::new(format!(
-                                                        "  ↳ {} (Total)",
-                                                        line.name
+                                                        "{:.1}×{:.1}×{:.1} mm · {:.1} cm³",
+                                                        row.size_mm[0],
+                                                        row.size_mm[1],
+                                                        row.size_mm[2],
+                                                        row.volume_cm3
                                                     ))
-                                                    .strong(),
+                                                    .small()
+                                                    .color(t.text_dim),
                                                 );
-                                                ui.label("");
-                                                ui.label("");
-                                                ui.label(
-                                                    egui::RichText::new(&line.finishing_label).strong(),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(format_money_1dp(line.unit_price))
-                                                        .strong()
-                                                        .color(t.accent),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(format_money_1dp(line.line_total))
-                                                        .strong()
-                                                        .color(t.accent),
-                                                );
-                                                ui.label("");
-                                            }
+                                                if !row.is_manifold {
+                                                    ui.label(
+                                                        egui::RichText::new("Mesh Err")
+                                                            .small()
+                                                            .color(t.error),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                        if row.finish_summary.is_empty() {
+                                            ui.label(egui::RichText::new("-").color(t.text_dim));
+                                        } else {
+                                            ui.label(&row.finish_summary);
+                                        }
+                                        ui.label(format_money_1dp(row.unit_price));
+                                        ui.label(
+                                            egui::RichText::new(format_money_1dp(row.line_total))
+                                                .strong(),
+                                        );
+                                        let mut note_buf = row.notes.clone();
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut note_buf)
+                                                    .id_salt(("quote_part_note", row_idx))
+                                                    .hint_text("Add note...")
+                                                    .desired_width(150.0),
+                                            )
+                                            .changed()
+                                        {
+                                            note_edit =
+                                                Some((row_idx, row.instance_ids.clone(), note_buf));
                                         }
                                         ui.end_row();
                                     }
 
-                                    if !rep.quote_lines.is_empty() {
+                                    if !rep.part_rows.is_empty() {
                                         ui.label(
-                                            egui::RichText::new(format!("{}", rep.included_parts.len()))
+                                            egui::RichText::new(format!(
+                                                "{}",
+                                                rep.included_parts.len()
+                                            ))
+                                            .strong(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new("Parts & Post-Processing Total")
                                                 .strong(),
                                         );
-                                        ui.label(
-                                            egui::RichText::new("Parts & Post-Processing Total").strong(),
-                                        );
-                                        ui.label("");
-                                        ui.label("");
                                         if rep.total_inserts > 0 {
                                             ui.label(
                                                 egui::RichText::new(format!(
@@ -570,6 +551,31 @@ impl NestCraftApp {
                         }
                     });
                 });
+        }
+
+        if let Some((row_idx, inst_ids, new_note)) = note_edit {
+            let proto_quotings: std::collections::HashMap<
+                nestcraft_core::model::PartId,
+                nestcraft_core::model::PartQuotingParams,
+            > = self
+                .job
+                .parts
+                .iter()
+                .map(|p| (p.id, p.quoting.clone()))
+                .collect();
+            for inst in &mut self.job.instances {
+                if inst_ids.contains(&inst.id.0) {
+                    let seed = proto_quotings.get(&inst.part_id).cloned().unwrap_or_default();
+                    let q = inst.quoting.get_or_insert(seed);
+                    q.shop_notes.clone_from(&new_note);
+                }
+            }
+            if let Some(prev) = self.report_preview.as_mut()
+                && let Some(row) = prev.part_rows.get_mut(row_idx)
+            {
+                row.notes = new_note;
+            }
+            self.mark_dirty();
         }
 
         if reset_preset {

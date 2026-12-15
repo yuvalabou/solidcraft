@@ -97,7 +97,7 @@ fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
                 ThreadedInsertSpec::from_catalog("m3", 4),
                 ThreadedInsertSpec::from_catalog("m4", 2),
             ],
-            shop_notes: String::new(),
+            shop_notes: "Mask internal threads".to_owned(),
             ..Default::default()
         };
     }
@@ -107,24 +107,42 @@ fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
     )
     .expect("place");
 
-    let rep = BuildReport::generate(&job);
+    let mut rep = BuildReport::generate(&job);
+    rep.part_thumbnails.insert(p1.0, tiny_png(32, 32));
     assert_eq!(rep.total_inserts, 6);
+    assert_eq!(rep.part_rows.len(), 1);
     let page1_bytes = build_page_content(&rep, false, &[], 2);
     let page1_text = String::from_utf8_lossy(&page1_bytes);
     assert!(!page1_text.contains("Total Inserts:"));
     assert!(!page1_text.contains("Add-ons:"));
 
-    let parts_pages = build_parts_pages(&rep);
+    let mut thumbs = HashMap::new();
+    let img = decode_png_to_opaque_rgb(&tiny_png(32, 32)).expect("decode thumb");
+    thumbs.insert(
+        p1.0,
+        PartThumbXObj {
+            name: "ImPart0".to_owned(),
+            image: img,
+            pdf_ref: Ref::new(99),
+        },
+    );
+    let parts_pages = build_parts_pages(&rep, &thumbs);
     assert_eq!(parts_pages.len(), 1);
-    let page2_text = String::from_utf8_lossy(&parts_pages[0]);
+    let (ref page2_bytes, ref page2_xobjs) = parts_pages[0];
+    assert_eq!(page2_xobjs.len(), 1);
+    assert_eq!(page2_xobjs[0].0, "ImPart0");
+    let page2_text = String::from_utf8_lossy(page2_bytes);
     assert!(page2_text.contains("Parts & Post-Processing Breakdown"));
+    assert!(page2_text.contains("Finish Summary"));
+    assert!(page2_text.contains("Notes"));
     assert!(page2_text.contains("6 total inserts"));
     assert!(page2_text.contains("Enclosure"));
-    assert!(page2_text.contains("Base Print"));
+    assert!(page2_text.contains("ImPart0"));
     assert!(page2_text.contains("AMT BLAST"));
     assert!(page2_text.contains("Dye: Black"));
-    assert!(page2_text.contains("4x M3 (4 total)"));
-    assert!(page2_text.contains("2x M4 (2 total)"));
+    assert!(page2_text.contains("4x M3"));
+    assert!(page2_text.contains("2x M4"));
+    assert!(page2_text.contains("Mask internal threads"));
     assert!(page2_text.contains("Post-Processing Price Breakdown"));
     assert!(page2_text.contains("(Inserts)"));
     assert!(page2_text.contains("Inserts: M3"));
@@ -133,6 +151,26 @@ fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
 
     let pdf_bytes = rep.to_pdf().expect("pdf");
     assert!(pdf_bytes.starts_with(b"%PDF-"));
+    assert!(pdf_bytes.windows(8).any(|w| w == b"/Count 2"));
+    assert!(pdf_bytes.windows(7).any(|w| w == b"ImPart0"));
+}
+
+#[test]
+fn pdf_export_handles_corrupt_part_thumbnail_gracefully() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("CorruptThumbPart", unit_cube_mesh());
+    job.add_instance(
+        pid,
+        [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]],
+    )
+    .expect("place");
+
+    let mut rep = BuildReport::generate(&job);
+    rep.part_thumbnails.insert(pid.0, b"corrupt png".to_vec());
+
+    let pdf_bytes = rep.to_pdf().expect("pdf must succeed despite corrupt part thumb");
+    assert!(pdf_bytes.starts_with(b"%PDF-"));
+    assert!(pdf_bytes.windows(5).any(|w| w == b"%%EOF"));
     assert!(pdf_bytes.windows(8).any(|w| w == b"/Count 2"));
 }
 
@@ -152,10 +190,10 @@ fn pdf_export_paginates_large_parts_tables() {
     }
 
     let rep = BuildReport::generate(&job);
-    let parts_pages = build_parts_pages(&rep);
+    let parts_pages = build_parts_pages(&rep, &HashMap::new());
     assert!(
         parts_pages.len() >= 3,
-        "expected multi-page pagination for 110 quote lines, got {}",
+        "expected multi-page pagination for 55 consolidated part rows, got {}",
         parts_pages.len()
     );
     let pdf_bytes = rep.to_pdf().expect("multi-page pdf");

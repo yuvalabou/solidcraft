@@ -1674,6 +1674,8 @@ impl NestCraftApp {
             .as_deref()
             .and_then(|p| std::fs::read(p).ok());
         rep.views = crate::report_views::render_platform_views(&self.job, self.capturer.as_deref());
+        rep.part_thumbnails =
+            crate::report_views::render_part_thumbnails(&self.job, &rep, self.capturer.as_deref());
         rep
     }
 

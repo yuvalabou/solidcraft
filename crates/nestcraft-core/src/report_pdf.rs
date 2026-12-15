@@ -6,13 +6,14 @@
 //! platform views), followed on page 2+ by the consolidated parts table and
 //! post-processing price breakdown.
 
+use std::collections::HashMap;
 use std::io::{Cursor, Write as _};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, TextStr};
 
-use crate::report::{BuildReport, QuoteLineKind, format_money_1dp};
+use crate::report::{BuildReport, format_money_1dp};
 use crate::{NestCraftError, Result};
 
 const A4_W_PT: f32 = 595.28;
@@ -32,6 +33,12 @@ struct PlacedImage {
     y: f32,
     w: f32,
     h: f32,
+}
+
+struct PartThumbXObj {
+    name: String,
+    image: DecodedRgbImage,
+    pdf_ref: Ref,
 }
 
 impl BuildReport {
@@ -90,8 +97,35 @@ impl BuildReport {
 
         let image_refs: Vec<Ref> = placed.iter().map(|_| alloc()).collect();
 
+        // Decode unique per-part thumbnails for Page 2+ (gracefully skipping corrupt PNGs).
+        let mut part_thumbs: HashMap<u32, PartThumbXObj> = HashMap::new();
+        let mut thumb_order: Vec<u32> = Vec::new();
+        if self.config.include_parts_table {
+            for row in &self.part_rows {
+                if part_thumbs.contains_key(&row.part_id) {
+                    continue;
+                }
+                if let Some(png_bytes) = self.part_thumbnails.get(&row.part_id)
+                    && !png_bytes.is_empty()
+                    && let Some(img) = decode_png_to_opaque_rgb(png_bytes)
+                {
+                    let idx = thumb_order.len();
+                    let pdf_ref = alloc();
+                    thumb_order.push(row.part_id);
+                    part_thumbs.insert(
+                        row.part_id,
+                        PartThumbXObj {
+                            name: format!("ImPart{idx}"),
+                            image: img,
+                            pdf_ref,
+                        },
+                    );
+                }
+            }
+        }
+
         // Build page 2+ (Parts & Post-Processing Breakdown) when parts exist.
-        let parts_pages = build_parts_pages(self);
+        let parts_pages = build_parts_pages(self, &part_thumbs);
         let total_pages = 1 + parts_pages.len();
 
         let page1_id = alloc();
@@ -99,12 +133,13 @@ impl BuildReport {
         let mut all_page_ids = Vec::with_capacity(total_pages);
         all_page_ids.push(page1_id);
 
-        let mut extra_page_pairs: Vec<(Ref, Ref, Vec<u8>)> = Vec::with_capacity(parts_pages.len());
-        for content in parts_pages {
+        let mut extra_page_pairs: Vec<(Ref, Ref, Vec<u8>, Vec<(String, Ref)>)> =
+            Vec::with_capacity(parts_pages.len());
+        for (content, xobjs) in parts_pages {
             let pid = alloc();
             let cid = alloc();
             all_page_ids.push(pid);
-            extra_page_pairs.push((pid, cid, content));
+            extra_page_pairs.push((pid, cid, content, xobjs));
         }
 
         pdf.catalog(catalog_id).pages(pages_id);
@@ -141,6 +176,17 @@ impl BuildReport {
             xobj.bits_per_component(8);
             xobj.finish();
         }
+        for &part_id in &thumb_order {
+            if let Some(thumb) = part_thumbs.get(&part_id) {
+                let mut xobj = pdf.image_xobject(thumb.pdf_ref, &thumb.image.rgb_deflated);
+                xobj.filter(Filter::FlateDecode);
+                xobj.width(thumb.image.width as i32);
+                xobj.height(thumb.image.height as i32);
+                xobj.color_space().device_rgb();
+                xobj.bits_per_component(8);
+                xobj.finish();
+            }
+        }
 
         let content_bytes = build_page_content(self, has_logo, &placed, total_pages);
         let compressed_content = deflate_bytes(&content_bytes)?;
@@ -167,7 +213,7 @@ impl BuildReport {
             resources.finish();
         }
 
-        for (pid, cid, raw_content) in extra_page_pairs {
+        for (pid, cid, raw_content, page_xobjs) in extra_page_pairs {
             let compressed = deflate_bytes(&raw_content)?;
             pdf.stream(cid, &compressed).filter(Filter::FlateDecode);
             let mut page = pdf.page(pid);
@@ -179,6 +225,12 @@ impl BuildReport {
                 let mut fonts = resources.fonts();
                 fonts.pair(Name(b"F1"), font_regular_id);
                 fonts.pair(Name(b"F2"), font_bold_id);
+            }
+            if !page_xobjs.is_empty() {
+                let mut xobjs = resources.x_objects();
+                for (name, img_ref) in &page_xobjs {
+                    xobjs.pair(Name(name.as_bytes()), *img_ref);
+                }
             }
             resources.finish();
         }
@@ -348,11 +400,14 @@ fn build_page_content(
     c.finish().to_vec()
 }
 
-/// Build page 2+ PDF content streams containing the consolidated Parts table
-/// (with itemized post-process / insert rows) and the aggregated Post-Processing
-/// Price Breakdown table.
-fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
-    if !rep.config.include_parts_table || rep.quote_lines.is_empty() {
+/// Build page 2+ PDF content streams containing the consolidated one-row-per-part table
+/// (with thumbnails, finish summary, qty, pricing, and per-part notes box) and the
+/// aggregated Post-Processing Price Breakdown table.
+fn build_parts_pages(
+    rep: &BuildReport,
+    part_thumbs: &HashMap<u32, PartThumbXObj>,
+) -> Vec<(Vec<u8>, Vec<(String, Ref)>)> {
+    if !rep.config.include_parts_table || rep.part_rows.is_empty() {
         return Vec::new();
     }
 
@@ -361,20 +416,25 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
     const TABLE_W: f32 = RIGHT - LEFT;
     const BOTTOM_Y: f32 = 54.0;
     const HEADER_H: f32 = 18.0;
-    const ROW_H: f32 = 15.5;
+    const MIN_PART_ROW_H: f32 = 34.0;
+    const PP_ROW_H: f32 = 15.5;
     const FS: f32 = 8.0;
+    const FS_FINISH: f32 = 7.5;
+    const FS_NOTE: f32 = 7.2;
+    const FS_SUB: f32 = 6.8;
 
-    // Column anchors across 45..550 pt.
-    const COL_QTY_R: f32 = 68.0;
-    const COL_PART_L: f32 = 74.0;
-    const COL_PART_MAX_W: f32 = 122.0;
-    const COL_SIZE_R: f32 = 276.0;
-    const COL_VOL_R: f32 = 322.0;
-    const COL_PROC_L: f32 = 330.0;
-    const COL_PROC_MAX_W: f32 = 96.0;
-    const COL_UNIT_R: f32 = 474.0;
-    const COL_TOT_R: f32 = 524.0;
-    const COL_MESH_R: f32 = 550.0;
+    // Column anchors across 45..550 pt (505 pt usable width).
+    const COL_QTY_R: f32 = 64.0;
+    const THUMB_X: f32 = 70.0;
+    const THUMB_SIZE: f32 = 28.0;
+    const COL_PART_L: f32 = 102.0;
+    const COL_PART_MAX_W: f32 = 112.0;
+    const COL_FINISH_L: f32 = 218.0;
+    const COL_FINISH_MAX_W: f32 = 112.0;
+    const COL_UNIT_R: f32 = 378.0;
+    const COL_TOT_R: f32 = 430.0;
+    const COL_NOTES_L: f32 = 438.0;
+    const COL_NOTES_W: f32 = RIGHT - COL_NOTES_L;
 
     let cur = sanitize_pdf_ascii(&rep.config.currency_code);
     let meta_right = format!(
@@ -382,7 +442,7 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
         rep.machine_name, rep.material.short_code, rep.created_at
     );
 
-    let start_page = |is_continuation: bool| -> (Content, f32) {
+    let start_page = |is_continuation: bool| -> (Content, Vec<(String, Ref)>, f32) {
         let mut c = Content::new();
         c.set_fill_rgb(0.08, 0.10, 0.14);
         let title = if is_continuation {
@@ -437,7 +497,7 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
             }
             y -= 3.0;
         }
-        (c, y)
+        (c, Vec::new(), y)
     };
 
     let draw_parts_table_header = |c: &mut Content, top_y: f32| -> f32 {
@@ -451,185 +511,181 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
         let text_y = bot_y + 5.5;
         c.set_fill_rgb(0.10, 0.12, 0.16);
         draw_text_right(c, b"F2", FS, COL_QTY_R, text_y, "Qty");
-        draw_text_left(c, b"F2", FS, COL_PART_L, text_y, "Part");
-        draw_text_right(c, b"F2", FS, COL_SIZE_R, text_y, "Size (mm)");
-        draw_text_right(c, b"F2", FS, COL_VOL_R, text_y, "Vol (cm3)");
-        draw_text_left(c, b"F2", FS, COL_PROC_L, text_y, "Process / Finish");
+        draw_text_left(c, b"F2", FS, THUMB_X, text_y, "Part");
+        draw_text_left(c, b"F2", FS, COL_FINISH_L, text_y, "Finish Summary");
         draw_text_right(c, b"F2", FS, COL_UNIT_R, text_y, &format!("Unit ({cur})"));
         draw_text_right(c, b"F2", FS, COL_TOT_R, text_y, &format!("Total ({cur})"));
-        draw_text_right(c, b"F2", FS, COL_MESH_R, text_y, "Mesh");
+        draw_text_left(c, b"F2", FS, COL_NOTES_L, text_y, "Notes");
         bot_y
     };
 
-    let mut finished_pages: Vec<Content> = Vec::new();
-    let (mut c, mut y) = start_page(false);
+    let mut finished_pages: Vec<(Content, Vec<(String, Ref)>)> = Vec::new();
+    let (mut c, mut page_xobjs, mut y) = start_page(false);
     y = draw_parts_table_header(&mut c, y);
 
     let mut is_first_row_on_page = true;
-    for line in &rep.quote_lines {
-        if y - ROW_H < BOTTOM_Y {
-            finished_pages.push(c);
-            let (new_c, new_y) = start_page(true);
+    for row in &rep.part_rows {
+        let name_lines = wrap_text_to_width(&row.name, FS, COL_PART_MAX_W, 2);
+        let sub_text = if row.is_manifold {
+            format!(
+                "{:.1}x{:.1}x{:.1}mm | {:.1}cm3",
+                row.size_mm[0], row.size_mm[1], row.size_mm[2], row.volume_cm3
+            )
+        } else {
+            format!(
+                "{:.1}x{:.1}x{:.1}mm [Mesh Err]",
+                row.size_mm[0], row.size_mm[1], row.size_mm[2]
+            )
+        };
+        let finish_lines = if row.finish_summary.trim().is_empty() {
+            vec!["-".to_owned()]
+        } else {
+            wrap_text_to_width(&row.finish_summary, FS_FINISH, COL_FINISH_MAX_W, 4)
+        };
+        let note_lines = if row.notes.trim().is_empty() {
+            Vec::new()
+        } else {
+            wrap_text_to_width(row.notes.trim(), FS_NOTE, COL_NOTES_W - 6.0, 4)
+        };
+
+        let name_h = (name_lines.len() as f32) * 9.5 + 9.0 + 6.0;
+        let finish_h = (finish_lines.len() as f32) * 9.0 + 8.0;
+        let notes_h = (note_lines.len().max(1) as f32) * 8.8 + 10.0;
+        let row_h = MIN_PART_ROW_H.max(name_h).max(finish_h).max(notes_h);
+
+        if y - row_h < BOTTOM_Y {
+            finished_pages.push((c, page_xobjs));
+            let (new_c, new_xobjs, new_y) = start_page(true);
             c = new_c;
+            page_xobjs = new_xobjs;
             y = draw_parts_table_header(&mut c, new_y);
             is_first_row_on_page = true;
         }
 
-        let bot_y = y - ROW_H;
-        let text_y = bot_y + 4.5;
+        let bot_y = y - row_h;
+        let mid_text_y = bot_y + row_h * 0.5 - 3.0;
 
-        match line.kind {
-            QuoteLineKind::Part => {
-                if !is_first_row_on_page {
-                    c.set_stroke_rgb(0.82, 0.84, 0.88);
-                    c.set_line_width(0.45);
-                    draw_line(&mut c, LEFT, y, RIGHT, y);
-                }
-                c.set_fill_rgb(0.06, 0.07, 0.10);
-                draw_text_right(&mut c, b"F1", FS, COL_QTY_R, text_y, &format!("{}", line.qty));
-                draw_text_left(
-                    &mut c,
-                    b"F1",
-                    FS,
-                    COL_PART_L,
-                    text_y,
-                    &truncate_to_width(&line.name, FS, COL_PART_MAX_W),
-                );
-                draw_text_right(
-                    &mut c,
-                    b"F1",
-                    FS,
-                    COL_SIZE_R,
-                    text_y,
-                    &format!(
-                        "{:.1}x{:.1}x{:.1}",
-                        line.size_mm[0], line.size_mm[1], line.size_mm[2]
-                    ),
-                );
-                draw_text_right(
-                    &mut c,
-                    b"F1",
-                    FS,
-                    COL_VOL_R,
-                    text_y,
-                    &format!("{:.2}", line.volume_cm3),
-                );
-                let proc_lbl = if line.finishing_label.is_empty() {
-                    "-"
-                } else {
-                    line.finishing_label.as_str()
-                };
-                draw_text_left(
-                    &mut c,
-                    b"F1",
-                    FS,
-                    COL_PROC_L,
-                    text_y,
-                    &truncate_to_width(proc_lbl, FS, COL_PROC_MAX_W),
-                );
-                draw_text_right(
-                    &mut c,
-                    b"F1",
-                    FS,
-                    COL_UNIT_R,
-                    text_y,
-                    &format_money_1dp(line.unit_price),
-                );
-                draw_text_right(
-                    &mut c,
-                    b"F1",
-                    FS,
-                    COL_TOT_R,
-                    text_y,
-                    &format_money_1dp(line.line_total),
-                );
-                if line.is_manifold {
-                    c.set_fill_rgb(0.10, 0.42, 0.22);
-                    draw_text_right(&mut c, b"F1", FS, COL_MESH_R, text_y, "OK");
-                } else {
-                    c.set_fill_rgb(0.75, 0.12, 0.12);
-                    draw_text_right(&mut c, b"F2", FS, COL_MESH_R, text_y, "Err");
-                }
+        if !is_first_row_on_page {
+            c.set_stroke_rgb(0.84, 0.86, 0.90);
+            c.set_line_width(0.45);
+            draw_line(&mut c, LEFT, y, RIGHT, y);
+        }
+
+        // Qty
+        c.set_fill_rgb(0.06, 0.07, 0.10);
+        draw_text_right(&mut c, b"F2", FS, COL_QTY_R, mid_text_y, &format!("{}", row.qty));
+
+        // Part thumbnail box (28x28 pt centered vertically)
+        let thumb_y = bot_y + (row_h - THUMB_SIZE) * 0.5;
+        draw_filled_rect(&mut c, THUMB_X, thumb_y, THUMB_SIZE, THUMB_SIZE, (1.0, 1.0, 1.0));
+        if let Some(thumb) = part_thumbs.get(&row.part_id) {
+            let (ix, iy, iw, ih) = fit_box(
+                thumb.image.width,
+                thumb.image.height,
+                THUMB_X + 1.0,
+                thumb_y + 1.0,
+                THUMB_SIZE - 2.0,
+                THUMB_SIZE - 2.0,
+                true,
+            );
+            c.save_state();
+            c.transform([iw, 0.0, 0.0, ih, ix, iy]);
+            c.x_object(Name(thumb.name.as_bytes()));
+            c.restore_state();
+            if !page_xobjs.iter().any(|(n, _)| n == &thumb.name) {
+                page_xobjs.push((thumb.name.clone(), thumb.pdf_ref));
             }
-            QuoteLineKind::Addon => {
-                draw_filled_rect(&mut c, LEFT, bot_y, TABLE_W, ROW_H, (0.965, 0.97, 0.98));
-                c.set_fill_rgb(0.38, 0.41, 0.47);
-                draw_text_right(&mut c, b"F1", FS, COL_QTY_R, text_y, &format!("{}", line.qty));
-                let indented = format!("  + {}", line.name);
-                draw_text_left(
-                    &mut c,
-                    b"F1",
-                    FS,
-                    COL_PART_L,
-                    text_y,
-                    &truncate_to_width(&indented, FS, COL_PART_MAX_W),
-                );
-                c.set_fill_rgb(0.12, 0.15, 0.22);
-                draw_text_left(
-                    &mut c,
-                    b"F1",
-                    FS,
-                    COL_PROC_L,
-                    text_y,
-                    &truncate_to_width(&line.display_finishing_label(), FS, COL_PROC_MAX_W),
-                );
-                draw_text_right(
-                    &mut c,
-                    b"F1",
-                    FS,
-                    COL_UNIT_R,
-                    text_y,
-                    &format_money_1dp(line.unit_price),
-                );
-                draw_text_right(
-                    &mut c,
-                    b"F1",
-                    FS,
-                    COL_TOT_R,
-                    text_y,
-                    &format_money_1dp(line.line_total),
-                );
-            }
-            QuoteLineKind::PartTotal => {
-                draw_filled_rect(&mut c, LEFT, bot_y, TABLE_W, ROW_H, (0.93, 0.95, 0.99));
-                c.set_stroke_rgb(0.65, 0.70, 0.78);
-                c.set_line_width(0.6);
-                draw_line(&mut c, LEFT, bot_y, RIGHT, bot_y);
-                c.set_fill_rgb(0.06, 0.07, 0.10);
-                draw_text_right(&mut c, b"F2", FS, COL_QTY_R, text_y, &format!("{}", line.qty));
-                let indented = format!("  = {} (Total)", line.name);
-                draw_text_left(
-                    &mut c,
-                    b"F2",
-                    FS,
-                    COL_PART_L,
-                    text_y,
-                    &truncate_to_width(&indented, FS, COL_PART_MAX_W),
-                );
-                draw_text_left(
-                    &mut c,
-                    b"F2",
-                    FS,
-                    COL_PROC_L,
-                    text_y,
-                    &truncate_to_width(&line.finishing_label, FS, COL_PROC_MAX_W),
-                );
-                draw_text_right(
-                    &mut c,
-                    b"F2",
-                    FS,
-                    COL_UNIT_R,
-                    text_y,
-                    &format_money_1dp(line.unit_price),
-                );
-                draw_text_right(
-                    &mut c,
-                    b"F2",
-                    FS,
-                    COL_TOT_R,
-                    text_y,
-                    &format_money_1dp(line.line_total),
-                );
+        }
+        draw_stroked_rect(
+            &mut c,
+            THUMB_X,
+            thumb_y,
+            THUMB_SIZE,
+            THUMB_SIZE,
+            (0.82, 0.85, 0.89),
+            0.45,
+        );
+
+        // Part name + compact dimensions/volume subtitle
+        let name_block_h = (name_lines.len() as f32) * 9.5 + 8.5;
+        let mut ny = bot_y + (row_h + name_block_h) * 0.5 - 8.0;
+        c.set_fill_rgb(0.06, 0.07, 0.10);
+        for line in &name_lines {
+            draw_text_left(&mut c, b"F2", FS, COL_PART_L, ny, line);
+            ny -= 9.5;
+        }
+        if row.is_manifold {
+            c.set_fill_rgb(0.42, 0.45, 0.52);
+        } else {
+            c.set_fill_rgb(0.75, 0.12, 0.12);
+        }
+        draw_text_left(
+            &mut c,
+            b"F1",
+            FS_SUB,
+            COL_PART_L,
+            ny + 0.5,
+            &truncate_to_width(&sub_text, FS_SUB, COL_PART_MAX_W),
+        );
+
+        // Finish Summary (wrapped)
+        let fin_block_h = (finish_lines.len() as f32) * 9.0;
+        let mut fy = bot_y + (row_h + fin_block_h) * 0.5 - 7.5;
+        if row.finish_summary.trim().is_empty() {
+            c.set_fill_rgb(0.55, 0.58, 0.64);
+        } else {
+            c.set_fill_rgb(0.12, 0.15, 0.22);
+        }
+        for line in &finish_lines {
+            draw_text_left(&mut c, b"F1", FS_FINISH, COL_FINISH_L, fy, line);
+            fy -= 9.0;
+        }
+
+        // Unit & Total prices
+        c.set_fill_rgb(0.06, 0.07, 0.10);
+        draw_text_right(
+            &mut c,
+            b"F1",
+            FS,
+            COL_UNIT_R,
+            mid_text_y,
+            &format_money_1dp(row.unit_price),
+        );
+        draw_text_right(
+            &mut c,
+            b"F2",
+            FS,
+            COL_TOT_R,
+            mid_text_y,
+            &format_money_1dp(row.line_total),
+        );
+
+        // Notes box (always bordered so empty cells provide a clean writing space)
+        let note_box_y = bot_y + 3.0;
+        let note_box_h = (row_h - 6.0).max(20.0);
+        draw_filled_rect(
+            &mut c,
+            COL_NOTES_L,
+            note_box_y,
+            COL_NOTES_W,
+            note_box_h,
+            (1.0, 1.0, 1.0),
+        );
+        draw_stroked_rect(
+            &mut c,
+            COL_NOTES_L,
+            note_box_y,
+            COL_NOTES_W,
+            note_box_h,
+            (0.76, 0.79, 0.84),
+            0.5,
+        );
+        if !note_lines.is_empty() {
+            c.set_fill_rgb(0.15, 0.18, 0.24);
+            let mut nty = note_box_y + note_box_h - 9.5;
+            for line in &note_lines {
+                draw_text_left(&mut c, b"F1", FS_NOTE, COL_NOTES_L + 3.0, nty, line);
+                nty -= 8.8;
             }
         }
 
@@ -639,9 +695,10 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
 
     // Parts table total footer row.
     if y - HEADER_H < BOTTOM_Y {
-        finished_pages.push(c);
-        let (new_c, new_y) = start_page(true);
+        finished_pages.push((c, page_xobjs));
+        let (new_c, new_xobjs, new_y) = start_page(true);
         c = new_c;
+        page_xobjs = new_xobjs;
         y = draw_parts_table_header(&mut c, new_y);
     }
     let parts_total = rep.parts_table_total();
@@ -661,15 +718,19 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
         tot_text_y,
         &format!("{}", rep.included_parts.len()),
     );
-    draw_text_left(&mut c, b"F2", FS, COL_PART_L, tot_text_y, "Parts & Post-Processing Total");
+    draw_text_left(&mut c, b"F2", FS, THUMB_X, tot_text_y, "Parts & Post-Processing Total");
     if rep.total_inserts > 0 {
         draw_text_left(
             &mut c,
             b"F2",
             FS,
-            COL_PROC_L,
+            COL_FINISH_L,
             tot_text_y,
-            &truncate_to_width(&format!("{} total inserts", rep.total_inserts), FS, COL_PROC_MAX_W),
+            &truncate_to_width(
+                &format!("{} total inserts", rep.total_inserts),
+                FS,
+                COL_FINISH_MAX_W,
+            ),
         );
     }
     draw_text_right(
@@ -680,7 +741,7 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
         tot_text_y,
         &format_money_1dp(parts_total),
     );
-    draw_text_right(&mut c, b"F2", FS, COL_MESH_R, tot_text_y, &cur);
+    draw_text_left(&mut c, b"F2", FS, COL_NOTES_L, tot_text_y, &cur);
     y = tot_bot;
 
     // Aggregated Post-Processing Price Breakdown sub-table.
@@ -711,11 +772,12 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
             bot_y
         };
 
-        let min_block_h = 22.0 + HEADER_H + ROW_H + HEADER_H;
+        let min_block_h = 22.0 + HEADER_H + PP_ROW_H + HEADER_H;
         if y - min_block_h < BOTTOM_Y {
-            finished_pages.push(c);
-            let (new_c, new_y) = start_page(true);
+            finished_pages.push((c, page_xobjs));
+            let (new_c, new_xobjs, new_y) = start_page(true);
             c = new_c;
+            page_xobjs = new_xobjs;
             y = new_y;
         } else {
             y -= 20.0;
@@ -730,15 +792,16 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
         let mut pp_quoted_sum = 0.0_f64;
         let mut pp_inserts_sum = 0u32;
         for (idx, row) in rep.post_process_breakdown.iter().enumerate() {
-            if y - ROW_H < BOTTOM_Y {
-                finished_pages.push(c);
-                let (new_c, new_y) = start_page(true);
+            if y - PP_ROW_H < BOTTOM_Y {
+                finished_pages.push((c, page_xobjs));
+                let (new_c, new_xobjs, new_y) = start_page(true);
                 c = new_c;
+                page_xobjs = new_xobjs;
                 y = draw_pp_header(&mut c, new_y);
             }
-            let bot_y = y - ROW_H;
+            let bot_y = y - PP_ROW_H;
             if idx % 2 == 1 {
-                draw_filled_rect(&mut c, LEFT, bot_y, PP_W, ROW_H, (0.975, 0.98, 0.99));
+                draw_filled_rect(&mut c, LEFT, bot_y, PP_W, PP_ROW_H, (0.975, 0.98, 0.99));
             }
             let ty = bot_y + 4.5;
             c.set_fill_rgb(0.08, 0.10, 0.14);
@@ -774,9 +837,10 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
         }
 
         if y - HEADER_H < BOTTOM_Y {
-            finished_pages.push(c);
-            let (new_c, new_y) = start_page(true);
+            finished_pages.push((c, page_xobjs));
+            let (new_c, new_xobjs, new_y) = start_page(true);
             c = new_c;
+            page_xobjs = new_xobjs;
             y = draw_pp_header(&mut c, new_y);
         }
         let pp_tot_bot = y - HEADER_H;
@@ -802,14 +866,14 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
         );
     }
 
-    finished_pages.push(c);
+    finished_pages.push((c, page_xobjs));
 
     // Stamp page numbers ("Page 2 / N", ...) onto every generated parts page.
     let total_pages = 1 + finished_pages.len();
     finished_pages
         .into_iter()
         .enumerate()
-        .map(|(idx, mut page_c)| {
+        .map(|(idx, (mut page_c, xobjs))| {
             page_c.set_fill_rgb(0.45, 0.47, 0.52);
             draw_text_right(
                 &mut page_c,
@@ -819,7 +883,7 @@ fn build_parts_pages(rep: &BuildReport) -> Vec<Vec<u8>> {
                 28.0,
                 &format!("Page {} / {total_pages}", idx + 2),
             );
-            page_c.finish().to_vec()
+            (page_c.finish().to_vec(), xobjs)
         })
         .collect()
 }
@@ -830,6 +894,73 @@ fn draw_filled_rect(c: &mut Content, x: f32, y: f32, w: f32, h: f32, rgb: (f32, 
     c.rect(x, y, w, h);
     c.fill_nonzero();
     c.restore_state();
+}
+
+fn draw_stroked_rect(
+    c: &mut Content,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rgb: (f32, f32, f32),
+    line_width: f32,
+) {
+    c.save_state();
+    c.set_stroke_rgb(rgb.0, rgb.1, rgb.2);
+    c.set_line_width(line_width);
+    c.rect(x, y, w, h);
+    c.stroke();
+    c.restore_state();
+}
+
+fn wrap_text_to_width(text: &str, font_size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+    let clean = sanitize_pdf_ascii(text);
+    let max_lines = max_lines.max(1);
+    let mut lines: Vec<String> = Vec::new();
+
+    for raw_para in clean.split('\n') {
+        let mut current = String::new();
+        for word in raw_para.split_whitespace() {
+            let candidate = if current.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{current} {word}")
+            };
+            if approx_helvetica_width(&candidate, font_size) <= max_w {
+                current = candidate;
+            } else if current.is_empty() {
+                // Single word wider than max_w: truncate to fit this line.
+                lines.push(truncate_to_width(word, font_size, max_w));
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+            } else {
+                lines.push(current);
+                if lines.len() >= max_lines {
+                    if let Some(last) = lines.last_mut() {
+                        *last = truncate_to_width(&format!("{last}..."), font_size, max_w);
+                    }
+                    return lines;
+                }
+                if approx_helvetica_width(word, font_size) <= max_w {
+                    current = word.to_owned();
+                } else {
+                    current = truncate_to_width(word, font_size, max_w);
+                }
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+            if lines.len() >= max_lines {
+                return lines;
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn truncate_to_width(text: &str, font_size: f32, max_w: f32) -> String {

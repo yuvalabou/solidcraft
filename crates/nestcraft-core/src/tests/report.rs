@@ -356,15 +356,15 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
     assert_eq!(m3_line.total_inserts, 8);
     assert_eq!(m3_line.display_finishing_label(), "2x M3 (8 total)");
 
-    // HTML prints parts table (no `no-print` class on `.parts-appendix`) and post-process breakdown.
+    // HTML prints consolidated parts table (no `no-print` class on `.parts-appendix`) and post-process breakdown.
     let html = rep.to_html();
     assert!(!html.contains("parts-appendix no-print"));
     assert!(html.contains("<section class=\"parts-appendix\">"));
-    assert!(html.contains("<th class=\"num\">Qty</th>"));
-    assert!(html.contains("class=\"addon-row\""));
-    assert!(html.contains("class=\"part-total-row\""));
-    assert!(html.contains("Finished Part"));
-    assert!(html.contains("Base Print"));
+    assert!(html.contains(">Qty</th>"));
+    assert!(html.contains("Finish Summary"));
+    assert!(html.contains("Notes</th>"));
+    assert!(html.contains("class=\"note-box\""));
+    assert!(html.contains("AMT BLAST"));
     assert!(html.contains("Dye: Black"));
     assert!(html.contains("2x M3 (8 total)"));
     assert!(html.contains("8 total inserts"));
@@ -996,4 +996,67 @@ fn paint_color_is_listed_in_breakdown_but_excluded_from_automated_pricing() {
         .post_process_breakdown
         .iter()
         .any(|r| r.label.contains("RAL 7016") && r.quoted_price == 0.0));
+}
+
+#[test]
+fn part_rows_consolidate_finish_summary_notes_and_html_thumbnails() {
+    use crate::model::{PartQuotingParams, ThreadedInsertSpec, transform_from_translation_euler_deg};
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let p_a = job.add_part("Housing", box_mesh(30.0, 20.0, 15.0));
+    if let Some(p) = job.part_mut(p_a) {
+        p.quoting = PartQuotingParams {
+            amt_blast: true,
+            dye_dipping: true,
+            dye_color: "Black".to_owned(),
+            inserts: vec![ThreadedInsertSpec::from_catalog("m3", 4)],
+            shop_notes: "Check M3 depth".to_owned(),
+            ..Default::default()
+        };
+    }
+    let p_b = job.add_part("Spacer", box_mesh(10.0, 10.0, 5.0));
+    for i in 0..2 {
+        job.add_instance(
+            p_a,
+            transform_from_translation_euler_deg([20.0 + i as f32 * 40.0, 20.0, 0.0], [0.0; 3]),
+        )
+        .expect("place a");
+    }
+    job.add_instance(
+        p_b,
+        transform_from_translation_euler_deg([20.0, 70.0, 0.0], [0.0; 3]),
+    )
+    .expect("place b");
+
+    let mut rep = BuildReport::generate(&job);
+    rep.part_thumbnails.insert(p_a.0, vec![0x89, 0x50, 0x4E, 0x47]);
+
+    assert_eq!(rep.part_rows.len(), 2);
+    assert_eq!(rep.part_rows[0].name, "Housing");
+    assert_eq!(rep.part_rows[0].qty, 2);
+    assert_eq!(rep.part_rows[0].instance_ids.len(), 2);
+    assert_eq!(
+        rep.part_rows[0].finish_summary,
+        "AMT BLAST, Dye: Black, 4x M3 (8 total)"
+    );
+    assert_eq!(rep.part_rows[0].notes, "Check M3 depth");
+
+    assert_eq!(rep.part_rows[1].name, "Spacer");
+    assert_eq!(rep.part_rows[1].qty, 1);
+    assert!(rep.part_rows[1].finish_summary.is_empty());
+    assert!(rep.part_rows[1].notes.is_empty());
+
+    let part_rows_sum: f64 = rep.part_rows.iter().map(|r| r.line_total).sum();
+    assert!(
+        (part_rows_sum - rep.parts_table_total()).abs() < 1e-6,
+        "part_rows sum {part_rows_sum} must match parts_table_total {}",
+        rep.parts_table_total()
+    );
+
+    let html = rep.to_html();
+    assert!(html.contains("Finish Summary"));
+    assert!(html.contains("class=\"part-thumb\""));
+    assert!(html.contains("AMT BLAST, Dye: Black, 4x M3 (8 total)"));
+    assert!(html.contains("<div class=\"note-box\">Check M3 depth</div>"));
+    assert!(html.contains("<div class=\"note-box\"></div>"));
 }

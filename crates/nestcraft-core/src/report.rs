@@ -1022,6 +1022,35 @@ impl QuoteLineItem {
     }
 }
 
+/// Consolidated single-row-per-part entry for the Page 2 quoting table (PDF, HTML, and UI).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotePartRow {
+    pub part_id: u32,
+    /// Representative and member instance IDs belonging to this consolidated row.
+    /// For Sinterbox groups, the cage instance ID is placed first.
+    pub instance_ids: Vec<u32>,
+    pub name: String,
+    pub qty: usize,
+    pub size_mm: [f32; 3],
+    pub volume_cm3: f64,
+    pub area_cm2: f64,
+    pub is_manifold: bool,
+    /// Concise comma-separated summary of all finishing processes & inserts for this part group.
+    pub finish_summary: String,
+    /// Per-part note (pre-filled from `PartQuotingParams.shop_notes`).
+    pub notes: String,
+    /// Quoted base print unit price (before add-ons).
+    pub base_unit_price: f64,
+    /// Quoted add-ons unit price per part.
+    pub addons_unit_price: f64,
+    /// Finished quoted unit price (`base_unit_price + addons_unit_price`).
+    pub unit_price: f64,
+    /// Finished quoted line total (`unit_price * qty`).
+    pub line_total: f64,
+    /// Total threaded insert count across `qty` copies of this part.
+    pub total_inserts: u32,
+}
+
 /// Aggregated post-processing / hardware add-on total across all included parts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PostProcessBreakdownRow {
@@ -1049,6 +1078,8 @@ pub struct BuildReport {
     pub included_parts: Vec<ReportPartRow>,
     /// Consolidated per-part quote lines (with post-process options itemized as add-on lines).
     pub quote_lines: Vec<QuoteLineItem>,
+    /// Consolidated single-row-per-part entries rendered on Page 2 (PDF, HTML, and Report modal).
+    pub part_rows: Vec<QuotePartRow>,
     /// Aggregated price breakdown for each post-processing / insert option across the build.
     pub post_process_breakdown: Vec<PostProcessBreakdownRow>,
     pub excluded_oob_count: usize,
@@ -1106,6 +1137,8 @@ pub struct BuildReport {
     pub per_part_price: f64,
     /// Optional 4-view offscreen platform PNG renders.
     pub views: ReportViews,
+    /// Optional per-part isometric PNG thumbnails keyed by `part_id` for the Page 2 table.
+    pub part_thumbnails: HashMap<u32, Vec<u8>>,
     /// Optional raw PNG bytes for the top-left header logo.
     pub logo_png: Option<Vec<u8>>,
 }
@@ -1138,6 +1171,7 @@ impl BuildReport {
 
         struct PartGroup {
             part_id: u32,
+            instance_ids: Vec<u32>,
             name: String,
             qty: usize,
             size_mm: [f32; 3],
@@ -1145,6 +1179,7 @@ impl BuildReport {
             area_cm2: f64,
             is_manifold: bool,
             finishing_badges: Vec<String>,
+            sinterbox_enclosed_badge: Option<String>,
             quoting: PartQuotingParams,
             addon_items: Vec<(String, f64, bool)>,
             fin_cost_per_part: f64,
@@ -1200,11 +1235,16 @@ impl BuildReport {
                         g.is_manifold &= is_manifold;
                         if inst.id == sb.cage_instance_id {
                             g.part_id = inst.part_id.0;
+                            g.instance_ids.insert(0, inst.id.0);
                             g.size_mm = inst_size;
                             g.quoting = eff_quoting.clone();
+                            let enclosed_badge = format!("×{} enclosed", sb.enclosed_count);
                             let mut badges = eff_quoting.badges();
-                            badges.push(format!("×{} enclosed", sb.enclosed_count));
+                            badges.push(enclosed_badge.clone());
                             g.finishing_badges = badges;
+                            g.sinterbox_enclosed_badge = Some(enclosed_badge);
+                        } else {
+                            g.instance_ids.push(inst.id.0);
                         }
                     }
                     (existing_idx, false)
@@ -1214,12 +1254,14 @@ impl BuildReport {
                         .cloned()
                         .unwrap_or_else(|| proto.name.clone());
                     let display_name = format!("{g_name} (×{})", sb.enclosed_count);
+                    let enclosed_badge = format!("×{} enclosed", sb.enclosed_count);
                     let mut badges = eff_quoting.badges();
-                    badges.push(format!("×{} enclosed", sb.enclosed_count));
+                    badges.push(enclosed_badge.clone());
                     let new_idx = part_groups.len();
                     sinterbox_index.insert(gid, new_idx);
                     part_groups.push(PartGroup {
                         part_id: inst.part_id.0,
+                        instance_ids: vec![inst.id.0],
                         name: display_name,
                         qty: 1,
                         size_mm: inst_size,
@@ -1227,6 +1269,7 @@ impl BuildReport {
                         area_cm2,
                         is_manifold,
                         finishing_badges: badges,
+                        sinterbox_enclosed_badge: Some(enclosed_badge),
                         quoting: eff_quoting.clone(),
                         addon_items: Vec::new(),
                         fin_cost_per_part: 0.0,
@@ -1240,6 +1283,7 @@ impl BuildReport {
             {
                 if let Some(g) = part_groups.get_mut(existing_idx) {
                     g.qty += 1;
+                    g.instance_ids.push(inst.id.0);
                 }
                 (existing_idx, true)
             } else {
@@ -1247,6 +1291,7 @@ impl BuildReport {
                 group_index.entry(inst.part_id.0).or_default().push(new_idx);
                 part_groups.push(PartGroup {
                     part_id: inst.part_id.0,
+                    instance_ids: vec![inst.id.0],
                     name: proto.name.clone(),
                     qty: 1,
                     size_mm: inst_size,
@@ -1254,6 +1299,7 @@ impl BuildReport {
                     area_cm2,
                     is_manifold,
                     finishing_badges: eff_quoting.badges(),
+                    sinterbox_enclosed_badge: None,
                     quoting: eff_quoting.clone(),
                     addon_items: Vec::new(),
                     fin_cost_per_part: 0.0,
@@ -1443,6 +1489,7 @@ impl BuildReport {
         // Consolidate quote lines per part prototype; always itemize each post-process / insert
         // option as its own add-on line so every post-process price is broken out clearly.
         let mut quote_lines = Vec::with_capacity(part_groups.len());
+        let mut part_rows = Vec::with_capacity(part_groups.len());
         let mut post_process_breakdown: Vec<PostProcessBreakdownRow> = Vec::new();
         let mut pp_index: HashMap<String, usize> = HashMap::new();
         for (g_idx, group) in part_groups.into_iter().enumerate() {
@@ -1450,7 +1497,26 @@ impl BuildReport {
             let base_cost = group_base_costs.get(g_idx).copied().unwrap_or(0.0);
             let decay_mult = config.part_qty_decay.multiplier_for_qty(group.qty);
             let base_unit = ((base_cost * config.part_margin) * decay_mult).max(config.part_min_price);
+            let notes = group.quoting.shop_notes.trim().to_owned();
             if group.addon_items.is_empty() {
+                let finish_summary = group.sinterbox_enclosed_badge.unwrap_or_default();
+                part_rows.push(QuotePartRow {
+                    part_id: group.part_id,
+                    instance_ids: group.instance_ids,
+                    name: group.name.clone(),
+                    qty: group.qty,
+                    size_mm: group.size_mm,
+                    volume_cm3: group.volume_cm3,
+                    area_cm2: group.area_cm2,
+                    is_manifold: group.is_manifold,
+                    finish_summary,
+                    notes,
+                    base_unit_price: base_unit,
+                    addons_unit_price: 0.0,
+                    unit_price: base_unit,
+                    line_total: base_unit * qty_f,
+                    total_inserts: 0,
+                });
                 quote_lines.push(QuoteLineItem {
                     part_id: group.part_id,
                     kind: QuoteLineKind::Part,
@@ -1484,6 +1550,7 @@ impl BuildReport {
                 });
                 let mut addons_unit_sum = 0.0_f64;
                 let mut part_total_inserts = 0u32;
+                let mut finish_parts: Vec<String> = Vec::with_capacity(group.addon_items.len() + 1);
                 for (label, cost, is_insert) in group.addon_items {
                     let addon_unit = cost * config.part_margin;
                     addons_unit_sum += addon_unit;
@@ -1506,6 +1573,13 @@ impl BuildReport {
                     };
                     if let Some(ins_qty) = line_insert_qty {
                         part_total_inserts = part_total_inserts.saturating_add(ins_qty);
+                        if ins_qty > 0 && group.qty > 1 {
+                            finish_parts.push(format!("{label} ({ins_qty} total)"));
+                        } else {
+                            finish_parts.push(label.clone());
+                        }
+                    } else {
+                        finish_parts.push(label.clone());
                     }
                     if let Some(&idx) = pp_index.get(&summary_label) {
                         if let Some(row) = post_process_breakdown.get_mut(idx) {
@@ -1546,7 +1620,27 @@ impl BuildReport {
                         total_inserts: line_insert_qty.unwrap_or(0),
                     });
                 }
+                if let Some(sb_badge) = group.sinterbox_enclosed_badge {
+                    finish_parts.push(sb_badge);
+                }
                 let finished_unit = base_unit + addons_unit_sum;
+                part_rows.push(QuotePartRow {
+                    part_id: group.part_id,
+                    instance_ids: group.instance_ids,
+                    name: group.name.clone(),
+                    qty: group.qty,
+                    size_mm: group.size_mm,
+                    volume_cm3: group.volume_cm3,
+                    area_cm2: group.area_cm2,
+                    is_manifold: group.is_manifold,
+                    finish_summary: finish_parts.join(", "),
+                    notes,
+                    base_unit_price: base_unit,
+                    addons_unit_price: addons_unit_sum,
+                    unit_price: finished_unit,
+                    line_total: finished_unit * qty_f,
+                    total_inserts: part_total_inserts,
+                });
                 quote_lines.push(QuoteLineItem {
                     part_id: group.part_id,
                     kind: QuoteLineKind::PartTotal,
@@ -1585,6 +1679,7 @@ impl BuildReport {
             config,
             included_parts,
             quote_lines,
+            part_rows,
             post_process_breakdown,
             excluded_oob_count,
             hidden_excluded_count,
@@ -1617,6 +1712,7 @@ impl BuildReport {
             margin_parts_price,
             per_part_price,
             views: ReportViews::default(),
+            part_thumbnails: HashMap::new(),
             logo_png: None,
         }
     }
@@ -1732,53 +1828,54 @@ impl BuildReport {
         };
 
         let mut parts_rows = String::new();
-        for line in &self.quote_lines {
-            match line.kind {
-                QuoteLineKind::Part => {
-                    let status = if line.is_manifold { "OK" } else { "Mesh Error" };
-                    let label = if line.finishing_label.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        escape_xml(&line.finishing_label)
-                    };
-                    let _ = writeln!(
-                        parts_rows,
-                        "<tr><td class=\"num\">{}</td><td>{}</td><td class=\"num\">{:.1} &times; {:.1} &times; {:.1}</td><td class=\"num\">{:.2}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
-                        line.qty,
-                        escape_xml(&line.name),
-                        line.size_mm[0],
-                        line.size_mm[1],
-                        line.size_mm[2],
-                        line.volume_cm3,
-                        label,
-                        format_money_1dp(line.unit_price),
-                        format_money_1dp(line.line_total),
-                        status,
-                    );
+        for row in &self.part_rows {
+            let thumb_html = match self.part_thumbnails.get(&row.part_id) {
+                Some(png) if !png.is_empty() => {
+                    let b64 = encode_base64(png);
+                    format!(
+                        "<img class=\"part-thumb\" src=\"data:image/png;base64,{b64}\" alt=\"{}\">",
+                        escape_xml(&row.name)
+                    )
                 }
-                QuoteLineKind::Addon => {
-                    let _ = writeln!(
-                        parts_rows,
-                        "<tr class=\"addon-row\"><td class=\"num\">{}</td><td class=\"addon-indent\">&rdsh; {}</td><td></td><td></td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td></td></tr>",
-                        line.qty,
-                        escape_xml(&line.name),
-                        escape_xml(&line.display_finishing_label()),
-                        format_money_1dp(line.unit_price),
-                        format_money_1dp(line.line_total),
-                    );
-                }
-                QuoteLineKind::PartTotal => {
-                    let _ = writeln!(
-                        parts_rows,
-                        "<tr class=\"part-total-row\"><td class=\"num\">{}</td><td class=\"addon-indent\">&rdsh; {} (Total)</td><td></td><td></td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td></td></tr>",
-                        line.qty,
-                        escape_xml(&line.name),
-                        escape_xml(&line.finishing_label),
-                        format_money_1dp(line.unit_price),
-                        format_money_1dp(line.line_total),
-                    );
-                }
-            }
+                _ => "<div class=\"part-thumb part-thumb-empty\"></div>".to_owned(),
+            };
+            let mesh_badge = if row.is_manifold {
+                String::new()
+            } else {
+                " <span class=\"mesh-err\">[Mesh Err]</span>".to_owned()
+            };
+            let finish_html = if row.finish_summary.is_empty() {
+                "<span class=\"muted\">-</span>".to_owned()
+            } else {
+                escape_xml(&row.finish_summary)
+            };
+            let notes_html = if row.notes.trim().is_empty() {
+                "<div class=\"note-box\"></div>".to_owned()
+            } else {
+                format!(
+                    "<div class=\"note-box\">{}</div>",
+                    escape_xml(row.notes.trim())
+                )
+            };
+            let _ = writeln!(
+                parts_rows,
+                "<tr>\
+                   <td class=\"num qty-cell\">{}</td>\
+                   <td class=\"part-cell\"><div class=\"part-cell-inner\">{thumb_html}<div class=\"part-info\"><div class=\"part-name\">{}</div><div class=\"part-sub\">{:.1} &times; {:.1} &times; {:.1} mm &middot; {:.1} cm&sup3;{mesh_badge}</div></div></div></td>\
+                   <td class=\"finish-cell\">{finish_html}</td>\
+                   <td class=\"num\">{}</td>\
+                   <td class=\"num\"><strong>{}</strong></td>\
+                   <td class=\"notes-cell\">{notes_html}</td>\
+                 </tr>",
+                row.qty,
+                escape_xml(&row.name),
+                row.size_mm[0],
+                row.size_mm[1],
+                row.size_mm[2],
+                row.volume_cm3,
+                format_money_1dp(row.unit_price),
+                format_money_1dp(row.line_total),
+            );
         }
         let procurement_html = if self.insert_procurement.is_empty() {
             String::new()
@@ -1840,7 +1937,7 @@ impl BuildReport {
                 format_money_1dp(pp_quoted_sum),
             )
         };
-        let parts_appendix_html = if !self.config.include_parts_table || self.quote_lines.is_empty() {
+        let parts_appendix_html = if !self.config.include_parts_table || self.part_rows.is_empty() {
             String::new()
         } else {
             let n = self.included_parts.len();
@@ -1856,9 +1953,9 @@ impl BuildReport {
                    <h2>Included Parts &amp; Post-Processing ({n} inside machine, {oob} excluded out-of-bounds)</h2>\n\
                    {procurement_html}\n\
                    <table class=\"parts-tbl\">\n\
-                     <thead><tr><th class=\"num\">Qty</th><th>Part</th><th class=\"num\">Dimensions (mm)</th><th class=\"num\">Volume (cm&sup3;)</th><th>Finishing / Inserts</th><th class=\"num\">Unit ({cur})</th><th class=\"num\">Total ({cur})</th><th>Mesh</th></tr></thead>\n\
+                     <thead><tr><th class=\"num\" style=\"width:36px\">Qty</th><th>Part</th><th style=\"width:24%\">Finish Summary</th><th class=\"num\" style=\"width:68px\">Unit ({cur})</th><th class=\"num\" style=\"width:72px\">Total ({cur})</th><th style=\"width:22%\">Notes</th></tr></thead>\n\
                      <tbody>{parts_rows}</tbody>\n\
-                     <tfoot><tr><td class=\"num\">{n}</td><td colspan=\"3\">Parts &amp; Post-Processing Total</td><td>{inserts_footer}</td><td></td><td class=\"num\">{total_str} {cur}</td><td></td></tr></tfoot>\n\
+                     <tfoot><tr><td class=\"num\">{n}</td><td>Parts &amp; Post-Processing Total</td><td>{inserts_footer}</td><td></td><td class=\"num\">{total_str} {cur}</td><td></td></tr></tfoot>\n\
                    </table>\n\
                    {pp_breakdown_html}\n\
                  </section>"
@@ -1948,12 +2045,21 @@ impl BuildReport {
   table.parts-tbl {{ width: 100%; border-collapse: collapse; font-size: 9pt; }}\n\
   table.parts-tbl thead {{ display: table-header-group; }}\n\
   table.parts-tbl tr {{ break-inside: avoid; page-break-inside: avoid; }}\n\
-  table.parts-tbl th, table.parts-tbl td {{ border: 1px solid #d1d5db; padding: 4px 7px; text-align: left; }}\n\
+  table.parts-tbl th, table.parts-tbl td {{ border: 1px solid #d1d5db; padding: 5px 6px; text-align: left; vertical-align: middle; }}\n\
   table.parts-tbl th {{ background: #f8fafc; }}\n\
-  table.parts-tbl th.num, table.parts-tbl td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}\n\
-  table.parts-tbl tr.addon-row {{ color: #4b5563; background: #f9fafb; }}\n\
-  table.parts-tbl tr.part-total-row {{ font-weight: 700; color: #111827; background: #eef2ff; border-bottom: 1.5px solid #cbd5e1; }}\n\
-  table.parts-tbl td.addon-indent {{ padding-left: 18px; }}\n\
+  table.parts-tbl th.num, table.parts-tbl td.num {{ text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }}\n\
+  table.parts-tbl td.qty-cell {{ font-weight: 600; }}\n\
+  .part-cell-inner {{ display: flex; align-items: center; gap: 7px; }}\n\
+  .part-thumb {{ width: 42px; height: 42px; flex: 0 0 42px; object-fit: contain; border: 1px solid #e2e8f0; border-radius: 3px; background: #ffffff; display: block; }}\n\
+  .part-thumb-empty {{ background: #f8fafc; }}\n\
+  .part-info {{ min-width: 0; }}\n\
+  .part-name {{ font-weight: 600; color: #111827; word-break: break-word; }}\n\
+  .part-sub {{ font-size: 7.5pt; color: #64748b; margin-top: 1px; }}\n\
+  .mesh-err {{ color: #dc2626; font-weight: 700; }}\n\
+  .muted {{ color: #94a3b8; }}\n\
+  .finish-cell {{ font-size: 8.5pt; color: #1f2937; }}\n\
+  .notes-cell {{ padding: 4px 5px !important; }}\n\
+  .note-box {{ min-height: 36px; border: 1px solid #cbd5e1; border-radius: 3px; padding: 3px 5px; font-size: 8pt; color: #1f2937; background: #ffffff; white-space: pre-wrap; word-break: break-word; }}\n\
   table.parts-tbl tfoot td {{ font-weight: 700; background: #f1f5f9; border-top: 1.5px solid #94a3b8; }}\n\
   .pp-breakdown {{ margin-top: 12px; break-inside: avoid; page-break-inside: avoid; }}\n\
   table.pp-tbl {{ max-width: 155mm; }}\n\
