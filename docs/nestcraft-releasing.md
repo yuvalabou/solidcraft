@@ -1,13 +1,13 @@
 # Releasing & Updating NestCraft
 
-This guide explains how to publish a new version of NestCraft so every other Windows computer can update automatically in one click.
+This guide explains how to build the **NestCraft** Windows executable locally and publish it so other Windows computers can run or auto-update it directly — **no source code, Rust toolchain, or SolidCraft build needed on other PCs**.
 
 ## How It Works (1-Minute Overview)
 
 1. You run `.\scripts\release.ps1` on your development PC.
-2. That script pushes your committed code and a version tag (like `nestcraft-v0.1.0`) to GitHub.
-3. GitHub automatically starts a cloud Windows machine (`.github/workflows/nestcraft-release.yml`), runs tests, compiles `nestcraft.exe`, generates `SHA256SUMS.txt`, and publishes a public **GitHub Release**.
-4. Other PCs running NestCraft check GitHub automatically when opened. When they see a newer `nestcraft-v*` release, the top-right button turns into **`Update to <version>`**. Clicking it downloads, verifies, swaps `nestcraft.exe` in place, and restarts.
+2. That script runs NestCraft tests, compiles **only `nestcraft.exe`** (never SolidCraft) locally for Windows x64 into `dist\nestcraft\`, packages `nestcraft-<version>-windows-x64.exe`, `nestcraft-<version>-windows-x64-portable.zip`, `nestcraft-windows-x64-portable.zip`, and `SHA256SUMS.txt`.
+3. It pushes your branch and `nestcraft-v<version>` tag to GitHub, creates the GitHub Release, and uploads the compiled binaries directly (no GitHub Actions required).
+4. Other PCs running NestCraft check GitHub automatically when opened. When they see a newer `nestcraft-v*` release, the top-right button turns into **`Update to <version>`**. Clicking it downloads the compiled executable, verifies `SHA256SUMS.txt`, swaps `nestcraft.exe` in place, and restarts.
 
 ---
 
@@ -18,13 +18,13 @@ Make sure all your code changes are committed to Git (the release script will st
 
 ```powershell
 git add -A
-git commit -m "Describe what you changed"
+git commit -m "Describe your changes"
 ```
 
 ### Step 2: Run the release script
 
 ```powershell
-# Recommended: auto-picks the next version (0.1.0 -> 0.1.1 -> 0.1.2) and asks to confirm
+# Recommended: auto-picks the next version (0.1.0 -> 0.1.1 -> 0.1.2), compiles nestcraft.exe locally, and uploads it
 .\scripts\release.ps1
 
 # With custom release notes (these appear inside the Update popup on other PCs)
@@ -36,17 +36,17 @@ git commit -m "Describe what you changed"
 # Bump minor (0.1.2 -> 0.2.0) or major (0.1.2 -> 1.0.0)
 .\scripts\release.ps1 -Bump minor
 
-# Preview without pushing anything to GitHub
+# Build and upload binaries to an existing tag (e.g. if a tag was pushed without binaries)
+.\scripts\release.ps1 0.1.0 -Republish
+
+# Build nestcraft.exe locally into dist\nestcraft\ only (no git push or GitHub upload)
+.\scripts\release.ps1 -LocalOnly
+
+# Preview without building or pushing anything
 .\scripts\release.ps1 -DryRun
 ```
 
-### Step 3: Wait for the cloud build (~5–15 minutes)
-The script prints two clickable links:
-- **Build status (GitHub Actions)**: `https://github.com/yuvalabou/solidcraft/actions/workflows/nestcraft-release.yml`
-  - Yellow spinning dot = building.
-  - Green checkmark = published and live!
-  - Red X = build or test failed (click the run to see why).
-- **Release page**: `https://github.com/yuvalabou/solidcraft/releases`
+When it finishes, the compiled binaries are immediately live on the GitHub Release page and also available locally in `dist\nestcraft\`.
 
 ---
 
@@ -54,16 +54,16 @@ The script prints two clickable links:
 
 The **very first time** you put NestCraft on a shop-floor PC:
 
-1. Open `https://github.com/yuvalabou/solidcraft/releases` on that PC.
-2. Under the latest **NestCraft** release, download **`nestcraft-windows-x64-portable.zip`**.
-3. Unzip it into a normal writable folder like **`C:\NestCraft\`** (or `Desktop\NestCraft\`).
+1. Either copy `dist\nestcraft\nestcraft-windows-x64-portable.zip` (or `nestcraft-<version>-windows-x64.exe`) directly from your PC, **or** open `https://github.com/yuvalabou/solidcraft/releases` on that PC and download **`nestcraft-windows-x64-portable.zip`** (or the standalone `.exe`) from the **Assets** list of the latest **NestCraft** release.
+   - Ignore GitHub's auto-generated `Source code (zip)` / `Source code (tar.gz)` entries — those are always added by GitHub for every tag and are never needed.
+2. Unzip into a normal writable folder like **`C:\NestCraft\`** (or `Desktop\NestCraft\`).
    - **Important**: Avoid `C:\Program Files\` because Windows requires administrator permission to replace `.exe` files there, which blocks one-click self-updates.
-4. Optionally right-click `nestcraft.exe` → **Send to → Desktop (create shortcut)** or pin it to the taskbar.
+3. Optionally right-click `nestcraft.exe` → **Send to → Desktop (create shortcut)** or pin it to the taskbar.
 
-From that point on, you never need to visit GitHub on that PC again.
+From that point on, you never need to visit GitHub or copy files manually on that PC again.
 
 ### How Updates Appear on Other Computers
-- Every time NestCraft opens, it checks GitHub in the background.
+- Every time NestCraft opens, it checks GitHub in the background for `nestcraft-v*` releases.
 - When a newer version is available, the top-bar button changes from **`Updates`** to **`Update to <version>`**.
 - Click **`Update to <version>`** → **`Update now`** → wait a few seconds → **`Restart now`**.
 - You can also click **`Updates`** at any time to check manually.
@@ -74,7 +74,9 @@ From that point on, you never need to visit GitHub on that PC again.
 
 - **"Windows protected your PC" (SmartScreen blue popup) on first download**:
   Because the executable is not code-signed with a paid certificate, Windows may warn on first run. Click **More info → Run anyway**.
+- **"Could not find a GitHub token"**:
+  `scripts/release.ps1` automatically reuses your Git Credential Manager login (the same one `git push` uses), or `$env:GH_TOKEN` / `$env:GITHUB_TOKEN`, or `gh auth login`. If none is found, set `$env:GH_TOKEN = "<your-personal-access-token>"` before running `.\scripts\release.ps1`.
 - **"I released a broken version — how do I fix it?"**:
-  Never try to reuse an old tag number. Just fix the bug, commit, and run `.\scripts\release.ps1` again to publish the next patch version (e.g. `0.1.2`). All PCs will automatically upgrade to the fixed version.
+  Fix the bug, commit, and run `.\scripts\release.ps1` again to publish the next patch version (e.g. `0.1.2`). All PCs will automatically upgrade to the fixed version.
 - **"Why does my dev build (`cargo run`) not show 'Update now'?"**:
-  Development builds intentionally show **Open Release Page** instead of **Update now** so they don't overwrite your local `target/` folder. Only packaged builds from GitHub Releases perform one-click self-updates.
+  Development builds intentionally show **Open Release Page** instead of **Update now** so they don't overwrite your local `target/` folder. Packaged builds generated by `scripts/release.ps1` or `packaging/windows/nestcraft-package.ps1` have `NESTCRAFT_VERSION` baked in and perform one-click self-updates.

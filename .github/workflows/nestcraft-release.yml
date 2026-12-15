@@ -1,9 +1,8 @@
 name: NestCraft Release
 
+# Releases are normally built locally and uploaded directly by `scripts/release.ps1`.
+# This workflow is kept for optional manual cloud builds via workflow_dispatch.
 on:
-  push:
-    tags:
-      - 'nestcraft-v*'
   workflow_dispatch:
     inputs:
       version:

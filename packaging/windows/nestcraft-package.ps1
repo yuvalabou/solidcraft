@@ -10,18 +10,41 @@
     SHA256SUMS.txt                                SHA-256 checksums for all artifacts
 #>
 param(
+  [string] $Version = '',
   [switch] $SkipBuild
 )
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 
-function Invoke-Native([string] $What, [scriptblock] $Block) {
-  Write-Output "==> $What"
-  & $Block
-  if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE" }
+function Find-VcVars64 {
+  $candidates = @(
+    'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat',
+    'C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvars64.bat',
+    'C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat',
+    'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat',
+    'C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat',
+    'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat',
+    'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+  )
+  return ($candidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
 }
 
-$Version = $env:NESTCRAFT_VERSION
+function Invoke-Native([string] $What, [scriptblock] $Block) {
+  Write-Output "==> $What"
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & $Block
+    $code = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+  if ($code -ne 0) { throw "$What failed with exit code $code" }
+}
+
+if (-not $Version) {
+  $Version = $env:NESTCRAFT_VERSION
+}
 if (-not $Version) {
   $inPkg = $false
   foreach ($line in Get-Content (Join-Path $Root 'Cargo.toml')) {
@@ -30,6 +53,10 @@ if (-not $Version) {
   }
 }
 if (-not $Version) { throw 'could not read [workspace.package] version from Cargo.toml' }
+$Version = $Version.Trim()
+if ($Version.StartsWith('nestcraft-v')) {
+  $Version = $Version.Substring('nestcraft-v'.Length)
+}
 $Version = $Version.TrimStart('v')
 $env:NESTCRAFT_VERSION = $Version
 
@@ -45,8 +72,27 @@ Write-Output "NestCraft $Version for Windows x64 ($Target)"
 
 if (-not $SkipBuild) {
   $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
-  Invoke-Native "cargo build --release --locked -p nestcraft --target $Target" {
-    cargo build --release --locked -p nestcraft --target $Target
+  Push-Location $Root
+  try {
+    $hasLinker = $null -ne (Get-Command link.exe -ErrorAction SilentlyContinue)
+    if ($hasLinker) {
+      Invoke-Native "cargo build --release --locked -p nestcraft --target $Target" {
+        cargo build --release --locked -p nestcraft --target $Target
+      }
+    } else {
+      $vcvars = Find-VcVars64
+      if ($vcvars) {
+        Invoke-Native "cargo build --release --locked -p nestcraft --target $Target (MSVC env)" {
+          cmd /c "call `"$vcvars`" >nul && cargo build --release --locked -p nestcraft --target $Target"
+        }
+      } else {
+        Invoke-Native "cargo build --release --locked -p nestcraft --target $Target" {
+          cargo build --release --locked -p nestcraft --target $Target
+        }
+      }
+    }
+  } finally {
+    Pop-Location
   }
 }
 
