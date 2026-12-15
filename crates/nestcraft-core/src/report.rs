@@ -306,8 +306,8 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
             id: "amt_blast".to_owned(),
             label: "AMT BLAST".to_owned(),
             enabled: true,
-            base_fee: 20.0,
-            area_rate: 0.12,
+            base_fee: 0.0,
+            area_rate: 0.0,
             volume_rate: 0.10,
             min_fee: 0.0,
             min_order_price: 80.0,
@@ -561,9 +561,9 @@ pub struct QuotingConfig {
     pub handling_min_per_part: f64,
     /// Quantity cap for the handling discount curve (`500`).
     pub handling_cap_qty: usize,
-    /// AMT BLAST vapor smoothing base fee per part (default `20.0`).
+    /// AMT BLAST vapor smoothing base fee per part (default `0.0`).
     pub amt_base_fee: f64,
-    /// AMT BLAST surface area rate per cm² (default `0.12`).
+    /// AMT BLAST surface area rate per cm² (default `0.0`).
     pub amt_area_rate: f64,
     /// Dye dipping base fee per part (default `10.0`).
     pub dye_base_fee: f64,
@@ -621,8 +621,8 @@ impl Default for QuotingConfig {
             handling_exp: -0.482,
             handling_min_per_part: 10.0,
             handling_cap_qty: 500,
-            amt_base_fee: 20.0,
-            amt_area_rate: 0.12,
+            amt_base_fee: 0.0,
+            amt_area_rate: 0.0,
             dye_base_fee: 10.0,
             dye_area_rate: 0.08,
             dye_other_color_surcharge: 15.0,
@@ -828,8 +828,8 @@ impl QuotingConfig {
             }
             list
         };
-        let amt_base = clamp(self.amt_base_fee, 20.0, 0.0, 10_000.0);
-        let amt_area = clamp(self.amt_area_rate, 0.12, 0.0, 1_000.0);
+        let mut amt_base = clamp(self.amt_base_fee, 0.0, 0.0, 10_000.0);
+        let mut amt_area = clamp(self.amt_area_rate, 0.0, 0.0, 1_000.0);
         let dye_base = clamp(self.dye_base_fee, 10.0, 0.0, 10_000.0);
         let dye_area = clamp(self.dye_area_rate, 0.08, 0.0, 1_000.0);
         let paint_base = clamp(self.paint_base_fee, 35.0, 0.0, 10_000.0);
@@ -856,17 +856,38 @@ impl QuotingConfig {
         } else {
             self.post_processes
                 .iter()
-                .map(|p| PostProcessOptionConfig {
-                    id: p.id.trim().to_owned(),
-                    label: p.label.trim().to_owned(),
-                    enabled: p.enabled,
-                    base_fee: clamp(p.base_fee, 0.0, 0.0, 10_000.0),
-                    area_rate: clamp(p.area_rate, 0.0, 0.0, 1_000.0),
-                    volume_rate: clamp(p.volume_rate, 0.0, 0.0, 1_000.0),
-                    min_fee: clamp(p.min_fee, 0.0, 0.0, 10_000.0),
-                    min_order_price: clamp(p.min_order_price, 0.0, 0.0, 100_000.0),
-                    formula: p.formula.clone(),
-                    qty_decay_enabled: p.qty_decay_enabled,
+                .map(|p| {
+                    let id = p.id.trim().to_owned();
+                    let mut base_fee = clamp(p.base_fee, 0.0, 0.0, 10_000.0);
+                    let mut area_rate = clamp(p.area_rate, 0.0, 0.0, 1_000.0);
+                    let mut volume_rate = clamp(p.volume_rate, 0.0, 0.0, 1_000.0);
+                    let mut min_order_price = clamp(p.min_order_price, 0.0, 0.0, 100_000.0);
+                    // Migrate untouched legacy AMT BLAST defaults (20 base + 0.12/cm²) to volume-only (0.10/cm³).
+                    if id == "amt_blast"
+                        && (base_fee - 20.0).abs() < 1e-9
+                        && (area_rate - 0.12).abs() < 1e-9
+                        && (volume_rate == 0.0 || (volume_rate - 0.10).abs() < 1e-9)
+                        && (min_order_price == 0.0 || (min_order_price - 80.0).abs() < 1e-9)
+                    {
+                        base_fee = 0.0;
+                        area_rate = 0.0;
+                        volume_rate = 0.10;
+                        min_order_price = 80.0;
+                        amt_base = 0.0;
+                        amt_area = 0.0;
+                    }
+                    PostProcessOptionConfig {
+                        id,
+                        label: p.label.trim().to_owned(),
+                        enabled: p.enabled,
+                        base_fee,
+                        area_rate,
+                        volume_rate,
+                        min_fee: clamp(p.min_fee, 0.0, 0.0, 10_000.0),
+                        min_order_price,
+                        formula: p.formula.clone(),
+                        qty_decay_enabled: p.qty_decay_enabled,
+                    }
                 })
                 .collect()
         };

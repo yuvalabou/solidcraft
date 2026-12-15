@@ -949,6 +949,47 @@ fn amt_blast_accounts_for_volume_and_enforces_min_order_price() {
 }
 
 #[test]
+fn amt_blast_defaults_to_volume_only_0_1_ils_per_cc() {
+    use crate::model::transform_from_translation_euler_deg;
+
+    let cfg = QuotingConfig::default();
+    let amt = cfg.post_process_by_id("amt_blast").expect("amt_blast");
+    assert!((amt.base_fee - 0.0).abs() < 1e-9);
+    assert!((amt.area_rate - 0.0).abs() < 1e-9);
+    assert!((amt.volume_rate - 0.10).abs() < 1e-9);
+    assert!((amt.min_order_price - 80.0).abs() < 1e-9);
+
+    // 1000 cm³ part (100x100x100 mm) -> 1000 * 0.10 = 100.0 ILS (> 80.0 min order).
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Large", box_mesh(100.0, 100.0, 100.0));
+    job.add_instance(
+        pid,
+        transform_from_translation_euler_deg([20.0, 20.0, 0.0], [0.0, 0.0, 0.0]),
+    )
+    .expect("inst");
+    if let Some(p) = job.part_mut(pid) {
+        p.quoting.amt_blast = true;
+    }
+    let rep = BuildReport::generate_with_config(&job, &cfg);
+    assert!((rep.finishing_total_cost - 100.0).abs() < 1e-6);
+
+    // Untouched legacy saved defaults (20 base, 0.12 area, 0 vol, 0 min_order) migrate cleanly.
+    let mut legacy = QuotingConfig::default();
+    if let Some(pp) = legacy.post_processes.iter_mut().find(|p| p.id == "amt_blast") {
+        pp.base_fee = 20.0;
+        pp.area_rate = 0.12;
+        pp.volume_rate = 0.0;
+        pp.min_order_price = 0.0;
+    }
+    let migrated = legacy.sanitized();
+    let migrated_amt = migrated.post_process_by_id("amt_blast").expect("amt_blast");
+    assert!((migrated_amt.base_fee - 0.0).abs() < 1e-9);
+    assert!((migrated_amt.area_rate - 0.0).abs() < 1e-9);
+    assert!((migrated_amt.volume_rate - 0.10).abs() < 1e-9);
+    assert!((migrated_amt.min_order_price - 80.0).abs() < 1e-9);
+}
+
+#[test]
 fn dye_dipping_differentiates_black_vs_other_colors() {
     let mut cfg = QuotingConfig::default();
     cfg.dye_other_color_surcharge = 25.0;
