@@ -34,6 +34,11 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: nestcraft-release-windows
+
       - name: Resolve version
         id: ver
         shell: pwsh
@@ -86,12 +91,25 @@ jobs:
 
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag @files --clobber
+            & gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            $args = @("release", "create", $tag, "--title", $title, "--generate-notes")
-            if ($draftFlag) { $args += $draftFlag }
-            if ($preFlag) { $args += $preFlag }
-            $args += $files
-            & gh @args
+            $ghArgs = @("release", "create", $tag, "--title", $title)
+            $tagType = (git for-each-ref --format="%(objecttype)" "refs/tags/$tag" | Out-String).Trim()
+            $tagNotes = ""
+            if ($tagType -eq "tag") {
+              $tagNotes = (git for-each-ref --format="%(contents)" "refs/tags/$tag" | Out-String).Trim()
+            }
+            if ($tagNotes) {
+              $notesPath = Join-Path $env:RUNNER_TEMP "nestcraft-release-notes.txt"
+              Set-Content -Path $notesPath -Value $tagNotes -Encoding UTF8
+              $ghArgs += @("--notes-file", $notesPath)
+            } else {
+              $ghArgs += "--generate-notes"
+            }
+            if ($draftFlag) { $ghArgs += $draftFlag }
+            if ($preFlag) { $ghArgs += $preFlag }
+            $ghArgs += $files
+            & gh @ghArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

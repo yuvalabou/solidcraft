@@ -17,7 +17,7 @@ use serde_json::Value;
 use http::{FetchError, MAX_RELEASE_BYTES};
 
 pub const RELEASES_API: &str =
-    "https://api.github.com/repos/yuvalabou/solidcraft/releases?per_page=20";
+    "https://api.github.com/repos/yuvalabou/solidcraft/releases?per_page=50";
 pub const RELEASES_PAGE: &str = "https://github.com/yuvalabou/solidcraft/releases";
 pub const TAG_PREFIX: &str = "nestcraft-v";
 const RELEASE_URL_PREFIX: &str = "https://github.com/yuvalabou/solidcraft/releases/";

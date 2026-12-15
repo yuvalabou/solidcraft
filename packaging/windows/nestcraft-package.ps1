@@ -37,6 +37,9 @@ $Target = 'x86_64-pc-windows-msvc'
 $Dist = if ($env:DIST) { $env:DIST } else { Join-Path $Root 'dist\nestcraft' }
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
+Get-ChildItem -Path $Dist -File -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -like 'nestcraft-*.zip' -or $_.Name -like 'nestcraft-*.exe' -or $_.Name -eq 'SHA256SUMS.txt' } |
+  Remove-Item -Force -ErrorAction SilentlyContinue
 
 Write-Output "NestCraft $Version for Windows x64 ($Target)"
 
