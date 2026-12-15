@@ -1,15 +1,25 @@
 //! Top, Edit, Analyze, View, and Status bars.
 
 use crate::app::*;
+use crate::machine_status::{PingState, tooltip_text as machine_status_tooltip};
 
 use nestcraft_core::model::InstanceId;
-use solidcraft_theme::Tokens;
+use solidcraft_theme::{TabAccent, Tokens};
 use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Edge, Surface};
 use solidcraft_ui_kit::{
-    Button, Segments, StageBar, button,
-    icon_label_button, scope, segmented,
+    Button, StageBar, button,
+    icon_label_button, scope,
 };
 use solidcraft_viewport::vec::Bounds;
+
+const MACHINE_SLOT_LABELS: [&str; MACHINE_SLOT_COUNT] = [
+    "P110",
+    "P110 Velocis",
+    "P100",
+    "HT403P",
+    "SS403P",
+    "Custom",
+];
 
 
 pub(crate) fn show_edge_panel(
@@ -60,29 +70,117 @@ fn draw_toolbar_strip(
 }
 
 impl NestCraftApp {
+    fn draw_machine_selector(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &Tokens,
+        running_3d: bool,
+    ) -> (Option<usize>, bool) {
+        let active = self.active_machine_slot.min(MACHINE_SLOT_COUNT - 1);
+        let accent = TabAccent::current(ui.ctx());
+        let font_size = t.font_label;
+        let dot_radius = 3.5_f32;
+        let dot_gap = 5.0_f32;
+        let pad_x = t.space_8;
+        let height = (t.control_height - t.space_2).max(20.0);
+
+        let mut seg_widths = [0.0_f32; MACHINE_SLOT_COUNT];
+        let mut total_w = 0.0_f32;
+        for (i, label) in MACHINE_SLOT_LABELS.iter().enumerate() {
+            let has_dot = !matches!(self.machine_ping.state(i), PingState::Unconfigured);
+            let dot_w = if has_dot { dot_radius * 2.0 + dot_gap } else { 0.0 };
+            let text_w = ui
+                .painter()
+                .layout_no_wrap((*label).to_owned(), egui::FontId::proportional(font_size), t.form_ink)
+                .size()
+                .x;
+            seg_widths[i] = (pad_x * 2.0 + dot_w + text_w).ceil();
+            total_w += seg_widths[i];
+        }
+
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, height), egui::Sense::hover());
+        ui.painter().rect_filled(rect, t.control_radius, t.control_fill);
+
+        let mut selected_slot = None;
+        let mut refresh_requested = false;
+        let mut x = rect.left();
+
+        for (i, label) in MACHINE_SLOT_LABELS.iter().enumerate() {
+            let w = seg_widths[i];
+            let seg = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
+            x += w;
+
+            let id = ui.make_persistent_id(("machine_seg_slot", i));
+            let resp = ui.interact(seg, id, egui::Sense::click());
+            let on = active == i;
+            let rounding = egui::CornerRadius {
+                nw: if i == 0 { t.control_radius } else { 0 },
+                sw: if i == 0 { t.control_radius } else { 0 },
+                ne: if i + 1 == MACHINE_SLOT_COUNT { t.control_radius } else { 0 },
+                se: if i + 1 == MACHINE_SLOT_COUNT { t.control_radius } else { 0 },
+            };
+
+            if on || (resp.hovered() && !running_3d) {
+                let bg = if on { accent.soft } else { t.hover };
+                ui.painter().rect_filled(seg, rounding, bg);
+            }
+            if i > 0 {
+                ui.painter().vline(seg.left(), seg.y_range(), t.control_border_stroke(t.control_border));
+            }
+
+            let state = self.machine_ping.state(i);
+            let dot_color = match state {
+                PingState::Online { .. } => Some(t.agent_ok),
+                PingState::Offline => Some(t.error),
+                PingState::Checking => Some(t.form_dim),
+                PingState::Unconfigured => None,
+            };
+
+            let ink = if running_3d {
+                t.form_dim
+            } else if on {
+                accent.ink
+            } else {
+                t.form_ink
+            };
+
+            let font = egui::FontId::proportional(font_size);
+            let galley = ui.painter().layout_no_wrap((*label).to_owned(), font, ink);
+            let dot_w = if dot_color.is_some() { dot_radius * 2.0 + dot_gap } else { 0.0 };
+            let content_w = dot_w + galley.size().x;
+            let start_x = seg.center().x - content_w * 0.5;
+
+            if let Some(color) = dot_color {
+                let dot_center = egui::pos2(start_x + dot_radius, seg.center().y);
+                ui.painter().circle_filled(dot_center, dot_radius, color);
+            }
+            let text_pos = egui::pos2(start_x + dot_w, seg.center().y - galley.size().y * 0.5);
+            ui.painter().galley(text_pos, galley, ink);
+
+            t.button_bevel_with_radius(ui, &resp, on, rounding);
+
+            let preset = &self.machine_presets[i];
+            let tip = machine_status_tooltip(&preset.name, preset.ip_address.as_deref(), state);
+            let resp = resp.backing_on_hover_text(&tip);
+            if resp.clicked() && !running_3d && (i != active || i == CUSTOM_MACHINE_SLOT) {
+                selected_slot = Some(i);
+            }
+            if resp.secondary_clicked() {
+                refresh_requested = true;
+            }
+        }
+
+        (selected_slot, refresh_requested)
+    }
+
     pub(crate) fn draw_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
         let running_3d = self.is_nest3d_running();
         draw_toolbar_strip(ui, t, "sls_top_bar", "sls_top_scroll", 44.0, "NestCraft", |ui| {
-                            let mut machine_idx = self.active_machine_slot.min(MACHINE_SLOT_COUNT - 1);
-                            let machine_changed = ui
-                                .add_enabled_ui(!running_3d, |ui| {
-                                    ui.push_id("machine_seg", |ui| {
-                                        segmented(
-                                            ui,
-                                            &mut machine_idx,
-                                            &["P110", "P110 Velocis", "P100", "HT403P", "SS403P", "Custom"],
-                                            Segments {
-                                                dense: true,
-                                                intrinsic: true,
-                                                workspace_accent: true,
-                                                ..Default::default()
-                                            },
-                                        )
-                                    })
-                                    .inner
-                                })
-                                .inner;
-                            if machine_changed {
+                            let (selected_slot, refresh_ping) = self.draw_machine_selector(ui, t, running_3d);
+                            if refresh_ping {
+                                self.machine_ping.force_refresh();
+                            }
+                            if let Some(machine_idx) = selected_slot {
                                 self.apply_machine_slot(machine_idx);
                                 if machine_idx == CUSTOM_MACHINE_SLOT {
                                     self.open_custom_platform_dialog();

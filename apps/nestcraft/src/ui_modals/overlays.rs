@@ -150,9 +150,25 @@ impl NestCraftApp {
                     );
                 }
             });
+            let trimmed_ip = self.custom_machine.ip_address.trim();
+            let ip_valid = trimmed_ip.is_empty() || crate::machine_status::validate_ip(trimmed_ip).is_some();
+            row(ui, "IP Address", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.custom_machine.ip_address)
+                        .desired_width(180.0)
+                        .hint_text("e.g. 192.115.0.101 (empty = off)"),
+                );
+            });
+            if !ip_valid {
+                status_line(ui, "Enter a valid IPv4 or IPv6 address (or leave empty)", StatusTone::Error);
+            }
             ui.separator();
             ui.horizontal(|ui| {
-                if button(ui, "Apply", Button::Primary).clicked() {
+                if ui
+                    .add_enabled_ui(ip_valid, |ui| button(ui, "Apply", Button::Primary))
+                    .inner
+                    .clicked()
+                {
                     apply = true;
                 }
                 if slot < CUSTOM_MACHINE_SLOT && button(ui, "Reset Default", Button::Small).clicked() {
@@ -175,8 +191,15 @@ impl NestCraftApp {
             self.custom_machine.material_id = d.material_id.clone();
             self.custom_machine.z_warning_enabled = d.z_warning_threshold_mm.is_some();
             self.custom_machine.z_warning_threshold_mm = d.z_warning_threshold_mm.unwrap_or(520.0);
+            self.custom_machine.ip_address = d.ip_address.clone().unwrap_or_default();
         } else if apply {
             let clean_machine = MachineProfile::custom(&self.custom_machine.name, self.custom_machine.size_mm);
+            let trimmed_ip = self.custom_machine.ip_address.trim();
+            let ip_address = if trimmed_ip.is_empty() {
+                None
+            } else {
+                crate::machine_status::validate_ip(trimmed_ip).map(|addr| addr.to_string())
+            };
             self.machine_presets[slot] = MachinePresetConfig {
                 name: clean_machine.name().to_owned(),
                 size_mm: clean_machine.size_mm(),
@@ -191,6 +214,7 @@ impl NestCraftApp {
                     .custom_machine
                     .z_warning_enabled
                     .then_some(self.custom_machine.z_warning_threshold_mm),
+                ip_address,
                 version: CURRENT_MACHINE_PRESET_VERSION,
             };
             if let Some(dir) = nestcraft_data_dir()
@@ -198,6 +222,7 @@ impl NestCraftApp {
             {
                 self.status = e;
             }
+            self.machine_ping.force_refresh();
             self.apply_machine_slot(slot);
             self.custom_machine.open = false;
         } else if cancel || !open {

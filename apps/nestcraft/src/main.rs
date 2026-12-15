@@ -15,6 +15,7 @@ mod app;
 mod cleaning_sheet;
 mod icons;
 mod library;
+mod machine_status;
 mod report_views;
 #[cfg(test)]
 #[path = "tests/app.rs"]
@@ -102,6 +103,7 @@ impl eframe::App for NestCraftApp {
         self.poll_save_task(&ctx);
         self.poll_calc_task(&ctx);
         self.poll_nest3d_task(&ctx);
+        self.poll_machine_pings(&ctx);
         self.updater.tick(&ctx);
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);

@@ -610,6 +610,12 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(migrated[3].wall_margin_mm, 17.0);
         assert_eq!(migrated[4].wall_margin_mm, 17.0);
         assert_eq!(migrated[5].wall_margin_mm, 5.0);
+        assert_eq!(migrated[0].ip_address.as_deref(), Some("192.115.0.101"));
+        assert_eq!(migrated[1].ip_address.as_deref(), Some("192.115.0.105"));
+        assert_eq!(migrated[2].ip_address.as_deref(), Some("192.115.0.100"));
+        assert_eq!(migrated[3].ip_address.as_deref(), Some("192.115.0.180"));
+        assert_eq!(migrated[4].ip_address.as_deref(), Some("192.115.0.169"));
+        assert_eq!(migrated[5].ip_address, None);
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut app = NestCraftApp::new();
@@ -621,6 +627,61 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert!(app.job.is_instance_above_floor(iid));
         let wb = app.job.instances[0].world_bounds(app.job.part(app.job.instances[0].part_id).expect("part").mesh.bounds);
         assert!((wb[0][2] - 5.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn machine_ping_validation_reply_parsing_and_preset_ip_preservation() {
+        use crate::machine_status::{PingState, parse_ping_reply, tooltip_text, validate_ip};
+
+        assert!(validate_ip("192.115.0.101").is_some());
+        assert!(validate_ip("  192.115.0.105  ").is_some());
+        assert!(validate_ip("::1").is_some());
+        assert!(validate_ip("").is_none());
+        assert!(validate_ip("-t").is_none());
+        assert!(validate_ip("192.115.0.999").is_none());
+        assert!(validate_ip("machine.local").is_none());
+
+        // Windows normal echo reply.
+        let win_ok = "Pinging 192.115.0.101 with 32 bytes of data:\r\nReply from 192.115.0.101: bytes=32 time=2ms TTL=64\r\n";
+        assert_eq!(parse_ping_reply(true, win_ok), Some(Some(2)));
+
+        // Windows sub-millisecond LAN reply.
+        let win_fast = "Reply from 192.115.0.100: bytes=32 time<1ms TTL=128";
+        assert_eq!(parse_ping_reply(true, win_fast), Some(Some(0)));
+
+        // Windows Destination host unreachable can exit with status 0; must be treated as offline.
+        let win_unreach = "Reply from 192.115.0.5: Destination host unreachable.";
+        assert_eq!(parse_ping_reply(true, win_unreach), None);
+
+        // Timeout or non-zero exit.
+        assert_eq!(parse_ping_reply(false, "Request timed out."), None);
+        assert_eq!(parse_ping_reply(false, win_ok), None);
+
+        // Unix ping output.
+        let unix_ok = "64 bytes from 192.115.0.105: icmp_seq=1 ttl=64 time=1.42 ms";
+        assert_eq!(parse_ping_reply(true, unix_ok), Some(Some(1)));
+
+        // Localized output without English `time=` still detects TTL=.
+        let localized = "Antwort von 192.115.0.101: Bytes=32 Zeit=3ms TTL=64";
+        assert_eq!(parse_ping_reply(true, localized), Some(None));
+
+        // Tooltip formatting.
+        assert!(tooltip_text("EOS Formiga P110", Some("192.115.0.101"), &PingState::Online { rtt_ms: Some(0) }).contains("<1 ms"));
+        assert!(tooltip_text("EOS Formiga P110", Some("192.115.0.101"), &PingState::Online { rtt_ms: Some(4) }).contains("4 ms"));
+        assert!(tooltip_text("Farsoon HT403P", Some("192.115.0.180"), &PingState::Offline).contains("Offline"));
+        assert!(tooltip_text("Custom SLS", None, &PingState::Unconfigured).contains("No IP configured"));
+
+        // Saving v5 presets with an explicitly cleared IP must not be overwritten on reload.
+        let dir = std::env::temp_dir().join(format!("nestcraft_ip_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut presets = default_machine_presets();
+        presets[0].ip_address = None;
+        presets[5].ip_address = Some("192.115.0.222".to_owned());
+        assert!(save_machine_presets_to_dir(&dir, &presets).is_ok());
+        let reloaded = load_machine_presets_from_dir(&dir).expect("reloaded presets");
+        assert_eq!(reloaded[0].ip_address, None);
+        assert_eq!(reloaded[5].ip_address.as_deref(), Some("192.115.0.222"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

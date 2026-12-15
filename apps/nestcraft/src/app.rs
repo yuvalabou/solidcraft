@@ -705,6 +705,7 @@ pub(crate) struct CustomMachineDialogState {
     pub(crate) material_id: String,
     pub(crate) z_warning_enabled: bool,
     pub(crate) z_warning_threshold_mm: f32,
+    pub(crate) ip_address: String,
 }
 
 impl Default for CustomMachineDialogState {
@@ -720,6 +721,7 @@ impl Default for CustomMachineDialogState {
             material_id: "pa2200".to_owned(),
             z_warning_enabled: false,
             z_warning_threshold_mm: 520.0,
+            ip_address: String::new(),
         }
     }
 }
@@ -833,6 +835,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) scroll_tree_to_selection: Option<InstanceId>,
     pub(crate) active_machine_slot: usize,
     pub(crate) machine_presets: [MachinePresetConfig; MACHINE_SLOT_COUNT],
+    pub(crate) machine_ping: crate::machine_status::MachinePingMonitor,
     pub(crate) custom_machine: CustomMachineDialogState,
     pub(crate) orthographic_view: bool,
     pub(crate) new_group_name: String,
@@ -889,7 +892,19 @@ pub(crate) const CUSTOM_MACHINE_SLOT: usize = 5;
 pub(crate) const FORMIGA_EFFECTIVE_SIZE_MM: [f32; 3] = [195.0, 240.0, 300.0];
 pub(crate) const FORMIGA_WALL_MARGIN_MM: f32 = 10.0;
 pub(crate) const FARSOON_WALL_MARGIN_MM: f32 = 17.0;
-pub(crate) const CURRENT_MACHINE_PRESET_VERSION: u32 = 4;
+pub(crate) const CURRENT_MACHINE_PRESET_VERSION: u32 = 5;
+
+/// Default network IP address for each built-in machine slot (from shop wiki).
+pub(crate) fn default_ip_for_slot(slot: usize) -> Option<&'static str> {
+    match slot {
+        0 => Some("192.115.0.101"),
+        1 => Some("192.115.0.105"),
+        2 => Some("192.115.0.100"),
+        3 => Some("192.115.0.180"),
+        4 => Some("192.115.0.169"),
+        _ => None,
+    }
+}
 
 pub(crate) fn slot_supports_no_build_zone(slot: usize) -> bool {
     slot != P100_MACHINE_SLOT
@@ -922,6 +937,9 @@ fn normalize_machine_presets(presets: &mut [MachinePresetConfig; MACHINE_SLOT_CO
         if preset.version < 4 && matches!(slot, 3 | 4) && preset.z_warning_threshold_mm.is_none() {
             preset.z_warning_threshold_mm = Some(520.0);
         }
+        if preset.version < 5 && preset.ip_address.is_none() {
+            preset.ip_address = default_ip_for_slot(slot).map(str::to_owned);
+        }
         preset.version = CURRENT_MACHINE_PRESET_VERSION;
     }
 }
@@ -944,6 +962,8 @@ pub(crate) struct MachinePresetConfig {
     #[serde(default)]
     pub(crate) z_warning_threshold_mm: Option<f32>,
     #[serde(default)]
+    pub(crate) ip_address: Option<String>,
+    #[serde(default)]
     pub(crate) version: u32,
 }
 
@@ -958,6 +978,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             bed_origin: BedOrigin::FrontLeft,
             material_id: "pa2200".to_owned(),
             z_warning_threshold_mm: None,
+            ip_address: default_ip_for_slot(0).map(str::to_owned),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -969,6 +990,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             bed_origin: BedOrigin::FrontLeft,
             material_id: "pa2200".to_owned(),
             z_warning_threshold_mm: None,
+            ip_address: default_ip_for_slot(1).map(str::to_owned),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -980,6 +1002,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             bed_origin: BedOrigin::FrontLeft,
             material_id: "pa3200gb".to_owned(),
             z_warning_threshold_mm: None,
+            ip_address: default_ip_for_slot(2).map(str::to_owned),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -991,6 +1014,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             bed_origin: BedOrigin::Center,
             material_id: "pa2200".to_owned(),
             z_warning_threshold_mm: Some(520.0),
+            ip_address: default_ip_for_slot(3).map(str::to_owned),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -1002,6 +1026,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             bed_origin: BedOrigin::Center,
             material_id: "fs3300".to_owned(),
             z_warning_threshold_mm: Some(520.0),
+            ip_address: default_ip_for_slot(4).map(str::to_owned),
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -1013,6 +1038,7 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             bed_origin: BedOrigin::FrontLeft,
             material_id: "pa2200".to_owned(),
             z_warning_threshold_mm: None,
+            ip_address: None,
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
     ]
@@ -1578,6 +1604,7 @@ impl NestCraftApp {
             scroll_tree_to_selection: None,
             active_machine_slot: 0,
             machine_presets,
+            machine_ping: crate::machine_status::MachinePingMonitor::default(),
             custom_machine: CustomMachineDialogState::default(),
             orthographic_view: true,
             new_group_name: String::new(),
@@ -1846,7 +1873,14 @@ impl NestCraftApp {
         self.custom_machine.material_id = p.material_id.clone();
         self.custom_machine.z_warning_enabled = p.z_warning_threshold_mm.is_some();
         self.custom_machine.z_warning_threshold_mm = p.z_warning_threshold_mm.unwrap_or(520.0);
+        self.custom_machine.ip_address = p.ip_address.clone().unwrap_or_default();
         self.custom_machine.open = true;
+    }
+
+    pub(crate) fn poll_machine_pings(&mut self, ctx: &egui::Context) {
+        let ips: [Option<String>; MACHINE_SLOT_COUNT] =
+            std::array::from_fn(|i| self.machine_presets[i].ip_address.clone());
+        self.machine_ping.tick(ctx, &ips);
     }
 
     pub(crate) fn orient_selected_to_min_bbox(&mut self) {
