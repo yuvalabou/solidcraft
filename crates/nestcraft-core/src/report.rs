@@ -371,7 +371,8 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
             volume_rate: 0.0,
             min_fee: 0.0,
             min_order_price: 0.0,
-            formula: FormulaTemplate::FlatPerPart,
+            // `rate` = price per inspected dimension; `dims` = dimensions to check.
+            formula: FormulaTemplate::Custom("base + dims * rate".to_owned()),
             qty_decay_enabled: false,
         },
     ]
@@ -854,7 +855,8 @@ impl QuotingConfig {
             }
             defs
         } else {
-            self.post_processes
+            let mut list: Vec<PostProcessOptionConfig> = self
+                .post_processes
                 .iter()
                 .map(|p| {
                     let id = p.id.trim().to_owned();
@@ -889,7 +891,14 @@ impl QuotingConfig {
                         qty_decay_enabled: p.qty_decay_enabled,
                     }
                 })
-                .collect()
+                .collect();
+            // Configs saved before newer built-ins existed: add the missing ones.
+            for def in default_post_processes() {
+                if !list.iter().any(|p| p.id == def.id) {
+                    list.push(def);
+                }
+            }
+            list
         };
 
         Self {
@@ -2347,6 +2356,11 @@ pub fn compute_part_addon_items_with_context(
                 build_qty: build_qty_f,
                 hw: 0.0,
                 labor: 0.0,
+                dims: if id == "inspections" {
+                    f64::from(quoting.inspection_dims.clamp(1, 1000))
+                } else {
+                    0.0
+                },
             };
             let raw = pp.formula.evaluate(&ctx) + vol * pp.volume_rate.max(0.0);
             let decayed = if pp.qty_decay_enabled {

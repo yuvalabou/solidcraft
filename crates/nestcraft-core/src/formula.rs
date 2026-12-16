@@ -85,6 +85,8 @@ pub struct FormulaContext {
     pub build_qty: f64,
     pub hw: f64,
     pub labor: f64,
+    /// Number of dimensions to inspect (inspection formulas).
+    pub dims: f64,
 }
 
 impl FormulaContext {
@@ -103,6 +105,7 @@ impl FormulaContext {
             "build_qty" | "n" => Some(self.build_qty),
             "hw" => Some(self.hw),
             "labor" => Some(self.labor),
+            "dims" | "dim" => Some(self.dims),
             _ => None,
         }
     }
@@ -128,6 +131,7 @@ pub fn validate_formula(expr: &str) -> std::result::Result<(), String> {
         build_qty: 10.0,
         hw: 1.0,
         labor: 2.0,
+        dims: 3.0,
     };
     let val = eval_formula(trimmed, &test_ctx)?;
     if !val.is_finite() {

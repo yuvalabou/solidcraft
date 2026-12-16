@@ -549,6 +549,9 @@ pub struct PartQuotingParams {
     /// Perform post-build quality / dimensional inspections.
     #[serde(default)]
     pub inspections: bool,
+    /// Number of dimensions to check when `inspections` is on (`dims` in formulas).
+    #[serde(default)]
+    pub inspection_dims: u32,
     /// Heat-set threaded inserts installed on each part.
     pub inserts: Vec<ThreadedInsertSpec>,
     /// Optional shop-floor / finishing notes printed on the cleaning sheet.

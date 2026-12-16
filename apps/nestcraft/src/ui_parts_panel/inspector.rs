@@ -465,6 +465,17 @@ impl NestCraftApp {
                             if checkbox_row(ui, "part_inspections", "Inspections", q.inspections) {
                                 edits.push(PostProcessEdit::SetInspections(!q.inspections));
                             }
+                            if q.inspections {
+                                row(ui, "Dims to check", |ui| {
+                                    let mut dims = q.inspection_dims.max(1);
+                                    if ui
+                                        .add(egui::DragValue::new(&mut dims).range(1..=1000))
+                                        .changed()
+                                    {
+                                        edits.push(PostProcessEdit::SetInspectionDims(dims));
+                                    }
+                                });
+                            }
 
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
@@ -668,6 +679,7 @@ impl NestCraftApp {
                 PostProcessEdit::SetLaserSpec(s) => q.laser_spec.clone_from(s),
                 PostProcessEdit::SetServiceabilityTag(v) => q.serviceability_tag = *v,
                 PostProcessEdit::SetInspections(v) => q.inspections = *v,
+                PostProcessEdit::SetInspectionDims(n) => q.inspection_dims = (*n).clamp(1, 1000),
                 PostProcessEdit::AddInsert(spec) => q.inserts.push(spec.clone()),
                 PostProcessEdit::UpdateInsert { index, spec } => {
                     if let Some(existing) = q.inserts.get_mut(*index) {
@@ -704,6 +716,7 @@ pub(crate) enum PostProcessEdit {
     SetLaserSpec(String),
     SetServiceabilityTag(bool),
     SetInspections(bool),
+    SetInspectionDims(u32),
     AddInsert(ThreadedInsertSpec),
     UpdateInsert {
         index: usize,

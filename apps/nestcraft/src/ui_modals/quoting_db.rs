@@ -340,19 +340,32 @@ impl NestCraftApp {
                     if ui.checkbox(&mut pp.qty_decay_enabled, "").changed() {
                         changed = true;
                     }
-                    egui::ComboBox::from_id_salt(("pp_formula", idx))
-                        .selected_text(pp.formula.label())
-                        .width(195.0)
-                        .show_ui(ui, |ui| {
-                            for preset in FormulaTemplate::all_presets() {
-                                let selected = std::mem::discriminant(&pp.formula)
-                                    == std::mem::discriminant(&preset);
-                                if ui.selectable_label(selected, preset.label()).clicked() {
-                                    pp.formula = preset;
-                                    changed = true;
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("pp_formula", idx))
+                            .selected_text(pp.formula.label())
+                            .width(195.0)
+                            .show_ui(ui, |ui| {
+                                for preset in FormulaTemplate::all_presets() {
+                                    let selected = std::mem::discriminant(&pp.formula)
+                                        == std::mem::discriminant(&preset);
+                                    if ui.selectable_label(selected, preset.label()).clicked() {
+                                        pp.formula = preset;
+                                        changed = true;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        if button(ui, "Reset", Button::Small)
+                            .on_hover_text("Reset this option's formula to its default")
+                            .clicked()
+                        {
+                            pp.formula = default_post_processes()
+                                .into_iter()
+                                .find(|d| d.id == pp.id)
+                                .map(|d| d.formula)
+                                .unwrap_or(FormulaTemplate::Standard);
+                            changed = true;
+                        }
+                    });
                     ui.end_row();
 
                     if let FormulaTemplate::Custom(expr) = &mut pp.formula {
@@ -571,7 +584,8 @@ impl NestCraftApp {
                 ui.label(egui::RichText::new("Bulk g/cm³").small().color(t.text_dim));
                 ui.label(egui::RichText::new("Sint g/cm³").small().color(t.text_dim));
                 ui.label(egui::RichText::new(format!("{cur}/kg")).small().color(t.text_dim));
-                ui.label(egui::RichText::new("Refresh").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Virgin fraction").small().color(t.text_dim))
+                    .on_hover_text(REFRESH_HELP);
                 ui.label("");
                 ui.end_row();
 
@@ -633,6 +647,7 @@ impl NestCraftApp {
                                 .speed(0.01)
                                 .range(0.0..=1.0),
                         )
+                        .on_hover_text(REFRESH_HELP)
                         .changed()
                     {
                         changed = true;
@@ -1075,6 +1090,16 @@ impl NestCraftApp {
                 .checkbox(&mut q_params.serviceability_tag, "Serviceability Tag")
                 .changed();
             q_edited |= ui.checkbox(&mut q_params.inspections, "Inspections").changed();
+            if q_params.inspections {
+                let mut dims = q_params.inspection_dims.max(1);
+                if ui
+                    .add(egui::DragValue::new(&mut dims).range(1..=1000).suffix(" dims"))
+                    .changed()
+                {
+                    q_params.inspection_dims = dims;
+                    q_edited = true;
+                }
+            }
         });
         ui.horizontal(|ui| {
             ui.label("Test Insert:");
@@ -1187,6 +1212,58 @@ impl NestCraftApp {
     }
 }
 
+const REFRESH_HELP: &str = "Share of the powder consumed that is charged as VIRGIN powder \
+(0.50 = 50% virgin, 50% reused/overflow powder at no cost). Cost = powder weight x this \
+fraction x virgin price per kg.";
+
+fn draw_decay_graph(ui: &mut egui::Ui, cfg: &QtyDecayConfig) {
+    let t = Tokens::get();
+    let max_qty = match cfg.mode {
+        QtyDecayMode::SteppedTiers => cfg.tiers.iter().map(|x| x.min_qty).max().unwrap_or(1) * 2,
+        _ => cfg.cap_qty,
+    }
+    .clamp(10, 1000);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(300.0, 110.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+    let plot = rect.shrink2(egui::vec2(8.0, 10.0));
+    let to_pos = |q: usize, m: f64| {
+        egui::pos2(
+            plot.left() + plot.width() * (q as f32 - 1.0) / (max_qty as f32 - 1.0),
+            plot.bottom() - plot.height() * m.clamp(0.0, 1.0) as f32,
+        )
+    };
+    let grid = egui::Stroke::new(1.0, t.text_dim.gamma_multiply(0.3));
+    for m in [0.0, 0.5, 1.0] {
+        let y = to_pos(1, m).y;
+        p.line_segment([egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)], grid);
+        p.text(
+            egui::pos2(plot.left() + 2.0, y - 1.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{:.0}%", m * 100.0),
+            egui::FontId::proportional(9.0),
+            t.text_dim,
+        );
+    }
+    p.text(
+        plot.right_bottom(),
+        egui::Align2::RIGHT_BOTTOM,
+        format!("qty {max_qty}"),
+        egui::FontId::proportional(9.0),
+        t.text_dim,
+    );
+    let pts: Vec<egui::Pos2> = (1..=max_qty)
+        .map(|q| to_pos(q, cfg.multiplier_for_qty(q)))
+        .collect();
+    p.add(egui::Shape::line(pts, egui::Stroke::new(1.5, t.accent)));
+    if let Some(h) = resp.hover_pos() {
+        let q = (1.0 + (h.x - plot.left()) / plot.width() * (max_qty as f32 - 1.0))
+            .round()
+            .clamp(1.0, max_qty as f32) as usize;
+        resp.on_hover_text(format!("Qty {q}: {:.1}%", cfg.multiplier_for_qty(q) * 100.0));
+    }
+}
+
 fn draw_qty_decay_editor(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -1285,6 +1362,7 @@ fn draw_qty_decay_editor(
                 .small()
                 .color(t.text_dim),
         );
+        draw_decay_graph(ui, cfg);
     }
 
     changed
