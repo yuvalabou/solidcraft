@@ -2640,10 +2640,25 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         // Persisted index cache round-trips for matching dirs and invalidates when dirs change.
         let built_index = index_quote_order_dirs_cancellable(&loaded, None);
         save_quote_search_index_to_dir(&dir, &loaded, &built_index).expect("save index");
-        let cached = load_quote_search_index_from_dir(&dir, &loaded);
+        let cached = load_quote_search_index_from_dir(&dir, &loaded).expect("load cached index");
         assert_eq!(cached.folders, built_index.folders);
         let mismatched = load_quote_search_index_from_dir(&dir, &[dir.join("other_root")]);
-        assert!(mismatched.folders.is_empty());
+        assert!(mismatched.is_none());
+
+        // Opening the dialog only triggers an automatic scan when no index has been loaded yet.
+        let mut app = NestCraftApp::new();
+        app.quote_search.dirs = loaded.clone();
+        app.quote_search.index = cached;
+        app.quote_search.index_loaded = true;
+        app.quote_search.index_dirty = false;
+        app.open_quote_search_dialog();
+        assert!(!app.quote_search.index_dirty);
+        assert!(app.quote_search.filter_dirty);
+
+        app.quote_search.index_loaded = false;
+        app.quote_search.index_dirty = false;
+        app.open_quote_search_dialog();
+        assert!(app.quote_search.index_dirty);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

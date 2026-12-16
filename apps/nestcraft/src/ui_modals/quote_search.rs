@@ -54,6 +54,7 @@ pub(crate) struct QuoteSearchState {
     pub(crate) query: String,
     pub(crate) dirs: Vec<PathBuf>,
     pub(crate) index: QuoteDirIndex,
+    pub(crate) index_loaded: bool,
     pub(crate) index_dirty: bool,
     pub(crate) index_generation: u64,
     pub(crate) index_cancel: Option<Arc<AtomicBool>>,
@@ -82,27 +83,24 @@ pub(crate) fn save_quote_search_dirs_to_dir(dir: &Path, dirs: &[PathBuf]) -> Res
 pub(crate) fn load_quote_search_index_from_dir(
     dir: &Path,
     expected_dirs: &[PathBuf],
-) -> QuoteDirIndex {
+) -> Option<QuoteDirIndex> {
     if expected_dirs.is_empty() {
-        return QuoteDirIndex::default();
+        return None;
     }
-    let Some(persisted) = load_json_from_dir::<PersistedQuoteDirIndex>(dir, QUOTE_SEARCH_INDEX_FILE)
-    else {
-        return QuoteDirIndex::default();
-    };
+    let persisted = load_json_from_dir::<PersistedQuoteDirIndex>(dir, QUOTE_SEARCH_INDEX_FILE)?;
     if persisted.dirs != expected_dirs {
-        return QuoteDirIndex::default();
+        return None;
     }
     let folders = persisted
         .folders
         .into_iter()
         .filter(|f| is_quote_or_order_dir_name(&f.name))
         .collect();
-    QuoteDirIndex {
+    Some(QuoteDirIndex {
         folders,
         missing_roots: Vec::new(),
         truncated_scan: false,
-    }
+    })
 }
 
 pub(crate) fn save_quote_search_index_to_dir(
@@ -313,7 +311,12 @@ impl NestCraftApp {
     pub(crate) fn open_quote_search_dialog(&mut self) {
         self.quote_search.open = true;
         self.quote_search.focus_query = true;
-        self.quote_search.index_dirty = true;
+        if !self.quote_search.dirs.is_empty()
+            && !self.quote_search.index_loaded
+            && self.quote_search.index_rx.is_none()
+        {
+            self.quote_search.index_dirty = true;
+        }
         self.quote_search.filter_dirty = true;
     }
 
@@ -326,6 +329,7 @@ impl NestCraftApp {
         let index_gen = self.quote_search.index_generation;
         if self.quote_search.dirs.is_empty() {
             self.quote_search.index = QuoteDirIndex::default();
+            self.quote_search.index_loaded = false;
             self.quote_search.results.clear();
             self.quote_search.total_matches = 0;
             self.quote_search.nestc_cache.clear();
@@ -374,6 +378,7 @@ impl NestCraftApp {
             self.quote_search.index_progress = None;
             self.quote_search.index =
                 index_quote_order_dirs_cancellable(&self.quote_search.dirs, None);
+            self.quote_search.index_loaded = true;
             if let Some(cfg_dir) = nestcraft_data_dir() {
                 let _ = save_quote_search_index_to_dir(
                     &cfg_dir,
@@ -394,6 +399,7 @@ impl NestCraftApp {
             Ok((index_gen, index)) => {
                 if index_gen == self.quote_search.index_generation {
                     self.quote_search.index = index;
+                    self.quote_search.index_loaded = true;
                     self.quote_search.index_rx = None;
                     self.quote_search.index_cancel = None;
                     self.quote_search.index_progress = None;
@@ -534,7 +540,10 @@ impl NestCraftApp {
                     if resp.changed() {
                         self.quote_search.filter_dirty = true;
                     }
-                    if button(ui, "Refresh", Button::Small).clicked() {
+                    if button(ui, "Rescan", Button::Small)
+                        .on_hover_text("Scan configured directories for new SO / PQ folders")
+                        .clicked()
+                    {
                         self.quote_search.nestc_cache.clear();
                         self.quote_search.index_dirty = true;
                     }
@@ -639,7 +648,7 @@ impl NestCraftApp {
                 } else if self.quote_search.results.is_empty() && !is_indexing {
                     status_line(
                         ui,
-                        "No matching SO / PQ folders found.",
+                        "No matching SO / PQ folders found. Click Rescan to check for new folders.",
                         StatusTone::Dim,
                     );
                 } else if !self.quote_search.results.is_empty() {
