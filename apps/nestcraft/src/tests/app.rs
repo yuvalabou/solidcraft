@@ -858,6 +858,14 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(app.thin_wall_warnings.len(), 1);
         assert_eq!(app.thin_wall_warnings[0].1, "thin_fin");
         assert!((app.thin_wall_warnings[0].2 - 0.4).abs() < 0.02);
+        assert!(app.thin_wall_warning_since.is_some());
+
+        // Auto-dismisses after the 5-second TTL expires.
+        app.thin_wall_warning_since =
+            std::time::Instant::now().checked_sub(crate::app::THIN_WALL_WARNING_TTL);
+        app.poll_post_import_checks(&ctx);
+        assert!(app.thin_wall_warnings.is_empty());
+        assert!(app.thin_wall_warning_since.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

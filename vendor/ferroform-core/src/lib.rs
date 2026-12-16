@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::grading::{
-    compute_grading_factors, eval_tpms_with_grading, lerp, GradingMode, GradingParams,
+    compute_grading_factors, eval_tpms_with_grading, lerp, GradingParams,
 };
 use crate::marching::{
     extract_isosurface_cartesian, extract_isosurface_cylindrical, MeshData,

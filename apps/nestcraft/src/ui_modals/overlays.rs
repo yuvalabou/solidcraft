@@ -399,8 +399,20 @@ impl NestCraftApp {
 
     pub(crate) fn draw_thin_wall_warning_banner(&mut self, ctx: &egui::Context, t: &Tokens) {
         if self.thin_wall_warnings.is_empty() {
+            self.thin_wall_warning_since = None;
             return;
         }
+        let ttl = crate::app::THIN_WALL_WARNING_TTL;
+        let since = *self
+            .thin_wall_warning_since
+            .get_or_insert_with(std::time::Instant::now);
+        let elapsed = since.elapsed();
+        if elapsed >= ttl {
+            self.thin_wall_warnings.clear();
+            self.thin_wall_warning_since = None;
+            return;
+        }
+        ctx.request_repaint_after(ttl - elapsed);
         let count = self.thin_wall_warnings.len();
         let min_mm = self
             .thin_wall_warnings
@@ -462,6 +474,7 @@ impl NestCraftApp {
                 .filter(|id| self.job.instances.iter().any(|i| i.id == *id))
                 .collect();
             self.thin_wall_warnings.clear();
+            self.thin_wall_warning_since = None;
             if !ids.is_empty() {
                 self.select_instances(&ids);
                 self.open_measure_studio(Some(
@@ -470,6 +483,7 @@ impl NestCraftApp {
             }
         } else if dismiss {
             self.thin_wall_warnings.clear();
+            self.thin_wall_warning_since = None;
         }
     }
 

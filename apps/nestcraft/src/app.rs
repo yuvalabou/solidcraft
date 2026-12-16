@@ -80,6 +80,9 @@ pub(crate) struct ActivePostImportCheckTask {
     pub(crate) rx: Receiver<PostImportCheckMsg>,
 }
 
+/// Duration before the post-import thin-wall warning banner auto-dismisses.
+pub(crate) const THIN_WALL_WARNING_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Lock-free / wait-free progress tracker for parallel multi-file batches
 /// (part import and STL export). Workers only touch their own per-item atomic
 /// slot and update their own worker stage via `try_lock`, so dual-bar progress
@@ -822,6 +825,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) calc_task: Option<BackgroundCalcTask>,
     pub(crate) below_zero_import_dialog: Vec<(InstanceId, f32)>,
     pub(crate) thin_wall_warnings: Vec<(InstanceId, String, f32)>,
+    pub(crate) thin_wall_warning_since: Option<std::time::Instant>,
     pub(crate) undo_stack: Vec<UndoSnapshot>,
     pub(crate) redo_stack: Vec<UndoSnapshot>,
     pub(crate) viewport_ctx_menu: Option<InstanceId>,
@@ -1591,6 +1595,7 @@ impl NestCraftApp {
             calc_task: None,
             below_zero_import_dialog: Vec::new(),
             thin_wall_warnings: Vec::new(),
+            thin_wall_warning_since: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             viewport_ctx_menu: None,
@@ -3010,6 +3015,7 @@ impl NestCraftApp {
         self.clear_align_face_mode();
         self.below_zero_import_dialog.clear();
         self.thin_wall_warnings.clear();
+        self.thin_wall_warning_since = None;
         let unchanged = |pid: &PartId| -> bool {
             let (Some(old), Some(cur)) = (prev_meshes.get(pid), self.job.part(*pid)) else {
                 return false;
@@ -5344,6 +5350,12 @@ impl NestCraftApp {
     }
 
     pub(crate) fn poll_post_import_checks(&mut self, ctx: &egui::Context) {
+        if let Some(since) = self.thin_wall_warning_since
+            && since.elapsed() >= THIN_WALL_WARNING_TTL
+        {
+            self.thin_wall_warnings.clear();
+            self.thin_wall_warning_since = None;
+        }
         let Some(task) = self.post_import_check_task.take() else {
             return;
         };
@@ -5360,6 +5372,7 @@ impl NestCraftApp {
                         && !self.thin_wall_warnings.iter().any(|(id, _, _)| *id == iid)
                     {
                         self.thin_wall_warnings.push((iid, name, min_mm));
+                        self.thin_wall_warning_since = Some(std::time::Instant::now());
                     }
                 }
                 Ok(PostImportCheckMsg::Done) | Err(TryRecvError::Disconnected) => {
