@@ -1492,6 +1492,14 @@ impl NestCraftApp {
         let quote_search_dirs = nestcraft_data_dir()
             .map(|d| crate::ui_modals::quote_search::load_quote_search_dirs_from_dir(&d))
             .unwrap_or_default();
+        let quote_search_index = nestcraft_data_dir()
+            .map(|d| {
+                crate::ui_modals::quote_search::load_quote_search_index_from_dir(
+                    &d,
+                    &quote_search_dirs,
+                )
+            })
+            .unwrap_or_default();
         let recent_jobs = nestcraft_data_dir()
             .map(|d| load_recent_jobs_from_dir(&d))
             .unwrap_or_default();
@@ -1540,6 +1548,7 @@ impl NestCraftApp {
             quoting_config,
             quote_search: crate::ui_modals::quote_search::QuoteSearchState {
                 dirs: quote_search_dirs,
+                index: quote_search_index,
                 ..Default::default()
             },
             recent_jobs,

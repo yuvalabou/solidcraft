@@ -2590,27 +2590,60 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     #[test]
     fn quote_search_dirs_roundtrip_and_find_matching_order_folders() {
         use crate::ui_modals::quote_search::{
-            load_quote_search_dirs_from_dir, save_quote_search_dirs_to_dir,
+            index_quote_order_dirs_cancellable, is_quote_or_order_dir_name,
+            load_quote_search_dirs_from_dir, load_quote_search_index_from_dir,
+            save_quote_search_dirs_to_dir, save_quote_search_index_to_dir,
             search_quote_order_dirs,
         };
 
+        assert!(is_quote_or_order_dir_name("SO-2026-1042"));
+        assert!(is_quote_or_order_dir_name("so_100"));
+        assert!(is_quote_or_order_dir_name("PQ2026-55"));
+        assert!(is_quote_or_order_dir_name("pq 12"));
+        assert!(!is_quote_or_order_dir_name("Q-2026-1042"));
+        assert!(!is_quote_or_order_dir_name("Acme"));
+        assert!(!is_quote_or_order_dir_name("STL"));
+        assert!(!is_quote_or_order_dir_name("S"));
+        assert!(!is_quote_or_order_dir_name(""));
+
         let dir = std::env::temp_dir().join(format!("nestcraft_quote_search_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let orders_root = dir.join("orders");
-        let q1 = orders_root.join("Q-2026-1042_Acme_Bracket");
-        let q2 = orders_root.join("Q-2026-1099_Beta_Clip");
-        assert!(std::fs::create_dir_all(&q1).is_ok());
-        assert!(std::fs::create_dir_all(&q2).is_ok());
-        assert!(std::fs::write(q1.join("acme_bed.nestc"), b"dummy").is_ok());
+        let orders_root = dir.join("orders_root_token");
+        let so_folder = orders_root.join("2026").join("Acme").join("SO-2026-1042_Bracket");
+        let so_stl_sub = so_folder.join("STL");
+        let pq_folder = orders_root.join("pq-2026-1099_Beta_Clip");
+        let irrelevant = orders_root.join("Q-2026-1042_Acme_Old");
+        assert!(std::fs::create_dir_all(&so_stl_sub).is_ok());
+        assert!(std::fs::create_dir_all(&pq_folder).is_ok());
+        assert!(std::fs::create_dir_all(&irrelevant).is_ok());
+        assert!(std::fs::write(so_folder.join("acme_bed.nestc"), b"dummy").is_ok());
 
         save_quote_search_dirs_to_dir(&dir, &[orders_root.clone()]).expect("save dirs");
         let loaded = load_quote_search_dirs_from_dir(&dir);
         assert_eq!(loaded, vec![orders_root]);
 
+        // Empty query returns only SO* and PQ* directories (no intermediate or STL/Q-* folders).
+        let all_hits = search_quote_order_dirs(&loaded, "", 20);
+        let names: Vec<&str> = all_hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, vec!["pq-2026-1099_Beta_Clip", "SO-2026-1042_Bracket"]);
+
+        // Query matches relative path (parent customer + SO number) and finds .nestc files.
         let hits = search_quote_order_dirs(&loaded, "1042 acme", 20);
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].name, "Q-2026-1042_Acme_Bracket");
+        assert_eq!(hits[0].name, "SO-2026-1042_Bracket");
         assert_eq!(hits[0].nestc_files.len(), 1);
+
+        // Tokens appearing only in the configured root path must not match.
+        let root_hits = search_quote_order_dirs(&loaded, "orders_root_token", 20);
+        assert!(root_hits.is_empty());
+
+        // Persisted index cache round-trips for matching dirs and invalidates when dirs change.
+        let built_index = index_quote_order_dirs_cancellable(&loaded, None);
+        save_quote_search_index_to_dir(&dir, &loaded, &built_index).expect("save index");
+        let cached = load_quote_search_index_from_dir(&dir, &loaded);
+        assert_eq!(cached.folders, built_index.folders);
+        let mismatched = load_quote_search_index_from_dir(&dir, &[dir.join("other_root")]);
+        assert!(mismatched.folders.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
