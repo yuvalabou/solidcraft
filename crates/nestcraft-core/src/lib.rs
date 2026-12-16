@@ -13,6 +13,7 @@ pub mod boolean;
 pub mod cleaning_sheet;
 pub mod collision;
 pub mod compact;
+pub mod compensate;
 pub mod cut;
 pub mod firewall;
 pub mod formula;

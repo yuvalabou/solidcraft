@@ -280,6 +280,11 @@ pub(crate) enum CalcOutcome {
         keep_originals: bool,
     },
     SplitFailed(String),
+    ZCompReady {
+        results: Vec<(InstanceId, nestcraft_core::compensate::ZCompResult)>,
+        keep_originals: bool,
+    },
+    ZCompFailed(String),
 }
 
 pub(crate) struct BackgroundCalcTask {
@@ -759,6 +764,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) measure_ui: crate::ui_modals::measure::MeasureUiState,
     pub(crate) boolean_ui: crate::ui_modals::boolean::BooleanUiState,
     pub(crate) shell_ui: crate::ui_modals::shell::ShellUiState,
+    pub(crate) z_comp_ui: crate::ui_modals::compensate::ZCompUiState,
     pub(crate) split_ui: crate::ui_modals::split::SplitUiState,
     pub(crate) firewall_ui: crate::ui_modals::firewall::FirewallDialogState,
     pub(crate) color_picker: ColorPickerState,
@@ -1535,6 +1541,7 @@ impl NestCraftApp {
             measure_ui: crate::ui_modals::measure::MeasureUiState::default(),
             boolean_ui: crate::ui_modals::boolean::BooleanUiState::default(),
             shell_ui: crate::ui_modals::shell::ShellUiState::default(),
+            z_comp_ui: crate::ui_modals::compensate::ZCompUiState::default(),
             split_ui: crate::ui_modals::split::SplitUiState::default(),
             firewall_ui: crate::ui_modals::firewall::FirewallDialogState::default(),
             color_picker: ColorPickerState::default(),
@@ -3518,6 +3525,7 @@ impl NestCraftApp {
             || self.measure_ui.open
             || self.boolean_ui.open
             || self.shell_ui.open
+            || self.z_comp_ui.open
             || self.split_ui.open
             || self.firewall_ui.open
             || self.library.open
@@ -4620,6 +4628,72 @@ impl NestCraftApp {
                     CalcOutcome::ShellFailed(err) => {
                         self.shell_ui.last_error = Some(err.clone());
                         self.status = format!("Shell failed: {err}");
+                    }
+                    CalcOutcome::ZCompReady {
+                        results,
+                        keep_originals,
+                    } => {
+                        let count = results.len();
+                        let total_tris: usize =
+                            results.iter().map(|(_, r)| r.report.compensated_triangles).sum();
+                        let total_clamped: usize =
+                            results.iter().map(|(_, r)| r.report.clamped_vertices).sum();
+                        let max_shift: f32 = results
+                            .iter()
+                            .map(|(_, r)| r.report.max_shift_mm)
+                            .fold(0.0_f32, f32::max);
+
+                        self.push_undo();
+                        let mut created_ids = Vec::with_capacity(count);
+                        let mut failed: Option<String> = None;
+                        for (source_id, res) in results {
+                            match self.job.apply_boolean_result(
+                                &[source_id],
+                                source_id,
+                                "Z-Comp",
+                                res.mesh,
+                                keep_originals,
+                            ) {
+                                Ok(new_id) => {
+                                    if !keep_originals {
+                                        self.euler_edit.remove(&source_id);
+                                    }
+                                    created_ids.push(new_id);
+                                }
+                                Err(e) => {
+                                    failed = Some(format!("Z-Compensation failed: {e}"));
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(msg) = failed {
+                            if let Some(snap) = self.undo_stack.pop() {
+                                self.restore_snapshot(snap);
+                            }
+                            self.z_comp_ui.last_error = Some(msg.clone());
+                            self.status = msg;
+                        } else {
+                            if !keep_originals {
+                                self.purge_unused_part_caches();
+                            }
+                            self.z_comp_ui.open = false;
+                            self.z_comp_ui.last_error = None;
+                            self.select_instances(&created_ids);
+                            self.mark_dirty();
+                            let clamp_note = if total_clamped > 0 {
+                                format!(" ({total_clamped} thin-wall vertices protected)")
+                            } else {
+                                String::new()
+                            };
+                            self.status = format!(
+                                "Z-Compensation applied to {count} part(s): {total_tris} down-facing tris, max shift {max_shift:.2} mm{clamp_note}"
+                            );
+                        }
+                    }
+                    CalcOutcome::ZCompFailed(err) => {
+                        self.z_comp_ui.last_error = Some(err.clone());
+                        self.status = format!("Z-Compensation failed: {err}");
                     }
                     CalcOutcome::SplitReady {
                         results,

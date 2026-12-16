@@ -667,6 +667,24 @@ impl NestCraftApp {
                                 }
                                 if icon_label_button(
                                     ui,
+                                    "Z-Comp",
+                                    "sls_slice_z",
+                                    !self.job.instances.is_empty() && self.calc_task.is_none(),
+                                    self.z_comp_ui.open,
+                                )
+                                .backing_on_hover_text(
+                                    "Apply SLS Z-Compensation to trim downward-facing surfaces upward (+Z)",
+                                )
+                                .clicked()
+                                {
+                                    if self.z_comp_ui.open {
+                                        self.z_comp_ui.open = false;
+                                    } else {
+                                        self.open_z_comp_dialog();
+                                    }
+                                }
+                                if icon_label_button(
+                                    ui,
                                     "Cut / Split",
                                     "resize",
                                     !self.job.instances.is_empty() && self.calc_task.is_none(),

@@ -330,7 +330,7 @@ pub fn meshes_bit_equal(a: &TriMesh, b: &TriMesh) -> bool {
         && a.indices == b.indices
 }
 
-fn compute_face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+pub(crate) fn compute_face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
     use rapier3d::glamx::Vec3;
     let n = (Vec3::from(b) - Vec3::from(a)).cross(Vec3::from(c) - Vec3::from(a));
     let len = n.length();
