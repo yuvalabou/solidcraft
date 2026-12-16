@@ -125,19 +125,63 @@ impl FeatureEdgeIndex {
             let Some(proto) = job.part(inst.part_id) else {
                 continue;
             };
-            let mesh = &proto.mesh;
-            if mesh.positions.is_empty() || mesh.indices.is_empty() {
-                continue;
-            }
+            append_mesh_feature_edges(
+                &proto.mesh,
+                &inst.transform,
+                iid,
+                cos_thresh,
+                &mut vertices,
+                &mut edges,
+            );
+        }
 
-            // Spatial weld per-instance in world space (0.001 mm grid) so STL duplicate
-            // vertices share topology cleanly for edge adjacency and circular loop tracing.
-            let mut weld_map: HashMap<[i64; 3], usize> = HashMap::with_capacity(mesh.positions.len());
-            let mut welded_pos: Vec<[f32; 3]> = Vec::with_capacity(mesh.positions.len());
-            let mut local_to_weld: Vec<usize> = Vec::with_capacity(mesh.positions.len());
+        Self { vertices, edges }
+    }
 
-            for &p_local in &mesh.positions {
-                let p_world = transform_point(&inst.transform, p_local);
+    /// Extract sharp feature edges and vertices in local space for a single [`TriMesh`].
+    #[must_use]
+    pub fn build_for_mesh(mesh: &TriMesh, crease_angle_deg: f32) -> Self {
+        let crease_deg = clamp_finite(crease_angle_deg, 28.0, 5.0, 89.0);
+        let cos_thresh = crease_deg.to_radians().cos();
+        let mut vertices: Vec<FeatureVertex> = Vec::new();
+        let mut edges: Vec<FeatureEdge> = Vec::new();
+        let identity: Transform3x4 = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        append_mesh_feature_edges(
+            mesh,
+            &identity,
+            InstanceId(0),
+            cos_thresh,
+            &mut vertices,
+            &mut edges,
+        );
+        Self { vertices, edges }
+    }
+}
+
+fn append_mesh_feature_edges(
+    mesh: &TriMesh,
+    transform: &Transform3x4,
+    iid: InstanceId,
+    cos_thresh: f32,
+    vertices: &mut Vec<FeatureVertex>,
+    edges: &mut Vec<FeatureEdge>,
+) {
+    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+        return;
+    }
+
+    // Spatial weld per-instance (0.001 mm grid) so STL duplicate
+    // vertices share topology cleanly for edge adjacency and circular loop tracing.
+    let mut weld_map: HashMap<[i64; 3], usize> = HashMap::with_capacity(mesh.positions.len());
+    let mut welded_pos: Vec<[f32; 3]> = Vec::with_capacity(mesh.positions.len());
+    let mut local_to_weld: Vec<usize> = Vec::with_capacity(mesh.positions.len());
+
+    for &p_local in &mesh.positions {
+        let p_world = transform_point(transform, p_local);
                 if !p_world.iter().all(|v| v.is_finite()) {
                     local_to_weld.push(0);
                     continue;
@@ -167,7 +211,7 @@ impl FeatureEdgeIndex {
                     continue;
                 }
                 let local_n = mesh.tri_normals.get(tri_i).copied().unwrap_or([0.0, 0.0, 1.0]);
-                let wn = (linear_mat3(&inst.transform) * Vec3::from_array(local_n)).normalize_or_zero();
+                let wn = (linear_mat3(transform) * Vec3::from_array(local_n)).normalize_or_zero();
                 if wn.length_squared() < 1e-10 {
                     continue;
                 }
@@ -213,7 +257,7 @@ impl FeatureEdgeIndex {
                 if !keep {
                     continue;
                 }
-                let (Some(v0), Some(v1)) = (get_or_add_v(wa, &mut vertices), get_or_add_v(wb, &mut vertices)) else {
+                let (Some(v0), Some(v1)) = (get_or_add_v(wa, vertices), get_or_add_v(wb, vertices)) else {
                     continue;
                 };
                 let a = vertices[v0].pos;
@@ -238,10 +282,6 @@ impl FeatureEdgeIndex {
                 vertices[v0].edges.push(edge_idx);
                 vertices[v1].edges.push(edge_idx);
             }
-        }
-
-        Self { vertices, edges }
-    }
 }
 
 /// Point-to-point distance measurement result.
@@ -388,6 +428,296 @@ pub fn detect_circular_feature(
     }
 
     fit_circle_3d(&pts, closed, CircularMethod::AutoEdge)
+}
+
+/// Result of 1-click cylinder / circular feature detection on a triangle mesh (in mesh-local space).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetectedCylinder {
+    /// Point on the cylinder axis (centroid of the detected cylindrical patch or circular loop).
+    pub center: [f32; 3],
+    /// Unit cylinder axis direction.
+    pub axis: [f32; 3],
+    /// Fitted cylinder radius in millimetres.
+    pub radius_mm: f32,
+}
+
+/// Detect a cylindrical wall or circular rim/end-cap starting from `hit_tri` in `mesh` (local space).
+///
+/// 1. Flood-fills smoothly connected triangles (dihedral < ~32°) around `hit_tri`. If the patch is
+///    curved (non-coplanar), extracts the cylinder axis via the smallest eigenvector of the
+///    area-weighted normal scatter matrix and fits a 2D Kåsa circle perpendicular to that axis.
+/// 2. If `hit_tri` lies on a flat face (e.g. a cylinder end-cap or flange around a hole), falls back
+///    to detecting the nearest circular sharp-edge loop via [`FeatureEdgeIndex`] and
+///    [`detect_circular_feature`].
+#[must_use]
+pub fn detect_cylinder_at_triangle(
+    mesh: &TriMesh,
+    hit_tri: usize,
+    local_hit: [f32; 3],
+) -> Option<DetectedCylinder> {
+    if hit_tri >= mesh.indices.len() {
+        return None;
+    }
+
+    // Path A: Flood-fill smooth curved patch around `hit_tri`.
+    if let Some(cyl) = detect_cylindrical_wall_patch(mesh, hit_tri) {
+        return Some(cyl);
+    }
+
+    // Path B: Fallback to circular feature edge loop (e.g. clicked flat cylinder cap or hole rim).
+    let index = FeatureEdgeIndex::build_for_mesh(mesh, 25.0);
+    if index.edges.is_empty() {
+        return None;
+    }
+
+    let hit_v = Vec3::from_array(local_hit);
+    let mut candidates: Vec<(f32, usize)> = Vec::with_capacity(index.edges.len());
+    for (ei, edge) in index.edges.iter().enumerate() {
+        let (Some(v0), Some(v1)) = (index.vertices.get(edge.v0), index.vertices.get(edge.v1)) else {
+            continue;
+        };
+        let a = Vec3::from_array(v0.pos);
+        let b = Vec3::from_array(v1.pos);
+        let ab = b - a;
+        let len_sq = ab.length_squared();
+        let t = if len_sq > 1e-12 {
+            ((hit_v - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let closest = a + ab * t;
+        candidates.push(((hit_v - closest).length_squared(), ei));
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    for &(_, ei) in candidates.iter().take(24) {
+        if let Some(circ) = detect_circular_feature(&index, ei) {
+            return Some(DetectedCylinder {
+                center: circ.center,
+                axis: circ.normal,
+                radius_mm: circ.radius_mm,
+            });
+        }
+    }
+
+    None
+}
+
+fn detect_cylindrical_wall_patch(mesh: &TriMesh, hit_tri: usize) -> Option<DetectedCylinder> {
+    let seed_n = Vec3::from_array(*mesh.tri_normals.get(hit_tri)?).normalize_or_zero();
+    if seed_n.length_squared() < 0.5 {
+        return None;
+    }
+
+    // Quantize positions to 1e-3 mm so unwelded STL cylinders still connect cleanly.
+    let quant = |p: [f32; 3]| -> [i64; 3] {
+        [
+            (f64::from(p[0]) * 1000.0).round() as i64,
+            (f64::from(p[1]) * 1000.0).round() as i64,
+            (f64::from(p[2]) * 1000.0).round() as i64,
+        ]
+    };
+
+    let mut pos_to_id: HashMap<[i64; 3], u32> = HashMap::with_capacity(mesh.positions.len());
+    let mut welded_ids: Vec<u32> = Vec::with_capacity(mesh.positions.len());
+    for &p in &mesh.positions {
+        let key = quant(p);
+        let next_id = pos_to_id.len() as u32;
+        let id = *pos_to_id.entry(key).or_insert(next_id);
+        welded_ids.push(id);
+    }
+
+    let mut edge_tris: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(mesh.indices.len() * 2);
+    for (ti, &[a, b, c]) in mesh.indices.iter().enumerate() {
+        let (Some(&wa), Some(&wb), Some(&wc)) = (
+            welded_ids.get(a as usize),
+            welded_ids.get(b as usize),
+            welded_ids.get(c as usize),
+        ) else {
+            continue;
+        };
+        for (u, v) in [(wa, wb), (wb, wc), (wc, wa)] {
+            edge_tris.entry((u.min(v), u.max(v))).or_default().push(ti);
+        }
+    }
+
+    // BFS flood-fill across smooth dihedral edges (dot > 0.85, i.e. < ~31.8° between adjacent facets).
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(hit_tri);
+    queue.push_back(hit_tri);
+
+    let mut patch_tris: Vec<usize> = Vec::new();
+    while let Some(ti) = queue.pop_front() {
+        patch_tris.push(ti);
+        let Some(&[a, b, c]) = mesh.indices.get(ti) else {
+            continue;
+        };
+        let n_cur = mesh
+            .tri_normals
+            .get(ti)
+            .copied()
+            .map(Vec3::from_array)
+            .unwrap_or(Vec3::Z);
+        let (Some(&wa), Some(&wb), Some(&wc)) = (
+            welded_ids.get(a as usize),
+            welded_ids.get(b as usize),
+            welded_ids.get(c as usize),
+        ) else {
+            continue;
+        };
+        for (u, v) in [(wa, wb), (wb, wc), (wc, wa)] {
+            if let Some(nbs) = edge_tris.get(&(u.min(v), u.max(v))) {
+                for &nb in nbs {
+                    if visited.contains(&nb) {
+                        continue;
+                    }
+                    let n_nb = mesh
+                        .tri_normals
+                        .get(nb)
+                        .copied()
+                        .map(Vec3::from_array)
+                        .unwrap_or(Vec3::Z);
+                    if n_cur.dot(n_nb) > 0.85 {
+                        visited.insert(nb);
+                        queue.push_back(nb);
+                    }
+                }
+            }
+        }
+    }
+
+    if patch_tris.len() < 4 {
+        return None;
+    }
+
+    // Build area-weighted normal scatter matrix and collect unique patch vertices.
+    let mut normal_mat = [[0.0_f64; 3]; 3];
+    let mut min_dot_seed = 1.0_f32;
+    let mut unique_wverts: HashSet<u32> = HashSet::new();
+    let mut patch_pts: Vec<[f32; 3]> = Vec::new();
+
+    for &ti in &patch_tris {
+        let Some(&[a, b, c]) = mesh.indices.get(ti) else {
+            continue;
+        };
+        let (Some(&pa), Some(&pb), Some(&pc)) = (
+            mesh.positions.get(a as usize),
+            mesh.positions.get(b as usize),
+            mesh.positions.get(c as usize),
+        ) else {
+            continue;
+        };
+        let n = mesh
+            .tri_normals
+            .get(ti)
+            .copied()
+            .map(Vec3::from_array)
+            .unwrap_or(Vec3::Z)
+            .normalize_or_zero();
+        min_dot_seed = min_dot_seed.min(n.dot(seed_n));
+        let area = 0.5
+            * (Vec3::from_array(pb) - Vec3::from_array(pa))
+                .cross(Vec3::from_array(pc) - Vec3::from_array(pa))
+                .length();
+        let w = f64::from(area.max(1e-6));
+        let nd = [f64::from(n.x), f64::from(n.y), f64::from(n.z)];
+        for r in 0..3 {
+            for col in 0..3 {
+                normal_mat[r][col] += w * nd[r] * nd[col];
+            }
+        }
+        for (vi, p) in [(a, pa), (b, pb), (c, pc)] {
+            if let Some(&wid) = welded_ids.get(vi as usize)
+                && unique_wverts.insert(wid)
+            {
+                patch_pts.push(p);
+            }
+        }
+    }
+
+    // If all normals are nearly parallel, this is a flat face, not a cylindrical wall.
+    if min_dot_seed > 0.995 || patch_pts.len() < 5 {
+        return None;
+    }
+
+    // Cylinder axis is perpendicular to all cylinder wall normals => smallest eigenvector of normal_mat.
+    let axis = smallest_eigenvector_3x3(normal_mat)?;
+    let (u_arr, v_arr) = orthonormal_basis_f64(axis.to_array());
+    let (u, v) = (DVec3::from_array(u_arr), DVec3::from_array(v_arr));
+
+    let n_pts = patch_pts.len() as f64;
+    let mut mean = DVec3::ZERO;
+    for &p in &patch_pts {
+        mean += DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+    }
+    mean /= n_pts;
+
+    let mut pts_2d: Vec<[f64; 2]> = Vec::with_capacity(patch_pts.len());
+    for &p in &patch_pts {
+        let d = DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])) - mean;
+        pts_2d.push([d.dot(u), d.dot(v)]);
+    }
+
+    // Algebraic Kåsa circle fit in the cross-section plane perpendicular to `axis`.
+    let mut s_xx = 0.0_f64;
+    let mut s_xy = 0.0_f64;
+    let mut s_yy = 0.0_f64;
+    let mut s_x = 0.0_f64;
+    let mut s_y = 0.0_f64;
+    let mut rhs = [0.0_f64; 3];
+    for &[x, y] in &pts_2d {
+        let z = x * x + y * y;
+        s_xx += x * x;
+        s_xy += x * y;
+        s_yy += y * y;
+        s_x += x;
+        s_y += y;
+        rhs[0] += z * x;
+        rhs[1] += z * y;
+        rhs[2] += z;
+    }
+
+    let mat = DMat3::from_cols(
+        DVec3::new(s_xx, s_xy, s_x),
+        DVec3::new(s_xy, s_yy, s_y),
+        DVec3::new(s_x, s_y, n_pts),
+    );
+    let det = mat.determinant();
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let sol = mat.inverse() * DVec3::from_array(rhs);
+    if !sol.is_finite() {
+        return None;
+    }
+    let cx = 0.5 * sol.x;
+    let cy = 0.5 * sol.y;
+    let r_sq = cx * cx + cy * cy + sol.z;
+    if !r_sq.is_finite() || r_sq <= 1e-6 {
+        return None;
+    }
+    let r = r_sq.sqrt();
+    if !r.is_finite() || r < 0.2 || r > 1e5 {
+        return None;
+    }
+
+    let mut err_sq_sum = 0.0_f64;
+    for &[x, y] in &pts_2d {
+        let dr = (x - cx).hypot(y - cy) - r;
+        err_sq_sum += dr * dr;
+    }
+    let rms = (err_sq_sum / n_pts).sqrt();
+    if !rms.is_finite() || rms > (r * 0.06).max(0.15) {
+        return None;
+    }
+
+    let center_d = mean + u * cx + v * cy;
+    Some(DetectedCylinder {
+        center: [center_d.x as f32, center_d.y as f32, center_d.z as f32],
+        axis: [axis.x as f32, axis.y as f32, axis.z as f32],
+        radius_mm: r as f32,
+    })
 }
 
 /// Exact 3D circumcircle passing through three non-collinear points `p0`, `p1`, `p2`.

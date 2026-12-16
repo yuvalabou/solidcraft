@@ -51,3 +51,44 @@ fn build_text_mesh_fallback_without_font() {
     let report = analyze_mesh(&mesh);
     assert!(report.is_watertight_manifold());
 }
+
+#[test]
+fn subdivide_poly2d_splits_long_edges_and_extrudes_watertight() {
+    let ttf = include_bytes!("../../../look/fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf");
+    let opts = TextMeshOptions {
+        height_mm: 10.0,
+        z_min_mm: -0.2,
+        z_max_mm: 0.8,
+        ..Default::default()
+    };
+    let polys = layout_text_polys_mm("H0O-E", Some(ttf), &opts).unwrap();
+    let max_edge = 0.8_f32;
+    let sub_polys: Vec<SubdividedPoly2D> = polys
+        .iter()
+        .map(|p| subdivide_poly2d(p, max_edge))
+        .collect();
+
+    for sp in &sub_polys {
+        for &[a, b, c] in &sp.tris {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let pu = sp.verts[u as usize];
+                let pv = sp.verts[v as usize];
+                let len = ((pv[0] - pu[0]).powi(2) + (pv[1] - pu[1]).powi(2)).sqrt();
+                assert!(
+                    len <= max_edge + 1e-3,
+                    "subdivided edge length {len} exceeds {max_edge}"
+                );
+            }
+        }
+    }
+
+    let mesh = extrude_subdivided_polys_mapped(&sub_polys, |[u, v]| {
+        ([u, v, -0.2], [u, v, 0.8])
+    })
+    .unwrap();
+    let report = analyze_mesh(&mesh);
+    assert!(
+        report.is_watertight_manifold(),
+        "subdivided extruded mesh must be watertight manifold: {report:?}"
+    );
+}

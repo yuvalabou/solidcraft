@@ -1890,6 +1890,41 @@ pub fn pick_face(
     })
 }
 
+/// World-space cylinder detected by clicking a cylindrical wall or circular end-cap/rim.
+#[derive(Debug, Clone, Copy)]
+pub struct CylinderPick {
+    pub world_center: [f32; 3],
+    pub radius_mm: f32,
+}
+
+/// Pick a cylindrical wall or circular rim/cap under `pointer` and return its world-space axis
+/// center and fitted radius.
+pub fn pick_cylinder(
+    job: &BuildJob,
+    cam: &Camera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    filter_instance: Option<InstanceId>,
+) -> Option<CylinderPick> {
+    let (ray_origin, ray_dir) = screen_ray(cam, rect, pointer)?;
+    let (hit_t, inst_id, hit_tri) =
+        ray_pick_instance_tri(job, ray_origin, ray_dir, filter_instance)?;
+    let inst = job.instances.iter().find(|i| i.id == inst_id)?;
+    let proto = job.part(inst.part_id)?;
+    let (local_origin, local_dir) = inverse_transform_ray(&inst.transform, ray_origin, ray_dir);
+    let local_hit = [
+        local_origin[0] + local_dir[0] * hit_t,
+        local_origin[1] + local_dir[1] * hit_t,
+        local_origin[2] + local_dir[2] * hit_t,
+    ];
+    let det = nestcraft_core::measure::detect_cylinder_at_triangle(&proto.mesh, hit_tri, local_hit)?;
+    let world_center = transform_point(&inst.transform, det.center);
+    Some(CylinderPick {
+        world_center,
+        radius_mm: det.radius_mm,
+    })
+}
+
 /// Build a highlight [`GpuScene`] for `pick`'s coplanar triangles.
 pub fn build_face_highlight_scene(pick: &FacePick, tokens: &Tokens) -> GpuScene {
     let mut scene = GpuScene::with_palette(Palette::default());

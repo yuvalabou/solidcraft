@@ -8,11 +8,11 @@ use super::{dense_segmented_row, floating_tool_window, global_side_picker};
 use crate::app::{NestCraftApp, distribute_compact_grid};
 use crate::viewport;
 use nestcraft_core::label::{
-    GlobalAxisSide, LabelConfig, LabelOperation, LabelPlacement, LabelTemplate, PickedAnchor,
-    apply_labels_to_instances,
+    ArcDirection, CylinderWrapAxis, GlobalAxisSide, LabelConfig, LabelConform, LabelOperation,
+    LabelPlacement, LabelTemplate, PickedAnchor, apply_labels_to_instances,
 };
 use nestcraft_core::model::InstanceId;
-use nestcraft_core::text_mesh::TextAlign;
+use nestcraft_core::text_mesh::{TextAlign, TextMeshOptions, measure_text_mm};
 use solidcraft_ui_kit::container::BackingTooltipExt as _;
 use solidcraft_ui_kit::{Button, StatusTone, button, checkbox_row, row, status_line};
 
@@ -57,6 +57,15 @@ pub(crate) struct LabelUiState {
     pub(crate) picked_anchor_idx: usize,
     pub(crate) rotation_deg: f32,
     pub(crate) offset_uv_mm: [f32; 2],
+    pub(crate) offset_n_mm: f32,
+    pub(crate) conform_mode_idx: usize,
+    pub(crate) cylinder_radius_mm: f32,
+    pub(crate) arc_direction_idx: usize,
+    pub(crate) arc_center_at_anchor: bool,
+    pub(crate) picking_arc_cylinder: bool,
+    pub(crate) arc_cylinder_center_world: Option<[f32; 3]>,
+    pub(crate) arc_cylinder_radius_mm: Option<f32>,
+    pub(crate) wrap_axis_idx: usize,
     pub(crate) fonts_loaded: bool,
     pub(crate) font_entries: Vec<FontEntry>,
     pub(crate) selected_font_idx: usize,
@@ -94,6 +103,15 @@ impl Default for LabelUiState {
             picked_anchor_idx: 0,
             rotation_deg: 0.0,
             offset_uv_mm: [0.0, 0.0],
+            offset_n_mm: 0.0,
+            conform_mode_idx: 0,
+            cylinder_radius_mm: 20.0,
+            arc_direction_idx: 0,
+            arc_center_at_anchor: true,
+            picking_arc_cylinder: false,
+            arc_cylinder_center_world: None,
+            arc_cylinder_radius_mm: None,
+            wrap_axis_idx: 0,
             fonts_loaded: false,
             font_entries: vec![
                 FontEntry {
@@ -228,6 +246,35 @@ impl LabelUiState {
             LabelPlacement::GlobalSide(self.global_side)
         };
 
+        let wrap_axis = if self.wrap_axis_idx == 1 {
+            CylinderWrapAxis::Vertical
+        } else {
+            CylinderWrapAxis::Horizontal
+        };
+        let arc_direction = if self.arc_direction_idx == 1 {
+            ArcDirection::Bottom
+        } else {
+            ArcDirection::Top
+        };
+        let conform = match self.conform_mode_idx {
+            1 => LabelConform::Arc {
+                radius_mm: self.cylinder_radius_mm,
+                direction: arc_direction,
+                center_at_anchor: self.arc_center_at_anchor,
+                cylinder_center_world: self.arc_cylinder_center_world,
+            },
+            2 => LabelConform::ConvexCylinder {
+                radius_mm: self.cylinder_radius_mm,
+                axis: wrap_axis,
+            },
+            3 => LabelConform::ConcaveCylinder {
+                radius_mm: self.cylinder_radius_mm,
+                axis: wrap_axis,
+            },
+            4 => LabelConform::ProjectToSurface,
+            _ => LabelConform::Flat,
+        };
+
         LabelConfig {
             template,
             operation,
@@ -240,7 +287,9 @@ impl LabelUiState {
             font_index,
             rotation_deg: self.rotation_deg,
             offset_uv_mm: self.offset_uv_mm,
+            offset_n_mm: self.offset_n_mm,
             placement,
+            conform,
         }
     }
 }
@@ -258,6 +307,9 @@ impl NestCraftApp {
         self.label_ui.active_preview_idx = 0;
         self.label_ui.show_preview = true;
         self.label_ui.single_copies = 1;
+        self.label_ui.picking_arc_cylinder = false;
+        self.label_ui.arc_cylinder_center_world = None;
+        self.label_ui.arc_cylinder_radius_mm = None;
         self.label_ui.open = true;
         self.frame_active_label_part();
         self.mark_dirty();
@@ -643,6 +695,194 @@ impl NestCraftApp {
                     }
                 }
 
+                ui.separator();
+
+                // --- Surface Shape / Conform ---
+                if dense_segmented_row(
+                    ui,
+                    "label_conform_seg",
+                    "Shape",
+                    &mut self.label_ui.conform_mode_idx,
+                    &["Flat", "Arc", "Convex", "Concave", "Project"],
+                ) {
+                    if !matches!(self.label_ui.conform_mode_idx, 1..=3) {
+                        self.label_ui.picking_arc_cylinder = false;
+                    }
+                    preview_changed = true;
+                }
+
+                if matches!(self.label_ui.conform_mode_idx, 1..=3) {
+                    let first_text = {
+                        let iid = selected_ids[0];
+                        let pname = self
+                            .job
+                            .instances
+                            .iter()
+                            .find(|i| i.id == iid)
+                            .and_then(|i| self.job.part(i.part_id))
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Part");
+                        tpl.resolve(0, pname, iid)
+                    };
+                    let align = match self.label_ui.align_idx {
+                        0 => TextAlign::Left,
+                        2 => TextAlign::Right,
+                        _ => TextAlign::Center,
+                    };
+                    let height_mm = self.label_ui.height_mm;
+                    let letter_spacing = self.label_ui.letter_spacing;
+                    let line_spacing = self.label_ui.line_spacing;
+                    let (font_bytes_ref, font_idx) = self.label_ui.active_font_bytes();
+                    let [text_w, text_h] = measure_text_mm(
+                        &first_text,
+                        font_bytes_ref,
+                        &TextMeshOptions {
+                            height_mm,
+                            letter_spacing,
+                            line_spacing,
+                            align,
+                            font_index: font_idx,
+                            ..Default::default()
+                        },
+                    );
+                    let r = self.label_ui.cylinder_radius_mm.max(1.0);
+                    let span_mm = if self.label_ui.conform_mode_idx >= 2
+                        && self.label_ui.wrap_axis_idx == 1
+                    {
+                        text_h
+                    } else {
+                        text_w
+                    };
+                    let arc_deg = (span_mm / r).to_degrees();
+
+                    row(ui, "Radius", |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.label_ui.cylinder_radius_mm)
+                                        .range(1.0..=5000.0)
+                                        .speed(0.5)
+                                        .suffix(" mm"),
+                                )
+                                .changed()
+                            {
+                                preview_changed = true;
+                            }
+                            ui.label(format!("~{arc_deg:.0}°"));
+                            let pick_lbl = if self.label_ui.picking_arc_cylinder {
+                                "Click Cylinder…"
+                            } else {
+                                "Pick Cylinder"
+                            };
+                            let pick_tone = if self.label_ui.picking_arc_cylinder {
+                                Button::Primary
+                            } else {
+                                Button::Small
+                            };
+                            if button(ui, pick_lbl, pick_tone)
+                                .backing_on_hover_text(
+                                    "Click a cylindrical wall or circular edge on the part to set the arc center and radius",
+                                )
+                                .clicked()
+                            {
+                                self.label_ui.picking_arc_cylinder =
+                                    !self.label_ui.picking_arc_cylinder;
+                                if self.label_ui.picking_arc_cylinder {
+                                    self.status =
+                                        "Click a cylindrical wall or circular rim on the part to set the cylinder center & radius."
+                                            .to_owned();
+                                }
+                            }
+                        });
+                    });
+
+                    if self.label_ui.conform_mode_idx == 1 {
+                        if let Some(cc) = self.label_ui.arc_cylinder_center_world {
+                            row(ui, "Arc Center", |ui| {
+                                ui.horizontal(|ui| {
+                                    let r_note = self
+                                        .label_ui
+                                        .arc_cylinder_radius_mm
+                                        .map(|cr| format!(" (cyl R {cr:.1})"))
+                                        .unwrap_or_default();
+                                    ui.label(format!(
+                                        "({:.1}, {:.1}, {:.1}){r_note}",
+                                        cc[0], cc[1], cc[2]
+                                    ));
+                                    if button(ui, "Clear", Button::Small).clicked() {
+                                        self.label_ui.arc_cylinder_center_world = None;
+                                        self.label_ui.arc_cylinder_radius_mm = None;
+                                        preview_changed = true;
+                                    }
+                                });
+                            });
+                        }
+                        if dense_segmented_row(
+                            ui,
+                            "label_arc_dir_seg",
+                            "Arc Side",
+                            &mut self.label_ui.arc_direction_idx,
+                            &["Top (CW)", "Bottom (CCW)"],
+                        ) {
+                            preview_changed = true;
+                        }
+                        if checkbox_row(
+                            ui,
+                            "label_arc_coradial",
+                            "Coradial (center arc at anchor)",
+                            self.label_ui.arc_center_at_anchor,
+                        ) {
+                            self.label_ui.arc_center_at_anchor =
+                                !self.label_ui.arc_center_at_anchor;
+                            preview_changed = true;
+                        }
+                        if text_h * 0.5 >= r * 0.85 {
+                            status_line(
+                                ui,
+                                "Text height approaches arc radius — increase Radius or reduce Height.",
+                                StatusTone::Warning,
+                            );
+                        }
+                    } else {
+                        if dense_segmented_row(
+                            ui,
+                            "label_wrap_axis_seg",
+                            "Wrap Axis",
+                            &mut self.label_ui.wrap_axis_idx,
+                            &["Around (U)", "Along (V)"],
+                        ) {
+                            preview_changed = true;
+                        }
+                        if self.label_ui.conform_mode_idx == 3
+                            && self.label_ui.depth_mm >= r * 0.8
+                        {
+                            status_line(
+                                ui,
+                                "Depth approaches concave cylinder radius — reduce Depth or increase Radius.",
+                                StatusTone::Warning,
+                            );
+                        }
+                    }
+
+                    if arc_deg > 350.0 {
+                        status_line(
+                            ui,
+                            &format!(
+                                "Text spans {arc_deg:.0}° (> 360°) — ends will overlap; increase Radius or reduce Height."
+                            ),
+                            StatusTone::Warning,
+                        );
+                    }
+                } else if self.label_ui.conform_mode_idx == 4 {
+                    status_line(
+                        ui,
+                        "Projects text from the selected plane onto the part surface.",
+                        StatusTone::Dim,
+                    );
+                }
+
+                ui.separator();
+
                 row(ui, "Rotation", |ui| {
                     ui.horizontal(|ui| {
                         if ui
@@ -670,7 +910,7 @@ impl NestCraftApp {
                     });
                 });
 
-                row(ui, "Offset U / V", |ui| {
+                row(ui, "Offset U / V / N", |ui| {
                     ui.horizontal(|ui| {
                         ui.label("U");
                         if ui
@@ -696,11 +936,28 @@ impl NestCraftApp {
                         {
                             preview_changed = true;
                         }
+                        ui.label("N");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.label_ui.offset_n_mm)
+                                    .range(-500.0..=500.0)
+                                    .speed(0.1)
+                                    .suffix(" mm"),
+                            )
+                            .backing_on_hover_text(
+                                "Surface / radial normal offset (+ outward from surface/cylinder, - inward)",
+                            )
+                            .changed()
+                        {
+                            preview_changed = true;
+                        }
                         if (self.label_ui.offset_uv_mm[0].abs() > 1e-3
-                            || self.label_ui.offset_uv_mm[1].abs() > 1e-3)
+                            || self.label_ui.offset_uv_mm[1].abs() > 1e-3
+                            || self.label_ui.offset_n_mm.abs() > 1e-3)
                             && button(ui, "Reset", Button::Small).clicked()
                         {
                             self.label_ui.offset_uv_mm = [0.0, 0.0];
+                            self.label_ui.offset_n_mm = 0.0;
                             preview_changed = true;
                         }
                     });

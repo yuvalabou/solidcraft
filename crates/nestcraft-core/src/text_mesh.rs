@@ -18,6 +18,18 @@ pub struct Poly2D {
     pub tris: Vec<[u32; 3]>,
 }
 
+/// A 2D triangulated polygon that may contain interior subdivision vertices, with explicit
+/// boundary vertex-index rings (outer rings CCW, hole rings CW) for watertight 3D extrusion.
+#[derive(Debug, Clone)]
+pub struct SubdividedPoly2D {
+    /// All 2D vertex positions (boundary + interior subdivision vertices).
+    pub verts: Vec<[f32; 2]>,
+    /// Triangle index triples indexing into `verts` (CCW).
+    pub tris: Vec<[u32; 3]>,
+    /// Boundary vertex-index loops (outer rings CCW, hole rings CW).
+    pub boundary_loops: Vec<Vec<u32>>,
+}
+
 /// 2D laid-out text in normalized font units (1.0 ≈ 1 em).
 #[derive(Debug, Clone)]
 pub struct TextLayout2D {
@@ -268,28 +280,17 @@ pub fn layout_text_2d_multiline(
     }
 }
 
-/// Build a centered, watertight, outward-wound 3D [`TriMesh`] for `text` in local XY space
-/// (centered at `X = 0, Y = 0`, extruded from `opts.z_min_mm` to `opts.z_max_mm`).
-///
-/// `opts.height_mm` controls the per-line character height so adding lines expands the block
-/// vertically without shrinking the font size.
-pub fn build_text_mesh(
+/// Lay out `text` into centered, millimetre-scaled 2D glyph polygons (`X = 0, Y = 0` at block center).
+pub fn layout_text_polys_mm(
     text: &str,
     font_bytes: Option<&[u8]>,
     opts: &TextMeshOptions,
-) -> Result<TriMesh> {
+) -> Result<Vec<Poly2D>> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(NestCraftError::InvalidInput("label text is empty".to_owned()));
     }
     let height_mm = clamp_finite(opts.height_mm, 5.0, 0.5, 500.0);
-    let z0 = clamp_finite(opts.z_min_mm, -0.15, -100.0, 100.0);
-    let z1 = clamp_finite(opts.z_max_mm, 0.6, -100.0, 100.0);
-    if z1 <= z0 + 1e-4 {
-        return Err(NestCraftError::InvalidInput(
-            "text extrusion z_max_mm must exceed z_min_mm".to_owned(),
-        ));
-    }
 
     let mut layout = layout_text_2d_multiline(
         trimmed,
@@ -316,10 +317,32 @@ pub fn build_text_mesh(
         }
     }
 
+    Ok(layout.polys)
+}
+
+/// Build a centered, watertight, outward-wound 3D [`TriMesh`] for `text` in local XY space
+/// (centered at `X = 0, Y = 0`, extruded from `opts.z_min_mm` to `opts.z_max_mm`).
+///
+/// `opts.height_mm` controls the per-line character height so adding lines expands the block
+/// vertically without shrinking the font size.
+pub fn build_text_mesh(
+    text: &str,
+    font_bytes: Option<&[u8]>,
+    opts: &TextMeshOptions,
+) -> Result<TriMesh> {
+    let z0 = clamp_finite(opts.z_min_mm, -0.15, -500.0, 500.0);
+    let z1 = clamp_finite(opts.z_max_mm, 0.6, -500.0, 500.0);
+    if z1 <= z0 + 1e-4 {
+        return Err(NestCraftError::InvalidInput(
+            "text extrusion z_max_mm must exceed z_min_mm".to_owned(),
+        ));
+    }
+
+    let polys = layout_text_polys_mm(text, font_bytes, opts)?;
     let mut positions = Vec::new();
     let mut indices = Vec::new();
     extrude_polys_into_frame(
-        &layout.polys,
+        &polys,
         [0.0, 0.0, 0.0],
         [1.0, 0.0, 0.0],
         [0.0, 1.0, 0.0],
@@ -329,6 +352,205 @@ pub fn build_text_mesh(
         &mut positions,
         &mut indices,
     );
+    TriMesh::from_indexed(positions, indices)
+}
+
+/// Subdivide a triangulated 2D glyph [`Poly2D`] so no triangle edge exceeds `max_edge_mm`
+/// (up to 6 iterative passes), preserving exact 2D manifoldness and boundary loop ordering.
+pub fn subdivide_poly2d(poly: &Poly2D, max_edge_mm: f32) -> SubdividedPoly2D {
+    let max_edge = clamp_finite(max_edge_mm, 0.75, 0.15, 50.0);
+    let max_edge_sq = max_edge * max_edge;
+
+    let mut verts = poly.verts.clone();
+    let mut tris = poly.tris.clone();
+    let mut boundary_loops: Vec<Vec<u32>> = Vec::with_capacity(poly.loops.len());
+    let mut offset = 0u32;
+    for ring in &poly.loops {
+        let m = ring.len() as u32;
+        if m >= 3 {
+            boundary_loops.push((0..m).map(|k| offset + k).collect());
+        }
+        offset += m;
+    }
+
+    const MAX_ITERS: usize = 6;
+    const MAX_VERTS_PER_POLY: usize = 32_768;
+
+    for _ in 0..MAX_ITERS {
+        if verts.len() >= MAX_VERTS_PER_POLY {
+            break;
+        }
+        let mut split_map: HashMap<(u32, u32), u32> = HashMap::new();
+        for &[a, b, c] in &tris {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let key = (u.min(v), u.max(v));
+                if split_map.contains_key(&key) {
+                    continue;
+                }
+                let (Some(&pu), Some(&pv)) = (verts.get(u as usize), verts.get(v as usize)) else {
+                    continue;
+                };
+                let dx = pv[0] - pu[0];
+                let dy = pv[1] - pu[1];
+                if dx * dx + dy * dy > max_edge_sq {
+                    if verts.len() >= MAX_VERTS_PER_POLY {
+                        break;
+                    }
+                    let mid_idx = verts.len() as u32;
+                    verts.push([0.5 * (pu[0] + pv[0]), 0.5 * (pu[1] + pv[1])]);
+                    split_map.insert(key, mid_idx);
+                }
+            }
+        }
+        if split_map.is_empty() {
+            break;
+        }
+
+        let mut next_tris = Vec::with_capacity(tris.len() * 2);
+        for &[a, b, c] in &tris {
+            let mab = split_map.get(&(a.min(b), a.max(b))).copied();
+            let mbc = split_map.get(&(b.min(c), b.max(c))).copied();
+            let mca = split_map.get(&(c.min(a), c.max(a))).copied();
+            match (mab, mbc, mca) {
+                (None, None, None) => next_tris.push([a, b, c]),
+                (Some(m0), Some(m1), Some(m2)) => {
+                    next_tris.push([a, m0, m2]);
+                    next_tris.push([m0, b, m1]);
+                    next_tris.push([m2, m1, c]);
+                    next_tris.push([m0, m1, m2]);
+                }
+                (Some(m), None, None) => {
+                    next_tris.push([a, m, c]);
+                    next_tris.push([m, b, c]);
+                }
+                (None, Some(m), None) => {
+                    next_tris.push([a, b, m]);
+                    next_tris.push([a, m, c]);
+                }
+                (None, None, Some(m)) => {
+                    next_tris.push([a, b, m]);
+                    next_tris.push([m, b, c]);
+                }
+                (Some(m1), Some(m2), None) => {
+                    next_tris.push([m1, b, m2]);
+                    push_quad_short_diag(&verts, a, m1, m2, c, &mut next_tris);
+                }
+                (None, Some(m1), Some(m2)) => {
+                    next_tris.push([m1, c, m2]);
+                    push_quad_short_diag(&verts, b, m1, m2, a, &mut next_tris);
+                }
+                (Some(m1), None, Some(m2)) => {
+                    next_tris.push([m2, a, m1]);
+                    push_quad_short_diag(&verts, c, m2, m1, b, &mut next_tris);
+                }
+            }
+        }
+        tris = next_tris;
+
+        for ring in &mut boundary_loops {
+            let n = ring.len();
+            let mut next_ring = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let u = ring[i];
+                let v = ring[(i + 1) % n];
+                next_ring.push(u);
+                if let Some(&m) = split_map.get(&(u.min(v), u.max(v))) {
+                    next_ring.push(m);
+                }
+            }
+            *ring = next_ring;
+        }
+    }
+
+    SubdividedPoly2D {
+        verts,
+        tris,
+        boundary_loops,
+    }
+}
+
+/// Split a CCW quad `(q0, q1, q2, q3)` along its shorter diagonal.
+fn push_quad_short_diag(
+    verts: &[[f32; 2]],
+    q0: u32,
+    q1: u32,
+    q2: u32,
+    q3: u32,
+    out: &mut Vec<[u32; 3]>,
+) {
+    let dist_sq = |i: u32, j: u32| -> f32 {
+        let (Some(&a), Some(&b)) = (verts.get(i as usize), verts.get(j as usize)) else {
+            return 0.0;
+        };
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        dx * dx + dy * dy
+    };
+    if dist_sq(q0, q2) <= dist_sq(q1, q3) {
+        out.push([q0, q1, q2]);
+        out.push([q0, q2, q3]);
+    } else {
+        out.push([q0, q1, q3]);
+        out.push([q1, q2, q3]);
+    }
+}
+
+/// Extrude subdivided 2D glyph polygons into a watertight 3D [`TriMesh`] using a per-vertex
+/// mapper returning `(bottom_pos, top_pos)` in 3D space.
+pub fn extrude_subdivided_polys_mapped<F>(
+    polys: &[SubdividedPoly2D],
+    mut map_pair: F,
+) -> Result<TriMesh>
+where
+    F: FnMut([f32; 2]) -> ([f32; 3], [f32; 3]),
+{
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+
+    for poly in polys {
+        if poly.tris.is_empty() || poly.verts.is_empty() {
+            continue;
+        }
+        let n_v = poly.verts.len();
+        let base_bot = positions.len() as u32;
+        let mut tops = Vec::with_capacity(n_v);
+        for &uv in &poly.verts {
+            let (bot, top) = map_pair(uv);
+            positions.push(bot);
+            tops.push(top);
+        }
+        let base_top = positions.len() as u32;
+        positions.extend_from_slice(&tops);
+
+        for &[a, b, c] in &poly.tris {
+            if a as usize >= n_v || b as usize >= n_v || c as usize >= n_v {
+                continue;
+            }
+            indices.push([base_top + a, base_top + b, base_top + c]);
+            indices.push([base_bot + a, base_bot + c, base_bot + b]);
+        }
+
+        for ring in &poly.boundary_loops {
+            let m = ring.len();
+            if m < 3 {
+                continue;
+            }
+            for i in 0..m {
+                let u = ring[i];
+                let v = ring[(i + 1) % m];
+                if u as usize >= n_v || v as usize >= n_v {
+                    continue;
+                }
+                let b0 = base_bot + u;
+                let b1 = base_bot + v;
+                let t0 = base_top + u;
+                let t1 = base_top + v;
+                indices.push([b0, b1, t1]);
+                indices.push([b0, t1, t0]);
+            }
+        }
+    }
+
     TriMesh::from_indexed(positions, indices)
 }
 

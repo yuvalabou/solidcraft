@@ -11,7 +11,10 @@ use crate::model::{
     Aabb, BuildJob, InstanceId, PartId, Transform3x4, TriMesh, clamp_finite, inv_rigid_point,
     inv_rigid_vec, rot_vec, transform_point,
 };
-use crate::text_mesh::{TextAlign, TextMeshOptions, build_text_mesh};
+use crate::text_mesh::{
+    SubdividedPoly2D, TextAlign, TextMeshOptions, build_text_mesh, extrude_subdivided_polys_mapped,
+    layout_text_polys_mm, subdivide_poly2d,
+};
 use crate::voxel::MeshBvh;
 use crate::{NestCraftError, Result};
 
@@ -281,6 +284,65 @@ fn format_serial(val: i64, pad: usize) -> String {
     }
 }
 
+/// Curvature axis when wrapping text onto a cylinder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CylinderWrapAxis {
+    /// Wrap horizontally along the text baseline (`u` curves around the cylinder, `v` runs along its axis).
+    #[default]
+    Horizontal,
+    /// Wrap vertically across the text height (`v` curves around the cylinder, `u` runs along its axis).
+    Vertical,
+}
+
+/// Bend direction for in-plane circular arc text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArcDirection {
+    /// Arch along the top of a circle (clockwise, center below text).
+    #[default]
+    Top,
+    /// Curve along the bottom of a circle (counter-clockwise, center above text).
+    Bottom,
+}
+
+/// How the 3D text geometry conforms to the target surface.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum LabelConform {
+    /// Planar flat text tangent to the placement frame.
+    #[default]
+    Flat,
+    /// In-plane circular arc of `radius_mm` (flat on the plane, coradial to a cylinder/ring).
+    Arc {
+        radius_mm: f32,
+        direction: ArcDirection,
+        /// When true, the arc center is placed at the frame anchor (or projected
+        /// `cylinder_center_world`) so the text sits at `radius_mm` and `Rotation` orbits it
+        /// around the ring. When false, the text midpoint stays at the frame anchor.
+        center_at_anchor: bool,
+        /// Optional world-space point on a user-picked cylinder axis; projected onto the label
+        /// plane to serve as the exact coradial arc center (works even when the cylinder is a hole).
+        cylinder_center_world: Option<[f32; 3]>,
+    },
+    /// Wrap around the outside (convex) of a cylinder of `radius_mm`.
+    ConvexCylinder {
+        radius_mm: f32,
+        axis: CylinderWrapAxis,
+    },
+    /// Wrap around the inside (concave bore) of a cylinder of `radius_mm`.
+    ConcaveCylinder {
+        radius_mm: f32,
+        axis: CylinderWrapAxis,
+    },
+    /// Orthographically project every text vertex from the placement plane onto the part mesh surface.
+    ProjectToSurface,
+}
+
+impl LabelConform {
+    /// Returns `true` for 3D cylindrical wrap modes where `(U, V)` offsets slide along the cylinder.
+    pub fn is_cylinder_wrap(self) -> bool {
+        matches!(self, Self::ConvexCylinder { .. } | Self::ConcaveCylinder { .. })
+    }
+}
+
 /// Complete configuration for applying a 3D text label to one or more part instances.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LabelConfig {
@@ -304,10 +366,14 @@ pub struct LabelConfig {
     pub font_index: u32,
     /// In-plane rotation around the surface normal in degrees.
     pub rotation_deg: f32,
-    /// In-plane `(u, v)` offset in millimetres.
+    /// In-plane `(u, v)` offset in millimetres (or circumferential/axial offset on cylinders).
     pub offset_uv_mm: [f32; 2],
+    /// Surface/radial normal offset in millimetres (`+` outward along normal, `-` inward).
+    pub offset_n_mm: f32,
     /// Surface placement & global XYZ snap mode.
     pub placement: LabelPlacement,
+    /// Surface shaping / conforming mode (Flat, Arc, Convex/Concave Cylinder, Project to Surface).
+    pub conform: LabelConform,
 }
 
 impl Default for LabelConfig {
@@ -324,7 +390,9 @@ impl Default for LabelConfig {
             font_index: 0,
             rotation_deg: 0.0,
             offset_uv_mm: [0.0, 0.0],
+            offset_n_mm: 0.0,
             placement: LabelPlacement::default(),
+            conform: LabelConform::default(),
         }
     }
 }
@@ -425,27 +493,55 @@ pub fn compute_world_label_frame(
     let u_dir = u_vec.to_array();
     let v_dir = v_vec.to_array();
 
-    // Apply in-plane (u, v) offset.
-    let off_u = clamp_finite(cfg.offset_uv_mm[0], 0.0, -1000.0, 1000.0);
-    let off_v = clamp_finite(cfg.offset_uv_mm[1], 0.0, -1000.0, 1000.0);
+    // Apply in-plane (u, v) offset. For cylindrical wrap modes, (u, v) offset is applied in
+    // unwrapped cylinder coordinates before wrapping so U slides cleanly around the cylinder
+    // circumference without breaking tangency.
+    let (off_u, off_v) = if cfg.conform.is_cylinder_wrap() {
+        (0.0_f32, 0.0_f32)
+    } else {
+        (
+            clamp_finite(cfg.offset_uv_mm[0], 0.0, -1000.0, 1000.0),
+            clamp_finite(cfg.offset_uv_mm[1], 0.0, -1000.0, 1000.0),
+        )
+    };
     let has_offset = off_u.abs() > 1e-4 || off_v.abs() > 1e-4;
     let target_pt = (Vec3::from_array(base_origin) + u_vec * off_u + v_vec * off_v).to_array();
 
-    // For GlobalSide placement (or when offset moved off the initial point), raycast inward
-    // along `-base_n` to seat the label directly onto the actual part surface.
-    let final_origin = match cfg.placement {
-        LabelPlacement::GlobalSide(side) if !has_offset => {
-            side.raycast_surface_point(&proto.mesh, &inst.transform, wb)
+    // If an explicit cylinder center was picked for Arc mode, project it orthogonally onto the
+    // label plane (without raycasting at the center itself, which may be an empty bore/hole).
+    let final_origin = if let LabelConform::Arc {
+        cylinder_center_world: Some(cyl_c),
+        ..
+    } = cfg.conform
+    {
+        let plane_pt = match cfg.placement {
+            LabelPlacement::GlobalSide(side) => {
+                side.raycast_surface_point(&proto.mesh, &inst.transform, wb)
+            }
+            LabelPlacement::PickedSurface { .. } => base_origin,
+        };
+        let n_v = Vec3::from_array(base_n);
+        let c_v = Vec3::from_array(cyl_c);
+        let p_v = Vec3::from_array(plane_pt);
+        let proj = c_v - n_v * (c_v - p_v).dot(n_v);
+        (proj + u_vec * off_u + v_vec * off_v).to_array()
+    } else {
+        // For GlobalSide placement (or when offset moved off the initial point), raycast inward
+        // along `-base_n` to seat the label directly onto the actual part surface.
+        match cfg.placement {
+            LabelPlacement::GlobalSide(side) if !has_offset => {
+                side.raycast_surface_point(&proto.mesh, &inst.transform, wb)
+            }
+            LabelPlacement::GlobalSide(_) => {
+                raycast_inward_to_surface(&proto.mesh, &inst.transform, wb, target_pt, base_n)
+                    .unwrap_or(target_pt)
+            }
+            LabelPlacement::PickedSurface { .. } if has_offset => {
+                raycast_inward_to_surface(&proto.mesh, &inst.transform, wb, target_pt, base_n)
+                    .unwrap_or(target_pt)
+            }
+            LabelPlacement::PickedSurface { .. } => target_pt,
         }
-        LabelPlacement::GlobalSide(_) => {
-            raycast_inward_to_surface(&proto.mesh, &inst.transform, wb, target_pt, base_n)
-                .unwrap_or(target_pt)
-        }
-        LabelPlacement::PickedSurface { .. } if has_offset => {
-            raycast_inward_to_surface(&proto.mesh, &inst.transform, wb, target_pt, base_n)
-                .unwrap_or(target_pt)
-        }
-        LabelPlacement::PickedSurface { .. } => target_pt,
     };
 
     Some(LabelFrame {
@@ -468,7 +564,10 @@ pub fn build_label_preview_mesh_world(
     if text.trim().is_empty() {
         return None;
     }
-    let frame = compute_world_label_frame(job, instance_id, cfg)?;
+    let inst = job.instances.iter().find(|i| i.id == instance_id)?;
+    let proto = job.part(inst.part_id)?;
+    let world_frame = compute_world_label_frame(job, instance_id, cfg)?;
+    let local_frame = world_frame.to_local(&inst.transform);
     let depth_mm = clamp_finite(cfg.depth_mm, 0.6, 0.05, 50.0);
     let height_mm = clamp_finite(cfg.height_mm, 5.0, 0.5, 500.0);
     // For Subtract preview, lift slightly proud of the surface (+0.08 mm) so the red cutter
@@ -487,13 +586,24 @@ pub fn build_label_preview_mesh_world(
         font_weight: cfg.font_weight,
         font_index: cfg.font_index,
     };
-    let raw = build_text_mesh(text, font_bytes, &opts).ok()?;
-    let world_positions: Vec<[f32; 3]> = raw
+    let local_mesh = build_label_tool_mesh_local(
+        text,
+        font_bytes,
+        &opts,
+        &local_frame,
+        cfg.conform,
+        cfg.offset_uv_mm,
+        cfg.offset_n_mm,
+        &proto.mesh,
+        cfg.placement,
+    )
+    .ok()?;
+    let world_positions: Vec<[f32; 3]> = local_mesh
         .positions
         .iter()
-        .map(|&p| frame.map_point(p))
+        .map(|&p| transform_point(&inst.transform, p))
         .collect();
-    TriMesh::from_indexed(world_positions, raw.indices).ok()
+    TriMesh::from_indexed(world_positions, local_mesh.indices).ok()
 }
 
 /// Apply 3D text labels to `instance_ids` inside `job`.
@@ -552,28 +662,45 @@ pub fn apply_labels_to_instances(
         let mut inst_cfg = cfg.clone();
         if batch_idx > 0
             && let Some(ref_tf) = ref_transform
-            && let LabelPlacement::PickedSurface {
+        {
+            if let LabelPlacement::PickedSurface {
                 world_point,
                 world_normal,
                 face_center,
                 snap_to_global_xyz,
                 anchor,
             } = cfg.placement
-        {
-            let lp = inv_rigid_point(&ref_tf, world_point);
-            let lfc = inv_rigid_point(&ref_tf, face_center);
-            let ln = Vec3::from_array(inv_rigid_vec(&ref_tf, world_normal))
-                .normalize_or(Vec3::X)
-                .to_array();
-            inst_cfg.placement = LabelPlacement::PickedSurface {
-                world_point: transform_point(&inst_transform, lp),
-                world_normal: Vec3::from_array(rot_vec(&inst_transform, ln))
+            {
+                let lp = inv_rigid_point(&ref_tf, world_point);
+                let lfc = inv_rigid_point(&ref_tf, face_center);
+                let ln = Vec3::from_array(inv_rigid_vec(&ref_tf, world_normal))
                     .normalize_or(Vec3::X)
-                    .to_array(),
-                face_center: transform_point(&inst_transform, lfc),
-                snap_to_global_xyz,
-                anchor,
-            };
+                    .to_array();
+                inst_cfg.placement = LabelPlacement::PickedSurface {
+                    world_point: transform_point(&inst_transform, lp),
+                    world_normal: Vec3::from_array(rot_vec(&inst_transform, ln))
+                        .normalize_or(Vec3::X)
+                        .to_array(),
+                    face_center: transform_point(&inst_transform, lfc),
+                    snap_to_global_xyz,
+                    anchor,
+                };
+            }
+            if let LabelConform::Arc {
+                cylinder_center_world: Some(cyl_c),
+                radius_mm,
+                direction,
+                center_at_anchor,
+            } = cfg.conform
+            {
+                let lc = inv_rigid_point(&ref_tf, cyl_c);
+                inst_cfg.conform = LabelConform::Arc {
+                    radius_mm,
+                    direction,
+                    center_at_anchor,
+                    cylinder_center_world: Some(transform_point(&inst_transform, lc)),
+                };
+            }
         }
 
         let world_frame = compute_world_label_frame(job, iid, &inst_cfg).ok_or_else(|| {
@@ -591,13 +718,17 @@ pub fn apply_labels_to_instances(
             font_weight: cfg.font_weight,
             font_index: cfg.font_index,
         };
-        let raw_text_mesh = build_text_mesh(&resolved_text, font_bytes, &text_opts)?;
-        let positioned_positions: Vec<[f32; 3]> = raw_text_mesh
-            .positions
-            .iter()
-            .map(|&p| local_frame.map_point(p))
-            .collect();
-        let tool_mesh = TriMesh::from_indexed(positioned_positions, raw_text_mesh.indices)?;
+        let tool_mesh = build_label_tool_mesh_local(
+            &resolved_text,
+            font_bytes,
+            &text_opts,
+            &local_frame,
+            inst_cfg.conform,
+            inst_cfg.offset_uv_mm,
+            inst_cfg.offset_n_mm,
+            &orig_proto.mesh,
+            inst_cfg.placement,
+        )?;
 
         let raw_mesh = match cfg.operation {
             LabelOperation::Extrude { fast_shell_merge } => {
@@ -665,6 +796,236 @@ pub fn apply_labels_to_instances(
         applied_texts,
         touched_part_ids,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_label_tool_mesh_local(
+    text: &str,
+    font_bytes: Option<&[u8]>,
+    text_opts: &TextMeshOptions,
+    local_frame: &LabelFrame,
+    conform: LabelConform,
+    offset_uv_mm: [f32; 2],
+    offset_n_mm: f32,
+    part_mesh: &TriMesh,
+    placement: LabelPlacement,
+) -> Result<TriMesh> {
+    let off_n = clamp_finite(offset_n_mm, 0.0, -500.0, 500.0);
+    let z0 = text_opts.z_min_mm + off_n;
+    let z1 = text_opts.z_max_mm + off_n;
+    if z1 <= z0 + 1e-4 {
+        return Err(NestCraftError::InvalidInput(
+            "text extrusion z_max_mm must exceed z_min_mm".to_owned(),
+        ));
+    }
+
+    match conform {
+        LabelConform::Flat => {
+            let mut shifted_opts = *text_opts;
+            shifted_opts.z_min_mm = z0;
+            shifted_opts.z_max_mm = z1;
+            let raw = build_text_mesh(text, font_bytes, &shifted_opts)?;
+            let positions: Vec<[f32; 3]> = raw
+                .positions
+                .iter()
+                .map(|&p| local_frame.map_point(p))
+                .collect();
+            TriMesh::from_indexed(positions, raw.indices)
+        }
+        LabelConform::Arc {
+            radius_mm,
+            direction,
+            center_at_anchor,
+            ..
+        } => {
+            let r_nom = clamp_finite(radius_mm, 20.0, 1.0, 10_000.0);
+            let max_edge = (r_nom * 4.0_f32.to_radians()).clamp(0.35, 1.5);
+            let polys = layout_text_polys_mm(text, font_bytes, text_opts)?;
+            let sub_polys: Vec<SubdividedPoly2D> = polys
+                .iter()
+                .map(|p| subdivide_poly2d(p, max_edge))
+                .collect();
+            extrude_subdivided_polys_mapped(&sub_polys, |[u, v]| {
+                let theta = u / r_nom;
+                let (s, c) = theta.sin_cos();
+                let (up, vp) = match direction {
+                    ArcDirection::Top => {
+                        let r = (r_nom + v).max(0.1);
+                        let vp = if center_at_anchor {
+                            r * c
+                        } else {
+                            r * c - r_nom
+                        };
+                        (r * s, vp)
+                    }
+                    ArcDirection::Bottom => {
+                        let r = (r_nom - v).max(0.1);
+                        let vp = if center_at_anchor {
+                            -r * c
+                        } else {
+                            r_nom - r * c
+                        };
+                        (r * s, vp)
+                    }
+                };
+                (
+                    local_frame.map_point([up, vp, z0]),
+                    local_frame.map_point([up, vp, z1]),
+                )
+            })
+        }
+        LabelConform::ConvexCylinder { radius_mm, axis } => {
+            let r_nom = clamp_finite(radius_mm, 20.0, 1.0, 10_000.0);
+            let max_edge = (r_nom * 4.0_f32.to_radians()).clamp(0.35, 1.5);
+            let off_u = clamp_finite(offset_uv_mm[0], 0.0, -1000.0, 1000.0);
+            let off_v = clamp_finite(offset_uv_mm[1], 0.0, -1000.0, 1000.0);
+            let r0 = (r_nom + z0).max(0.1);
+            let r1 = (r_nom + z1).max(r0 + 0.05);
+            let polys = layout_text_polys_mm(text, font_bytes, text_opts)?;
+            let sub_polys: Vec<SubdividedPoly2D> = polys
+                .iter()
+                .map(|p| subdivide_poly2d(p, max_edge))
+                .collect();
+            extrude_subdivided_polys_mapped(&sub_polys, |[u, v]| {
+                let uw = u + off_u;
+                let vw = v + off_v;
+                let (p0, p1) = match axis {
+                    CylinderWrapAxis::Horizontal => {
+                        let (s, c) = (uw / r_nom).sin_cos();
+                        ([r0 * s, vw, r0 * c - r_nom], [r1 * s, vw, r1 * c - r_nom])
+                    }
+                    CylinderWrapAxis::Vertical => {
+                        let (s, c) = (vw / r_nom).sin_cos();
+                        ([uw, r0 * s, r0 * c - r_nom], [uw, r1 * s, r1 * c - r_nom])
+                    }
+                };
+                (local_frame.map_point(p0), local_frame.map_point(p1))
+            })
+        }
+        LabelConform::ConcaveCylinder { radius_mm, axis } => {
+            let r_nom = clamp_finite(radius_mm, 20.0, 1.0, 10_000.0);
+            let max_edge = (r_nom * 4.0_f32.to_radians()).clamp(0.35, 1.5);
+            let off_u = clamp_finite(offset_uv_mm[0], 0.0, -1000.0, 1000.0);
+            let off_v = clamp_finite(offset_uv_mm[1], 0.0, -1000.0, 1000.0);
+            let r1 = (r_nom - z1).max(0.1);
+            let r0 = (r_nom - z0).max(r1 + 0.05);
+            let polys = layout_text_polys_mm(text, font_bytes, text_opts)?;
+            let sub_polys: Vec<SubdividedPoly2D> = polys
+                .iter()
+                .map(|p| subdivide_poly2d(p, max_edge))
+                .collect();
+            extrude_subdivided_polys_mapped(&sub_polys, |[u, v]| {
+                let uw = u + off_u;
+                let vw = v + off_v;
+                let (p0, p1) = match axis {
+                    CylinderWrapAxis::Horizontal => {
+                        let (s, c) = (uw / r_nom).sin_cos();
+                        ([r0 * s, vw, r_nom - r0 * c], [r1 * s, vw, r_nom - r1 * c])
+                    }
+                    CylinderWrapAxis::Vertical => {
+                        let (s, c) = (vw / r_nom).sin_cos();
+                        ([uw, r0 * s, r_nom - r0 * c], [uw, r1 * s, r_nom - r1 * c])
+                    }
+                };
+                (local_frame.map_point(p0), local_frame.map_point(p1))
+            })
+        }
+        LabelConform::ProjectToSurface => {
+            let height_mm = clamp_finite(text_opts.height_mm, 5.0, 0.5, 500.0);
+            let max_edge = (height_mm * 0.12).clamp(0.35, 1.2);
+            let polys = layout_text_polys_mm(text, font_bytes, text_opts)?;
+            let sub_polys: Vec<SubdividedPoly2D> = polys
+                .iter()
+                .map(|p| subdivide_poly2d(p, max_edge))
+                .collect();
+
+            let mut min_u = f32::INFINITY;
+            let mut max_u = f32::NEG_INFINITY;
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for sp in &sub_polys {
+                for &[u, v] in &sp.verts {
+                    min_u = min_u.min(u);
+                    max_u = max_u.max(u);
+                    min_v = min_v.min(v);
+                    max_v = max_v.max(v);
+                }
+            }
+            let text_span = (max_u - min_u).max(max_v - min_v).max(4.0);
+            let extent = (Vec3::from_array(part_mesh.bounds[1])
+                - Vec3::from_array(part_mesh.bounds[0]))
+            .length()
+            .max(10.0);
+            let full_back = extent + 2.0;
+            let primary_back = match placement {
+                LabelPlacement::GlobalSide(_) => full_back,
+                LabelPlacement::PickedSurface { .. } => full_back.min(text_span.max(12.0)),
+            };
+
+            let bvh = MeshBvh::build(part_mesh);
+            let n_v = Vec3::from_array(local_frame.n_dir);
+            let ray_dir = (-n_v).to_array();
+
+            // Raycast every unique vertex once and record hits + coordinates for overhanging fallback.
+            let total_verts: usize = sub_polys.iter().map(|sp| sp.verts.len()).sum();
+            let mut elevations: Vec<Option<f32>> = Vec::with_capacity(total_verts);
+            let mut valid_samples: Vec<([f32; 2], f32)> = Vec::with_capacity(total_verts);
+
+            for sp in &sub_polys {
+                for &uv in &sp.verts {
+                    let base = Vec3::from_array(local_frame.map_point([uv[0], uv[1], 0.0]));
+                    let ray_origin = (base + n_v * primary_back).to_array();
+                    let hit = bvh
+                        .raycast(part_mesh, ray_origin, ray_dir, 1e-6, f32::MAX, None)
+                        .map(|(t, _)| primary_back - t)
+                        .or_else(|| {
+                            if (full_back - primary_back).abs() > 1e-3 {
+                                let far_origin = (base + n_v * full_back).to_array();
+                                bvh.raycast(part_mesh, far_origin, ray_dir, 1e-6, f32::MAX, None)
+                                    .map(|(t, _)| full_back - t)
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(h) = hit {
+                        valid_samples.push((uv, h));
+                    }
+                    elevations.push(hit);
+                }
+            }
+
+            // Fill any overhanging vertices using the nearest valid 2D sample so edges never spike.
+            let mut resolved_h: Vec<f32> = Vec::with_capacity(total_verts);
+            let mut idx = 0usize;
+            for sp in &sub_polys {
+                for &uv in &sp.verts {
+                    let h = if let Some(hit_h) = elevations.get(idx).copied().flatten() {
+                        hit_h
+                    } else if let Some((_, nearest_h)) = valid_samples.iter().min_by(|(a, _), (b, _)| {
+                        let da = (a[0] - uv[0]).powi(2) + (a[1] - uv[1]).powi(2);
+                        let db = (b[0] - uv[0]).powi(2) + (b[1] - uv[1]).powi(2);
+                        da.total_cmp(&db)
+                    }) {
+                        *nearest_h
+                    } else {
+                        0.0
+                    };
+                    resolved_h.push(h);
+                    idx += 1;
+                }
+            }
+
+            let mut cursor = 0usize;
+            extrude_subdivided_polys_mapped(&sub_polys, |uv| {
+                let h = resolved_h.get(cursor).copied().unwrap_or(0.0);
+                cursor += 1;
+                (
+                    local_frame.map_point([uv[0], uv[1], h + z0]),
+                    local_frame.map_point([uv[0], uv[1], h + z1]),
+                )
+            })
+        }
+    }
 }
 
 fn raycast_inward_to_surface(

@@ -464,7 +464,9 @@ impl NestCraftApp {
                 }
             }
 
-            let label_picking = self.label_ui.open && self.label_ui.placement_mode_idx == 1;
+            let label_cyl_picking = self.label_ui.open && self.label_ui.picking_arc_cylinder;
+            let label_picking = self.label_ui.open
+                && (self.label_ui.placement_mode_idx == 1 || label_cyl_picking);
             let label_active_iid = self.label_ui.active_target().map(|(id, _)| id);
             let sprue_picking = self.sprue_ui.open && self.sprue_ui.placement_mode_idx == 0;
             let sprue_active_iid = self.sprue_ui.target_instance_id;
@@ -556,7 +558,37 @@ impl NestCraftApp {
                 && let Some(pos) = resp.interact_pointer_pos()
             {
                 self.viewport_ctx_menu = None;
-                if label_picking {
+                if label_cyl_picking {
+                    if let Some(cyl) = viewport::pick_cylinder(
+                        &self.job,
+                        &self.camera,
+                        rect,
+                        pos,
+                        label_active_iid,
+                    ) {
+                        self.label_ui.cylinder_radius_mm = cyl.radius_mm.clamp(1.0, 5000.0);
+                        if self.label_ui.conform_mode_idx == 1 {
+                            self.label_ui.arc_cylinder_center_world = Some(cyl.world_center);
+                            self.label_ui.arc_cylinder_radius_mm = Some(cyl.radius_mm);
+                            self.label_ui.arc_center_at_anchor = true;
+                            self.label_ui.offset_uv_mm = [0.0, 0.0];
+                        }
+                        self.label_ui.picking_arc_cylinder = false;
+                        self.label_ui.show_preview = true;
+                        self.mark_dirty();
+                        self.status = format!(
+                            "Picked cylinder R = {:.2} mm at ({:.1}, {:.1}, {:.1}) mm",
+                            cyl.radius_mm,
+                            cyl.world_center[0],
+                            cyl.world_center[1],
+                            cyl.world_center[2]
+                        );
+                    } else {
+                        self.status =
+                            "No cylinder or circular rim detected there — click a cylindrical wall or circular edge."
+                                .to_owned();
+                    }
+                } else if label_picking {
                     if let Some(pick) = viewport::pick_face(&self.job, &self.camera, rect, pos, label_active_iid) {
                         self.label_ui.picked_world_point = Some(pick.world_point);
                         self.label_ui.picked_world_normal = Some(pick.world_normal);
