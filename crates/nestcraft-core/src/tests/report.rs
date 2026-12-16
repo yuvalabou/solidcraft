@@ -644,6 +644,7 @@ fn formula_template_and_custom_expression_eval_and_fallback() {
         build_qty: 10.0,
         hw: 1.0,
         labor: 2.0,
+        dims: 4.0,
     };
 
     assert!((FormulaTemplate::Standard.evaluate(&ctx) - 70.0).abs() < 1e-9);
