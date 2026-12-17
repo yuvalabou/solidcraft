@@ -143,4 +143,25 @@ fn to_html_contains_a4_css_escaped_fields_and_embedded_png() {
     assert!(html.contains("card-grid"));
     assert!(html.contains("parts-table"));
     assert!(!html.contains("Scope:"));
+    assert!(html.contains("Small part (&lt;25 mm)"));
+}
+
+#[test]
+fn small_part_hint_omitted_when_any_dimension_reaches_25mm() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("LargerBracket", box_mesh(25.0, 10.0, 10.0));
+    let tr = transform_from_translation_euler_deg([10.0, 10.0, 0.0], [0.0, 0.0, 0.0]);
+    let id1 = job.add_instance(pid, tr).expect("id1");
+
+    let mut selected = HashSet::new();
+    selected.insert(id1);
+
+    let sheet = CleaningSheet::collect(
+        &job,
+        &selected,
+        "Larger Job".to_owned(),
+        CleaningSheetConfig::default(),
+    );
+    let html = sheet.to_html();
+    assert!(!html.contains("Small part (&lt;25 mm)"));
 }

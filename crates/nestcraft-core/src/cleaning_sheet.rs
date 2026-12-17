@@ -374,6 +374,13 @@ impl CleaningSheet {
                 .iter()
                 .map(|b| format!("<span class=\"pill finish-pill\">{}</span>", escape_xml(b)))
                 .collect();
+            let is_small_part =
+                item.size_mm[0] < 25.0 && item.size_mm[1] < 25.0 && item.size_mm[2] < 25.0;
+            let small_part_html = if is_small_part {
+                "<span class=\"pill small-part-pill\" title=\"Bounding box under 25&times;25&times;25 mm &mdash; check carefully during depowdering/sifting\">&#9888; Small part (&lt;25 mm)</span>"
+            } else {
+                ""
+            };
             let notes_html = if item.shop_notes.is_empty() {
                 String::new()
             } else {
@@ -424,7 +431,7 @@ impl CleaningSheet {
                  <td class=\"thumb-cell{}\">{thumb_html}</td>\
                  <td class=\"name-cell\">\
                    <div class=\"part-title\">{color_dot}{name_esc} {id_hint}</div>\
-                   <div class=\"meta-row\">{group_html}{finish_pills_html}{vol_html}</div>\
+                   <div class=\"meta-row\">{group_html}{small_part_html}{finish_pills_html}{vol_html}</div>\
                    {notes_html}\
                  </td>\
                  {dims_td}\
@@ -461,7 +468,7 @@ impl CleaningSheet {
                    <div class=\"card-thumb{}\">{thumb_html}</div>\
                    <div class=\"card-body\">\
                      <div class=\"card-name\">{color_dot}{name_esc} {id_hint}</div>\
-                     <div class=\"meta-row\">{group_html}{finish_pills_html}</div>\
+                     <div class=\"meta-row\">{group_html}{small_part_html}{finish_pills_html}</div>\
                      {card_dims}\
                      {card_vol}\
                      {notes_html}\
@@ -679,6 +686,12 @@ impl CleaningSheet {
     border-color: #111827;\n\
     background: #f1f5f9;\n\
     color: #0f172a;\n\
+  }}\n\
+  .small-part-pill {{\n\
+    border-color: #b45309;\n\
+    background: #fef3c7;\n\
+    color: #92400e;\n\
+    font-weight: 700;\n\
   }}\n\
   .shop-note {{\n\
     margin-top: 3px;\n\
