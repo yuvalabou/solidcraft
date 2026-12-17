@@ -90,12 +90,14 @@ impl NestCraftApp {
             let hanger_studio = self.hanger_ui.open;
             let measure_studio = self.measure_ui.open;
             let edit_mesh_studio = self.edit_mesh_ui.open;
+            let move_face_studio = self.move_face_ui.open;
             let isolated_view = inspecting_errors
                 || label_studio
                 || sprue_studio
                 || hanger_studio
                 || measure_studio
-                || edit_mesh_studio;
+                || edit_mesh_studio
+                || move_face_studio;
             let gizmo = if !isolated_view && self.rotate_gizmo_open && self.align_face_target.is_none() && !self.zoom_rect_mode {
                 viewport::project_rotation_gizmo(&self.job, &self.selected_set, &self.camera, rect, z_only_gizmo)
             } else {
@@ -479,13 +481,35 @@ impl NestCraftApp {
             let hanger_active_iid = self.hanger_ui.target_instance_id;
             let split_picking = self.split_ui.open && self.split_ui.picking_face;
             let studio_picking = label_picking || sprue_picking || hanger_picking || split_picking;
-            if (studio_picking || measure_studio || edit_mesh_studio)
+            if (studio_picking || measure_studio || edit_mesh_studio || move_face_studio)
                 && !over_compass
                 && !over_view_bar
                 && !over_studio_hud
                 && resp.hovered()
             {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if move_face_studio
+                && !over_compass
+                && !over_view_bar
+                && !over_studio_hud
+                && self.compass_drag.at.is_none()
+            {
+                if let Some(pos) = resp.hover_pos() {
+                    let hit = viewport::pick_triangle(
+                        &self.job,
+                        &self.camera,
+                        rect,
+                        pos,
+                        self.move_face_ui.target_instance_id,
+                    );
+                    self.on_move_face_hover(
+                        hit.map(|(_, tri, _)| tri),
+                        hit.map(|(_, _, wp)| wp),
+                    );
+                } else {
+                    self.on_move_face_hover(None, None);
+                }
             }
             if edit_mesh_studio
                 && !over_compass
@@ -754,6 +778,18 @@ impl NestCraftApp {
                         self.edit_mesh_ui.target_instance_id,
                     ) {
                         self.on_edit_mesh_click(tri_idx, shift, ctrl);
+                    }
+                } else if move_face_studio {
+                    let (shift, ctrl) =
+                        ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.alt));
+                    if let Some((_, tri_idx, wp)) = viewport::pick_triangle(
+                        &self.job,
+                        &self.camera,
+                        rect,
+                        pos,
+                        self.move_face_ui.target_instance_id,
+                    ) {
+                        self.on_move_face_click(tri_idx, wp, shift, ctrl);
                     }
                 } else if self.firewall_ui.open {
                     if let Some(cand_id) = viewport::pick_firewall_candidate(

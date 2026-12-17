@@ -135,6 +135,7 @@ impl eframe::App for NestCraftApp {
         self.draw_shell_modal(&ctx);
         self.draw_z_comp_modal(&ctx);
         self.draw_edit_mesh_modal(&ctx);
+        self.draw_move_face_modal(&ctx);
         self.draw_split_modal(&ctx);
         self.draw_firewall_modal(&ctx);
         self.draw_color_picker_modal(&ctx);

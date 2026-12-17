@@ -587,6 +587,16 @@ fn detect_cylindrical_wall_patch(mesh: &TriMesh, hit_tri: usize) -> Option<Detec
         }
     }
 
+    fit_cylinder_to_patch(mesh, &welded_ids, &patch_tris, seed_n)
+}
+
+/// Fit a cylinder to a pre-collected smooth curved triangle patch.
+pub(crate) fn fit_cylinder_to_patch(
+    mesh: &TriMesh,
+    welded_ids: &[u32],
+    patch_tris: &[usize],
+    seed_n: Vec3,
+) -> Option<DetectedCylinder> {
     if patch_tris.len() < 4 {
         return None;
     }
@@ -597,7 +607,7 @@ fn detect_cylindrical_wall_patch(mesh: &TriMesh, hit_tri: usize) -> Option<Detec
     let mut unique_wverts: HashSet<u32> = HashSet::new();
     let mut patch_pts: Vec<[f32; 3]> = Vec::new();
 
-    for &ti in &patch_tris {
+    for &ti in patch_tris {
         let Some(&[a, b, c]) = mesh.indices.get(ti) else {
             continue;
         };

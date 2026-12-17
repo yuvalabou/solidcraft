@@ -64,7 +64,7 @@ Refined feature list and bug fixes for **NestCraft** (`crates/nestcraft-core` + 
 
 ## P3 — Large / Strategic Initiatives
 
-- [ ] 28. **Move Face for insert holes:** Add a **Move Face** tool with multi-hole selection to resize bores/bosses to standard threaded-insert table diameters.
+- [X] 28. **Move Face for insert holes (`crates/nestcraft-core/src/move_face.rs`, `apps/nestcraft/src/ui_modals/move_face.rs`):** Isolated Move Face studio with multi-hole selection (`Shift+Click`, `Select Same Ø`), threaded-insert pilot-hole presets (`M1.6`–`M8`, UNC/UNF), exact/radial offset, and planar face normal offset.
 - [ ] 29. **Per-machine licensing:** Add per-machine license binding to prevent unauthorized redistribution outside authorized computers.
 - [ ] 30. **SLA quoting system:** Dedicated quoting engine for SLA resin builds (resin volume, support material/removal, and post-cure/finishing pricing).
 

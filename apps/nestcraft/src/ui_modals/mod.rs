@@ -11,6 +11,7 @@ pub(crate) mod hanger;
 pub(crate) mod labels;
 mod library;
 pub(crate) mod measure;
+pub(crate) mod move_face;
 mod nest2d;
 mod nest3d;
 pub(crate) mod nest3d_profiler;

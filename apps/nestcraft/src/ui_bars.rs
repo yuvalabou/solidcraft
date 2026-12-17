@@ -703,6 +703,24 @@ impl NestCraftApp {
                                 }
                                 if icon_label_button(
                                     ui,
+                                    "Move Face",
+                                    "resize",
+                                    !self.job.instances.is_empty() && self.calc_task.is_none(),
+                                    self.move_face_ui.open,
+                                )
+                                .backing_on_hover_text(
+                                    "Isolate part and resize bores/bosses (insert presets) or offset planar faces",
+                                )
+                                .clicked()
+                                {
+                                    if self.move_face_ui.open {
+                                        self.close_active_studio();
+                                    } else {
+                                        self.open_move_face_dialog();
+                                    }
+                                }
+                                if icon_label_button(
+                                    ui,
                                     "Cut / Split",
                                     "resize",
                                     !self.job.instances.is_empty() && self.calc_task.is_none(),

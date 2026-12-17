@@ -25,6 +25,7 @@ pub mod manifold;
 pub mod measure;
 pub mod mesh_edit;
 pub mod model;
+pub mod move_face;
 pub mod nest2d;
 pub mod nest3d;
 pub mod primitives;

@@ -2151,6 +2151,52 @@ pub fn build_edit_mesh_highlight_scene(
     scene
 }
 
+/// Build an overlay [`GpuScene`] highlighting selected bores/bosses/faces in Move Face studio.
+pub fn build_move_face_highlight_scene(
+    transform: &Transform3x4,
+    mesh: &TriMesh,
+    selected: &std::collections::HashSet<usize>,
+    hovered: &std::collections::HashSet<usize>,
+    tokens: &Tokens,
+) -> GpuScene {
+    let mut scene = GpuScene::with_palette(Palette::default());
+    let sel_col = scene.color([52, 199, 120, 185]);
+    let hov_col = scene.color([tokens.accent.r(), tokens.accent.g(), tokens.accent.b(), 140]);
+    let m = transform;
+
+    let mut emit_tri = |ti: usize, col: PaletteIndex| {
+        let Some(&[i0, i1, i2]) = mesh.indices.get(ti) else {
+            return;
+        };
+        let (Some(&a), Some(&b), Some(&c)) = (
+            mesh.positions.get(i0 as usize),
+            mesh.positions.get(i1 as usize),
+            mesh.positions.get(i2 as usize),
+        ) else {
+            return;
+        };
+        let ln = mesh.tri_normals.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
+        let wn = [
+            m[0][0] * ln[0] + m[0][1] * ln[1] + m[0][2] * ln[2],
+            m[1][0] * ln[0] + m[1][1] * ln[1] + m[1][2] * ln[2],
+            m[2][0] * ln[0] + m[2][1] * ln[1] + m[2][2] * ln[2],
+        ];
+        scene.hover_face_tri(transform_point(m, a), wn, col);
+        scene.hover_face_tri(transform_point(m, b), wn, col);
+        scene.hover_face_tri(transform_point(m, c), wn, col);
+    };
+
+    for &ti in selected {
+        emit_tri(ti, sel_col);
+    }
+    for &ti in hovered {
+        if !selected.contains(&ti) {
+            emit_tri(ti, hov_col);
+        }
+    }
+    scene
+}
+
 /// Draw a 3-axis lifted crosshair marker centered at `p` with half-arm `arm`.
 fn draw_lifted_crosshair(
     scene: &mut GpuScene,
@@ -2777,20 +2823,23 @@ pub fn project_rotation_gizmo(
     })
 }
 
+pub(crate) fn inverse_transform_point(m: &Transform3x4, p: [f32; 3]) -> [f32; 3] {
+    let dx = p[0] - m[0][3];
+    let dy = p[1] - m[1][3];
+    let dz = p[2] - m[2][3];
+    [
+        m[0][0] * dx + m[1][0] * dy + m[2][0] * dz,
+        m[0][1] * dx + m[1][1] * dy + m[2][1] * dz,
+        m[0][2] * dx + m[1][2] * dy + m[2][2] * dz,
+    ]
+}
+
 fn inverse_transform_ray(
     m: &Transform3x4,
     origin: [f32; 3],
     dir: [f32; 3],
 ) -> ([f32; 3], [f32; 3]) {
-    let dx = origin[0] - m[0][3];
-    let dy = origin[1] - m[1][3];
-    let dz = origin[2] - m[2][3];
-    // Transpose of orthonormal 3x3 rotation part
-    let local_o = [
-        m[0][0] * dx + m[1][0] * dy + m[2][0] * dz,
-        m[0][1] * dx + m[1][1] * dy + m[2][1] * dz,
-        m[0][2] * dx + m[1][2] * dy + m[2][2] * dz,
-    ];
+    let local_o = inverse_transform_point(m, origin);
     let local_d = [
         m[0][0] * dir[0] + m[1][0] * dir[1] + m[2][0] * dir[2],
         m[0][1] * dir[0] + m[1][1] * dir[1] + m[2][1] * dir[2],
