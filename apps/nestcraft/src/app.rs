@@ -765,6 +765,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) boolean_ui: crate::ui_modals::boolean::BooleanUiState,
     pub(crate) shell_ui: crate::ui_modals::shell::ShellUiState,
     pub(crate) z_comp_ui: crate::ui_modals::compensate::ZCompUiState,
+    pub(crate) edit_mesh_ui: crate::ui_modals::edit_mesh::EditMeshUiState,
     pub(crate) split_ui: crate::ui_modals::split::SplitUiState,
     pub(crate) firewall_ui: crate::ui_modals::firewall::FirewallDialogState,
     pub(crate) color_picker: ColorPickerState,
@@ -1542,6 +1543,7 @@ impl NestCraftApp {
             boolean_ui: crate::ui_modals::boolean::BooleanUiState::default(),
             shell_ui: crate::ui_modals::shell::ShellUiState::default(),
             z_comp_ui: crate::ui_modals::compensate::ZCompUiState::default(),
+            edit_mesh_ui: crate::ui_modals::edit_mesh::EditMeshUiState::default(),
             split_ui: crate::ui_modals::split::SplitUiState::default(),
             firewall_ui: crate::ui_modals::firewall::FirewallDialogState::default(),
             color_picker: ColorPickerState::default(),
@@ -2100,6 +2102,12 @@ impl NestCraftApp {
     fn clear_active_studio_state(&mut self) {
         self.error_inspect = None;
         self.label_ui.open = false;
+        self.edit_mesh_ui.open = false;
+        self.edit_mesh_ui.selected_tris.clear();
+        self.edit_mesh_ui.hovered_tri = None;
+        self.edit_mesh_ui.box_drag_start = None;
+        self.edit_mesh_ui.box_drag_current = None;
+        self.edit_mesh_ui.adjacency = None;
         self.sprue_ui.open = false;
         self.sprue_ui.cached_preview = None;
         self.hanger_ui.open = false;
@@ -2118,6 +2126,7 @@ impl NestCraftApp {
     pub(crate) fn close_active_studio(&mut self) {
         let was_open = self.error_inspect.is_some()
             || self.label_ui.open
+            || self.edit_mesh_ui.open
             || self.sprue_ui.open
             || self.hanger_ui.open
             || self.measure_ui.open;
@@ -3527,6 +3536,7 @@ impl NestCraftApp {
             || self.boolean_ui.open
             || self.shell_ui.open
             || self.z_comp_ui.open
+            || self.edit_mesh_ui.open
             || self.split_ui.open
             || self.firewall_ui.open
             || self.library.open
@@ -5874,6 +5884,18 @@ impl NestCraftApp {
                 &tokens,
                 &mut self.scene_cache,
                 insp.xray_edges,
+            )
+        } else if self.edit_mesh_ui.open
+            && let Some(active_iid) = self.edit_mesh_ui.target_instance_id
+            && let Some(inst) = self.job.instances.iter().find(|i| i.id == active_iid).cloned()
+            && let Some(proto) = self.job.part(inst.part_id).cloned()
+        {
+            viewport::build_edit_mesh_studio_scene(
+                &proto,
+                inst.transform,
+                inst.color,
+                &tokens,
+                &mut self.scene_cache,
             )
         } else if self.label_ui.open
             && let Some((active_iid, batch_idx)) = self.label_ui.active_target()

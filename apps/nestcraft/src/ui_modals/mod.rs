@@ -3,6 +3,7 @@
 pub(crate) mod boolean;
 mod cleaning_sheet;
 pub(crate) mod compensate;
+pub(crate) mod edit_mesh;
 mod failed_print;
 pub(crate) mod firewall;
 mod gravity_settle;

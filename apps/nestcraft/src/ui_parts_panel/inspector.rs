@@ -256,6 +256,10 @@ impl NestCraftApp {
                     new_locked = Some(!locked);
                 }
 
+                if button(ui, "Edit Mesh...", Button::Small).clicked() {
+                    self.open_edit_mesh_dialog();
+                }
+
                 status_line(
                     ui,
                     if !above_floor {

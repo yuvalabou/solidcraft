@@ -23,6 +23,7 @@ pub mod io;
 pub mod label;
 pub mod manifold;
 pub mod measure;
+pub mod mesh_edit;
 pub mod model;
 pub mod nest2d;
 pub mod nest3d;

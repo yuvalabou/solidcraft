@@ -89,8 +89,13 @@ impl NestCraftApp {
             let sprue_studio = self.sprue_ui.open;
             let hanger_studio = self.hanger_ui.open;
             let measure_studio = self.measure_ui.open;
-            let isolated_view =
-                inspecting_errors || label_studio || sprue_studio || hanger_studio || measure_studio;
+            let edit_mesh_studio = self.edit_mesh_ui.open;
+            let isolated_view = inspecting_errors
+                || label_studio
+                || sprue_studio
+                || hanger_studio
+                || measure_studio
+                || edit_mesh_studio;
             let gizmo = if !isolated_view && self.rotate_gizmo_open && self.align_face_target.is_none() && !self.zoom_rect_mode {
                 viewport::project_rotation_gizmo(&self.job, &self.selected_set, &self.camera, rect, z_only_gizmo)
             } else {
@@ -474,13 +479,118 @@ impl NestCraftApp {
             let hanger_active_iid = self.hanger_ui.target_instance_id;
             let split_picking = self.split_ui.open && self.split_ui.picking_face;
             let studio_picking = label_picking || sprue_picking || hanger_picking || split_picking;
-            if (studio_picking || measure_studio)
+            if (studio_picking || measure_studio || edit_mesh_studio)
                 && !over_compass
                 && !over_view_bar
                 && !over_studio_hud
                 && resp.hovered()
             {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if edit_mesh_studio
+                && !over_compass
+                && !over_view_bar
+                && !over_studio_hud
+                && self.compass_drag.at.is_none()
+            {
+                use crate::ui_modals::edit_mesh::EditMeshSelectMode;
+                let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.alt));
+                if let Some(pos) = resp.hover_pos() {
+                    if self.edit_mesh_ui.mode == EditMeshSelectMode::Brush {
+                        ui.painter().circle_stroke(
+                            pos,
+                            self.edit_mesh_ui.brush_radius_px,
+                            egui::Stroke::new(1.5, t.accent),
+                        );
+                    }
+                    let new_hov = viewport::pick_triangle(
+                        &self.job,
+                        &self.camera,
+                        rect,
+                        pos,
+                        self.edit_mesh_ui.target_instance_id,
+                    )
+                    .map(|(_, tri, _)| tri);
+                    if self.edit_mesh_ui.hovered_tri != new_hov {
+                        self.edit_mesh_ui.hovered_tri = new_hov;
+                        self.refresh_edit_mesh_highlight();
+                    }
+                } else if self.edit_mesh_ui.hovered_tri.is_some() {
+                    self.edit_mesh_ui.hovered_tri = None;
+                    self.refresh_edit_mesh_highlight();
+                }
+
+                if self.edit_mesh_ui.mode == EditMeshSelectMode::Brush
+                    && resp.dragged_by(egui::PointerButton::Primary)
+                    && let Some(pos) = resp.interact_pointer_pos()
+                    && let Some(iid) = self.edit_mesh_ui.target_instance_id
+                {
+                    let tris = viewport::select_triangles_in_brush(
+                        &self.job,
+                        &self.camera,
+                        rect,
+                        pos,
+                        self.edit_mesh_ui.brush_radius_px,
+                        iid,
+                    );
+                    if !tris.is_empty() {
+                        let set: std::collections::HashSet<usize> = tris.into_iter().collect();
+                        self.apply_edit_mesh_picked_set(&set, !ctrl, ctrl);
+                    }
+                } else if self.edit_mesh_ui.mode == EditMeshSelectMode::Box {
+                    if resp.drag_started_by(egui::PointerButton::Primary)
+                        && let Some(pos) = resp.interact_pointer_pos()
+                    {
+                        self.edit_mesh_ui.box_drag_start = Some(pos);
+                        self.edit_mesh_ui.box_drag_current = Some(pos);
+                    }
+                    if resp.dragged_by(egui::PointerButton::Primary)
+                        && let Some(pos) = resp.interact_pointer_pos()
+                    {
+                        self.edit_mesh_ui.box_drag_current = Some(pos);
+                    }
+                    if let (Some(a), Some(b)) =
+                        (self.edit_mesh_ui.box_drag_start, self.edit_mesh_ui.box_drag_current)
+                    {
+                        let box_rect = egui::Rect::from_two_pos(a, b);
+                        ui.painter().rect_filled(
+                            box_rect,
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(
+                                t.accent.r(),
+                                t.accent.g(),
+                                t.accent.b(),
+                                32,
+                            ),
+                        );
+                        ui.painter().rect_stroke(
+                            box_rect,
+                            0.0,
+                            egui::Stroke::new(1.5, t.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                        if let (Some(a), Some(b), Some(iid)) = (
+                            self.edit_mesh_ui.box_drag_start.take(),
+                            self.edit_mesh_ui.box_drag_current.take(),
+                            self.edit_mesh_ui.target_instance_id,
+                        ) {
+                            let box_rect = egui::Rect::from_two_pos(a, b);
+                            if box_rect.width() >= 4.0 || box_rect.height() >= 4.0 {
+                                let tris = viewport::select_triangles_in_screen_rect(
+                                    &self.job,
+                                    &self.camera,
+                                    rect,
+                                    box_rect,
+                                    iid,
+                                );
+                                let set: std::collections::HashSet<usize> = tris.into_iter().collect();
+                                self.apply_edit_mesh_picked_set(&set, shift, ctrl);
+                            }
+                        }
+                    }
+                }
             }
             if measure_studio
                 && !over_compass
@@ -632,6 +742,18 @@ impl NestCraftApp {
                         viewport::pick_measure_snap(&self.job, &self.camera, rect, pos, &self.measure_ui)
                     {
                         self.on_measure_click(snap);
+                    }
+                } else if edit_mesh_studio {
+                    let (shift, ctrl) =
+                        ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.alt));
+                    if let Some((_, tri_idx, _)) = viewport::pick_triangle(
+                        &self.job,
+                        &self.camera,
+                        rect,
+                        pos,
+                        self.edit_mesh_ui.target_instance_id,
+                    ) {
+                        self.on_edit_mesh_click(tri_idx, shift, ctrl);
                     }
                 } else if self.firewall_ui.open {
                     if let Some(cand_id) = viewport::pick_firewall_candidate(

@@ -908,6 +908,16 @@ struct BoundaryHalfEdge {
 
 /// Pass 5: Trace boundary loops (with pinch-vertex decomposition) and triangulate holes.
 fn fill_holes(positions: &mut Vec<[f32; 3]>, indices: &mut Vec<[u32; 3]>) -> usize {
+    fill_holes_with_limit(positions, indices, MAX_HOLE_LOOP_VERTS)
+}
+
+/// Trace boundary loops (with pinch-vertex decomposition) and triangulate holes up to
+/// `max_loop_verts` vertices per loop.
+pub(crate) fn fill_holes_with_limit(
+    positions: &mut Vec<[f32; 3]>,
+    indices: &mut Vec<[u32; 3]>,
+    max_loop_verts: usize,
+) -> usize {
     if indices.is_empty() {
         return 0;
     }
@@ -1020,7 +1030,7 @@ fn fill_holes(positions: &mut Vec<[f32; 3]>, indices: &mut Vec<[u32; 3]>) -> usi
 
     let mut total_added = 0_usize;
     for (loop_verts, loop_normals) in loops {
-        if loop_verts.len() < 3 || loop_verts.len() > MAX_HOLE_LOOP_VERTS {
+        if loop_verts.len() < 3 || loop_verts.len() > max_loop_verts {
             continue;
         }
         if let Some((patch_tris, new_edges, maybe_centroid)) =
@@ -1436,7 +1446,7 @@ fn fix_shell_orientation(positions: &[[f32; 3]], indices: &mut [[u32; 3]]) -> us
 }
 
 /// Pass 7: Prune unreferenced vertices and remap indices densely.
-fn compact_mesh(positions: &[[f32; 3]], indices: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+pub(crate) fn compact_mesh(positions: &[[f32; 3]], indices: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     let mut vert_map: HashMap<u32, u32> = HashMap::with_capacity(positions.len());
     let mut out_positions: Vec<[f32; 3]> = Vec::with_capacity(positions.len());
     let mut out_indices: Vec<[u32; 3]> = Vec::with_capacity(indices.len());

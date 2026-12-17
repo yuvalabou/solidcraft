@@ -781,6 +781,35 @@ pub fn build_label_studio_scene(
     scene
 }
 
+/// Build an isolated-part studio scene for Edit Mesh mode (same framing/triad as Label Studio).
+pub fn build_edit_mesh_studio_scene(
+    proto: &PartPrototype,
+    transform: Transform3x4,
+    part_color: Option<[u8; 3]>,
+    tokens: &Tokens,
+    cache: &mut SceneCache,
+) -> GpuScene {
+    let mut scene = GpuScene::with_palette(Palette::default());
+    let fill_rgba = part_color
+        .map(|[r, g, b]| [r, g, b, 255])
+        .unwrap_or([186, 196, 210, 255]);
+    let part_col = pbr_part_color(&mut scene, fill_rgba);
+
+    let tris = cache.part_tris(proto.id, &proto.mesh);
+    scene.instanced.push(single_instance_mesh(
+        u64::from(proto.id.0),
+        tris,
+        InstanceLook::Pbr,
+        false,
+        transform,
+        part_col,
+    ));
+
+    let wb = proto.mesh.world_bounds(&transform);
+    draw_studio_bounds_and_triad(&mut scene, wb, tokens, 0.22, (6.0, 45.0), 2.5);
+    scene
+}
+
 pub fn build_sprue_studio_scene(
     proto: &PartPrototype,
     primary_transform: Transform3x4,
@@ -1933,6 +1962,191 @@ pub fn build_face_highlight_scene(pick: &FacePick, tokens: &Tokens) -> GpuScene 
         scene.hover_face_tri(a, pick.world_normal, col);
         scene.hover_face_tri(b, pick.world_normal, col);
         scene.hover_face_tri(c, pick.world_normal, col);
+    }
+    scene
+}
+
+/// Pick the closest triangle index on `filter_instance` under `pointer`.
+pub fn pick_triangle(
+    job: &BuildJob,
+    cam: &Camera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    filter_instance: Option<InstanceId>,
+) -> Option<(InstanceId, usize, [f32; 3])> {
+    let (ray_origin, ray_dir) = screen_ray(cam, rect, pointer)?;
+    let (hit_t, inst_id, hit_tri) =
+        ray_pick_instance_tri(job, ray_origin, ray_dir, filter_instance)?;
+    let inst = job.instances.iter().find(|i| i.id == inst_id)?;
+    let (local_origin, local_dir) = inverse_transform_ray(&inst.transform, ray_origin, ray_dir);
+    let local_hit = [
+        local_origin[0] + local_dir[0] * hit_t,
+        local_origin[1] + local_dir[1] * hit_t,
+        local_origin[2] + local_dir[2] * hit_t,
+    ];
+    Some((inst_id, hit_tri, transform_point(&inst.transform, local_hit)))
+}
+
+/// Collect front-facing triangles of `inst_id` whose projected centroids lie inside `sel_rect`.
+pub fn select_triangles_in_screen_rect(
+    job: &BuildJob,
+    cam: &Camera,
+    rect: egui::Rect,
+    sel_rect: egui::Rect,
+    inst_id: InstanceId,
+) -> Vec<usize> {
+    let Some(inst) = job.instances.iter().find(|i| i.id == inst_id) else {
+        return Vec::new();
+    };
+    let Some(proto) = job.part(inst.part_id) else {
+        return Vec::new();
+    };
+    let eye = cam.eye();
+    let eye_pos = [eye.x as f32, eye.y as f32, eye.z as f32];
+    let m = &inst.transform;
+    let mut out = Vec::new();
+    for (ti, &[i0, i1, i2]) in proto.mesh.indices.iter().enumerate() {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            proto.mesh.positions.get(i0 as usize),
+            proto.mesh.positions.get(i1 as usize),
+            proto.mesh.positions.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let wa = transform_point(m, a);
+        let wb = transform_point(m, b);
+        let wc = transform_point(m, c);
+        let center = [
+            (wa[0] + wb[0] + wc[0]) / 3.0,
+            (wa[1] + wb[1] + wc[1]) / 3.0,
+            (wa[2] + wb[2] + wc[2]) / 3.0,
+        ];
+        let ln = proto.mesh.tri_normals.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
+        let wn = [
+            m[0][0] * ln[0] + m[0][1] * ln[1] + m[0][2] * ln[2],
+            m[1][0] * ln[0] + m[1][1] * ln[1] + m[1][2] * ln[2],
+            m[2][0] * ln[0] + m[2][1] * ln[1] + m[2][2] * ln[2],
+        ];
+        let to_eye = [
+            eye_pos[0] - center[0],
+            eye_pos[1] - center[1],
+            eye_pos[2] - center[2],
+        ];
+        if wn[0] * to_eye[0] + wn[1] * to_eye[1] + wn[2] * to_eye[2] <= 0.0 {
+            continue;
+        }
+        if let Some(sp) = project_world_to_screen(job, cam, rect, center)
+            && sel_rect.contains(sp)
+        {
+            out.push(ti);
+        }
+    }
+    out
+}
+
+/// Collect front-facing triangles of `inst_id` whose projected centroids are within `radius_px`
+/// of `pointer`.
+pub fn select_triangles_in_brush(
+    job: &BuildJob,
+    cam: &Camera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    radius_px: f32,
+    inst_id: InstanceId,
+) -> Vec<usize> {
+    let Some(inst) = job.instances.iter().find(|i| i.id == inst_id) else {
+        return Vec::new();
+    };
+    let Some(proto) = job.part(inst.part_id) else {
+        return Vec::new();
+    };
+    let eye = cam.eye();
+    let eye_pos = [eye.x as f32, eye.y as f32, eye.z as f32];
+    let m = &inst.transform;
+    let r_sq = radius_px * radius_px;
+    let mut out = Vec::new();
+    for (ti, &[i0, i1, i2]) in proto.mesh.indices.iter().enumerate() {
+        let (Some(&a), Some(&b), Some(&c)) = (
+            proto.mesh.positions.get(i0 as usize),
+            proto.mesh.positions.get(i1 as usize),
+            proto.mesh.positions.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let wa = transform_point(m, a);
+        let wb = transform_point(m, b);
+        let wc = transform_point(m, c);
+        let center = [
+            (wa[0] + wb[0] + wc[0]) / 3.0,
+            (wa[1] + wb[1] + wc[1]) / 3.0,
+            (wa[2] + wb[2] + wc[2]) / 3.0,
+        ];
+        let ln = proto.mesh.tri_normals.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
+        let wn = [
+            m[0][0] * ln[0] + m[0][1] * ln[1] + m[0][2] * ln[2],
+            m[1][0] * ln[0] + m[1][1] * ln[1] + m[1][2] * ln[2],
+            m[2][0] * ln[0] + m[2][1] * ln[1] + m[2][2] * ln[2],
+        ];
+        let to_eye = [
+            eye_pos[0] - center[0],
+            eye_pos[1] - center[1],
+            eye_pos[2] - center[2],
+        ];
+        if wn[0] * to_eye[0] + wn[1] * to_eye[1] + wn[2] * to_eye[2] <= 0.0 {
+            continue;
+        }
+        if let Some(sp) = project_world_to_screen(job, cam, rect, center)
+            && sp.distance_sq(pointer) <= r_sq
+        {
+            out.push(ti);
+        }
+    }
+    out
+}
+
+/// Build an overlay [`GpuScene`] highlighting selected (red-orange) and hovered (accent)
+/// triangles for Edit Mesh mode.
+pub fn build_edit_mesh_highlight_scene(
+    transform: &Transform3x4,
+    mesh: &TriMesh,
+    selected: &std::collections::HashSet<usize>,
+    hovered: Option<usize>,
+    tokens: &Tokens,
+) -> GpuScene {
+    let mut scene = GpuScene::with_palette(Palette::default());
+    let sel_col = scene.color([238, 72, 72, 190]);
+    let hov_col = scene.color([tokens.accent.r(), tokens.accent.g(), tokens.accent.b(), 150]);
+    let m = transform;
+
+    let mut emit_tri = |ti: usize, col: PaletteIndex| {
+        let Some(&[i0, i1, i2]) = mesh.indices.get(ti) else {
+            return;
+        };
+        let (Some(&a), Some(&b), Some(&c)) = (
+            mesh.positions.get(i0 as usize),
+            mesh.positions.get(i1 as usize),
+            mesh.positions.get(i2 as usize),
+        ) else {
+            return;
+        };
+        let ln = mesh.tri_normals.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
+        let wn = [
+            m[0][0] * ln[0] + m[0][1] * ln[1] + m[0][2] * ln[2],
+            m[1][0] * ln[0] + m[1][1] * ln[1] + m[1][2] * ln[2],
+            m[2][0] * ln[0] + m[2][1] * ln[1] + m[2][2] * ln[2],
+        ];
+        scene.hover_face_tri(transform_point(m, a), wn, col);
+        scene.hover_face_tri(transform_point(m, b), wn, col);
+        scene.hover_face_tri(transform_point(m, c), wn, col);
+    };
+
+    for &ti in selected {
+        emit_tri(ti, sel_col);
+    }
+    if let Some(hti) = hovered
+        && !selected.contains(&hti)
+    {
+        emit_tri(hti, hov_col);
     }
     scene
 }

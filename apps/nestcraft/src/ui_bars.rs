@@ -685,6 +685,24 @@ impl NestCraftApp {
                                 }
                                 if icon_label_button(
                                     ui,
+                                    "Edit Mesh",
+                                    "sls_hollow",
+                                    !self.job.instances.is_empty() && self.calc_task.is_none(),
+                                    self.edit_mesh_ui.open,
+                                )
+                                .backing_on_hover_text(
+                                    "Isolate part, select customer letters/marks, and delete + heal the face",
+                                )
+                                .clicked()
+                                {
+                                    if self.edit_mesh_ui.open {
+                                        self.close_active_studio();
+                                    } else {
+                                        self.open_edit_mesh_dialog();
+                                    }
+                                }
+                                if icon_label_button(
+                                    ui,
                                     "Cut / Split",
                                     "resize",
                                     !self.job.instances.is_empty() && self.calc_task.is_none(),

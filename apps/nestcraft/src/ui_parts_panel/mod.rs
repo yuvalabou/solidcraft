@@ -71,6 +71,7 @@ pub(crate) enum InstanceContextAction {
     AlignFace(InstanceId),
     MinBboxOrientation(InstanceId),
     OpenSplit(InstanceId),
+    OpenEditMesh(InstanceId),
     OpenMeasure(InstanceId),
     ShellsToParts(InstanceId),
     RepairMesh(PartId),
@@ -214,6 +215,9 @@ pub(crate) fn draw_shared_instance_context_menu(
         }
         if icon_label_button(ui, "Cut / Split...", "resize", true, false).clicked() {
             emit(ui, InstanceContextAction::OpenSplit(info.id));
+        }
+        if icon_label_button(ui, "Edit Mesh...", "sls_hollow", true, false).clicked() {
+            emit(ui, InstanceContextAction::OpenEditMesh(info.id));
         }
         if info.from_viewport
             && icon_label_button(ui, "Measure...", "resize", true, false).clicked()
@@ -618,6 +622,10 @@ impl NestCraftApp {
             InstanceContextAction::OpenSplit(id) => {
                 self.ensure_instance_selected(id);
                 self.open_split_dialog();
+            }
+            InstanceContextAction::OpenEditMesh(id) => {
+                self.ensure_instance_selected(id);
+                self.open_edit_mesh_dialog();
             }
             InstanceContextAction::OpenMeasure(id) => {
                 self.ensure_instance_selected(id);
