@@ -821,41 +821,316 @@ impl NestCraftApp {
                     if !self.selected_set.contains(&iid) {
                         self.select_instance(Some(iid));
                     }
-                    self.viewport_ctx_menu = Some(iid);
+                    self.viewport_ctx_menu =
+                        Some(crate::app::ViewportContextTarget::Part(iid));
+                } else if viewport::pick_no_build_zone(&self.job, &self.camera, rect, pos) {
+                    self.viewport_ctx_menu =
+                        Some(crate::app::ViewportContextTarget::NoBuildZone);
                 } else {
-                    self.viewport_ctx_menu = None;
+                    self.viewport_ctx_menu =
+                        Some(crate::app::ViewportContextTarget::EmptySpace);
                 }
             }
 
-            if let Some(ctx_id) = self.viewport_ctx_menu {
-                let target_inst = self
-                    .job
-                    .instances
-                    .iter()
-                    .find(|i| i.id == ctx_id)
-                    .or_else(|| {
-                        self.selected
-                            .and_then(|id| self.job.instances.iter().find(|i| i.id == id))
-                    });
-                if let Some(inst) = target_inst {
-                    let info = InstanceContextMenuInfo {
-                        id: inst.id,
-                        part_id: inst.part_id,
-                        hidden: inst.hidden,
-                        transparent: inst.transparent,
-                        locked: inst.locked,
-                        in_group: self
+            if let Some(ctx_target) = self.viewport_ctx_menu {
+                match ctx_target {
+                    crate::app::ViewportContextTarget::Part(ctx_id) => {
+                        let target_inst = self
                             .job
                             .instances
                             .iter()
-                            .any(|i| self.selected_set.contains(&i.id) && i.group_id.is_some()),
-                        is_selected: true,
-                        selected_count: self.selected_set.len(),
-                        from_viewport: true,
-                    };
-                    if let Some(action) = draw_shared_instance_context_menu(ctx, &resp, info, &self.job.groups) {
-                        self.viewport_ctx_menu = None;
-                        self.apply_instance_context_action(action);
+                            .find(|i| i.id == ctx_id)
+                            .or_else(|| {
+                                self.selected
+                                    .and_then(|id| self.job.instances.iter().find(|i| i.id == id))
+                            });
+                        if let Some(inst) = target_inst {
+                            let info = InstanceContextMenuInfo {
+                                id: inst.id,
+                                part_id: inst.part_id,
+                                hidden: inst.hidden,
+                                transparent: inst.transparent,
+                                locked: inst.locked,
+                                in_group: self.job.instances.iter().any(|i| {
+                                    self.selected_set.contains(&i.id) && i.group_id.is_some()
+                                }),
+                                is_selected: true,
+                                selected_count: self.selected_set.len(),
+                                from_viewport: true,
+                            };
+                            if let Some(action) =
+                                draw_shared_instance_context_menu(ctx, &resp, info, &self.job.groups)
+                            {
+                                self.viewport_ctx_menu = None;
+                                self.apply_instance_context_action(action);
+                            }
+                        }
+                    }
+                    crate::app::ViewportContextTarget::NoBuildZone => {
+                        enum NbzMenuAction {
+                            ToggleEdit,
+                            ToggleVisible,
+                            ToggleEnabled,
+                            ToggleLocked,
+                            Clear,
+                            ZoomAll,
+                            Import,
+                        }
+                        let mut nbz_act: Option<NbzMenuAction> = None;
+                        let nbz_meta = self
+                            .job
+                            .no_build_zone
+                            .as_ref()
+                            .map(|z| (z.visible, z.enabled, z.locked));
+                        let nbz_editing = self.nbz_editing;
+                        egui::Popup::context_menu(&resp).show(|ui| {
+                            ui.label(egui::RichText::new("No-Build Zone").strong());
+                            ui.separator();
+                            if let Some((vis, en, locked)) = nbz_meta {
+                                let edit_lbl = if nbz_editing {
+                                    "Finish Editing in Viewport"
+                                } else {
+                                    "Edit in Viewport"
+                                };
+                                if ui.button(edit_lbl).clicked() {
+                                    nbz_act = Some(NbzMenuAction::ToggleEdit);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if vis {
+                                        "Hide No-Build Zone"
+                                    } else {
+                                        "Show No-Build Zone"
+                                    })
+                                    .clicked()
+                                {
+                                    nbz_act = Some(NbzMenuAction::ToggleVisible);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if en {
+                                        "Disable Keep-Out"
+                                    } else {
+                                        "Enable Keep-Out"
+                                    })
+                                    .clicked()
+                                {
+                                    nbz_act = Some(NbzMenuAction::ToggleEnabled);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if locked {
+                                        "Unlock Dragging"
+                                    } else {
+                                        "Lock Dragging"
+                                    })
+                                    .clicked()
+                                {
+                                    nbz_act = Some(NbzMenuAction::ToggleLocked);
+                                    ui.close();
+                                }
+                                if ui.button("Clear No-Build Zone").clicked() {
+                                    nbz_act = Some(NbzMenuAction::Clear);
+                                    ui.close();
+                                }
+                                ui.separator();
+                            }
+                            if ui.button("Import Parts...").clicked() {
+                                nbz_act = Some(NbzMenuAction::Import);
+                                ui.close();
+                            }
+                            if ui.button("Zoom All").clicked() {
+                                nbz_act = Some(NbzMenuAction::ZoomAll);
+                                ui.close();
+                            }
+                        });
+                        if let Some(act) = nbz_act {
+                            self.viewport_ctx_menu = None;
+                            match act {
+                                NbzMenuAction::ToggleEdit => {
+                                    self.nbz_editing = !self.nbz_editing;
+                                }
+                                NbzMenuAction::ToggleVisible => {
+                                    if let Some(z) = &mut self.job.no_build_zone {
+                                        z.visible = !z.visible;
+                                    }
+                                    self.persist_no_build_zone();
+                                    self.mark_dirty();
+                                }
+                                NbzMenuAction::ToggleEnabled => {
+                                    if let Some(z) = &mut self.job.no_build_zone {
+                                        z.enabled = !z.enabled;
+                                    }
+                                    self.persist_no_build_zone();
+                                    self.mark_dirty();
+                                }
+                                NbzMenuAction::ToggleLocked => {
+                                    if let Some(z) = &mut self.job.no_build_zone {
+                                        z.locked = !z.locked;
+                                    }
+                                    self.persist_no_build_zone();
+                                }
+                                NbzMenuAction::Clear => {
+                                    self.clear_no_build_zone();
+                                    self.nbz_editing = false;
+                                }
+                                NbzMenuAction::ZoomAll => self.zoom_to_all(),
+                                NbzMenuAction::Import => {
+                                    if let Some(paths) = rfd::FileDialog::new()
+                                        .add_filter("3D Mesh", &["stl", "STL", "3mf", "3MF", "nestc"])
+                                        .pick_files()
+                                    {
+                                        self.start_import_files(paths, ctx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    crate::app::ViewportContextTarget::EmptySpace => {
+                        enum EmptyMenuAction {
+                            Import,
+                            SelectAll,
+                            ClearSelection,
+                            Nest2d,
+                            Nest3d,
+                            ZoomAll,
+                            ZoomPlatform,
+                            ViewIso,
+                            ViewTop,
+                            ViewFront,
+                            ToggleNbzVisible,
+                            Undo,
+                            Redo,
+                        }
+                        let mut empty_act: Option<EmptyMenuAction> = None;
+                        let has_parts = !self.job.instances.is_empty();
+                        let has_sel = !self.selected_set.is_empty();
+                        let nbz_vis = self.job.no_build_zone.as_ref().map(|z| z.visible);
+                        let can_undo = !self.undo_stack.is_empty();
+                        let can_redo = !self.redo_stack.is_empty();
+                        egui::Popup::context_menu(&resp).show(|ui| {
+                            if ui.button("Import Parts...").clicked() {
+                                empty_act = Some(EmptyMenuAction::Import);
+                                ui.close();
+                            }
+                            if has_parts && ui.button("Select All (Ctrl+A)").clicked() {
+                                empty_act = Some(EmptyMenuAction::SelectAll);
+                                ui.close();
+                            }
+                            if has_sel && ui.button("Clear Selection (Esc)").clicked() {
+                                empty_act = Some(EmptyMenuAction::ClearSelection);
+                                ui.close();
+                            }
+                            if has_parts {
+                                ui.separator();
+                                if ui.button("Auto-Nest 2D...").clicked() {
+                                    empty_act = Some(EmptyMenuAction::Nest2d);
+                                    ui.close();
+                                }
+                                if ui.button("Auto-Nest 3D...").clicked() {
+                                    empty_act = Some(EmptyMenuAction::Nest3d);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            ui.menu_button("Camera", |ui| {
+                                if ui.button("Zoom All").clicked() {
+                                    empty_act = Some(EmptyMenuAction::ZoomAll);
+                                    ui.close();
+                                }
+                                if ui.button("Zoom Platform").clicked() {
+                                    empty_act = Some(EmptyMenuAction::ZoomPlatform);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Isometric").clicked() {
+                                    empty_act = Some(EmptyMenuAction::ViewIso);
+                                    ui.close();
+                                }
+                                if ui.button("Top (+Z)").clicked() {
+                                    empty_act = Some(EmptyMenuAction::ViewTop);
+                                    ui.close();
+                                }
+                                if ui.button("Front").clicked() {
+                                    empty_act = Some(EmptyMenuAction::ViewFront);
+                                    ui.close();
+                                }
+                            });
+                            if let Some(vis) = nbz_vis {
+                                if ui
+                                    .button(if vis {
+                                        "Hide No-Build Zone"
+                                    } else {
+                                        "Show No-Build Zone"
+                                    })
+                                    .clicked()
+                                {
+                                    empty_act = Some(EmptyMenuAction::ToggleNbzVisible);
+                                    ui.close();
+                                }
+                            }
+                            if can_undo || can_redo {
+                                ui.separator();
+                                if ui
+                                    .add_enabled(can_undo, egui::Button::new("Undo (Ctrl+Z)"))
+                                    .clicked()
+                                {
+                                    empty_act = Some(EmptyMenuAction::Undo);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(can_redo, egui::Button::new("Redo (Ctrl+Y)"))
+                                    .clicked()
+                                {
+                                    empty_act = Some(EmptyMenuAction::Redo);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if let Some(act) = empty_act {
+                            self.viewport_ctx_menu = None;
+                            match act {
+                                EmptyMenuAction::Import => {
+                                    if let Some(paths) = rfd::FileDialog::new()
+                                        .add_filter("3D Mesh", &["stl", "STL", "3mf", "3MF", "nestc"])
+                                        .pick_files()
+                                    {
+                                        self.start_import_files(paths, ctx);
+                                    }
+                                }
+                                EmptyMenuAction::SelectAll => self.select_all_visible(),
+                                EmptyMenuAction::ClearSelection => self.select_instance(None),
+                                EmptyMenuAction::Nest2d => self.open_nest2d_dialog(),
+                                EmptyMenuAction::Nest3d => self.open_nest3d_dialog(),
+                                EmptyMenuAction::ZoomAll => self.zoom_to_all(),
+                                EmptyMenuAction::ZoomPlatform => self.zoom_to_platform(),
+                                EmptyMenuAction::ViewIso => {
+                                    self.camera.set_view(solidcraft_viewport::StandardView::Iso);
+                                    self.zoom_to_platform();
+                                }
+                                EmptyMenuAction::ViewTop => {
+                                    self.camera.set_view(solidcraft_viewport::StandardView::Top);
+                                    self.zoom_to_platform();
+                                }
+                                EmptyMenuAction::ViewFront => {
+                                    self.camera.set_view(solidcraft_viewport::StandardView::Front);
+                                    self.zoom_to_platform();
+                                }
+                                EmptyMenuAction::ToggleNbzVisible => {
+                                    if let Some(z) = &mut self.job.no_build_zone {
+                                        z.visible = !z.visible;
+                                    }
+                                    self.persist_no_build_zone();
+                                    self.mark_dirty();
+                                }
+                                EmptyMenuAction::Undo => {
+                                    self.undo();
+                                }
+                                EmptyMenuAction::Redo => {
+                                    self.redo();
+                                }
+                            }
+                        }
                     }
                 }
             }

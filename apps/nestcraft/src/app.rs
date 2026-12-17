@@ -734,6 +734,14 @@ impl Default for CustomMachineDialogState {
     }
 }
 
+/// Target of a right-click context menu in the 3D viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewportContextTarget {
+    Part(InstanceId),
+    NoBuildZone,
+    EmptySpace,
+}
+
 pub(crate) struct NestCraftApp {
     pub(crate) job: BuildJob,
     pub(crate) selected: Option<InstanceId>,
@@ -835,7 +843,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) thin_wall_warning_since: Option<std::time::Instant>,
     pub(crate) undo_stack: Vec<UndoSnapshot>,
     pub(crate) redo_stack: Vec<UndoSnapshot>,
-    pub(crate) viewport_ctx_menu: Option<InstanceId>,
+    pub(crate) viewport_ctx_menu: Option<ViewportContextTarget>,
     pub(crate) compass_drag: CompassDrag,
     #[cfg(test)]
     pub(crate) sample_counter: u32,

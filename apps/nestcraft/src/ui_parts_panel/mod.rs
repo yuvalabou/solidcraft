@@ -139,95 +139,102 @@ pub(crate) fn draw_shared_instance_context_menu(
 
         ui.separator();
 
-        let hide_lbl = match (info.hidden, info.from_viewport) {
-            (true, true) => "Show (H)",
-            (false, true) => "Hide (H)",
-            (true, false) => "Show",
-            (false, false) => "Hide",
-        };
-        if ui.button(hide_lbl).clicked() {
-            emit(ui, InstanceContextAction::ToggleHidden(info.id, !info.hidden));
-        }
-        let trans_lbl = if info.transparent {
-            "Opaque"
-        } else {
-            "Transparent (50%)"
-        };
-        if ui.button(trans_lbl).clicked() {
-            emit(
-                ui,
-                InstanceContextAction::ToggleTransparent(info.id, !info.transparent),
-            );
-        }
-        let lock_lbl = match (info.locked, info.from_viewport) {
-            (true, true) => "Unlock (L)",
-            (false, true) => "Lock (L)",
-            (true, false) => "Unlock",
-            (false, false) => "Lock",
-        };
-        if ui.button(lock_lbl).clicked() {
-            emit(ui, InstanceContextAction::ToggleLock(info.id, !info.locked));
-        }
-        if let Some(choice) = show_color_submenu(ui) {
-            emit(
-                ui,
-                match choice {
-                    ColorMenuChoice::OpenPicker => InstanceContextAction::PickColor(info.id),
-                    ColorMenuChoice::Set(c) => InstanceContextAction::SetColor(info.id, c),
-                },
-            );
-        }
-        if ui.button("Select All Instances").clicked() {
-            emit(ui, InstanceContextAction::SelectAllInstances(info.part_id));
-        }
-        if ui.button("Group Selected").clicked() {
-            emit(ui, InstanceContextAction::GroupSelected(info.id));
-        }
-        if info.in_group && ui.button("Ungroup").clicked() {
-            emit(ui, InstanceContextAction::UngroupSelected(info.id));
-        }
-        if !groups.is_empty() {
-            show_submenu(ui, "Assign to Group", |ui| {
-                for g in groups {
-                    if ui.button(&g.name).clicked() {
-                        emit(ui, InstanceContextAction::SetGroup(info.id, Some(g.id)));
+        show_submenu(ui, "Transform & Orient", |ui| {
+            if !info.from_viewport && ui.button("Move...").clicked() {
+                emit(ui, InstanceContextAction::OpenMove(info.id));
+            }
+            if ui.button("Scale... (Ctrl+S)").clicked() {
+                emit(ui, InstanceContextAction::OpenScale(info.id));
+            }
+            if icon_label_button(ui, "Align Face to Z", "sls_orient_lock", true, false).clicked() {
+                emit(ui, InstanceContextAction::AlignFace(info.id));
+            }
+            if ui.button("Min Bounding-Box Orientation").clicked() {
+                emit(ui, InstanceContextAction::MinBboxOrientation(info.id));
+            }
+            if icon_label_button(ui, "Cut / Split...", "resize", true, false).clicked() {
+                emit(ui, InstanceContextAction::OpenSplit(info.id));
+            }
+            if ui.button("Shells to Parts").clicked() {
+                emit(ui, InstanceContextAction::ShellsToParts(info.id));
+            }
+        });
+
+        show_submenu(ui, "Visibility & Group", |ui| {
+            let hide_lbl = match (info.hidden, info.from_viewport) {
+                (true, true) => "Show (H)",
+                (false, true) => "Hide (H)",
+                (true, false) => "Show",
+                (false, false) => "Hide",
+            };
+            if ui.button(hide_lbl).clicked() {
+                emit(ui, InstanceContextAction::ToggleHidden(info.id, !info.hidden));
+            }
+            let trans_lbl = if info.transparent {
+                "Opaque"
+            } else {
+                "Transparent (50%)"
+            };
+            if ui.button(trans_lbl).clicked() {
+                emit(
+                    ui,
+                    InstanceContextAction::ToggleTransparent(info.id, !info.transparent),
+                );
+            }
+            let lock_lbl = match (info.locked, info.from_viewport) {
+                (true, true) => "Unlock (L)",
+                (false, true) => "Lock (L)",
+                (true, false) => "Unlock",
+                (false, false) => "Lock",
+            };
+            if ui.button(lock_lbl).clicked() {
+                emit(ui, InstanceContextAction::ToggleLock(info.id, !info.locked));
+            }
+            if let Some(choice) = show_color_submenu(ui) {
+                emit(
+                    ui,
+                    match choice {
+                        ColorMenuChoice::OpenPicker => InstanceContextAction::PickColor(info.id),
+                        ColorMenuChoice::Set(c) => InstanceContextAction::SetColor(info.id, c),
+                    },
+                );
+            }
+            ui.separator();
+            if ui.button("Select All Instances").clicked() {
+                emit(ui, InstanceContextAction::SelectAllInstances(info.part_id));
+            }
+            if ui.button("Group Selected").clicked() {
+                emit(ui, InstanceContextAction::GroupSelected(info.id));
+            }
+            if info.in_group && ui.button("Ungroup").clicked() {
+                emit(ui, InstanceContextAction::UngroupSelected(info.id));
+            }
+            if !groups.is_empty() {
+                show_submenu(ui, "Assign to Group", |ui| {
+                    for g in groups {
+                        if ui.button(&g.name).clicked() {
+                            emit(ui, InstanceContextAction::SetGroup(info.id, Some(g.id)));
+                        }
                     }
-                }
-                if !info.from_viewport
-                    && info.in_group
-                    && ui.button("None (Ungroup)").clicked()
-                {
-                    emit(ui, InstanceContextAction::SetGroup(info.id, None));
-                }
-            });
-        }
+                    if !info.from_viewport
+                        && info.in_group
+                        && ui.button("None (Ungroup)").clicked()
+                    {
+                        emit(ui, InstanceContextAction::SetGroup(info.id, None));
+                    }
+                });
+            }
+        });
 
-        ui.separator();
-
-        if icon_label_button(ui, "Align Face to Z", "sls_orient_lock", true, false).clicked() {
-            emit(ui, InstanceContextAction::AlignFace(info.id));
-        }
-        if ui.button("Min Bounding-Box Orientation").clicked() {
-            emit(ui, InstanceContextAction::MinBboxOrientation(info.id));
-        }
-        if !info.from_viewport && ui.button("Scale... (Ctrl+S)").clicked() {
-            emit(ui, InstanceContextAction::OpenScale(info.id));
-        }
-        if icon_label_button(ui, "Cut / Split...", "resize", true, false).clicked() {
-            emit(ui, InstanceContextAction::OpenSplit(info.id));
-        }
-        if icon_label_button(ui, "Edit Mesh...", "sls_hollow", true, false).clicked() {
-            emit(ui, InstanceContextAction::OpenEditMesh(info.id));
-        }
-        if info.from_viewport
-            && icon_label_button(ui, "Measure...", "resize", true, false).clicked()
-        {
-            emit(ui, InstanceContextAction::OpenMeasure(info.id));
-        }
-        if ui.button("Shells to Parts").clicked() {
-            emit(ui, InstanceContextAction::ShellsToParts(info.id));
-        }
-        if !info.from_viewport {
+        show_submenu(ui, "Build & Mesh Tools", |ui| {
+            if icon_label_button(ui, "Edit Mesh...", "sls_hollow", true, false).clicked() {
+                emit(ui, InstanceContextAction::OpenEditMesh(info.id));
+            }
+            if info.from_viewport
+                && icon_label_button(ui, "Measure...", "resize", true, false).clicked()
+            {
+                emit(ui, InstanceContextAction::OpenMeasure(info.id));
+            }
             if ui.button("Repair Mesh").clicked() {
                 emit(ui, InstanceContextAction::RepairMesh(info.part_id));
             }
@@ -237,34 +244,45 @@ pub(crate) fn draw_shared_instance_context_menu(
                     InstanceContextAction::InspectErrors(info.part_id, Some(info.id)),
                 );
             }
-        }
-        if ui
-            .add_enabled(
-                info.selected_count >= 2,
-                egui::Button::new("Merge Selected Parts"),
-            )
-            .clicked()
-        {
-            emit(ui, InstanceContextAction::MergeSelected);
-        }
-        if !info.from_viewport
-            && ui
+            ui.separator();
+            if ui
+                .add_enabled(
+                    info.selected_count >= 2,
+                    egui::Button::new("Merge Selected Parts"),
+                )
+                .clicked()
+            {
+                emit(ui, InstanceContextAction::MergeSelected);
+            }
+            if ui
                 .add_enabled(info.selected_count >= 2, egui::Button::new("Boolean..."))
                 .clicked()
-        {
-            emit(ui, InstanceContextAction::OpenBoolean);
-        }
-        if icon_label_button(ui, "Create Sinterbox...", "sls_sinterbox", true, false).clicked() {
-            emit(ui, InstanceContextAction::OpenSinterbox(info.id));
+            {
+                emit(ui, InstanceContextAction::OpenBoolean);
+            }
+            ui.separator();
+            if icon_label_button(ui, "Create Sinterbox...", "sls_sinterbox", true, false).clicked() {
+                emit(ui, InstanceContextAction::OpenSinterbox(info.id));
+            }
+            if icon_label_button(ui, "Create Sprue Tree...", "sls_sinterbox", true, false)
+                .clicked()
+            {
+                emit(ui, InstanceContextAction::OpenSprue(info.id));
+            }
+            if icon_label_button(ui, "AMT Blast Hanger...", "sls_sinterbox", true, false).clicked() {
+                emit(ui, InstanceContextAction::OpenAmtHanger(info.id));
+            }
+        });
+
+        ui.separator();
+
+        if icon_label_button(ui, "Edit Mesh...", "sls_hollow", true, false).clicked() {
+            emit(ui, InstanceContextAction::OpenEditMesh(info.id));
         }
         if info.from_viewport
-            && icon_label_button(ui, "Create Sprue Tree...", "sls_sinterbox", true, false)
-                .clicked()
+            && icon_label_button(ui, "Measure...", "resize", true, false).clicked()
         {
-            emit(ui, InstanceContextAction::OpenSprue(info.id));
-        }
-        if icon_label_button(ui, "AMT Blast Hanger...", "sls_sinterbox", true, false).clicked() {
-            emit(ui, InstanceContextAction::OpenAmtHanger(info.id));
+            emit(ui, InstanceContextAction::OpenMeasure(info.id));
         }
         let export_count = if info.is_selected {
             info.selected_count
