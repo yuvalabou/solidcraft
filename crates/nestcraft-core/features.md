@@ -45,8 +45,8 @@ Refined feature list and bug fixes for **NestCraft** (`crates/nestcraft-core` + 
 
 ## P2 — Medium-Term Capabilities & Polish
 
-20. **Z-compensation (`crates/nestcraft-core/src/compensate.rs`):** Trim bottom-layer laser over-cure growth on down-facing surfaces.
-21. **`.STEP` / `.STP` file support:** Import STEP CAD files into `TriMesh` (leveraging SolidCraft's STEP/kernel tessellation pipeline).
+- [X] 20. **Z-compensation (`crates/nestcraft-core/src/compensate.rs`, `apps/nestcraft/src/ui_modals/compensate.rs`):** Trim bottom-layer laser over-cure growth on down-facing surfaces with `AllDownFacing`/`BottomOnly` scope, `Smooth`/`Uniform` falloff, thin-wall/anti-inversion protection, and a floating dialog.
+- [ ] 21. **`.STEP` / `.STP` file support:** Import STEP CAD files into `TriMesh` (leveraging SolidCraft's STEP/kernel tessellation pipeline).
 
 - [X] 22. **Two-tier import/export progress bars:** Display stacked **Global** (overall batch) and **Per-File** progress bars during multi-file STL export and parallel part import (covering both import and manifold-check phases).
 - [X] 23. **RAL & plain-word color preview for Dye Dipping (`apps/nestcraft/src/ui_parts_panel/inspector.rs`):** Show an inline color swatch preview (like `@palettebro/color-picker`) when entering a RAL code or plain color name (`black`, `green`, `blue`, `red`, etc.) in Dye Dipping; show no swatch if unrecognized.
@@ -58,15 +58,26 @@ Refined feature list and bug fixes for **NestCraft** (`crates/nestcraft-core` + 
 - [X] 27a. **Rotation gimbal & Fixed-rotation enforcement:** Fix 3D rotation gimbal ring picking (`start_pos` + axis tips), enforce `RotationConstraint::Fixed` across keyboard shortcuts, min-bbox, face-align, and auto-placement, and remove redundant Quick Place / Rotation / Step +90° rows from Selected Part.
 - [X] 27b. **Multi-selection inclusion bbox & rigid group transforms:** Display the combined inclusion bounding box (3D wireframe + inspector metrics) for multi-selections, and keep grouped assemblies (AMT Hanger, Sinterbox, Sprue) moving and rotating together as rigid units.
 
-27. **Icons & UI aeration:** Refresh/unify icons (`apps/nestcraft/src/icons.rs`) and improve spacing/padding across panels, bars, and inspectors.
+- [ ] 27. **Icons & UI aeration:** Refresh/unify icons (`apps/nestcraft/src/icons.rs`) and improve spacing/padding across panels, bars, and inspectors.
 
 ---
 
 ## P3 — Large / Strategic Initiatives
 
-28. **Move Face for insert holes:** Add a **Move Face** tool with multi-hole selection to resize bores/bosses to standard threaded-insert table diameters.
-29. **Per-machine licensing:** Add per-machine license binding to prevent unauthorized redistribution outside authorized computers.
-30. **SLA quoting system:** Dedicated quoting engine for SLA resin builds (resin volume, support material/removal, and post-cure/finishing pricing).
+- [ ] 28. **Move Face for insert holes:** Add a **Move Face** tool with multi-hole selection to resize bores/bosses to standard threaded-insert table diameters.
+- [ ] 29. **Per-machine licensing:** Add per-machine license binding to prevent unauthorized redistribution outside authorized computers.
+- [ ] 30. **SLA quoting system:** Dedicated quoting engine for SLA resin builds (resin volume, support material/removal, and post-cure/finishing pricing).
+
+---
+
+## Recently Shipped (Beyond Original Backlog)
+
+- **Curved & projected part labels (`crates/nestcraft-core/src/label.rs`, `apps/nestcraft/src/ui_modals/labels.rs`):** Curved cylinder wrap, coradial arc, and surface projection modes for embossed/debossed part labels.
+- **Machine online status (`apps/nestcraft/src/machine_status.rs`):** Ping-based online/offline status indicators for machines in the top bar.
+- **Quote search caching & SO/PQ filtering (`apps/nestcraft/src/ui_modals/quote_search.rs`):** Filtered SO/PQ folder search with persistent index cache, live counts, and a Rescan button.
+- **Quote & pricing refinements:** Page 2 thumbnails, finish summary, per-part notes, M2 insert backfill with insert totals, volume-only AMT BLAST pricing (`0.10 ILS/cc`), inspection dims/formula + formula reset, decay graph, and virgin-fraction label.
+- **In-app updater & release pipeline (`apps/nestcraft/src/update/`):** Automated release script and Windows x64 in-app update flow.
+- **3D nesting exact-BVH fallback (`crates/nestcraft-core/src/nest3d.rs`):** Coarse-resolution half-voxel exact-BVH fallback for 3D nesting.
 
 ---
 
