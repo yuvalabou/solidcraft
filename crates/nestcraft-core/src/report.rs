@@ -383,6 +383,7 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
 #[serde(default)]
 pub struct PaintFinishSurcharges {
     pub shiny_surcharge: f64,
+    pub semi_gloss_surcharge: f64,
     pub matt_surcharge: f64,
     pub silk_matt_surcharge: f64,
 }
@@ -391,6 +392,7 @@ impl Default for PaintFinishSurcharges {
     fn default() -> Self {
         Self {
             shiny_surcharge: 0.0,
+            semi_gloss_surcharge: 0.0,
             matt_surcharge: 0.0,
             silk_matt_surcharge: 0.0,
         }
@@ -939,6 +941,12 @@ impl QuotingConfig {
             post_processes,
             paint_finish_surcharges: PaintFinishSurcharges {
                 shiny_surcharge: clamp(self.paint_finish_surcharges.shiny_surcharge, 0.0, 0.0, 10_000.0),
+                semi_gloss_surcharge: clamp(
+                    self.paint_finish_surcharges.semi_gloss_surcharge,
+                    0.0,
+                    0.0,
+                    10_000.0,
+                ),
                 matt_surcharge: clamp(self.paint_finish_surcharges.matt_surcharge, 0.0, 0.0, 10_000.0),
                 silk_matt_surcharge: clamp(self.paint_finish_surcharges.silk_matt_surcharge, 0.0, 0.0, 10_000.0),
             },

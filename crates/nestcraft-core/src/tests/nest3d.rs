@@ -1059,3 +1059,54 @@ fn nest_3d_no_build_zone_does_not_block_interlock_escape() {
     assert_eq!(res.placed_count, 1, "NBZ above cup must not block depowdering escape check");
     assert_eq!(res.overflow_count, 0);
 }
+
+#[test]
+fn nest_3d_moves_grouped_parts_as_rigid_unit() {
+    let mut job = BuildJob::new(MachineProfile::custom("GroupChamber", [140.0, 140.0, 140.0]));
+    let pid_a = job.add_part("PartA", box_mesh([0.0, 0.0, 0.0], [20.0, 20.0, 15.0]));
+    let pid_b = job.add_part("PartB", box_mesh([0.0, 0.0, 0.0], [16.0, 16.0, 15.0]));
+    let pid_free = job.add_part("Free", box_mesh([0.0, 0.0, 0.0], [24.0, 24.0, 20.0]));
+
+    let id_a = job
+        .add_instance(pid_a, transform_from_translation_euler_deg([10.0, 10.0, 0.0], [0.0; 3]))
+        .expect("a");
+    let id_b = job
+        .add_instance(pid_b, transform_from_translation_euler_deg([45.0, 10.0, 0.0], [0.0; 3]))
+        .expect("b");
+    let _id_free = job
+        .add_instance(pid_free, transform_from_translation_euler_deg([160.0, 20.0, 0.0], [0.0; 3]))
+        .expect("free");
+
+    let gid = job.create_group("Assembly");
+    assert!(job.set_instance_group(id_a, Some(gid)));
+    assert!(job.set_instance_group(id_b, Some(gid)));
+
+    let center = |job: &BuildJob, id: InstanceId| -> [f32; 3] {
+        let inst = job.instance(id).expect("inst");
+        let proto = job.part(inst.part_id).expect("proto");
+        let wb = inst.mesh_world_bounds(&proto.mesh);
+        [
+            (wb[0][0] + wb[1][0]) * 0.5,
+            (wb[0][1] + wb[1][1]) * 0.5,
+            (wb[0][2] + wb[1][2]) * 0.5,
+        ]
+    };
+    let dist = |p: [f32; 3], q: [f32; 3]| -> f32 {
+        ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+    };
+
+    let dist_before = dist(center(&job, id_a), center(&job, id_b));
+
+    let mut cfg = Nest3dConfig::from_job(&job);
+    cfg.resolution_mm = 2.5;
+    cfg.gravity_settle_after = false;
+    let res = nest_3d(&mut job, &cfg, None).expect("nest3d rigid group");
+    assert_eq!(res.placed_count, 3);
+    assert_eq!(res.overflow_count, 0);
+
+    let dist_after = dist(center(&job, id_a), center(&job, id_b));
+    assert!(
+        (dist_after - dist_before).abs() < 1e-2,
+        "grouped parts must preserve relative distance ({dist_before:.3} -> {dist_after:.3})"
+    );
+}

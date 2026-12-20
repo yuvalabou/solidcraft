@@ -1627,6 +1627,38 @@ pub fn nest_3d_with_callbacks(
     stop_and_apply: Option<&AtomicBool>,
     progress: Option<&(dyn Fn(Nest3dProgress) + Sync)>,
 ) -> Result<Nest3dResult> {
+    if let Some(mut proxy) = crate::model::RigidGroupProxyJob::build(job, cfg.selected_only, selected)
+    {
+        let proxy_sel = proxy.proxy_selected.as_ref();
+        let proxy_map = &proxy.map;
+        let orig_snapshot = &*job;
+        let mapped_cb = |mut prog: Nest3dProgress| {
+            if let Some(cb) = progress {
+                if let Some(live) = prog.live_transforms.as_ref() {
+                    prog.live_transforms = Some(proxy_map.map_live_transforms(orig_snapshot, live));
+                }
+                cb(prog);
+            }
+        };
+        let mapped_progress: Option<&(dyn Fn(Nest3dProgress) + Sync)> =
+            progress.map(|_| &mapped_cb as &(dyn Fn(Nest3dProgress) + Sync));
+        let mut res = nest_3d_with_callbacks(
+            &mut proxy.proxy_job,
+            cfg,
+            proxy_sel,
+            cancel,
+            stop_and_apply,
+            mapped_progress,
+        )?;
+        let (placed_extra, overflow_extra) =
+            proxy_map.apply_back(&proxy.proxy_job, job, instance_inside_raw_machine);
+        res.placed_count += placed_extra;
+        res.overflow_count += overflow_extra;
+        res.max_z_mm = job.max_z_mm();
+        res.packing_density_pct = job.packing_density_pct();
+        return Ok(res);
+    }
+
     let t0 = Instant::now();
     let scope = partition_instances(job, cfg, selected);
     let fixed_count = scope.fixed_indices.len();

@@ -153,3 +153,54 @@ fn nest_2d_in_place_outside_platform_keeps_outside_origin() {
         assert!(wb[0][0] >= 299.0, "should stay outside platform at X>=300: {wb:?}");
     }
 }
+
+#[test]
+fn nest_2d_moves_grouped_parts_as_rigid_unit() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Box20", box_mesh(20.0, 20.0, 10.0));
+    let id_a = job
+        .add_instance(pid, [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]])
+        .expect("a");
+    let id_b = job
+        .add_instance(pid, [[1.0, 0.0, 0.0, 48.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]])
+        .expect("b");
+    let _id_c = job
+        .add_instance(pid, [[1.0, 0.0, 0.0, 260.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]])
+        .expect("c");
+
+    let gid = job.create_group("Pair");
+    assert!(job.set_instance_group(id_a, Some(gid)));
+    assert!(job.set_instance_group(id_b, Some(gid)));
+
+    let center_xy = |job: &BuildJob, id: InstanceId| -> [f32; 2] {
+        let inst = job.instance(id).expect("inst");
+        let proto = job.part(inst.part_id).expect("proto");
+        let wb = inst.mesh_world_bounds(&proto.mesh);
+        [(wb[0][0] + wb[1][0]) * 0.5, (wb[0][1] + wb[1][1]) * 0.5]
+    };
+    let d_before = {
+        let p = center_xy(&job, id_a);
+        let q = center_xy(&job, id_b);
+        ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()
+    };
+
+    let cfg = Nest2dConfig {
+        target: Nest2dTarget::ToPlatform,
+        min_distance_mm: 4.0,
+        resolution_mm: 2.0,
+        ..Nest2dConfig::default()
+    };
+    let res = nest_2d(&mut job, &cfg, None).expect("nest2d rigid group");
+    assert_eq!(res.placed_count, 3);
+    assert_eq!(res.overflow_count, 0);
+
+    let d_after = {
+        let p = center_xy(&job, id_a);
+        let q = center_xy(&job, id_b);
+        ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()
+    };
+    assert!(
+        (d_after - d_before).abs() < 1e-2,
+        "grouped parts must preserve relative XY distance ({d_before:.3} -> {d_after:.3})"
+    );
+}

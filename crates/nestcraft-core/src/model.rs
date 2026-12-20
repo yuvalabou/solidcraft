@@ -502,18 +502,20 @@ impl ThreadedInsertSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PaintFinish {
     Shiny,
+    SemiGloss,
     Matt,
     SilkMatt,
 }
 
 impl PaintFinish {
     /// All supported paint finish options in display order.
-    pub const ALL: [Self; 3] = [Self::Shiny, Self::Matt, Self::SilkMatt];
+    pub const ALL: [Self; 4] = [Self::Shiny, Self::SemiGloss, Self::Matt, Self::SilkMatt];
 
     /// Human-readable label for UI checkboxes, badges, and reports.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Shiny => "Shiny",
+            Self::SemiGloss => "Semi Gloss",
             Self::Matt => "Matt",
             Self::SilkMatt => "Silk Matt",
         }
@@ -2238,6 +2240,323 @@ pub(crate) fn point_inside_mesh_x_ray(p: [f32; 3], mesh: &TriMesh, tf: &Transfor
         }
     }
     hits % 2 == 1
+}
+
+/// Compose two 3x4 affine transforms (`a * b`).
+#[inline]
+pub fn compose_transform(a: &Transform3x4, b: &Transform3x4) -> Transform3x4 {
+    let mut out = [[0.0_f32; 4]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+        out[r][3] = a[r][0] * b[0][3] + a[r][1] * b[1][3] + a[r][2] * b[2][3] + a[r][3];
+    }
+    out
+}
+
+#[inline]
+fn translation_transform(t: [f32; 3]) -> Transform3x4 {
+    [
+        [1.0, 0.0, 0.0, t[0]],
+        [0.0, 1.0, 0.0, t[1]],
+        [0.0, 0.0, 1.0, t[2]],
+    ]
+}
+
+/// Mapping from a single merged proxy instance back to all original member instances of a group.
+#[derive(Debug, Clone)]
+pub(crate) struct RigidGroupProxy {
+    pub(crate) proxy_instance_id: InstanceId,
+    pub(crate) origin: [f32; 3],
+    /// `(orig_instance_index, orig_instance_id, orig_transform)` for every member in the group.
+    pub(crate) members: Vec<(usize, InstanceId, Transform3x4)>,
+}
+
+impl RigidGroupProxy {
+    /// Compute a member's new world transform given the proxy's current world transform.
+    #[inline]
+    pub(crate) fn member_transform(
+        &self,
+        proxy_tf: &Transform3x4,
+        orig_member_tf: &Transform3x4,
+    ) -> Transform3x4 {
+        let neg_origin = translation_transform([-self.origin[0], -self.origin[1], -self.origin[2]]);
+        let delta = compose_transform(proxy_tf, &neg_origin);
+        compose_transform(&delta, orig_member_tf)
+    }
+}
+
+/// Mapping metadata paired with a [`RigidGroupProxyJob`] so live callbacks and final transform
+/// write-back can borrow the mapping immutably while `proxy_job` is mutated by the nester.
+pub(crate) struct RigidGroupProxyMap {
+    /// Non-proxied `(orig_instance_index, proxy_instance_id)` pairs.
+    pub(crate) direct_instances: Vec<(usize, InstanceId)>,
+    /// Merged multi-member groups.
+    pub(crate) groups: Vec<RigidGroupProxy>,
+}
+
+/// Temporary proxy [`BuildJob`] where every movable multi-part group is merged into a single
+/// rigid assembly so 2D and 3D auto-nesting move grouped parts together instead of splitting them.
+pub(crate) struct RigidGroupProxyJob {
+    pub(crate) proxy_job: BuildJob,
+    pub(crate) proxy_selected: Option<std::collections::HashSet<InstanceId>>,
+    pub(crate) map: RigidGroupProxyMap,
+}
+
+impl RigidGroupProxyJob {
+    /// Build a proxy job when `job` has at least one movable multi-member group.
+    /// Returns `None` when no grouping proxy is needed (zero overhead fast path).
+    pub(crate) fn build(
+        job: &BuildJob,
+        selected_only: bool,
+        selected: Option<&std::collections::HashSet<InstanceId>>,
+    ) -> Option<Self> {
+        use std::collections::{HashMap, HashSet};
+
+        if job.groups.is_empty() {
+            return None;
+        }
+        let sel_filter = selected_only
+            .then_some(selected)
+            .flatten()
+            .filter(|s| !s.is_empty());
+
+        let mut visible_by_group: HashMap<GroupId, Vec<usize>> = HashMap::new();
+        for (idx, inst) in job.instances.iter().enumerate() {
+            if !job.is_instance_visible(inst) {
+                continue;
+            }
+            if let Some(gid) = inst.group_id {
+                visible_by_group.entry(gid).or_default().push(idx);
+            }
+        }
+
+        let mut movable_groups: Vec<(GroupId, Vec<usize>)> = Vec::new();
+        let mut locked_group_ids: HashSet<GroupId> = HashSet::new();
+        let mut proxied_member_indices: HashSet<usize> = HashSet::new();
+
+        for group in &job.groups {
+            let Some(members) = visible_by_group.get(&group.id) else {
+                continue;
+            };
+            if members.len() < 2 {
+                continue;
+            }
+            let any_locked = members.iter().any(|&i| job.instances[i].locked);
+            if any_locked {
+                locked_group_ids.insert(group.id);
+                continue;
+            }
+            let group_selected = sel_filter
+                .is_none_or(|sel| members.iter().any(|&i| sel.contains(&job.instances[i].id)));
+            if group_selected {
+                for &i in members {
+                    proxied_member_indices.insert(i);
+                }
+                movable_groups.push((group.id, members.clone()));
+            }
+        }
+
+        if movable_groups.is_empty() {
+            return None;
+        }
+
+        let mut proxy_job = BuildJob::new(job.machine.clone());
+        proxy_job.clearance_mm = job.clearance_mm;
+        proxy_job.wall_margin_mm = job.wall_margin_mm;
+        proxy_job.min_z_mm = job.min_z_mm;
+        proxy_job.bed_origin = job.bed_origin;
+        proxy_job.material_id = job.material_id.clone();
+        proxy_job.no_build_zone = job.no_build_zone.clone();
+
+        let mut part_id_map: HashMap<PartId, PartId> = HashMap::with_capacity(job.parts.len());
+        for part in &job.parts {
+            let new_pid = proxy_job.add_part(part.name.clone(), Arc::clone(&part.mesh));
+            part_id_map.insert(part.id, new_pid);
+        }
+
+        let mut direct_instances = Vec::new();
+        let mut proxy_selected_set: HashSet<InstanceId> = HashSet::new();
+
+        for (idx, inst) in job.instances.iter().enumerate() {
+            if proxied_member_indices.contains(&idx) || !job.is_instance_visible(inst) {
+                continue;
+            }
+            let Some(&mapped_pid) = part_id_map.get(&inst.part_id) else {
+                continue;
+            };
+            let Ok(new_iid) = proxy_job.add_instance(mapped_pid, inst.transform) else {
+                continue;
+            };
+            if let Some(pinst) = proxy_job.instances.last_mut() {
+                let force_locked = inst
+                    .group_id
+                    .is_some_and(|gid| locked_group_ids.contains(&gid));
+                pinst.locked = inst.locked || force_locked;
+                pinst.constraint = inst.constraint;
+                pinst.hidden = false;
+            }
+            if sel_filter.is_some_and(|sel| sel.contains(&inst.id)) {
+                proxy_selected_set.insert(new_iid);
+            }
+            direct_instances.push((idx, new_iid));
+        }
+
+        let mut groups = Vec::with_capacity(movable_groups.len());
+        for (gid, members) in movable_groups {
+            let mut min = [f32::INFINITY; 3];
+            let mut max = [f32::NEG_INFINITY; 3];
+            let mut total_verts = 0usize;
+            let mut total_tris = 0usize;
+            for &idx in &members {
+                let inst = &job.instances[idx];
+                if let Some(proto) = job.part(inst.part_id) {
+                    let wb = inst.mesh_world_bounds(&proto.mesh);
+                    for k in 0..3 {
+                        min[k] = min[k].min(wb[0][k]);
+                        max[k] = max[k].max(wb[1][k]);
+                    }
+                    total_verts = total_verts.saturating_add(proto.mesh.positions.len());
+                    total_tris = total_tris.saturating_add(proto.mesh.indices.len());
+                }
+            }
+            if !min.iter().all(|v| v.is_finite()) || !max.iter().all(|v| v.is_finite()) || total_tris == 0 {
+                continue;
+            }
+            let origin = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, min[2]];
+            let mut positions: Vec<[f32; 3]> = Vec::with_capacity(total_verts);
+            let mut indices: Vec<[u32; 3]> = Vec::with_capacity(total_tris);
+            let mut member_records = Vec::with_capacity(members.len());
+            let mut merged_constraint = RotationConstraint::Free;
+
+            for &idx in &members {
+                let inst = &job.instances[idx];
+                let Some(proto) = job.part(inst.part_id) else {
+                    continue;
+                };
+                let Ok(base_v) = u32::try_from(positions.len()) else {
+                    continue;
+                };
+                for p in &proto.mesh.positions {
+                    let wp = transform_point(&inst.transform, *p);
+                    positions.push([wp[0] - origin[0], wp[1] - origin[1], wp[2] - origin[2]]);
+                }
+                for &[a, b, c] in &proto.mesh.indices {
+                    if let (Some(na), Some(nb), Some(nc)) =
+                        (a.checked_add(base_v), b.checked_add(base_v), c.checked_add(base_v))
+                    {
+                        indices.push([na, nb, nc]);
+                    }
+                }
+                merged_constraint = match (merged_constraint, inst.constraint) {
+                    (RotationConstraint::Fixed, _) | (_, RotationConstraint::Fixed) => {
+                        RotationConstraint::Fixed
+                    }
+                    (RotationConstraint::ZOnly, _) | (_, RotationConstraint::ZOnly) => {
+                        RotationConstraint::ZOnly
+                    }
+                    (RotationConstraint::Free, RotationConstraint::Free) => {
+                        RotationConstraint::Free
+                    }
+                };
+                member_records.push((idx, inst.id, inst.transform));
+            }
+            if member_records.is_empty() {
+                continue;
+            }
+            let Ok(merged_mesh) = TriMesh::from_indexed(positions, indices) else {
+                continue;
+            };
+            let proxy_pid = proxy_job.add_part(format!("__rigid_group_{}", gid.0), Arc::new(merged_mesh));
+            let Ok(proxy_iid) = proxy_job.add_instance(proxy_pid, translation_transform(origin)) else {
+                continue;
+            };
+            if let Some(pinst) = proxy_job.instances.last_mut() {
+                pinst.constraint = merged_constraint;
+            }
+            if sel_filter.is_some() {
+                proxy_selected_set.insert(proxy_iid);
+            }
+            groups.push(RigidGroupProxy {
+                proxy_instance_id: proxy_iid,
+                origin,
+                members: member_records,
+            });
+        }
+
+        if groups.is_empty() {
+            return None;
+        }
+
+        Some(Self {
+            proxy_job,
+            proxy_selected: sel_filter.map(|_| proxy_selected_set),
+            map: RigidGroupProxyMap {
+                direct_instances,
+                groups,
+            },
+        })
+    }
+}
+
+impl RigidGroupProxyMap {
+    /// Expand a live `(proxy_instance_id, transform)` list into original `job` instance transforms.
+    pub(crate) fn map_live_transforms(
+        &self,
+        orig_job: &BuildJob,
+        live: &[(InstanceId, Transform3x4)],
+    ) -> Vec<(InstanceId, Transform3x4)> {
+        let mut out = Vec::with_capacity(live.len());
+        for &(pid, tf) in live {
+            if let Some(group) = self.groups.iter().find(|g| g.proxy_instance_id == pid) {
+                for &(_, orig_id, orig_tf) in &group.members {
+                    out.push((orig_id, group.member_transform(&tf, &orig_tf)));
+                }
+            } else if let Some(&(orig_idx, _)) = self.direct_instances.iter().find(|&&(_, p)| p == pid)
+                && let Some(orig_inst) = orig_job.instances.get(orig_idx)
+            {
+                out.push((orig_inst.id, tf));
+            }
+        }
+        out
+    }
+
+    /// Write all final transforms from `proxy_job` back into `orig_job`.
+    /// Returns `(placed_extra, overflow_extra)` adjustment counts for multi-member groups.
+    pub(crate) fn apply_back(
+        &self,
+        proxy_job: &BuildJob,
+        orig_job: &mut BuildJob,
+        is_placed: impl Fn(&BuildJob, &PartInstance) -> bool,
+    ) -> (usize, usize) {
+        for &(orig_idx, proxy_iid) in &self.direct_instances {
+            if let Some(pinst) = proxy_job.instance(proxy_iid)
+                && let Some(orig) = orig_job.instances.get_mut(orig_idx)
+            {
+                orig.transform = pinst.transform;
+            }
+        }
+        let mut placed_extra = 0usize;
+        let mut overflow_extra = 0usize;
+        for group in &self.groups {
+            let Some(pinst) = proxy_job.instance(group.proxy_instance_id) else {
+                continue;
+            };
+            let extra = group.members.len().saturating_sub(1);
+            if is_placed(proxy_job, pinst) {
+                placed_extra += extra;
+            } else {
+                overflow_extra += extra;
+            }
+            for &(orig_idx, _, orig_tf) in &group.members {
+                if let Some(orig) = orig_job.instances.get_mut(orig_idx) {
+                    orig.transform = group.member_transform(&pinst.transform, &orig_tf);
+                }
+            }
+        }
+        (placed_extra, overflow_extra)
+    }
 }
 
 #[cfg(test)]

@@ -86,6 +86,25 @@ pub fn nest_2d_with_progress(
     selected: Option<&HashSet<InstanceId>>,
     progress: Option<&dyn Fn(usize, usize)>,
 ) -> Result<Nest2dResult> {
+    if let Some(mut proxy) = crate::model::RigidGroupProxyJob::build(job, cfg.selected_only, selected)
+    {
+        let proxy_sel = proxy.proxy_selected.as_ref();
+        let mut res = nest_2d_with_progress(&mut proxy.proxy_job, cfg, proxy_sel, progress)?;
+        let (placed_extra, overflow_extra) =
+            proxy.map.apply_back(&proxy.proxy_job, job, |pjob, pinst| {
+                if cfg.target == Nest2dTarget::InPlaceOutsidePlatform {
+                    return true;
+                }
+                pjob.part(pinst.part_id).is_some_and(|proto| {
+                    let wb = pinst.mesh_world_bounds(&proto.mesh);
+                    pjob.is_bounds_on_bed(wb)
+                })
+            });
+        res.placed_count += placed_extra;
+        res.overflow_count += overflow_extra;
+        return Ok(res);
+    }
+
     let t0 = Instant::now();
     let res = cfg.resolution_mm.clamp(0.25, 10.0);
     let min_dist = cfg.min_distance_mm.max(0.0);
