@@ -352,6 +352,11 @@ fn build_page_content(
     draw_text_right(&mut c, b"F1", fs, 264.0, 562.0, &format!("{:.2}", rep.platform_weight_kg));
     draw_text_right(&mut c, b"F1", fs, 298.0, 562.0, "Kg");
 
+    if rep.is_multi_bed_order() {
+        draw_text_left(&mut c, b"F2", fs, 45.0, 537.0, "Order Scope:");
+        draw_text_right(&mut c, b"F2", fs, 298.0, 537.0, &rep.order_scope_compact_pdf());
+    }
+
     // Right column headers (Build: | Parts:).
     draw_text_right(&mut c, b"F1", fs, 424.0, 688.0, "Build:");
     draw_text_right(&mut c, b"F1", fs, 496.0, 688.0, "Parts:");
@@ -461,7 +466,12 @@ fn build_parts_pages(
         let mut y = 772.0;
         if !is_continuation {
             c.set_fill_rgb(0.15, 0.17, 0.22);
-            let count_line = if rep.excluded_oob_count > 0 {
+            let count_line = if rep.is_multi_bed_order() {
+                format!(
+                    "Order Parts: {}",
+                    rep.order_scope_summary().replace('·', "|")
+                )
+            } else if rep.excluded_oob_count > 0 {
                 format!(
                     "Included Parts: {}  ({} excluded out-of-bounds)",
                     rep.included_parts.len(),
@@ -716,7 +726,7 @@ fn build_parts_pages(
         FS,
         COL_QTY_R,
         tot_text_y,
-        &format!("{}", rep.included_parts.len()),
+        &format!("{}", rep.order_part_count),
     );
     draw_text_left(&mut c, b"F2", FS, THUMB_X, tot_text_y, "Parts & Post-Processing Total");
     if rep.total_inserts > 0 {

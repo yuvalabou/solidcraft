@@ -1156,3 +1156,166 @@ fn non_amt_min_order_price_volume_formula_no_double_charge_and_csv_tab_guard() {
     let items = compute_part_addon_items(10.0, &q_dye, &cfg_dye);
     assert!(items.iter().any(|(lbl, c, _)| lbl == "Dye: Red" && (*c - 25.0).abs() < 1e-6));
 }
+
+#[test]
+fn multi_bed_quote_shared_order_and_overflow() {
+    use crate::model::{ThreadedInsertSpec, transform_from_translation_euler_deg};
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110); // 200x250x330
+    let pid = job.add_part("Housing", box_mesh(60.0, 60.0, 40.0));
+    if let Some(p) = job.part_mut(pid) {
+        p.quoting.amt_blast = true;
+        p.quoting
+            .inserts
+            .push(ThreadedInsertSpec::from_catalog("m3", 2));
+    }
+
+    // 8 parts inside the machine envelope (2x2x2 grid).
+    for iz in 0..2 {
+        for iy in 0..2 {
+            for ix in 0..2 {
+                job.add_instance(
+                    pid,
+                    transform_from_translation_euler_deg(
+                        [20.0 + ix as f32 * 70.0, 20.0 + iy as f32 * 70.0, iz as f32 * 50.0],
+                        [0.0, 0.0, 0.0],
+                    ),
+                )
+                .expect("on-bed inst");
+            }
+        }
+    }
+    // 12 overflow parts placed in +X overflow strip outside the 200mm X envelope.
+    for i in 0..12 {
+        job.add_instance(
+            pid,
+            transform_from_translation_euler_deg(
+                [300.0 + (i % 4) as f32 * 70.0, 20.0 + (i / 4) as f32 * 70.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ),
+        )
+        .expect("overflow inst");
+    }
+
+    let cfg = QuotingConfig::for_job(&job);
+
+    // 1. OnBedOnly (default): only the 8 on-bed parts are quoted.
+    let rep_bed = BuildReport::generate_with_config(&job, &cfg);
+    assert_eq!(rep_bed.quote_scope, QuoteScope::OnBedOnly);
+    assert_eq!(rep_bed.included_parts.len(), 8);
+    assert_eq!(rep_bed.excluded_oob_count, 12);
+    assert_eq!(rep_bed.order_part_count, 8);
+    assert!((rep_bed.estimated_beds - 1.0).abs() < 1e-6);
+    assert_eq!(rep_bed.total_inserts, 16);
+    assert!(!rep_bed.is_multi_bed_order());
+
+    // 2. FullOrderShared: 20 parts = 2.5 beds linearly scaled.
+    let rep_shared = BuildReport::generate_with_options(
+        &job,
+        &cfg,
+        &QuoteOptions {
+            scope: QuoteScope::FullOrderShared,
+            ..Default::default()
+        },
+    );
+    assert!(rep_shared.is_multi_bed_order());
+    assert_eq!(rep_shared.included_parts.len(), 8);
+    assert_eq!(rep_shared.order_part_count, 20);
+    assert!((rep_shared.estimated_beds - 2.5).abs() < 1e-6);
+    assert_eq!(rep_shared.full_beds, 2);
+    assert!((rep_shared.partial_bed_fraction - 0.5).abs() < 1e-6);
+    assert_eq!(rep_shared.total_builds, 3);
+    assert_eq!(rep_shared.total_inserts, 40);
+    assert_eq!(rep_shared.part_rows.len(), 1);
+    assert_eq!(rep_shared.part_rows[0].qty, 20);
+    assert_eq!(rep_shared.part_rows[0].on_bed_qty, 8);
+    assert_eq!(rep_shared.part_rows[0].overflow_qty, 12);
+    assert!((rep_shared.printing_build_cost - rep_bed.printing_build_cost * 2.5).abs() < 1e-6);
+    assert!((rep_shared.material_build_cost - rep_bed.material_build_cost * 2.5).abs() < 1e-6);
+    assert!((rep_shared.handling_cost - compute_handling_cost(20, &cfg)).abs() < 1e-6);
+
+    // 3. FullOrderDedicated: 2 full beds + 1 partial bed with its own setup_hrs and pillow_z_mm.
+    let rep_ded = BuildReport::generate_with_options(
+        &job,
+        &cfg,
+        &QuoteOptions {
+            scope: QuoteScope::FullOrderDedicated,
+            ..Default::default()
+        },
+    );
+    assert!(rep_ded.is_multi_bed_order());
+    assert_eq!(rep_ded.order_part_count, 20);
+    assert_eq!(rep_ded.total_builds, 3);
+    assert!(
+        rep_ded.printing_build_cost > rep_shared.printing_build_cost,
+        "dedicated 3rd build must add setup_hrs overhead over 2.5x shared"
+    );
+    assert!(
+        rep_ded.material_build_cost > rep_shared.material_build_cost,
+        "dedicated 3rd build must add pillow powder overhead over 2.5x shared"
+    );
+
+    // HTML, PDF, and CSV all render cleanly and include order scope info.
+    let html = rep_ded.to_html();
+    assert!(html.contains("Order Scope:"));
+    assert!(html.contains("20 pcs (8/bed"));
+    assert!(html.contains("3 builds (2 full + 1 partial)"));
+    let csv = rep_ded.to_csv();
+    assert!(csv.contains("Quote Scope,Full Order (Dedicated)"));
+    assert!(csv.contains("Order Parts,20"));
+    assert!(csv.contains("Total Builds,3"));
+    let pdf = rep_ded.to_pdf().expect("dedicated multi-bed PDF");
+    assert!(pdf.starts_with(b"%PDF-"));
+}
+
+#[test]
+fn multi_bed_manual_qty_override() {
+    use crate::model::transform_from_translation_euler_deg;
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Bracket", box_mesh(50.0, 50.0, 30.0));
+    let mut first_inst_id = 0u32;
+    for ix in 0..4 {
+        let id = job
+            .add_instance(
+                pid,
+                transform_from_translation_euler_deg([10.0 + ix as f32 * 45.0, 20.0, 0.0], [0.0; 3]),
+            )
+            .expect("inst");
+        if ix == 0 {
+            first_inst_id = id.0;
+        }
+    }
+
+    let cfg = QuotingConfig::for_job(&job);
+    let rep_bed = BuildReport::generate_with_config(&job, &cfg);
+    let mut overrides = std::collections::HashMap::new();
+    // 4 on bed, override Order Qty to 8 -> exact 2.0 beds (Dedicated == Shared).
+    overrides.insert(first_inst_id, 8);
+    let rep_shared = BuildReport::generate_with_options(
+        &job,
+        &cfg,
+        &QuoteOptions {
+            scope: QuoteScope::FullOrderShared,
+            order_qty_overrides: overrides.clone(),
+            ..Default::default()
+        },
+    );
+    let rep_ded = BuildReport::generate_with_options(
+        &job,
+        &cfg,
+        &QuoteOptions {
+            scope: QuoteScope::FullOrderDedicated,
+            order_qty_overrides: overrides,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_shared.order_part_count, 8);
+    assert_eq!(rep_ded.full_beds, 2);
+    assert_eq!(rep_ded.total_builds, 2);
+    assert!(rep_ded.partial_bed_fraction.abs() < 1e-6);
+    assert!((rep_shared.printing_build_cost - rep_bed.printing_build_cost * 2.0).abs() < 1e-6);
+    assert!((rep_shared.material_build_cost - rep_bed.material_build_cost * 2.0).abs() < 1e-6);
+    assert!((rep_shared.total_build_cost - rep_ded.total_build_cost).abs() < 1e-6);
+    assert!((rep_shared.total_parts_cost - rep_ded.total_parts_cost).abs() < 1e-6);
+}

@@ -73,6 +73,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) nbz_editing: bool,
     pub(crate) report_dialog_open: bool,
     pub(crate) report_preview: Option<nestcraft_core::report::BuildReport>,
+    pub(crate) report_quote_options: nestcraft_core::report::QuoteOptions,
     pub(crate) quoting_db_dialog_open: bool,
     pub(crate) quoting_db_ui: crate::ui_modals::quoting_db::QuotingDbUiState,
     pub(crate) quoting_config: nestcraft_core::report::QuotingConfig,
@@ -235,6 +236,7 @@ impl NestCraftApp {
             nbz_editing: false,
             report_dialog_open: false,
             report_preview: None,
+            report_quote_options: nestcraft_core::report::QuoteOptions::default(),
             quoting_db_dialog_open: false,
             quoting_db_ui: crate::ui_modals::quoting_db::QuotingDbUiState::default(),
             quoting_config,
@@ -385,22 +387,37 @@ impl NestCraftApp {
     }
 
     pub(crate) fn regenerate_report_preview(&mut self) {
-        let mut rep = nestcraft_core::report::BuildReport::generate_with_config(
+        self.report_quote_options
+            .order_qty_overrides
+            .retain(|id, _| self.job.instances.iter().any(|inst| inst.id.0 == *id));
+        // Populate manifold cache once per unique prototype so scope toggles / Qty edits are instant.
+        let part_ids: Vec<PartId> = self.job.parts.iter().map(|p| p.id).collect();
+        let mut manifold_by_part = HashMap::with_capacity(part_ids.len());
+        for pid in part_ids {
+            if let Some(report) = self.manifold_report(pid) {
+                manifold_by_part.insert(pid.0, report.is_watertight_manifold());
+            }
+        }
+        self.report_quote_options.manifold_by_part = manifold_by_part;
+        let rep = nestcraft_core::report::BuildReport::generate_with_options(
             &self.job,
             &self.quoting_config,
+            &self.report_quote_options,
         );
-        rep.logo_png = self
-            .quoting_config
-            .logo_png_path
-            .as_deref()
-            .and_then(|p| std::fs::read(p).ok());
         self.report_preview = Some(rep);
     }
 
     pub(crate) fn build_export_report(&self) -> nestcraft_core::report::BuildReport {
-        let mut rep = nestcraft_core::report::BuildReport::generate_with_config(
+        let mut opts = self.report_quote_options.clone();
+        for (&pid, report) in &self.manifold_cache {
+            opts.manifold_by_part
+                .entry(pid.0)
+                .or_insert_with(|| report.is_watertight_manifold());
+        }
+        let mut rep = nestcraft_core::report::BuildReport::generate_with_options(
             &self.job,
             &self.quoting_config,
+            &opts,
         );
         rep.logo_png = self
             .quoting_config

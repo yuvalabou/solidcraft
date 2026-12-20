@@ -1,6 +1,6 @@
 use super::{centered_modal_window, open_file_in_default_app};
 use crate::app::*;
-use nestcraft_core::report::format_money_1dp;
+use nestcraft_core::report::{QuoteScope, format_money_1dp};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::{Button, StatusTone, button, status_line};
 
@@ -25,6 +25,9 @@ impl NestCraftApp {
         let mut export_html = false;
         let mut export_csv = false;
         let mut close_now = false;
+        let mut scope_changed = false;
+        let mut reset_qty_overrides = false;
+        let mut qty_edit: Option<(u32, usize, usize)> = None;
         let mut note_edit: Option<(usize, Vec<u32>, String)> = None;
         let t = Tokens::get();
 
@@ -50,15 +53,76 @@ impl NestCraftApp {
                         ui.label(egui::RichText::new(&rep.created_at).small().color(t.text_dim));
                     });
 
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Quote Scope:").strong());
+                        let scope = &mut self.report_quote_options.scope;
+                        if ui
+                            .selectable_value(scope, QuoteScope::OnBedOnly, "On Build Plate")
+                            .on_hover_text("Quote only visible parts currently inside the machine envelope (1 bed).")
+                            .changed()
+                        {
+                            scope_changed = true;
+                        }
+                        if ui
+                            .selectable_value(
+                                scope,
+                                QuoteScope::FullOrderShared,
+                                "Full Order (Shared)",
+                            )
+                            .on_hover_text(
+                                "Quote full order (on-bed + overflow or edited Qty) scaling beds linearly, assuming remainder shares a mixed bed.",
+                            )
+                            .changed()
+                        {
+                            scope_changed = true;
+                        }
+                        if ui
+                            .selectable_value(
+                                scope,
+                                QuoteScope::FullOrderDedicated,
+                                "Full Order (Dedicated)",
+                            )
+                            .on_hover_text(
+                                "Quote full order as dedicated builds: whole full beds + 1 partial bed with its own warm-up/setup time and powder pillow.",
+                            )
+                            .changed()
+                        {
+                            scope_changed = true;
+                        }
+                        if !self.report_quote_options.order_qty_overrides.is_empty()
+                            && button(ui, "Reset Qtys", Button::Small).clicked()
+                        {
+                            reset_qty_overrides = true;
+                        }
+                    });
+
                     if rep.excluded_oob_count > 0 || rep.hidden_excluded_count > 0 {
-                        status_line(
-                            ui,
-                            &format!(
-                                "Excluded {} out-of-bounds part(s) outside machine & {} hidden part(s).",
+                        let msg = if rep.quote_scope == QuoteScope::OnBedOnly {
+                            format!(
+                                "Excluded {} out-of-bounds part(s) outside machine & {} hidden part(s). Switch Quote Scope to Full Order to include overflow.",
                                 rep.excluded_oob_count, rep.hidden_excluded_count
-                            ),
-                            StatusTone::Warning,
-                        );
+                            )
+                        } else if rep.hidden_excluded_count > 0 {
+                            format!(
+                                "Included {} overflow part(s) in Full Order estimate ({}); {} hidden part(s) excluded.",
+                                rep.excluded_oob_count,
+                                rep.order_scope_summary(),
+                                rep.hidden_excluded_count
+                            )
+                        } else {
+                            format!(
+                                "Included {} overflow part(s) in Full Order estimate: {}.",
+                                rep.excluded_oob_count,
+                                rep.order_scope_summary()
+                            )
+                        };
+                        let tone = if rep.quote_scope == QuoteScope::OnBedOnly {
+                            StatusTone::Warning
+                        } else {
+                            StatusTone::Dim
+                        };
+                        status_line(ui, &msg, tone);
                     }
 
                     ui.add_space(6.0);
@@ -181,10 +245,38 @@ impl NestCraftApp {
                                 ui.end_row();
 
                                 ui.label("Est. Build Time:");
-                                ui.label("");
-                                ui.label("");
-                                ui.label(format!("{:.1} h", rep.est_build_hours));
+                                if rep.is_multi_bed_order() {
+                                    ui.label(
+                                        egui::RichText::new(format!("{:.1} h/bed", rep.est_build_hours))
+                                            .small()
+                                            .color(t.text_dim),
+                                    );
+                                    ui.label("");
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{:.1} h total",
+                                            rep.order_est_build_hours
+                                        ))
+                                        .strong(),
+                                    );
+                                } else {
+                                    ui.label("");
+                                    ui.label("");
+                                    ui.label(format!("{:.1} h", rep.est_build_hours));
+                                }
                                 ui.end_row();
+
+                                if rep.is_multi_bed_order() {
+                                    ui.label(egui::RichText::new("Order Scope:").strong());
+                                    ui.label("");
+                                    ui.label("");
+                                    ui.label(
+                                        egui::RichText::new(rep.order_scope_summary())
+                                            .strong()
+                                            .color(t.accent),
+                                    );
+                                    ui.end_row();
+                                }
                             });
 
                         cols[1].label(egui::RichText::new("Quote Breakdown").strong());
@@ -367,7 +459,38 @@ impl NestCraftApp {
                                     ui.end_row();
 
                                     for (row_idx, row) in rep.part_rows.iter().enumerate() {
-                                        ui.label(format!("{}", row.qty));
+                                        ui.vertical(|ui| {
+                                            let mut q = row.qty;
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut q)
+                                                        .range(1..=100_000)
+                                                        .speed(0.25),
+                                                )
+                                                .on_hover_text(
+                                                    "Order quantity (edit to quote a different batch size without duplicating meshes)",
+                                                )
+                                                .changed()
+                                            {
+                                                if let Some(&rep_id) = row.instance_ids.first() {
+                                                    qty_edit = Some((
+                                                        rep_id,
+                                                        q,
+                                                        row.on_bed_qty + row.overflow_qty,
+                                                    ));
+                                                }
+                                            }
+                                            if rep.is_multi_bed_order() && row.qty != row.on_bed_qty {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{}/bed",
+                                                        row.on_bed_qty
+                                                    ))
+                                                    .small()
+                                                    .color(t.text_dim),
+                                                );
+                                            }
+                                        });
                                         ui.vertical(|ui| {
                                             ui.label(egui::RichText::new(&row.name).strong());
                                             ui.horizontal(|ui| {
@@ -421,7 +544,7 @@ impl NestCraftApp {
                                         ui.label(
                                             egui::RichText::new(format!(
                                                 "{}",
-                                                rep.included_parts.len()
+                                                rep.order_part_count
                                             ))
                                             .strong(),
                                         );
@@ -578,9 +701,31 @@ impl NestCraftApp {
             self.mark_dirty();
         }
 
+        if let Some((rep_inst_id, new_qty, default_qty)) = qty_edit {
+            if self.report_quote_options.scope == QuoteScope::OnBedOnly {
+                self.report_quote_options.scope = QuoteScope::FullOrderShared;
+            }
+            if new_qty == default_qty && default_qty > 0 {
+                self.report_quote_options
+                    .order_qty_overrides
+                    .remove(&rep_inst_id);
+            } else {
+                self.report_quote_options
+                    .order_qty_overrides
+                    .insert(rep_inst_id, new_qty.clamp(1, 100_000));
+            }
+            scope_changed = true;
+        }
+        if reset_qty_overrides {
+            self.report_quote_options.order_qty_overrides.clear();
+            scope_changed = true;
+        }
+
         if reset_preset {
             self.quoting_config.apply_machine_defaults(&self.job.machine);
             self.persist_quoting_config();
+            self.regenerate_report_preview();
+        } else if scope_changed {
             self.regenerate_report_preview();
         } else if choose_logo {
             if let Some(path) = rfd::FileDialog::new()

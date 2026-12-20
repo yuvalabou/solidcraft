@@ -1052,6 +1052,31 @@ impl QuoteLineItem {
     }
 }
 
+/// Controls how out-of-bounds (overflow) parts and multi-bed quantities are priced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QuoteScope {
+    /// Quote only visible parts inside the machine build envelope (1 bed).
+    #[default]
+    OnBedOnly,
+    /// Extrapolate to the full order assuming remainder parts share a mixed bed (fractional beds, e.g. `2.5 beds`).
+    FullOrderShared,
+    /// Extrapolate to the full order assuming dedicated builds (whole full beds + 1 partial bed with its own setup & pillow).
+    FullOrderDedicated,
+}
+
+/// Optional quoting scope, per-row order quantity overrides, and pre-computed manifold flags
+/// passed to [`BuildReport::generate_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuoteOptions {
+    /// How overflow parts and multi-bed quantities are priced.
+    pub scope: QuoteScope,
+    /// Optional manual order quantity overrides keyed by a group's representative instance ID (`instance_ids[0]`).
+    pub order_qty_overrides: HashMap<u32, usize>,
+    /// Optional pre-computed watertight-manifold flags keyed by `PartId.0`, avoiding repeated
+    /// full-mesh manifold analysis during interactive UI refreshes.
+    pub manifold_by_part: HashMap<u32, bool>,
+}
+
 /// Consolidated single-row-per-part entry for the Page 2 quoting table (PDF, HTML, and UI).
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotePartRow {
@@ -1060,7 +1085,12 @@ pub struct QuotePartRow {
     /// For Sinterbox groups, the cage instance ID is placed first.
     pub instance_ids: Vec<u32>,
     pub name: String,
+    /// Billed/order quantity for this row (`on_bed_qty` in `OnBedOnly`, or full order / override in `FullOrder*`).
     pub qty: usize,
+    /// Visible instances of this row currently inside the machine build envelope.
+    pub on_bed_qty: usize,
+    /// Visible instances of this row currently outside the machine build envelope (overflow).
+    pub overflow_qty: usize,
     pub size_mm: [f32; 3],
     pub volume_cm3: f64,
     pub area_cm2: f64,
@@ -1114,6 +1144,20 @@ pub struct BuildReport {
     pub post_process_breakdown: Vec<PostProcessBreakdownRow>,
     pub excluded_oob_count: usize,
     pub hidden_excluded_count: usize,
+    /// Active quoting scope (`OnBedOnly`, `FullOrderShared`, or `FullOrderDedicated`).
+    pub quote_scope: QuoteScope,
+    /// Total billed part count across `part_rows` (equals `included_parts.len()` in `OnBedOnly`).
+    pub order_part_count: usize,
+    /// Estimated number of beds for the quoted order (`1.0` in `OnBedOnly`, e.g. `2.5` for 20 pcs at 8/bed).
+    pub estimated_beds: f64,
+    /// Number of full beds in the quoted order (`floor(estimated_beds)`).
+    pub full_beds: usize,
+    /// Remaining fractional bed (`0.0..1.0`, `0.0` when exact integer multiple).
+    pub partial_bed_fraction: f64,
+    /// Total physical builds required (`full_beds + usize::from(partial_bed_fraction > 0)`).
+    pub total_builds: usize,
+    /// Total estimated build hours across all builds in the quoted order (`est_build_hours` in `OnBedOnly`).
+    pub order_est_build_hours: f64,
     /// Tight union bounding box `[dx, dy, dz]` (mm) of all included parts on the platform.
     pub outbox_mm: [f64; 3],
     pub total_part_volume_cm3: f64,
@@ -1182,9 +1226,19 @@ impl BuildReport {
 
     /// Generate a report for all visible parts inside `job`'s machine using `config`.
     pub fn generate_with_config(job: &BuildJob, raw_config: &QuotingConfig) -> Self {
+        Self::generate_with_options(job, raw_config, &QuoteOptions::default())
+    }
+
+    /// Generate a report with explicit [`QuoteOptions`] (scope and optional per-row order qty overrides).
+    pub fn generate_with_options(
+        job: &BuildJob,
+        raw_config: &QuotingConfig,
+        options: &QuoteOptions,
+    ) -> Self {
         let config = raw_config.sanitized();
         let material = config.material_entry_by_id(&job.material_id);
         let machine_size_mm = job.machine.size_mm();
+        let scope = options.scope;
 
         let mut included_parts = Vec::new();
         let mut excluded_oob_count = 0usize;
@@ -1195,6 +1249,9 @@ impl BuildReport {
 
         let mut union_min = [f64::INFINITY; 3];
         let mut union_max = [f64::NEG_INFINITY; 3];
+        let mut oob_union_min = [f64::INFINITY; 3];
+        let mut oob_union_max = [f64::NEG_INFINITY; 3];
+        let mut oob_part_volume_cm3 = 0.0_f64;
         let mut finishing_total_cost = 0.0_f64;
         let mut inserts_total_cost = 0.0_f64;
         let mut insert_totals: BTreeMap<String, u32> = BTreeMap::new();
@@ -1204,6 +1261,8 @@ impl BuildReport {
             instance_ids: Vec<u32>,
             name: String,
             qty: usize,
+            on_bed_qty: usize,
+            overflow_qty: usize,
             size_mm: [f32; 3],
             volume_cm3: f64,
             area_cm2: f64,
@@ -1227,6 +1286,7 @@ impl BuildReport {
         let mut group_index: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut sinterbox_index: HashMap<crate::model::GroupId, usize> = HashMap::new();
         let mut included_part_group_indices: Vec<usize> = Vec::new();
+        let mut local_manifold_cache: HashMap<u32, bool> = options.manifold_by_part.clone();
 
         for inst in &job.instances {
             if !job.is_instance_visible(inst) {
@@ -1237,15 +1297,20 @@ impl BuildReport {
                 continue;
             };
             let wb = inst.mesh_world_bounds(&proto.mesh);
-            if !is_bounds_inside_machine(job, wb) {
+            let on_bed = is_bounds_inside_machine(job, wb);
+            if !on_bed {
                 excluded_oob_count += 1;
-                continue;
+                if scope == QuoteScope::OnBedOnly {
+                    continue;
+                }
             }
 
             let eff_quoting = inst.quoting.as_ref().unwrap_or(&proto.quoting);
             let vol_cm3 = proto.mesh.volume_mm3 / 1_000.0;
             let area_cm2 = proto.mesh.surface_area_mm2 / 100.0;
-            let is_manifold = manifold::analyze_mesh(&proto.mesh).is_watertight_manifold();
+            let is_manifold = *local_manifold_cache
+                .entry(inst.part_id.0)
+                .or_insert_with(|| manifold::analyze_mesh(&proto.mesh).is_watertight_manifold());
             let lb = proto.mesh.bounds;
             let inst_size = [
                 lb[1][0] - lb[0][0],
@@ -1263,6 +1328,10 @@ impl BuildReport {
                         g.volume_cm3 += vol_cm3;
                         g.area_cm2 += area_cm2;
                         g.is_manifold &= is_manifold;
+                        if on_bed && g.on_bed_qty == 0 {
+                            g.on_bed_qty = 1;
+                            g.overflow_qty = 0;
+                        }
                         if inst.id == sb.cage_instance_id {
                             g.part_id = inst.part_id.0;
                             g.instance_ids.insert(0, inst.id.0);
@@ -1294,6 +1363,8 @@ impl BuildReport {
                         instance_ids: vec![inst.id.0],
                         name: display_name,
                         qty: 1,
+                        on_bed_qty: usize::from(on_bed),
+                        overflow_qty: usize::from(!on_bed),
                         size_mm: inst_size,
                         volume_cm3: vol_cm3,
                         area_cm2,
@@ -1305,17 +1376,28 @@ impl BuildReport {
                         fin_cost_per_part: 0.0,
                         ins_cost_per_part: 0.0,
                     });
-                    (new_idx, true)
+                    (new_idx, on_bed)
                 }
             } else if let Some(&existing_idx) = group_index
                 .get(&inst.part_id.0)
                 .and_then(|indices| indices.iter().find(|&&i| part_groups[i].quoting == *eff_quoting))
             {
                 if let Some(g) = part_groups.get_mut(existing_idx) {
-                    g.qty += 1;
-                    g.instance_ids.push(inst.id.0);
+                    if on_bed {
+                        if g.on_bed_qty == 0 {
+                            // Keep an on-bed instance ID first so override keys stay stable across scope toggles.
+                            g.instance_ids.insert(0, inst.id.0);
+                        } else {
+                            g.instance_ids.push(inst.id.0);
+                        }
+                        g.on_bed_qty += 1;
+                    } else {
+                        g.instance_ids.push(inst.id.0);
+                        g.overflow_qty += 1;
+                    }
+                    g.qty = g.on_bed_qty + g.overflow_qty;
                 }
-                (existing_idx, true)
+                (existing_idx, on_bed)
             } else {
                 let new_idx = part_groups.len();
                 group_index.entry(inst.part_id.0).or_default().push(new_idx);
@@ -1324,6 +1406,8 @@ impl BuildReport {
                     instance_ids: vec![inst.id.0],
                     name: proto.name.clone(),
                     qty: 1,
+                    on_bed_qty: usize::from(on_bed),
+                    overflow_qty: usize::from(!on_bed),
                     size_mm: inst_size,
                     volume_cm3: vol_cm3,
                     area_cm2,
@@ -1335,15 +1419,23 @@ impl BuildReport {
                     fin_cost_per_part: 0.0,
                     ins_cost_per_part: 0.0,
                 });
-                (new_idx, true)
+                (new_idx, on_bed)
             };
 
-            total_part_volume_cm3 += vol_cm3;
-            total_surface_area_cm2 += area_cm2;
-            build_max_z_mm = build_max_z_mm.max(f64::from(wb[1][2]));
-            for k in 0..3 {
-                union_min[k] = union_min[k].min(f64::from(wb[0][k]));
-                union_max[k] = union_max[k].max(f64::from(wb[1][k]));
+            if on_bed {
+                total_part_volume_cm3 += vol_cm3;
+                total_surface_area_cm2 += area_cm2;
+                build_max_z_mm = build_max_z_mm.max(f64::from(wb[1][2]));
+                for k in 0..3 {
+                    union_min[k] = union_min[k].min(f64::from(wb[0][k]));
+                    union_max[k] = union_max[k].max(f64::from(wb[1][k]));
+                }
+            } else {
+                oob_part_volume_cm3 += vol_cm3;
+                for k in 0..3 {
+                    oob_union_min[k] = oob_union_min[k].min(f64::from(wb[0][k]));
+                    oob_union_max[k] = oob_union_max[k].max(f64::from(wb[1][k]));
+                }
             }
             if emit_row {
                 let Some(group) = part_groups.get(idx) else {
@@ -1364,6 +1456,21 @@ impl BuildReport {
                 });
                 included_part_group_indices.push(idx);
             }
+        }
+
+        // Apply quote scope and optional per-row order quantity overrides.
+        for group in &mut part_groups {
+            group.qty = match scope {
+                QuoteScope::OnBedOnly => group.on_bed_qty,
+                QuoteScope::FullOrderShared | QuoteScope::FullOrderDedicated => {
+                    let default_qty = group.on_bed_qty + group.overflow_qty;
+                    let override_qty = group
+                        .instance_ids
+                        .iter()
+                        .find_map(|id| options.order_qty_overrides.get(id).copied());
+                    override_qty.unwrap_or(default_qty).clamp(1, 100_000)
+                }
+            };
         }
 
         // Sync Sinterbox rows with their finalized group aggregates (size, volume, area, badges),
@@ -1394,14 +1501,15 @@ impl BuildReport {
             }
         }
 
-        let n = included_parts.len();
+        let n_bed = included_parts.len();
+        let order_part_count: usize = part_groups.iter().map(|g| g.qty).sum();
         for group in &mut part_groups {
             let addon_items = compute_part_addon_items_with_context(
                 group.area_cm2,
                 group.volume_cm3,
                 group.size_mm,
                 group.qty,
-                n,
+                order_part_count,
                 &group.quoting,
                 &config,
             );
@@ -1462,38 +1570,149 @@ impl BuildReport {
                 row.addons_cost = g.fin_cost_per_part + g.ins_cost_per_part;
             }
         }
-        let outbox_mm = if n == 0 {
-            [0.0, 0.0, 0.0]
-        } else {
+        let outbox_mm = if n_bed > 0 {
             [
                 (union_max[0] - union_min[0]).max(0.0),
                 (union_max[1] - union_min[1]).max(0.0),
                 (union_max[2] - union_min[2]).max(0.0),
             ]
+        } else if order_part_count > 0 && oob_union_min[0].is_finite() {
+            // Fallback when all visible parts are in overflow: clamp union to machine envelope.
+            [
+                (oob_union_max[0] - oob_union_min[0]).clamp(0.0, f64::from(machine_size_mm[0])),
+                (oob_union_max[1] - oob_union_min[1]).clamp(0.0, f64::from(machine_size_mm[1])),
+                (oob_union_max[2] - oob_union_min[2]).clamp(0.0, f64::from(machine_size_mm[2])),
+            ]
+        } else {
+            [0.0, 0.0, 0.0]
         };
 
-        let pricing = compute_pentaho_pricing_entry(
-            n,
+        let bed_vol_cm3 = if n_bed > 0 {
+            total_part_volume_cm3
+        } else {
+            oob_part_volume_cm3
+        };
+        let bed_pricing = compute_pentaho_pricing_entry(
+            if n_bed > 0 { n_bed } else { order_part_count },
             outbox_mm,
-            total_part_volume_cm3,
+            bed_vol_cm3,
             [f64::from(machine_size_mm[0]), f64::from(machine_size_mm[1])],
             &material,
             &config,
         );
 
+        // Compute bed multiplier from order vs. on-bed bounding-box volume (falls back to count ratio).
+        let estimated_beds = if order_part_count == 0 {
+            0.0
+        } else if scope == QuoteScope::OnBedOnly {
+            1.0
+        } else {
+            let mut on_bed_bbox_sum = 0.0_f64;
+            let mut order_bbox_sum = 0.0_f64;
+            for g in &part_groups {
+                let bbox_cm3 = (f64::from(g.size_mm[0]).max(0.0)
+                    * f64::from(g.size_mm[1]).max(0.0)
+                    * f64::from(g.size_mm[2]).max(0.0))
+                    / 1_000.0;
+                on_bed_bbox_sum += bbox_cm3 * (g.on_bed_qty as f64);
+                order_bbox_sum += bbox_cm3 * (g.qty as f64);
+            }
+            if on_bed_bbox_sum > 1e-9 {
+                (order_bbox_sum / on_bed_bbox_sum).max(0.0)
+            } else if n_bed > 0 {
+                (order_part_count as f64) / (n_bed as f64)
+            } else {
+                1.0
+            }
+        };
+
+        let rounded_beds = estimated_beds.round();
+        let (full_beds, partial_bed_fraction, total_builds) = if estimated_beds <= 1e-6 {
+            (0usize, 0.0, 0usize)
+        } else if (estimated_beds - rounded_beds).abs() < 1e-6 {
+            let fb = rounded_beds.max(0.0) as usize;
+            (fb, 0.0, fb)
+        } else {
+            let fb = estimated_beds.floor().max(0.0) as usize;
+            let rem = (estimated_beds - (fb as f64)).clamp(0.0, 1.0);
+            (fb, rem, fb + 1)
+        };
+
+        let handling_cost = compute_handling_cost(order_part_count, &config);
+        let (
+            printing_build_cost,
+            printing_parts_cost,
+            material_build_cost,
+            material_parts_cost,
+            order_est_build_hours,
+        ) = match scope {
+            QuoteScope::OnBedOnly => (
+                bed_pricing.printing_build_cost,
+                bed_pricing.printing_parts_cost,
+                bed_pricing.material_build_cost,
+                bed_pricing.material_parts_cost,
+                bed_pricing.est_build_hours,
+            ),
+            QuoteScope::FullOrderShared => (
+                bed_pricing.printing_build_cost * estimated_beds,
+                bed_pricing.printing_parts_cost * estimated_beds,
+                bed_pricing.material_build_cost * estimated_beds,
+                bed_pricing.material_parts_cost * estimated_beds,
+                bed_pricing.est_build_hours * estimated_beds,
+            ),
+            QuoteScope::FullOrderDedicated => {
+                let fb = full_beds as f64;
+                let mut p_build = bed_pricing.printing_build_cost * fb;
+                let mut p_parts = bed_pricing.printing_parts_cost * fb;
+                let mut m_build = bed_pricing.material_build_cost * fb;
+                let mut m_parts = bed_pricing.material_parts_cost * fb;
+                let mut hours = bed_pricing.est_build_hours * fb;
+                if partial_bed_fraction > 1e-6 {
+                    let rem = partial_bed_fraction;
+                    let rem_z = outbox_mm[2] * rem;
+                    let rem_hours = if rem_z > 0.0 {
+                        estimate_build_hours(rem_z, &config)
+                    } else {
+                        config.setup_hrs.max(0.0)
+                    };
+                    let rem_p_build = rem_hours * config.machine_cost_per_hr;
+                    let rem_p_parts = rem_p_build * bed_pricing.footprint_ratio;
+                    let bed_area_mm2 =
+                        (f64::from(machine_size_mm[0]) * f64::from(machine_size_mm[1])).max(1.0);
+                    let pillow_liters = (bed_area_mm2 * config.pillow_z_mm.max(0.0)) / 1_000_000.0;
+                    let m_bb_liters = bed_pricing.cake_volume_cm3 / 1_000.0;
+                    let v_parts_liters = bed_vol_cm3.max(0.0) / 1_000.0;
+                    let unsintered_bed_liters = (m_bb_liters - v_parts_liters).max(0.0);
+                    let rem_weight_kg = (pillow_liters + unsintered_bed_liters * rem)
+                        * material.bulk_density_g_cm3
+                        + (v_parts_liters * rem) * material.sintered_density_g_cm3;
+                    let rem_m_build =
+                        rem_weight_kg * material.recovery_rate * material.powder_price_per_kg;
+                    let rem_m_parts = bed_pricing.material_parts_cost * rem;
+
+                    p_build += rem_p_build;
+                    p_parts += rem_p_parts;
+                    m_build += rem_m_build;
+                    m_parts += rem_m_parts;
+                    hours += rem_hours;
+                }
+                (p_build, p_parts, m_build, m_parts, hours)
+            }
+        };
+
         let addons_total_cost = finishing_total_cost + inserts_total_cost;
-        let total_build_cost = pricing.total_build_cost;
-        let total_parts_cost = pricing.total_parts_cost;
+        let total_build_cost = handling_cost + printing_build_cost + material_build_cost;
+        let total_parts_cost = handling_cost + printing_parts_cost + material_parts_cost;
         let margin_build_price = total_build_cost * config.build_margin;
         let margin_parts_price = total_parts_cost * config.part_margin;
-        let per_part_price = if n == 0 {
+        let per_part_price = if order_part_count == 0 {
             0.0
         } else {
-            (margin_parts_price / (n as f64)).max(config.part_min_price)
+            (margin_parts_price / (order_part_count as f64)).max(config.part_min_price)
         };
 
         // Allocate base print cost across part prototypes using component-aware SLS weights:
-        // - Handling: equal per part (1 / N)
+        // - Handling: equal per part (1 / N_order)
         // - Material: effective powder weight `(bbox - vol) * rho_bulk + vol * rho_sintered`
         // - Printing: bounding-box cake volume `dx * dy * dz`
         let group_metrics: Vec<(usize, [f32; 3], f64)> = part_groups
@@ -1502,9 +1721,9 @@ impl BuildReport {
             .collect();
         let group_base_costs = allocate_part_base_unit_costs_entry(
             &group_metrics,
-            pricing.handling_cost,
-            pricing.material_parts_cost,
-            pricing.printing_parts_cost,
+            handling_cost,
+            material_parts_cost,
+            printing_parts_cost,
             &material,
         );
         for (row, &g_idx) in included_parts.iter_mut().zip(&included_part_group_indices) {
@@ -1534,6 +1753,8 @@ impl BuildReport {
                     instance_ids: group.instance_ids,
                     name: group.name.clone(),
                     qty: group.qty,
+                    on_bed_qty: group.on_bed_qty,
+                    overflow_qty: group.overflow_qty,
                     size_mm: group.size_mm,
                     volume_cm3: group.volume_cm3,
                     area_cm2: group.area_cm2,
@@ -1658,6 +1879,8 @@ impl BuildReport {
                     instance_ids: group.instance_ids,
                     name: group.name.clone(),
                     qty: group.qty,
+                    on_bed_qty: group.on_bed_qty,
+                    overflow_qty: group.overflow_qty,
                     size_mm: group.size_mm,
                     volume_cm3: group.volume_cm3,
                     area_cm2: group.area_cm2,
@@ -1693,7 +1916,7 @@ impl BuildReport {
             .iter()
             .fold(0u32, |acc, &(_, qty)| acc.saturating_add(qty));
 
-        let total_build_height_mm = if n == 0 {
+        let total_build_height_mm = if n_bed == 0 && order_part_count == 0 {
             0.0
         } else {
             outbox_mm[2] + config.pillow_z_mm
@@ -1712,24 +1935,31 @@ impl BuildReport {
             post_process_breakdown,
             excluded_oob_count,
             hidden_excluded_count,
+            quote_scope: scope,
+            order_part_count,
+            estimated_beds,
+            full_beds,
+            partial_bed_fraction,
+            total_builds,
+            order_est_build_hours,
             outbox_mm,
             total_part_volume_cm3,
             total_surface_area_cm2,
             build_max_z_mm,
             total_build_height_mm,
-            cake_volume_cm3: pricing.cake_volume_cm3,
-            parts_bbox_volume_cm3: pricing.parts_bbox_volume_cm3,
+            cake_volume_cm3: bed_pricing.cake_volume_cm3,
+            parts_bbox_volume_cm3: bed_pricing.parts_bbox_volume_cm3,
             sintered_mass_g: total_part_volume_cm3 * material.sintered_density_g_cm3,
-            platform_weight_kg: pricing.platform_weight_kg,
-            platform_density_pct: pricing.platform_density_pct,
-            part_bbox_density_pct: pricing.part_bbox_density_pct,
-            footprint_ratio: pricing.footprint_ratio,
-            est_build_hours: pricing.est_build_hours,
-            handling_cost: pricing.handling_cost,
-            printing_build_cost: pricing.printing_build_cost,
-            printing_parts_cost: pricing.printing_parts_cost,
-            material_build_cost: pricing.material_build_cost,
-            material_parts_cost: pricing.material_parts_cost,
+            platform_weight_kg: bed_pricing.platform_weight_kg,
+            platform_density_pct: bed_pricing.platform_density_pct,
+            part_bbox_density_pct: bed_pricing.part_bbox_density_pct,
+            footprint_ratio: bed_pricing.footprint_ratio,
+            est_build_hours: bed_pricing.est_build_hours,
+            handling_cost,
+            printing_build_cost,
+            printing_parts_cost,
+            material_build_cost,
+            material_parts_cost,
             finishing_total_cost,
             inserts_total_cost,
             addons_total_cost,
@@ -1743,6 +1973,55 @@ impl BuildReport {
             views: ReportViews::default(),
             part_thumbnails: HashMap::new(),
             logo_png: None,
+        }
+    }
+
+    /// Return `true` when this report quotes a multi-bed or quantity-overridden full order
+    /// (as opposed to a single on-bed build).
+    pub fn is_multi_bed_order(&self) -> bool {
+        self.quote_scope != QuoteScope::OnBedOnly
+            && (self.order_part_count != self.included_parts.len()
+                || (self.estimated_beds - 1.0).abs() > 1e-3)
+    }
+
+    /// Concise bed/build breakdown label for Page 1 & Page 2 headers
+    /// (e.g. `"20 pcs (8/bed · 2.5 beds)"` or `"20 pcs (8/bed · 3 builds (2 full + 1 partial))"`).
+    pub fn order_scope_summary(&self) -> String {
+        let on_bed = self.included_parts.len();
+        let beds_str = match self.quote_scope {
+            QuoteScope::OnBedOnly => "1 bed".to_owned(),
+            QuoteScope::FullOrderShared => format!("{:.1} beds", self.estimated_beds),
+            QuoteScope::FullOrderDedicated => {
+                if self.partial_bed_fraction > 1e-6 && self.full_beds > 0 {
+                    format!(
+                        "{} builds ({} full + 1 partial)",
+                        self.total_builds, self.full_beds
+                    )
+                } else if self.total_builds == 1 {
+                    "1 build".to_owned()
+                } else {
+                    format!("{} builds", self.total_builds)
+                }
+            }
+        };
+        if on_bed > 0 {
+            format!("{} pcs ({on_bed}/bed · {beds_str})", self.order_part_count)
+        } else {
+            format!("{} pcs ({beds_str})", self.order_part_count)
+        }
+    }
+
+    /// Compact ASCII-safe order scope label for PDF Page 1 left column (e.g. `"20 pcs (2.5 beds)"`).
+    pub fn order_scope_compact_pdf(&self) -> String {
+        match self.quote_scope {
+            QuoteScope::OnBedOnly => format!("{} pcs", self.order_part_count),
+            QuoteScope::FullOrderShared => {
+                format!("{} pcs ({:.1} beds)", self.order_part_count, self.estimated_beds)
+            }
+            QuoteScope::FullOrderDedicated => {
+                let unit = if self.total_builds == 1 { "build" } else { "builds" };
+                format!("{} pcs ({} {unit})", self.order_part_count, self.total_builds)
+            }
         }
     }
 
@@ -1886,17 +2165,24 @@ impl BuildReport {
                     escape_xml(row.notes.trim())
                 )
             };
+            let qty_cell = if self.is_multi_bed_order() && row.qty != row.on_bed_qty {
+                format!(
+                    "{}<div class=\"part-sub\">{}/bed</div>",
+                    row.qty, row.on_bed_qty
+                )
+            } else {
+                format!("{}", row.qty)
+            };
             let _ = writeln!(
                 parts_rows,
                 "<tr>\
-                   <td class=\"num qty-cell\">{}</td>\
+                   <td class=\"num qty-cell\">{qty_cell}</td>\
                    <td class=\"part-cell\"><div class=\"part-cell-inner\">{thumb_html}<div class=\"part-info\"><div class=\"part-name\">{}</div><div class=\"part-sub\">{:.1} &times; {:.1} &times; {:.1} mm &middot; {:.1} cm&sup3;{mesh_badge}</div></div></div></td>\
                    <td class=\"finish-cell\">{finish_html}</td>\
                    <td class=\"num\">{}</td>\
                    <td class=\"num\"><strong>{}</strong></td>\
                    <td class=\"notes-cell\">{notes_html}</td>\
                  </tr>",
-                row.qty,
                 escape_xml(&row.name),
                 row.size_mm[0],
                 row.size_mm[1],
@@ -1969,8 +2255,19 @@ impl BuildReport {
         let parts_appendix_html = if !self.config.include_parts_table || self.part_rows.is_empty() {
             String::new()
         } else {
-            let n = self.included_parts.len();
-            let oob = self.excluded_oob_count;
+            let n_order = self.order_part_count;
+            let heading = if self.is_multi_bed_order() {
+                format!(
+                    "Order Parts &amp; Post-Processing ({})",
+                    escape_xml(&self.order_scope_summary())
+                )
+            } else {
+                format!(
+                    "Included Parts &amp; Post-Processing ({} inside machine, {} excluded out-of-bounds)",
+                    self.included_parts.len(),
+                    self.excluded_oob_count
+                )
+            };
             let total_str = format_money_1dp(parts_table_total);
             let inserts_footer = if self.total_inserts > 0 {
                 format!("{} total inserts", self.total_inserts)
@@ -1979,16 +2276,24 @@ impl BuildReport {
             };
             format!(
                 "<section class=\"parts-appendix\">\n\
-                   <h2>Included Parts &amp; Post-Processing ({n} inside machine, {oob} excluded out-of-bounds)</h2>\n\
+                   <h2>{heading}</h2>\n\
                    {procurement_html}\n\
                    <table class=\"parts-tbl\">\n\
-                     <thead><tr><th class=\"num\" style=\"width:36px\">Qty</th><th>Part</th><th style=\"width:24%\">Finish Summary</th><th class=\"num\" style=\"width:68px\">Unit ({cur})</th><th class=\"num\" style=\"width:72px\">Total ({cur})</th><th style=\"width:22%\">Notes</th></tr></thead>\n\
+                     <thead><tr><th class=\"num\" style=\"width:44px\">Qty</th><th>Part</th><th style=\"width:24%\">Finish Summary</th><th class=\"num\" style=\"width:68px\">Unit ({cur})</th><th class=\"num\" style=\"width:72px\">Total ({cur})</th><th style=\"width:22%\">Notes</th></tr></thead>\n\
                      <tbody>{parts_rows}</tbody>\n\
-                     <tfoot><tr><td class=\"num\">{n}</td><td>Parts &amp; Post-Processing Total</td><td>{inserts_footer}</td><td></td><td class=\"num\">{total_str} {cur}</td><td></td></tr></tfoot>\n\
+                     <tfoot><tr><td class=\"num\">{n_order}</td><td>Parts &amp; Post-Processing Total</td><td>{inserts_footer}</td><td></td><td class=\"num\">{total_str} {cur}</td><td></td></tr></tfoot>\n\
                    </table>\n\
                    {pp_breakdown_html}\n\
                  </section>"
             )
+        };
+        let order_scope_row_html = if self.is_multi_bed_order() {
+            format!(
+                "            <tr><td class=\"lbl\">Order Scope:</td><td class=\"num\" colspan=\"3\"><strong>{}</strong></td></tr>\n",
+                escape_xml(&self.order_scope_summary())
+            )
+        } else {
+            String::new()
         };
 
         format!(
@@ -2120,7 +2425,7 @@ impl BuildReport {
             <tr><td class=\"lbl\" colspan=\"2\">Platform Density:</td><td class=\"num\" colspan=\"2\">{dens:.2}</td></tr>\n\
             <tr><td class=\"lbl\">Machine:</td><td class=\"num\" colspan=\"3\">{machine}</td></tr>\n\
             <tr><td class=\"lbl\">Material:</td><td>{mat_code}</td><td class=\"num\">{weight:.2}</td><td class=\"num\">Kg</td></tr>\n\
-          </tbody>\n\
+{order_scope_row_html}          </tbody>\n\
         </table>\n\
       </div>\n\
       <div class=\"summary-right\">\n\
@@ -2166,6 +2471,7 @@ impl BuildReport {
             cur = cur,
             views_html = views_html,
             parts_appendix_html = parts_appendix_html,
+            order_scope_row_html = order_scope_row_html,
         )
     }
 
@@ -2190,12 +2496,21 @@ impl BuildReport {
         if !self.metadata.notes.trim().is_empty() {
             let _ = writeln!(out, "Notes,{}", csv_cell(self.metadata.notes.trim()));
         }
+        let scope_label = match self.quote_scope {
+            QuoteScope::OnBedOnly => "On Build Plate",
+            QuoteScope::FullOrderShared => "Full Order (Shared)",
+            QuoteScope::FullOrderDedicated => "Full Order (Dedicated)",
+        };
         let _ = write!(
             out,
-            "Machine,{}\nMaterial,{}\nCurrency,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Inserts,{}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Price,{:.2}\n\nQty,Line Type,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Line Total,Manifold\n",
+            "Machine,{}\nMaterial,{}\nCurrency,{}\nQuote Scope,{}\nOrder Parts,{}\nEstimated Beds,{:.2}\nTotal Builds,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time / Bed (h),{:.2}\nEst Build Time Total (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Inserts,{}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Price,{:.2}\n\nQty,Line Type,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Line Total,Manifold\n",
             csv_cell(&self.machine_name),
             csv_cell(&self.material.name),
             csv_cell(&self.config.currency_code),
+            scope_label,
+            self.order_part_count,
+            self.estimated_beds,
+            self.total_builds,
             self.included_parts.len(),
             self.excluded_oob_count,
             self.outbox_mm[0],
@@ -2205,6 +2520,7 @@ impl BuildReport {
             self.platform_density_pct,
             self.platform_weight_kg,
             self.est_build_hours,
+            self.order_est_build_hours,
             self.handling_cost,
             self.printing_build_cost,
             self.printing_parts_cost,
@@ -2613,6 +2929,18 @@ pub fn allocate_part_base_unit_costs_entry(
         .collect()
 }
 
+/// Power-law handling cost (`MAX(min_per_part, ROUND(coeff * MIN(cap, N)^exp, 1)) * N`).
+#[must_use]
+pub fn compute_handling_cost(part_count: usize, cfg: &QuotingConfig) -> f64 {
+    if part_count == 0 {
+        return 0.0;
+    }
+    let capped_n = part_count.min(cfg.handling_cap_qty.max(1)) as f64;
+    let raw_per_part = cfg.handling_coeff * capped_n.powf(cfg.handling_exp);
+    let rounded_per_part = (raw_per_part * 10.0).round() / 10.0;
+    rounded_per_part.max(cfg.handling_min_per_part) * (part_count as f64)
+}
+
 /// Estimate total build time in hours for a given Z height `z_mm`
 /// (`ROUND(z_mm / build_rate_mm_per_hr, 1) + setup_hrs`, or `0.0` when `z_mm <= 0`).
 #[must_use]
@@ -2704,10 +3032,7 @@ pub fn compute_pentaho_pricing_entry(
         + v_parts_liters * material.sintered_density_g_cm3;
 
     // Handling: MAX(min_per_part, FIXED(coeff * MIN(cap, N)^exp, 1)) * N
-    let capped_n = part_count.min(cfg.handling_cap_qty.max(1)) as f64;
-    let raw_per_part = cfg.handling_coeff * capped_n.powf(cfg.handling_exp);
-    let rounded_per_part = (raw_per_part * 10.0).round() / 10.0;
-    let handling_cost = rounded_per_part.max(cfg.handling_min_per_part) * (part_count as f64);
+    let handling_cost = compute_handling_cost(part_count, cfg);
 
     // Build time: FIXED((Z / 10) / (rate / 10), 1) + setup_hrs
     let est_build_hours = if outbox_z > 0.0 {
