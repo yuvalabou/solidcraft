@@ -1492,6 +1492,7 @@ impl NestCraftApp {
 
     pub(crate) fn apply_loaded_bed(&mut self, job: BuildJob, path_display: &str, source_path: Option<PathBuf>) {
         self.job = job;
+        self.sync_active_machine_slot_from_job();
         match source_path {
             Some(path) => {
                 self.record_recent_job(&path);
@@ -1529,6 +1530,9 @@ impl NestCraftApp {
         self.stair.report = None;
         self.camera = self.default_camera_for_job();
         self.mark_dirty();
+        if self.report_dialog_open {
+            self.regenerate_report_preview();
+        }
         self.status = format!("Opened bed {path_display}");
     }
 

@@ -2,15 +2,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::centered_modal_window;
 use crate::app::*;
+use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::{Button, StatusTone, button, status_line};
 
 const MAX_SEARCH_DEPTH: usize = 6;
 const MAX_VISITED_DIRS: usize = 100_000;
 const MAX_DISPLAY_RESULTS: usize = 80;
+const SCAN_FINISHED_BANNER_TTL: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QuoteFolderMatch {
@@ -60,6 +62,7 @@ pub(crate) struct QuoteSearchState {
     pub(crate) index_cancel: Option<Arc<AtomicBool>>,
     pub(crate) index_progress: Option<Arc<IndexScanProgress>>,
     pub(crate) index_rx: Option<std::sync::mpsc::Receiver<(u64, QuoteDirIndex)>>,
+    pub(crate) scan_finished_banner: Option<(usize, Instant)>,
     pub(crate) filter_dirty: bool,
     pub(crate) results: Vec<QuoteFolderMatch>,
     pub(crate) total_matches: usize,
@@ -311,6 +314,7 @@ impl NestCraftApp {
     pub(crate) fn open_quote_search_dialog(&mut self) {
         self.quote_search.open = true;
         self.quote_search.focus_query = true;
+        self.quote_search.scan_finished_banner = None;
         if !self.quote_search.dirs.is_empty()
             && !self.quote_search.index_loaded
             && self.quote_search.index_rx.is_none()
@@ -318,6 +322,17 @@ impl NestCraftApp {
             self.quote_search.index_dirty = true;
         }
         self.quote_search.filter_dirty = true;
+    }
+
+    pub(crate) fn trigger_quote_search_rescan(&mut self, ctx: &egui::Context) {
+        self.quote_search.nestc_cache.clear();
+        self.quote_search.scan_finished_banner = None;
+        self.quote_search.index_dirty = true;
+        if !self.quote_search.dirs.is_empty() {
+            self.quote_search.open = false;
+            self.status = "Rescanning quote/order directories in background...".to_owned();
+        }
+        self.start_quote_index(ctx);
     }
 
     fn start_quote_index(&mut self, ctx: &egui::Context) {
@@ -390,7 +405,7 @@ impl NestCraftApp {
         }
     }
 
-    fn poll_quote_index(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll_quote_index(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.quote_search.index_rx else {
             return;
         };
@@ -398,12 +413,19 @@ impl NestCraftApp {
         match rx.try_recv() {
             Ok((index_gen, index)) => {
                 if index_gen == self.quote_search.index_generation {
+                    let found_count = index.folders.len();
                     self.quote_search.index = index;
                     self.quote_search.index_loaded = true;
                     self.quote_search.index_rx = None;
                     self.quote_search.index_cancel = None;
                     self.quote_search.index_progress = None;
                     self.quote_search.filter_dirty = true;
+                    if !self.quote_search.open {
+                        self.quote_search.scan_finished_banner = Some((found_count, Instant::now()));
+                    }
+                    self.status = format!(
+                        "Directory rescan finished: {found_count} SO / PQ folder(s) indexed"
+                    );
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -502,15 +524,109 @@ impl NestCraftApp {
         }
     }
 
-    pub(crate) fn draw_quote_search_modal(&mut self, ctx: &egui::Context) {
-        if !self.quote_search.open {
+    fn draw_quote_search_scan_banner(&mut self, ctx: &egui::Context) {
+        let is_indexing = self.quote_search.index_rx.is_some();
+        let finished_info = if !is_indexing {
+            match self.quote_search.scan_finished_banner {
+                Some((count, since)) => {
+                    let elapsed = since.elapsed();
+                    if elapsed >= SCAN_FINISHED_BANNER_TTL {
+                        self.quote_search.scan_finished_banner = None;
+                        None
+                    } else {
+                        ctx.request_repaint_after(SCAN_FINISHED_BANNER_TTL - elapsed);
+                        Some(count)
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        if !is_indexing && finished_info.is_none() {
             return;
         }
+
+        let t = Tokens::get();
+        let y_offset = if self.thin_wall_warnings.is_empty() { 52.0 } else { 96.0 };
+        let mut reopen = false;
+        let mut dismiss = false;
+
+        egui::Area::new(egui::Id::NULL.with("sls_quote_search_scan_banner"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, y_offset])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(t.dialog_footer)
+                    .stroke(egui::Stroke::new(1.5, t.accent))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if is_indexing {
+                                let (scanned, found) = self
+                                    .quote_search
+                                    .index_progress
+                                    .as_ref()
+                                    .map(|p| {
+                                        (
+                                            p.scanned_dirs.load(Ordering::Relaxed),
+                                            p.found_dirs.load(Ordering::Relaxed),
+                                        )
+                                    })
+                                    .unwrap_or((0, 0));
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Rescanning directories: {scanned} checked · {found} SO / PQ found"
+                                    ))
+                                    .size(t.font_small)
+                                    .color(t.form_ink)
+                                    .strong(),
+                                );
+                                ui.add_space(6.0);
+                                if button(ui, "Open", Button::Small).clicked() {
+                                    reopen = true;
+                                }
+                            } else if let Some(found) = finished_info {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Directory rescan finished — {found} SO / PQ folder(s) indexed"
+                                    ))
+                                    .size(t.font_small)
+                                    .color(t.form_ink)
+                                    .strong(),
+                                );
+                                ui.add_space(6.0);
+                                if button(ui, "Open", Button::Primary).clicked() {
+                                    reopen = true;
+                                }
+                                if button(ui, "Dismiss", Button::Small).clicked() {
+                                    dismiss = true;
+                                }
+                            }
+                        });
+                    });
+            });
+
+        if reopen {
+            self.open_quote_search_dialog();
+        } else if dismiss {
+            self.quote_search.scan_finished_banner = None;
+        }
+    }
+
+    pub(crate) fn draw_quote_search_modal(&mut self, ctx: &egui::Context) {
         self.poll_quote_index(ctx);
-        self.poll_nestc_lookup(ctx);
         if self.quote_search.index_dirty {
             self.start_quote_index(ctx);
         }
+        if !self.quote_search.open {
+            self.draw_quote_search_scan_banner(ctx);
+            return;
+        }
+        self.poll_nestc_lookup(ctx);
         if self.quote_search.filter_dirty {
             self.apply_quote_filter(ctx);
         }
@@ -520,6 +636,7 @@ impl NestCraftApp {
         let mut remove_dir_idx: Option<usize> = None;
         let mut open_folder: Option<PathBuf> = None;
         let mut open_nestc: Option<PathBuf> = None;
+        let mut rescan_now = false;
         let mut close_now = false;
         let is_indexing = self.quote_search.index_rx.is_some();
 
@@ -541,11 +658,10 @@ impl NestCraftApp {
                         self.quote_search.filter_dirty = true;
                     }
                     if button(ui, "Rescan", Button::Small)
-                        .on_hover_text("Scan configured directories for new SO / PQ folders")
+                        .on_hover_text("Scan configured directories in the background for new SO / PQ folders")
                         .clicked()
                     {
-                        self.quote_search.nestc_cache.clear();
-                        self.quote_search.index_dirty = true;
+                        rescan_now = true;
                     }
                     if is_indexing {
                         ui.spinner();
@@ -700,7 +816,9 @@ impl NestCraftApp {
             close_now = true;
         }
 
-        if add_dir
+        if rescan_now {
+            self.trigger_quote_search_rescan(ctx);
+        } else if add_dir
             && let Some(folder) = rfd::FileDialog::new().pick_folder()
         {
             if !self.quote_search.dirs.contains(&folder) {

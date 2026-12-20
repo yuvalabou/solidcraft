@@ -110,6 +110,8 @@ pub struct CleaningSheetItem {
     pub volume_cm3: f64,
     /// Post-processing & threaded insert badges (e.g. `"AMT BLAST"`, `"Dye: Black"`, `"4x M3"`).
     pub finishing_badges: Vec<String>,
+    /// True when this part is printed enclosed inside a Sinterbox cage.
+    pub inside_sinterbox: bool,
     /// Optional shop-floor instructions for cleaning/finishing operators.
     pub shop_notes: String,
     pub thumb_primary_png: Vec<u8>,
@@ -161,7 +163,6 @@ impl CleaningSheet {
         let mut items: Vec<CleaningSheetItem> = Vec::new();
         let mut item_quotings: Vec<crate::model::PartQuotingParams> = Vec::new();
         let mut grouped_index: HashMap<GroupKey, Vec<usize>> = HashMap::new();
-        let mut sinterbox_index: HashMap<GroupId, usize> = HashMap::new();
         let mut total_instances = 0usize;
 
         for inst in &job.instances {
@@ -186,6 +187,17 @@ impl CleaningSheet {
                 continue;
             };
 
+            let sinterbox_entry = inst
+                .group_id
+                .and_then(|gid| sinterbox_groups.get(&gid).copied());
+            if let Some(sb) = sinterbox_entry
+                && inst.id == sb.cage_instance_id
+            {
+                // Show the enclosed parts on the cleaning sheet, not the Sinterbox cage itself.
+                continue;
+            }
+            let inside_sinterbox = sinterbox_entry.is_some();
+
             let eff_quoting = inst.quoting.as_ref().unwrap_or(&proto.quoting);
             let wb = inst.mesh_world_bounds(&proto.mesh);
             let size_mm = [
@@ -195,54 +207,6 @@ impl CleaningSheet {
             ];
             let vol_cm3 = proto.mesh.volume_mm3 / 1_000.0;
             let group_name = inst.group_id.and_then(|gid| group_names.get(&gid).cloned());
-
-            if let Some((gid, sb)) = inst
-                .group_id
-                .and_then(|gid| sinterbox_groups.get(&gid).map(|sb| (gid, *sb)))
-            {
-                if let Some(&idx) = sinterbox_index.get(&gid) {
-                    if let Some(existing) = items.get_mut(idx) {
-                        existing.instance_ids.push(inst.id);
-                        existing.volume_cm3 += vol_cm3;
-                        if inst.id == sb.cage_instance_id {
-                            existing.part_id = inst.part_id;
-                            existing.representative_transform = inst.transform;
-                            existing.size_mm = size_mm;
-                            existing.color_rgb = inst.color;
-                            let mut badges = eff_quoting.badges();
-                            badges.push(format!("×{} enclosed", sb.enclosed_count));
-                            existing.finishing_badges = badges;
-                            existing.shop_notes = eff_quoting.shop_notes.trim().to_owned();
-                            if let Some(q) = item_quotings.get_mut(idx) {
-                                *q = eff_quoting.clone();
-                            }
-                        }
-                    }
-                    continue;
-                }
-                sinterbox_index.insert(gid, items.len());
-                total_instances += 1;
-                let base_name = group_name.clone().unwrap_or_else(|| proto.name.clone());
-                let mut badges = eff_quoting.badges();
-                badges.push(format!("×{} enclosed", sb.enclosed_count));
-                items.push(CleaningSheetItem {
-                    part_id: inst.part_id,
-                    instance_ids: vec![inst.id],
-                    representative_transform: inst.transform,
-                    name: format!("{base_name} (×{})", sb.enclosed_count),
-                    group_name,
-                    color_rgb: inst.color,
-                    qty: 1,
-                    size_mm,
-                    volume_cm3: vol_cm3,
-                    finishing_badges: badges,
-                    shop_notes: eff_quoting.shop_notes.trim().to_owned(),
-                    thumb_primary_png: Vec::new(),
-                    thumb_secondary_png: None,
-                });
-                item_quotings.push(eff_quoting.clone());
-                continue;
-            }
 
             total_instances += 1;
 
@@ -272,6 +236,7 @@ impl CleaningSheet {
                 size_mm,
                 volume_cm3: vol_cm3,
                 finishing_badges: eff_quoting.badges(),
+                inside_sinterbox,
                 shop_notes: eff_quoting.shop_notes.trim().to_owned(),
                 thumb_primary_png: Vec::new(),
                 thumb_secondary_png: None,
@@ -374,6 +339,11 @@ impl CleaningSheet {
                 .iter()
                 .map(|b| format!("<span class=\"pill finish-pill\">{}</span>", escape_xml(b)))
                 .collect();
+            let sinterbox_html = if item.inside_sinterbox {
+                "<span class=\"pill sinterbox-pill\" title=\"Part is printed inside a Sinterbox cage\">Printed inside Sinterbox</span>"
+            } else {
+                ""
+            };
             let is_small_part =
                 item.size_mm[0] < 25.0 && item.size_mm[1] < 25.0 && item.size_mm[2] < 25.0;
             let small_part_html = if is_small_part {
@@ -431,7 +401,7 @@ impl CleaningSheet {
                  <td class=\"thumb-cell{}\">{thumb_html}</td>\
                  <td class=\"name-cell\">\
                    <div class=\"part-title\">{color_dot}{name_esc} {id_hint}</div>\
-                   <div class=\"meta-row\">{group_html}{small_part_html}{finish_pills_html}{vol_html}</div>\
+                   <div class=\"meta-row\">{group_html}{sinterbox_html}{small_part_html}{finish_pills_html}{vol_html}</div>\
                    {notes_html}\
                  </td>\
                  {dims_td}\
@@ -468,7 +438,7 @@ impl CleaningSheet {
                    <div class=\"card-thumb{}\">{thumb_html}</div>\
                    <div class=\"card-body\">\
                      <div class=\"card-name\">{color_dot}{name_esc} {id_hint}</div>\
-                     <div class=\"meta-row\">{group_html}{small_part_html}{finish_pills_html}</div>\
+                     <div class=\"meta-row\">{group_html}{sinterbox_html}{small_part_html}{finish_pills_html}</div>\
                      {card_dims}\
                      {card_vol}\
                      {notes_html}\
@@ -686,6 +656,12 @@ impl CleaningSheet {
     border-color: #111827;\n\
     background: #f1f5f9;\n\
     color: #0f172a;\n\
+  }}\n\
+  .sinterbox-pill {{\n\
+    border-color: #0369a1;\n\
+    background: #e0f2fe;\n\
+    color: #0c4a6e;\n\
+    font-weight: 700;\n\
   }}\n\
   .small-part-pill {{\n\
     border-color: #b45309;\n\

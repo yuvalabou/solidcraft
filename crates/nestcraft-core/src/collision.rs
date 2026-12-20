@@ -75,6 +75,8 @@ struct InstanceSnapshot {
     part_id: PartId,
     mesh: Arc<TriMesh>,
     transform_bits: [[u32; 4]; 3],
+    group_id: Option<GroupId>,
+    is_sinterbox_cage: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -150,17 +152,25 @@ impl CollisionCache {
             return CollisionDiff::FullRebuild;
         }
 
+        let sinterbox_cages: HashSet<InstanceId> = job
+            .sinterbox_group_summaries()
+            .values()
+            .map(|s| s.cage_instance_id)
+            .collect();
         let mut seen = HashSet::with_capacity(job.instances.len());
         let mut dirty_ids = HashSet::new();
         for (inst, mesh, _) in active_in_machine_instances(job) {
             seen.insert(inst.id);
             let tf_bits = transform_bits(&inst.transform);
+            let is_cage = sinterbox_cages.contains(&inst.id);
             let changed = match self.snapshots.get(&inst.id) {
                 None => true,
                 Some(prev) => {
                     prev.part_id != inst.part_id
                         || !Arc::ptr_eq(&prev.mesh, mesh)
                         || prev.transform_bits != tf_bits
+                        || prev.group_id != inst.group_id
+                        || prev.is_sinterbox_cage != is_cage
                 }
             };
             if changed {
@@ -256,6 +266,8 @@ impl CollisionCache {
                                 part_id: entry.part_id,
                                 mesh: Arc::clone(entry.mesh_arc),
                                 transform_bits: transform_bits(&entry.tf),
+                                group_id: entry.group_id,
+                                is_sinterbox_cage: entry.is_sinterbox_cage,
                             },
                         );
                     }
@@ -287,6 +299,8 @@ impl CollisionCache {
                             part_id: entry.part_id,
                             mesh: Arc::clone(entry.mesh_arc),
                             transform_bits: transform_bits(&entry.tf),
+                            group_id: entry.group_id,
+                            is_sinterbox_cage: entry.is_sinterbox_cage,
                         },
                     );
                 }
@@ -379,6 +393,8 @@ pub fn detect_exact_bvh_bed_collisions(
 struct Entry<'a> {
     id: InstanceId,
     part_id: PartId,
+    group_id: Option<GroupId>,
+    is_sinterbox_cage: bool,
     mesh: &'a TriMesh,
     mesh_arc: &'a Arc<TriMesh>,
     bvh: Arc<MeshBvh>,
@@ -492,6 +508,11 @@ fn build_entries<'a>(
     part_accel: &mut HashMap<PartId, PartAccel>,
 ) -> Vec<Entry<'a>> {
     let pad = clearance * 0.5;
+    let sinterbox_cages: HashSet<InstanceId> = job
+        .sinterbox_group_summaries()
+        .values()
+        .map(|s| s.cage_instance_id)
+        .collect();
     let mut entries = Vec::with_capacity(job.instances.len());
     for (inst, mesh_arc, wb) in active_in_machine_instances(job) {
         let needs_rebuild = match part_accel.get(&inst.part_id) {
@@ -518,6 +539,8 @@ fn build_entries<'a>(
         entries.push(Entry {
             id: inst.id,
             part_id: inst.part_id,
+            group_id: inst.group_id,
+            is_sinterbox_cage: sinterbox_cages.contains(&inst.id),
             mesh: mesh_arc.as_ref(),
             mesh_arc,
             bvh: Arc::clone(&accel.bvh),
@@ -700,6 +723,12 @@ fn any_component_strictly_inside(inner: &Entry<'_>, outer: &Entry<'_>) -> bool {
     false
 }
 
+fn is_sinterbox_cage_and_member(a: &Entry<'_>, b: &Entry<'_>) -> bool {
+    a.group_id.is_some()
+        && a.group_id == b.group_id
+        && (a.is_sinterbox_cage ^ b.is_sinterbox_cage)
+}
+
 fn test_single_pair(
     a: &Entry<'_>,
     b: &Entry<'_>,
@@ -712,6 +741,21 @@ fn test_single_pair(
     if !aabbs_overlap(a.wb_pad, b.wb_pad) {
         return None;
     }
+
+    // A Sinterbox cage is intentionally generated tightly around its enclosed parts
+    // (at inner_clearance <= job.clearance_mm). Do not flag clearance violations
+    // between the cage and parts in the same Sinterbox group; still report actual
+    // hard mesh intersections if a part pierces the cage bars.
+    let effective_clearance = if is_sinterbox_cage_and_member(a, b) {
+        0.0
+    } else {
+        clearance
+    };
+    let effective_clearance_sq = if is_sinterbox_cage_and_member(a, b) {
+        0.0
+    } else {
+        clearance_sq
+    };
 
     let mut is_hard = false;
     let mut segments = Vec::new();
@@ -735,7 +779,7 @@ fn test_single_pair(
         }
     }
 
-    if !is_hard && clearance > 0.0 {
+    if !is_hard && effective_clearance > 0.0 {
         let (pa, pb, dist) = MeshBvh::min_distance_between(
             &a.bvh,
             a.mesh,
@@ -743,10 +787,10 @@ fn test_single_pair(
             &b.bvh,
             b.mesh,
             &b.tf,
-            clearance + 1e-3,
+            effective_clearance + 1e-3,
         )?;
         let min_d2 = dist * dist;
-        if min_d2 > clearance_sq + 1e-5 {
+        if min_d2 > effective_clearance_sq + 1e-5 {
             return None;
         }
         is_hard = min_d2 <= 1e-4;
@@ -757,7 +801,7 @@ fn test_single_pair(
         });
     }
 
-    if !is_hard && clearance == 0.0 {
+    if !is_hard && effective_clearance == 0.0 {
         return None;
     }
 

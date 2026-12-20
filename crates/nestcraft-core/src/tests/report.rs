@@ -817,7 +817,7 @@ fn sinterbox_groups_cage_and_enclosed_parts_as_single_unit_with_qty() {
         label_enabled: false,
         ..Default::default()
     };
-    let _res = create_sinterbox(&mut job, &[i1, i2], &cfg, None).expect("create sinterbox");
+    let res = create_sinterbox(&mut job, &[i1, i2], &cfg, None).expect("create sinterbox");
 
     let rep = BuildReport::generate(&job);
     assert_eq!(rep.included_parts.len(), 1);
@@ -835,8 +835,15 @@ fn sinterbox_groups_cage_and_enclosed_parts_as_single_unit_with_qty() {
         },
     );
     assert_eq!(sheet.items.len(), 1);
-    assert_eq!(sheet.total_instances, 1);
-    assert!(sheet.items[0].name.contains("×2"));
+    assert_eq!(sheet.total_instances, 2);
+    assert_eq!(sheet.items[0].part_id, pid);
+    assert_ne!(sheet.items[0].part_id, res.cage_part_id);
+    assert_eq!(sheet.items[0].name, "Clip");
+    assert_eq!(sheet.items[0].qty, 2);
+    assert!(sheet.items[0].inside_sinterbox);
+    let html = sheet.to_html();
+    assert!(html.contains("Printed inside Sinterbox"));
+    assert!(!sheet.items[0].instance_ids.contains(&res.cage_instance_id));
 }
 
 #[test]

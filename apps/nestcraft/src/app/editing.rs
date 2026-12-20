@@ -61,6 +61,69 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn reset_selected_orientation(&mut self) {
+        let ids: Vec<InstanceId> = self
+            .ordered_selected_ids()
+            .into_iter()
+            .filter(|&iid| {
+                self.job.instance(iid).is_some_and(|i| {
+                    !i.locked && i.constraint != nestcraft_core::model::RotationConstraint::Fixed
+                })
+            })
+            .collect();
+        if ids.is_empty() {
+            if !self.selected_set.is_empty() {
+                self.status = "Selected part(s) have Fixed rotation or locked placement".to_owned();
+            }
+            return;
+        }
+        self.push_undo();
+        let mut changed = 0usize;
+        for iid in ids {
+            let Some(inst) = self.job.instance(iid) else {
+                continue;
+            };
+            let Some(proto) = self.job.part(inst.part_id).cloned() else {
+                continue;
+            };
+            let old_wb = inst.mesh_world_bounds(&proto.mesh);
+            let old_cx = 0.5 * (old_wb[0][0] + old_wb[1][0]);
+            let old_cy = 0.5 * (old_wb[0][1] + old_wb[1][1]);
+            let old_min_z = old_wb[0][2];
+
+            let col_len = |c: usize| -> f32 {
+                let len = (inst.transform[0][c].powi(2)
+                    + inst.transform[1][c].powi(2)
+                    + inst.transform[2][c].powi(2))
+                .sqrt();
+                if len.is_finite() && len > 1e-6 { len } else { 1.0 }
+            };
+            let mut tf = [
+                [col_len(0), 0.0, 0.0, 0.0],
+                [0.0, col_len(1), 0.0, 0.0],
+                [0.0, 0.0, col_len(2), 0.0],
+            ];
+            let mut dummy = inst.clone();
+            dummy.transform = tf;
+            let new_wb = dummy.mesh_world_bounds(&proto.mesh);
+            let new_cx = 0.5 * (new_wb[0][0] + new_wb[1][0]);
+            let new_cy = 0.5 * (new_wb[0][1] + new_wb[1][1]);
+            tf[0][3] = old_cx - new_cx;
+            tf[1][3] = old_cy - new_cy;
+            tf[2][3] = old_min_z - new_wb[0][2];
+
+            if let Some(inst_mut) = self.job.instances.iter_mut().find(|i| i.id == iid) {
+                inst_mut.transform = tf;
+                self.euler_edit.insert(iid, inst_mut.euler_deg());
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.mark_dirty();
+            self.status = format!("Reset orientation for {changed} part(s)");
+        }
+    }
+
     pub(crate) fn split_part_shells(&mut self, part_id: PartId) {
         let Some(proto) = self.job.part(part_id).cloned() else {
             return;

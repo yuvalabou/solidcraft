@@ -2666,6 +2666,28 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         app.open_quote_search_dialog();
         assert!(app.quote_search.index_dirty);
 
+        // Rescan minimizes the popup, runs in background, and raises the finished banner when done.
+        let ctx = egui::Context::default();
+        app.trigger_quote_search_rescan(&ctx);
+        assert!(!app.quote_search.open, "rescan should minimize the quote search popup");
+        for _ in 0..200 {
+            app.poll_quote_index(&ctx);
+            if app.quote_search.index_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.quote_search.index_rx.is_none());
+        let (banner_count, _) = app
+            .quote_search
+            .scan_finished_banner
+            .expect("finished banner should appear after background rescan");
+        assert_eq!(banner_count, built_index.folders.len());
+
+        // Re-opening the dialog clears the finished banner.
+        app.open_quote_search_dialog();
+        assert!(app.quote_search.scan_finished_banner.is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2730,6 +2752,21 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
 
         assert!(after_vol < before_vol * 0.5, "before={before_vol} after={after_vol}");
         assert!((after_z - 5.0).abs() < 0.1, "after_z={after_z}");
+
+        // Reset orientation restores identity rotation while keeping XY center and min Z.
+        let before_reset_cx = 0.5 * (after_wb[0][0] + after_wb[1][0]);
+        let before_reset_cy = 0.5 * (after_wb[0][1] + after_wb[1][1]);
+        let before_reset_min_z = after_wb[0][2];
+        app.apply_instance_context_action(
+            crate::ui_parts_panel::InstanceContextAction::ResetOrientation(iid),
+        );
+        let reset_inst = &app.job.instances[0];
+        let euler = reset_inst.euler_deg();
+        assert!(euler.iter().all(|a| a.abs() < 1e-3), "expected zero euler: {euler:?}");
+        let reset_wb = reset_inst.mesh_world_bounds(&mesh);
+        assert!((0.5 * (reset_wb[0][0] + reset_wb[1][0]) - before_reset_cx).abs() < 1e-3);
+        assert!((0.5 * (reset_wb[0][1] + reset_wb[1][1]) - before_reset_cy).abs() < 1e-3);
+        assert!((reset_wb[0][2] - before_reset_min_z).abs() < 1e-3);
     }
 
     #[test]
@@ -3337,4 +3374,34 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert!((g3 - 0.30).abs() < 1e-3);
         assert!((f3 - 0.20).abs() < 1e-3);
         assert_eq!(stage3, "Worker 1: item 1");
+    }
+
+    #[test]
+    fn opening_job_automatically_selects_matching_machine_slot() {
+        let mut app = NestCraftApp::new();
+        assert_eq!(app.active_machine_slot, 0);
+
+        // Opening a Farsoon HT403P job selects slot 3 and keeps its saved clearance.
+        let mut ht403_job =
+            nestcraft_core::model::BuildJob::new(nestcraft_core::model::MachineProfile::FarsoonHT403P);
+        ht403_job.clearance_mm = 4.25;
+        app.apply_loaded_bed(ht403_job, "ht403.nestc", None);
+        assert_eq!(app.active_machine_slot, 3);
+        assert!((app.job.clearance_mm - 4.25).abs() < 1e-5);
+
+        // Opening an EOS Formiga P100 job selects slot 2.
+        let p100_job = nestcraft_core::model::BuildJob::new(
+            nestcraft_core::model::MachineProfile::custom("EOS Formiga P100", [195.0, 240.0, 300.0]),
+        );
+        app.apply_loaded_bed(p100_job, "p100.nestc", None);
+        assert_eq!(app.active_machine_slot, 2);
+
+        // Opening a custom/unrecognised machine selects the custom slot and mirrors its specs.
+        let custom_job = nestcraft_core::model::BuildJob::new(
+            nestcraft_core::model::MachineProfile::custom("Sinterit Lisa", [150.0, 200.0, 150.0]),
+        );
+        app.apply_loaded_bed(custom_job, "lisa.nestc", None);
+        assert_eq!(app.active_machine_slot, CUSTOM_MACHINE_SLOT);
+        assert_eq!(app.machine_presets[CUSTOM_MACHINE_SLOT].name, "Sinterit Lisa");
+        assert_eq!(app.machine_presets[CUSTOM_MACHINE_SLOT].size_mm, [150.0, 200.0, 150.0]);
     }

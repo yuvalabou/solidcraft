@@ -571,3 +571,63 @@ fn exact_bvh_bed_collisions_detects_intersections_and_containment_only() {
     let _off_b = job.add_instance(small, translated(242.0, 10.0, 0.0)).expect("off_b");
     assert_eq!(detect_exact_bvh_bed_collisions(&job, None).len(), 1);
 }
+
+#[test]
+fn sinterbox_cage_does_not_flag_clearance_against_enclosed_parts() {
+    use crate::sinterbox::{CageShape, SinterboxConfig, create_sinterbox};
+
+    for shape in [CageShape::Box, CageShape::TightFit] {
+        let mut job = BuildJob::new(MachineProfile::FormigaP110);
+        job.clearance_mm = 3.0;
+        let pid = job.add_part("Small12", cube_mesh(12.0));
+        // Two parts spaced 6 mm apart (> 3 mm bed clearance).
+        let p1 = job.add_instance(pid, translated(20.0, 20.0, 10.0)).expect("p1");
+        let p2 = job.add_instance(pid, translated(38.0, 20.0, 10.0)).expect("p2");
+
+        // Create Sinterbox with inner_clearance (1.5 mm) < job.clearance_mm (3.0 mm).
+        let cfg = SinterboxConfig {
+            shape,
+            inner_clearance_mm: 1.5,
+            window_size_mm: 6.0,
+            bar_thickness_mm: 1.5,
+            label_enabled: false,
+            ..SinterboxConfig::default()
+        };
+        let sb = create_sinterbox(&mut job, &[p1, p2], &cfg, None).expect("create sinterbox");
+
+        let rep = detect_collisions(&job, None, 2.0);
+        assert!(
+            rep.pairs.is_empty(),
+            "Sinterbox ({shape:?}) cage must not flag clearance violations against its own enclosed parts: {:?}",
+            rep.pairs
+        );
+        assert!(
+            detect_exact_bvh_bed_collisions(&job, None).is_empty(),
+            "Sinterbox ({shape:?}) must not trigger hard BVH collision against its enclosed parts"
+        );
+
+        // Moving one enclosed part so it violates clearance with the OTHER enclosed part MUST still be caught.
+        let mut job_inner = job.clone();
+        if let Some(inst) = job_inner.instances.iter_mut().find(|i| i.id == p2) {
+            inst.transform[0][3] = 33.5; // 1.5 mm gap from p1 (< 3.0 mm clearance)
+        }
+        let inner_rep = detect_collisions(&job_inner, None, 2.0);
+        assert_eq!(inner_rep.pairs.len(), 1, "enclosed part-to-part violation must still be reported");
+        assert_eq!((inner_rep.pairs[0].a, inner_rep.pairs[0].b), (p1, p2));
+
+        // Moving one enclosed part so it physically pierces the cage wall MUST still be reported as hard collision.
+        let mut job_pierce = job.clone();
+        if let Some(inst) = job_pierce.instances.iter_mut().find(|i| i.id == p1) {
+            inst.transform[0][3] -= 3.0; // pierce -X cage wall
+        }
+        let pierce_rep = detect_collisions(&job_pierce, None, 2.0);
+        assert!(
+            pierce_rep
+                .pairs
+                .iter()
+                .any(|pair| pair.is_hard_intersection && (pair.a == p1 || pair.b == p1) && (pair.a == sb.cage_instance_id || pair.b == sb.cage_instance_id)),
+            "hard intersection with cage wall must still be reported: {:?}",
+            pierce_rep.pairs
+        );
+    }
+}

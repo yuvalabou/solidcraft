@@ -386,6 +386,45 @@ impl NestCraftApp {
         self.status = format!("Active machine: {}", self.job.machine.name());
     }
 
+    /// Match `self.job.machine` to the corresponding machine slot (or the custom
+    /// slot when no predefined slot matches) and update quoting machine defaults
+    /// without overwriting the loaded job's saved chamber settings or NBZ.
+    pub(crate) fn sync_active_machine_slot_from_job(&mut self) {
+        let name = self.job.machine.name().trim();
+        let matched = self.machine_presets[..CUSTOM_MACHINE_SLOT]
+            .iter()
+            .position(|p| p.name.trim().eq_ignore_ascii_case(name))
+            .or_else(|| {
+                let lower = name.to_ascii_lowercase();
+                if lower.is_empty() {
+                    return None;
+                }
+                self.machine_presets[..CUSTOM_MACHINE_SLOT]
+                    .iter()
+                    .position(|p| {
+                        let pn = p.name.trim().to_ascii_lowercase();
+                        !pn.is_empty() && (lower.contains(&pn) || pn.contains(&lower))
+                    })
+            });
+
+        if let Some(slot) = matched {
+            self.active_machine_slot = slot;
+        } else {
+            self.active_machine_slot = CUSTOM_MACHINE_SLOT;
+            let custom = &mut self.machine_presets[CUSTOM_MACHINE_SLOT];
+            if !name.is_empty() {
+                custom.name = name.to_owned();
+            }
+            custom.size_mm = self.job.machine.size_mm();
+            custom.wall_margin_mm = self.job.wall_margin_mm;
+            custom.min_z_mm = self.job.min_z_mm;
+            custom.clearance_mm = self.job.clearance_mm;
+            custom.bed_origin = self.job.bed_origin;
+            custom.material_id = self.job.material_id.clone();
+        }
+        self.quoting_config.apply_machine_defaults(&self.job.machine);
+    }
+
     pub(crate) fn regenerate_report_preview(&mut self) {
         self.report_quote_options
             .order_qty_overrides

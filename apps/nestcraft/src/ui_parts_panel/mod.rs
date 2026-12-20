@@ -71,6 +71,7 @@ pub(crate) enum InstanceContextAction {
     RemoveEmptyGroups,
     AlignFace(InstanceId),
     MinBboxOrientation(InstanceId),
+    ResetOrientation(InstanceId),
     OpenSplit(InstanceId),
     OpenEditMesh(InstanceId),
     OpenMoveFace(InstanceId),
@@ -153,6 +154,9 @@ pub(crate) fn draw_shared_instance_context_menu(
             }
             if ui.button("Min Bounding-Box Orientation").clicked() {
                 emit(ui, InstanceContextAction::MinBboxOrientation(info.id));
+            }
+            if ui.button("Reset Orientation").clicked() {
+                emit(ui, InstanceContextAction::ResetOrientation(info.id));
             }
             if icon_label_button(ui, "Cut / Split...", "resize", true, false).clicked() {
                 emit(ui, InstanceContextAction::OpenSplit(info.id));
@@ -661,6 +665,10 @@ impl NestCraftApp {
             InstanceContextAction::MinBboxOrientation(id) => {
                 self.ensure_instance_selected(id);
                 self.orient_selected_to_min_bbox();
+            }
+            InstanceContextAction::ResetOrientation(id) => {
+                self.ensure_instance_selected(id);
+                self.reset_selected_orientation();
             }
             InstanceContextAction::OpenSplit(id) => {
                 self.ensure_instance_selected(id);

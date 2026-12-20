@@ -383,15 +383,14 @@ impl NestCraftApp {
                                 edits.push(PostProcessEdit::SetPaintCoating(!q.paint_coating));
                             }
                             if q.paint_coating {
-                                row(ui, "Finish", |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        for finish in nestcraft_core::model::PaintFinish::ALL {
-                                            let mut checked = q.paint_finishes.contains(&finish);
-                                            if ui.checkbox(&mut checked, finish.label()).changed() {
-                                                edits.push(PostProcessEdit::TogglePaintFinish(finish));
-                                            }
+                                ui.label(egui::RichText::new("Finish").small().color(t.text_dim));
+                                ui.horizontal_wrapped(|ui| {
+                                    for finish in nestcraft_core::model::PaintFinish::ALL {
+                                        let mut checked = q.paint_finishes.contains(&finish);
+                                        if ui.checkbox(&mut checked, finish.label()).changed() {
+                                            edits.push(PostProcessEdit::TogglePaintFinish(finish));
                                         }
-                                    });
+                                    }
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new("Paint Colors").small().color(t.text_dim));
