@@ -4107,6 +4107,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "solidcraft-look",
+ "solidcraft-mcp-server",
  "solidcraft-theme",
  "solidcraft-ui-kit",
  "solidcraft-viewport",

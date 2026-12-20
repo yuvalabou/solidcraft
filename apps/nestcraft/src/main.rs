@@ -16,6 +16,7 @@ mod cleaning_sheet;
 mod icons;
 mod library;
 mod machine_status;
+mod mcp;
 mod report_views;
 #[cfg(test)]
 #[path = "tests/app.rs"]
@@ -35,6 +36,23 @@ use solidcraft_theme::Tokens;
 use solidcraft_viewport_gpu::view::GpuTarget;
 
 fn main() -> eframe::Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(cfg) = mcp::parse_cli_args(&raw_args) {
+        match cfg {
+            Ok(mcp_cfg) => {
+                if let Err(err) = mcp::run_stdio(mcp_cfg) {
+                    let _ = writeln!(std::io::stderr(), "nestcraft --mcp error: {err}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Err(msg) => {
+                let _ = writeln!(std::io::stderr(), "{msg}");
+                std::process::exit(2);
+            }
+        }
+    }
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("NestCraft")
