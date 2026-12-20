@@ -1421,35 +1421,34 @@ impl BuildReport {
             finishing_total_cost += fin_cost_per_part * qf;
             inserts_total_cost += ins_cost_per_part * qf;
         }
-        // Enforce batch-level minimum order price for AMT BLAST across all AMT-blasted parts.
-        if let Some(amt_pp) = config.post_process_by_id("amt_blast")
-            && amt_pp.enabled
-            && amt_pp.min_order_price > 0.0
-        {
-            let mut amt_batch_total = 0.0_f64;
-            let mut amt_total_qty = 0usize;
+        // Enforce batch-level minimum order price for every enabled post-process that sets one.
+        for pp in &config.post_processes {
+            if !pp.enabled || pp.min_order_price <= 0.0 {
+                continue;
+            }
+            let mut batch_total = 0.0_f64;
+            let mut batch_qty = 0usize;
             for g in &part_groups {
-                if g.quoting.amt_blast {
-                    let per_part_amt: f64 = g
+                if post_process_enabled_on_part(&pp.id, &g.quoting) {
+                    let per_part: f64 = g
                         .addon_items
                         .iter()
-                        .filter(|(lbl, _, is_ins)| !*is_ins && lbl == "AMT BLAST")
+                        .filter(|(lbl, _, is_ins)| {
+                            !*is_ins && post_process_label_matches(&pp.id, lbl, &g.quoting)
+                        })
                         .map(|(_, c, _)| *c)
                         .sum();
-                    amt_batch_total += per_part_amt * (g.qty as f64);
-                    amt_total_qty += g.qty;
+                    batch_total += per_part * (g.qty as f64);
+                    batch_qty += g.qty;
                 }
             }
-            if amt_total_qty > 0 && amt_batch_total < amt_pp.min_order_price {
-                let shortfall_per_part =
-                    (amt_pp.min_order_price - amt_batch_total) / (amt_total_qty as f64);
+            if batch_qty > 0 && batch_total < pp.min_order_price {
+                let shortfall_per_part = (pp.min_order_price - batch_total) / (batch_qty as f64);
                 for g in &mut part_groups {
-                    if g.quoting.amt_blast {
-                        if let Some(item) = g
-                            .addon_items
-                            .iter_mut()
-                            .find(|(lbl, _, is_ins)| !*is_ins && lbl == "AMT BLAST")
-                        {
+                    if post_process_enabled_on_part(&pp.id, &g.quoting) {
+                        if let Some(item) = g.addon_items.iter_mut().find(|(lbl, _, is_ins)| {
+                            !*is_ins && post_process_label_matches(&pp.id, lbl, &g.quoting)
+                        }) {
                             item.1 += shortfall_per_part;
                         }
                         g.fin_cost_per_part += shortfall_per_part;
@@ -2342,9 +2341,14 @@ pub fn compute_part_addon_items_with_context(
             if !pp.enabled {
                 return 0.0;
             }
+            let uses_volume = formula_uses_volume(&pp.formula);
             let ctx = FormulaContext {
                 base: pp.base_fee,
-                rate: pp.area_rate,
+                rate: if matches!(pp.formula, FormulaTemplate::VolumeBased) && pp.volume_rate > 0.0 {
+                    pp.volume_rate
+                } else {
+                    pp.area_rate
+                },
                 min_fee: pp.min_fee,
                 area,
                 volume: vol,
@@ -2362,13 +2366,17 @@ pub fn compute_part_addon_items_with_context(
                     0.0
                 },
             };
-            let raw = pp.formula.evaluate(&ctx) + vol * pp.volume_rate.max(0.0);
+            let raw = if uses_volume {
+                pp.formula.evaluate(&ctx)
+            } else {
+                pp.formula.evaluate(&ctx) + vol * pp.volume_rate.max(0.0)
+            };
             let decayed = if pp.qty_decay_enabled {
                 raw * addon_decay
             } else {
                 raw
             };
-            if pp.min_order_price > 0.0 && pp.id == "amt_blast" && part_qty == build_qty {
+            if pp.min_order_price > 0.0 && part_qty == build_qty {
                 decayed.max(pp.min_order_price / qty_f)
             } else {
                 decayed
@@ -2397,8 +2405,9 @@ pub fn compute_part_addon_items_with_context(
         } else {
             format!("Dye: {color}")
         };
+        let dye_enabled = cfg.post_process_by_id("dye_dipping").is_none_or(|pp| pp.enabled);
         let mut cost = eval_pp("dye_dipping", cfg.dye_base_fee, cfg.dye_area_rate);
-        if !is_black && cost > 0.0 {
+        if !is_black && dye_enabled {
             cost += cfg.dye_other_color_surcharge.max(0.0);
         }
         items.push((label, cost, false));
@@ -2767,11 +2776,11 @@ pub fn format_money_1dp(val: f64) -> String {
     grouped
 }
 
-/// Return current UTC wall-clock timestamp formatted as `YYYY-MM-DD HH:MM`.
+/// Return current UTC wall-clock timestamp formatted as `YYYY-MM-DD HH:MM UTC`.
 pub fn current_timestamp_string() -> String {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => format_utc_timestamp(d.as_secs()),
-        Err(_) => "2026-01-01 00:00".to_owned(),
+        Ok(d) => format!("{} UTC", format_utc_timestamp(d.as_secs())),
+        Err(_) => "2026-01-01 00:00 UTC".to_owned(),
     }
 }
 
@@ -2815,8 +2824,44 @@ pub(crate) fn escape_xml(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+fn post_process_enabled_on_part(id: &str, q: &PartQuotingParams) -> bool {
+    match id {
+        "amt_blast" => q.amt_blast,
+        "dye_dipping" => q.dye_dipping,
+        "paint_coating" => q.paint_coating,
+        "laser_marking" => q.laser_marking,
+        "serviceability_tag" => q.serviceability_tag,
+        "inspections" => q.inspections,
+        _ => false,
+    }
+}
+
+fn post_process_label_matches(id: &str, label: &str, q: &PartQuotingParams) -> bool {
+    match id {
+        "amt_blast" => label == "AMT BLAST",
+        "dye_dipping" => label == "Dye Dip" || label.starts_with("Dye: "),
+        "paint_coating" => label == q.paint_label(),
+        "laser_marking" => label == q.laser_label(),
+        "serviceability_tag" => label == "Serviceability Tag",
+        "inspections" => label == "Inspections",
+        _ => false,
+    }
+}
+
+fn formula_uses_volume(formula: &FormulaTemplate) -> bool {
+    match formula {
+        FormulaTemplate::VolumeBased => true,
+        FormulaTemplate::Custom(expr) => expr
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| tok.eq_ignore_ascii_case("volume") || tok.eq_ignore_ascii_case("vol")),
+        _ => false,
+    }
+}
+
 pub(crate) fn csv_cell(s: &str) -> String {
-    let safe = if s.trim_start().starts_with(['=', '+', '-', '@']) {
+    let safe = if s.starts_with(['\t', '\r'])
+        || s.trim_start().starts_with(['=', '+', '-', '@'])
+    {
         format!("'{s}")
     } else {
         s.to_owned()

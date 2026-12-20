@@ -19,7 +19,7 @@ pub(crate) struct LibraryPartEntry {
 }
 
 /// UI and persistent cache state for the Parts Library modal.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct LibraryState {
     pub(crate) open: bool,
     pub(crate) tab_idx: usize,
@@ -58,6 +58,8 @@ pub(crate) struct LibraryState {
     pub(crate) cached_stl_preview: Option<(PathBuf, Arc<TriMesh>)>,
     pub(crate) preview: crate::ui_modals::preview::MeshPreviewState,
     pub(crate) loaded: bool,
+    pub(crate) scan_gen: u64,
+    pub(crate) scan_rx: Option<std::sync::mpsc::Receiver<(u64, Vec<LibraryPartEntry>)>>,
     pub(crate) last_error: Option<String>,
 }
 
@@ -94,6 +96,8 @@ impl Default for LibraryState {
             cached_stl_preview: None,
             preview: crate::ui_modals::preview::MeshPreviewState::default(),
             loaded: false,
+            scan_gen: 0,
+            scan_rx: None,
             last_error: None,
         }
     }
@@ -274,21 +278,59 @@ pub(crate) fn delete_library_entry(entry: &LibraryPartEntry) -> Result<(), Strin
 }
 
 impl NestCraftApp {
-    /// Open the Parts Library modal and refresh saved entries if needed.
+    /// Open the Parts Library modal and refresh saved entries in the background if needed.
     pub(crate) fn open_library_dialog(&mut self) {
         self.library.open = true;
         self.library.last_error = None;
-        if !self.library.loaded {
-            self.refresh_library_entries();
+    }
+
+    /// Start a background scan of the permanent library directory on disk.
+    pub(crate) fn refresh_library_entries(&mut self, ctx: &egui::Context) {
+        let Some(dir) = library_dir() else {
+            self.library.entries.clear();
+            self.library.loaded = true;
+            self.library.scan_rx = None;
+            return;
+        };
+        self.library.scan_gen = self.library.scan_gen.wrapping_add(1);
+        let scan_id = self.library.scan_gen;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.library.scan_rx = Some(rx);
+        self.library.loaded = true;
+        let ctx_bg = ctx.clone();
+        if std::thread::Builder::new()
+            .name("nestcraft-library-scan".into())
+            .spawn(move || {
+                let entries = load_library_entries_from_dir(&dir);
+                let _ = tx.send((scan_id, entries));
+                ctx_bg.request_repaint();
+            })
+            .is_err()
+        {
+            self.library.scan_rx = None;
+            self.library.entries = library_dir()
+                .map(|d| load_library_entries_from_dir(&d))
+                .unwrap_or_default();
         }
     }
 
-    /// Rescan the permanent library directory on disk.
-    pub(crate) fn refresh_library_entries(&mut self) {
-        self.library.entries = library_dir()
-            .map(|dir| load_library_entries_from_dir(&dir))
-            .unwrap_or_default();
-        self.library.loaded = true;
+    /// Poll any in-flight background library scan and apply its results.
+    pub(crate) fn poll_library_scan(&mut self) {
+        let Some(rx) = &self.library.scan_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((scan_id, entries)) => {
+                if scan_id == self.library.scan_gen {
+                    self.library.entries = entries;
+                    self.library.scan_rx = None;
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.library.scan_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
     }
 
     /// Insert a mesh from the Library onto the build floor with undo support.
@@ -328,7 +370,8 @@ impl NestCraftApp {
             Ok(entry) => {
                 self.library.last_error = None;
                 self.status = format!("Saved {} to Library", entry.name);
-                self.refresh_library_entries();
+                // Mark stale so the modal rescans on a background thread next frame.
+                self.library.loaded = false;
             }
             Err(err) => self.library.last_error = Some(err),
         }

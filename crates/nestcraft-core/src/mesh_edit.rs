@@ -19,11 +19,37 @@ pub struct MeshAdjacency {
     pub tri_centroids: Vec<[f32; 3]>,
 }
 
+/// Build deduplicated per-triangle neighbor lists from an undirected edge-to-triangles map.
+pub(crate) fn build_tri_neighbors(
+    n_tris: usize,
+    edge_map: HashMap<(u32, u32), Vec<usize>>,
+) -> Vec<Vec<usize>> {
+    let mut neighbors = vec![Vec::new(); n_tris];
+    for tris in edge_map.values() {
+        if tris.len() < 2 {
+            continue;
+        }
+        for &t1 in tris {
+            for &t2 in tris {
+                if t1 != t2 {
+                    neighbors[t1].push(t2);
+                }
+            }
+        }
+    }
+    for nbs in &mut neighbors {
+        if nbs.len() > 1 {
+            nbs.sort_unstable();
+            nbs.dedup();
+        }
+    }
+    neighbors
+}
+
 impl MeshAdjacency {
     /// Build triangle adjacency and per-triangle geometric caches for `mesh`.
     pub fn build(mesh: &TriMesh) -> Self {
         let n_tris = mesh.indices.len();
-        let mut neighbors = vec![Vec::new(); n_tris];
         let mut edge_map: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(n_tris * 3 / 2);
         let mut tri_normals = Vec::with_capacity(n_tris);
         let mut tri_areas = Vec::with_capacity(n_tris);
@@ -55,18 +81,7 @@ impl MeshAdjacency {
             }
         }
 
-        for tris in edge_map.values() {
-            if tris.len() < 2 {
-                continue;
-            }
-            for &t1 in tris {
-                for &t2 in tris {
-                    if t1 != t2 && !neighbors[t1].contains(&t2) {
-                        neighbors[t1].push(t2);
-                    }
-                }
-            }
-        }
+        let neighbors = build_tri_neighbors(n_tris, edge_map);
 
         Self {
             neighbors,
@@ -482,26 +497,17 @@ pub fn delete_and_heal(
         ));
     }
 
-    let mut del_min = [f32::INFINITY; 3];
-    let mut del_max = [f32::NEG_INFINITY; 3];
-    let mut removed_tris = 0_usize;
+    let mut deleted_tris = Vec::new();
     let mut kept_indices = Vec::with_capacity(mesh.indices.len());
 
     for (ti, &tri) in mesh.indices.iter().enumerate() {
         if selected_tris.contains(&ti) {
-            removed_tris += 1;
-            for vi in tri {
-                if let Some(&p) = mesh.positions.get(vi as usize) {
-                    for k in 0..3 {
-                        del_min[k] = del_min[k].min(p[k]);
-                        del_max[k] = del_max[k].max(p[k]);
-                    }
-                }
-            }
+            deleted_tris.push(tri);
         } else {
             kept_indices.push(tri);
         }
     }
+    let removed_tris = deleted_tris.len();
 
     if removed_tris == 0 {
         return Err(NestCraftError::InvalidInput(
@@ -516,11 +522,11 @@ pub fn delete_and_heal(
 
     let mut removed_island_tris = 0_usize;
     if opts.remove_enclosed_islands && opts.max_island_tris > 0 {
+        let cluster_boxes = deleted_cluster_boxes(&mesh.positions, &deleted_tris);
         kept_indices = prune_enclosed_islands(
             &mesh.positions,
             kept_indices,
-            del_min,
-            del_max,
+            &cluster_boxes,
             opts.max_island_tris,
             &mut removed_island_tris,
         );
@@ -545,32 +551,73 @@ pub fn delete_and_heal(
     ))
 }
 
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        parent[rb] = ra;
+    }
+}
+
+/// Group deleted triangles into edge-connected clusters and return one AABB per cluster.
+/// Checking islands against individual clusters prevents deleting unrelated small shells
+/// that merely sit between two separately selected marks.
+fn deleted_cluster_boxes(
+    positions: &[[f32; 3]],
+    deleted: &[[u32; 3]],
+) -> Vec<([f32; 3], [f32; 3])> {
+    let n = deleted.len();
+    let mut edge_first: HashMap<(u32, u32), usize> = HashMap::with_capacity(n * 3 / 2);
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (ti, &[i0, i1, i2]) in deleted.iter().enumerate() {
+        for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
+            if a == b {
+                continue;
+            }
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(&other) = edge_first.get(&key) {
+                uf_union(&mut parent, ti, other);
+            } else {
+                edge_first.insert(key, ti);
+            }
+        }
+    }
+    let mut boxes: HashMap<usize, ([f32; 3], [f32; 3])> = HashMap::new();
+    for (ti, &tri) in deleted.iter().enumerate() {
+        let r = uf_find(&mut parent, ti);
+        let entry = boxes
+            .entry(r)
+            .or_insert(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]));
+        for vi in tri {
+            if let Some(&p) = positions.get(vi as usize) {
+                for k in 0..3 {
+                    entry.0[k] = entry.0[k].min(p[k]);
+                    entry.1[k] = entry.1[k].max(p[k]);
+                }
+            }
+        }
+    }
+    boxes.into_values().collect()
+}
+
 fn prune_enclosed_islands(
     positions: &[[f32; 3]],
     indices: Vec<[u32; 3]>,
-    del_min: [f32; 3],
-    del_max: [f32; 3],
+    cluster_boxes: &[([f32; 3], [f32; 3])],
     max_island_tris: usize,
     removed_count: &mut usize,
 ) -> Vec<[u32; 3]> {
     let n = indices.len();
     let mut edge_first: HashMap<(u32, u32), usize> = HashMap::with_capacity(n * 3 / 2);
     let mut parent: Vec<usize> = (0..n).collect();
-
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
-    fn union(parent: &mut [usize], a: usize, b: usize) {
-        let ra = find(parent, a);
-        let rb = find(parent, b);
-        if ra != rb {
-            parent[rb] = ra;
-        }
-    }
 
     for (ti, &[i0, i1, i2]) in indices.iter().enumerate() {
         for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
@@ -579,7 +626,7 @@ fn prune_enclosed_islands(
             }
             let key = if a < b { (a, b) } else { (b, a) };
             if let Some(&other) = edge_first.get(&key) {
-                union(&mut parent, ti, other);
+                uf_union(&mut parent, ti, other);
             } else {
                 edge_first.insert(key, ti);
             }
@@ -588,7 +635,7 @@ fn prune_enclosed_islands(
 
     let mut comp_tris: HashMap<usize, Vec<usize>> = HashMap::new();
     for ti in 0..n {
-        let r = find(&mut parent, ti);
+        let r = uf_find(&mut parent, ti);
         comp_tris.entry(r).or_default().push(ti);
     }
     if comp_tris.len() <= 1 {
@@ -607,20 +654,21 @@ fn prune_enclosed_islands(
         if r == largest_root || tris.len() > max_island_tris {
             continue;
         }
-        let mut inside = true;
-        'tris: for &ti in tris {
-            for vi in indices[ti] {
-                if let Some(&p) = positions.get(vi as usize) {
-                    for k in 0..3 {
-                        if p[k] < del_min[k] - pad || p[k] > del_max[k] + pad {
-                            inside = false;
-                            break 'tris;
+        let inside_any_cluster = cluster_boxes.iter().any(|&(del_min, del_max)| {
+            for &ti in tris {
+                for vi in indices[ti] {
+                    if let Some(&p) = positions.get(vi as usize) {
+                        for k in 0..3 {
+                            if p[k] < del_min[k] - pad || p[k] > del_max[k] + pad {
+                                return false;
+                            }
                         }
                     }
                 }
             }
-        }
-        if inside {
+            true
+        });
+        if inside_any_cluster {
             drop_roots.insert(r);
             *removed_count += tris.len();
         }
@@ -632,7 +680,7 @@ fn prune_enclosed_islands(
 
     let mut out = Vec::with_capacity(n - *removed_count);
     for (ti, tri) in indices.into_iter().enumerate() {
-        let r = find(&mut parent, ti);
+        let r = uf_find(&mut parent, ti);
         if !drop_roots.contains(&r) {
             out.push(tri);
         }

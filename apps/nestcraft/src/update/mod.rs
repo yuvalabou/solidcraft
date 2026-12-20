@@ -141,6 +141,19 @@ pub struct Release {
     pub assets: Vec<Asset>,
 }
 
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
 fn is_allowed_url(url: &str, custom_feed_url: Option<&str>) -> bool {
     if url.starts_with(RELEASE_URL_PREFIX)
         || url.starts_with("https://api.github.com/repos/yuvalabou/solidcraft/releases/")
@@ -148,7 +161,11 @@ fn is_allowed_url(url: &str, custom_feed_url: Option<&str>) -> bool {
         return true;
     }
     if let Some(feed) = custom_feed_url.map(str::trim).filter(|s| !s.is_empty()) {
-        // Allow assets hosted under the same scheme+authority (or directory) as the custom feed.
+        // Require HTTPS for remote custom feeds; allow HTTP only on loopback for local testing.
+        if !feed.starts_with("https://") && !is_loopback_http(feed) {
+            return false;
+        }
+        // Allow assets hosted under the same scheme+authority as the custom feed.
         if let Some((scheme, rest)) = feed.split_once("://")
             && let Some((authority, _)) = rest.split_once('/')
         {
@@ -302,19 +319,7 @@ impl Memo {
     }
 
     pub fn save_to_dir(&self, dir: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create dir: {e}"))?;
-        let json = serde_json::to_string_pretty(self).map_err(|e| format!("serialize: {e}"))?;
-        let dest = dir.join(UPDATE_MEMO_FILE);
-        let tmp = dir.join(format!("{UPDATE_MEMO_FILE}.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write: {e}"))?;
-        if let Err(e) = std::fs::rename(&tmp, &dest) {
-            let _ = std::fs::remove_file(&dest);
-            if let Err(e2) = std::fs::rename(&tmp, &dest) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("rename: {e} / {e2}"));
-            }
-        }
-        Ok(())
+        crate::app::save_json_atomic(dir, UPDATE_MEMO_FILE, self)
     }
 
     pub fn due(&self, now: f64, at_launch: bool) -> bool {
@@ -431,8 +436,11 @@ impl Updater {
     }
 
     pub fn save_memo(&self) {
-        if let Some(dir) = &self.data_dir {
-            let _ = self.memo.save_to_dir(dir);
+        if let Some(dir) = &self.data_dir
+            && let Err(e) = self.memo.save_to_dir(dir)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "nestcraft update memo save failed: {e}");
         }
     }
 
@@ -601,7 +609,7 @@ impl Updater {
                 .custom_feed_url
                 .as_deref()
                 .map(str::trim)
-                .is_some_and(|u| u.starts_with("http://"));
+                .is_some_and(is_loopback_http);
         let progress = Arc::new(install::Progress::default());
         let (tx, rx) = std::sync::mpsc::channel();
         self.installed = None;
@@ -625,6 +633,7 @@ impl Updater {
                     &staging,
                     &progress,
                 );
+                let _ = std::fs::remove_dir_all(&staging);
                 let _ = tx.send(res);
                 ctx.request_repaint();
             });
@@ -696,9 +705,16 @@ fn fetch_latest(
         return Release::parse_single(&body, Some("http://localhost/")).map(Some);
     }
     if let Some(url) = custom_url {
-        let allow_http = url.trim().starts_with("http://");
-        let body = http::get(url, allow_http)?;
-        return Release::parse_single(&body, Some(url)).map(Some);
+        let trimmed = url.trim();
+        let allow_http = is_loopback_http(trimmed);
+        if !trimmed.starts_with("https://") && !allow_http {
+            return Err(FetchError::Failed(
+                "custom update feed URL must use https:// (http:// is only allowed for localhost)"
+                    .into(),
+            ));
+        }
+        let body = http::get(trimmed, allow_http)?;
+        return Release::parse_single(&body, Some(trimmed)).map(Some);
     }
     let body = http::get(RELEASES_API, false)?;
     Release::parse_github_list(&body)

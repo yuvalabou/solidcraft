@@ -155,3 +155,46 @@ fn threemf_rejects_dag_component_bomb_and_scales_units() {
     assert_eq!(items.len(), 1);
     assert!((items[0].mesh.bounds[1][0] - 25.4).abs() < 1e-3);
 }
+
+#[test]
+fn reads_non_default_root_model_from_rels() {
+    let comp_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" name="wrong_component" type="model"><mesh>
+      <vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices>
+      <triangles><triangle v1="0" v2="1" v3="2"/></triangles>
+    </mesh></object>
+  </resources>
+  <build><item objectid="1"/></build>
+</model>"#;
+    let root_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="2" name="real_root" type="model"><mesh>
+      <vertices><vertex x="0" y="0" z="0"/><vertex x="5" y="0" z="0"/><vertex x="0" y="5" z="0"/></vertices>
+      <triangles><triangle v1="0" v2="1" v3="2"/></triangles>
+    </mesh></object>
+  </resources>
+  <build><item objectid="2"/></build>
+</model>"#;
+    let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Target="/3D/custom_root.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>"#;
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("3D/a_component.model", opts).expect("comp");
+        zip.write_all(comp_xml.as_bytes()).expect("comp xml");
+        zip.start_file("3D/custom_root.model", opts).expect("root");
+        zip.write_all(root_xml.as_bytes()).expect("root xml");
+        zip.start_file("_rels/.rels", opts).expect("rels");
+        zip.write_all(rels_xml.as_bytes()).expect("rels xml");
+        zip.finish().expect("finish");
+    }
+    let items = read_threemf(&buf.into_inner()).expect("read 3mf");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "real_root");
+}

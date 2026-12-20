@@ -200,3 +200,13 @@ fn pdf_export_paginates_large_parts_tables() {
     assert!(pdf_bytes.starts_with(b"%PDF-"));
     assert!(pdf_bytes.windows(5).any(|w| w == b"%%EOF"));
 }
+
+#[test]
+fn pdf_transliterates_symbols_and_flags_non_ascii_text() {
+    assert_eq!(sanitize_pdf_ascii("€10 ± 0.1° µm"), "EUR10 +/- 0.1 deg um");
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    job.metadata.customer = "Acme € Ltd".to_owned();
+    assert!(!BuildReport::generate(&job).has_non_ascii_pdf_text());
+    job.metadata.customer = "דגמים".to_owned();
+    assert!(BuildReport::generate(&job).has_non_ascii_pdf_text());
+}

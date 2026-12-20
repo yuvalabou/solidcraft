@@ -1102,3 +1102,57 @@ fn part_rows_consolidate_finish_summary_notes_and_html_thumbnails() {
     assert!(html.contains("<div class=\"note-box\">Check M3 depth</div>"));
     assert!(html.contains("<div class=\"note-box\"></div>"));
 }
+
+#[test]
+fn non_amt_min_order_price_volume_formula_no_double_charge_and_csv_tab_guard() {
+    use crate::model::transform_from_translation_euler_deg;
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Cube", box_mesh(10.0, 10.0, 10.0)); // 1 cm³
+    job.add_instance(
+        pid,
+        transform_from_translation_euler_deg([20.0, 20.0, 0.0], [0.0, 0.0, 0.0]),
+    )
+    .expect("inst");
+    if let Some(p) = job.part_mut(pid) {
+        p.quoting.dye_dipping = true;
+        p.quoting.amt_blast = true;
+    }
+
+    let mut cfg = QuotingConfig::for_job(&job);
+    if let Some(pp) = cfg.post_processes.iter_mut().find(|p| p.id == "dye_dipping") {
+        pp.base_fee = 5.0;
+        pp.area_rate = 0.0;
+        pp.volume_rate = 0.0;
+        pp.min_order_price = 50.0;
+    }
+    if let Some(pp) = cfg.post_processes.iter_mut().find(|p| p.id == "amt_blast") {
+        pp.base_fee = 0.0;
+        pp.area_rate = 0.0;
+        pp.volume_rate = 10.0;
+        pp.min_order_price = 0.0;
+        pp.formula = FormulaTemplate::VolumeBased;
+    }
+
+    let rep = BuildReport::generate_with_config(&job, &cfg);
+    // Dye dipping clamped to 50.0 + AMT BLAST 1 * 10.0 (not 20.0 double-charged) = 60.0.
+    assert!((rep.finishing_total_cost - 60.0).abs() < 1e-6);
+    assert!(current_timestamp_string().ends_with(" UTC"));
+    assert_eq!(csv_cell("\t=1+1"), "'\t=1+1");
+    assert_eq!(csv_cell("\r=1+1"), "\"'\r=1+1\"");
+
+    // Non-black dye surcharge still applies when dye base/area cost is zero.
+    let mut q_dye = PartQuotingParams::default();
+    q_dye.dye_dipping = true;
+    q_dye.dye_color = "Red".to_owned();
+    let mut cfg_dye = QuotingConfig::for_job(&job);
+    cfg_dye.dye_other_color_surcharge = 25.0;
+    if let Some(pp) = cfg_dye.post_processes.iter_mut().find(|p| p.id == "dye_dipping") {
+        pp.base_fee = 0.0;
+        pp.area_rate = 0.0;
+        pp.volume_rate = 0.0;
+        pp.min_order_price = 0.0;
+    }
+    let items = compute_part_addon_items(10.0, &q_dye, &cfg_dye);
+    assert!(items.iter().any(|(lbl, c, _)| lbl == "Dye: Red" && (*c - 25.0).abs() < 1e-6));
+}

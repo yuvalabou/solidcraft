@@ -619,9 +619,11 @@ impl NestCraftApp {
                 .set_file_name(format!("{stem}.{ext}"))
                 .save_file()
             {
+                let mut pdf_lost_unicode = false;
                 let res = if export_pdf {
-                    self.build_export_report()
-                        .to_pdf()
+                    let rep = self.build_export_report();
+                    pdf_lost_unicode = rep.has_non_ascii_pdf_text();
+                    rep.to_pdf()
                         .map_err(|e| std::io::Error::other(e.to_string()))
                 } else if export_html {
                     Ok(self.build_export_report().to_html().into_bytes())
@@ -636,6 +638,12 @@ impl NestCraftApp {
                     .and_then(|bytes| std::fs::write(&path, bytes))
                     .and_then(|()| open_file_in_default_app(&path))
                 {
+                    Ok(()) if pdf_lost_unicode => {
+                        self.status = format!(
+                            "Exported PDF {} (some non-ASCII characters replaced with '?'; use HTML export for full Unicode/Hebrew)",
+                            path.display()
+                        );
+                    }
                     Ok(()) => self.status = format!("Exported and opened {kind} {}", path.display()),
                     Err(e) => self.status = format!("{kind} export failed: {e}"),
                 }

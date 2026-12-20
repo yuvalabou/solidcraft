@@ -209,3 +209,17 @@ fn find_matching_cylinders_finds_same_diameter_bosses_only() {
     assert_eq!(matches.len(), 1, "should match boss_b (Ø4) and skip boss_c (Ø8)");
     assert!((matches[0].diameter_mm() - 4.0).abs() < 0.05);
 }
+
+#[test]
+fn insert_pilot_presets_cover_all_standard_catalog_entries() {
+    for entry in crate::model::THREADED_INSERT_CATALOG {
+        if entry.id == "custom" {
+            continue;
+        }
+        assert!(
+            INSERT_PILOT_PRESETS.iter().any(|p| p.id == entry.id),
+            "INSERT_PILOT_PRESETS is missing catalog id '{}'",
+            entry.id
+        );
+    }
+}

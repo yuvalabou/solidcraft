@@ -31,7 +31,8 @@ pub const INSERT_PILOT_PRESETS: &[InsertPilotPreset] = &[
     InsertPilotPreset { id: "unc_4_40", label: "#4-40 UNC (Ø4.0 mm)", pilot_diameter_mm: 4.0 },
     InsertPilotPreset { id: "unc_6_32", label: "#6-32 UNC (Ø4.8 mm)", pilot_diameter_mm: 4.8 },
     InsertPilotPreset { id: "unc_8_32", label: "#8-32 UNC (Ø5.6 mm)", pilot_diameter_mm: 5.6 },
-    InsertPilotPreset { id: "unc_10_24", label: "#10-24/32 (Ø6.4 mm)", pilot_diameter_mm: 6.4 },
+    InsertPilotPreset { id: "unc_10_24", label: "#10-24 UNC (Ø6.4 mm)", pilot_diameter_mm: 6.4 },
+    InsertPilotPreset { id: "unf_10_32", label: "#10-32 UNF (Ø6.4 mm)", pilot_diameter_mm: 6.4 },
     InsertPilotPreset { id: "unc_1_4_20", label: "1/4\"-20 UNC (Ø8.0 mm)", pilot_diameter_mm: 8.0 },
     InsertPilotPreset { id: "unc_5_16_18", label: "5/16\"-18 UNC (Ø10.0 mm)", pilot_diameter_mm: 10.0 },
     InsertPilotPreset { id: "unc_3_8_16", label: "3/8\"-16 UNC (Ø11.5 mm)", pilot_diameter_mm: 11.5 },
@@ -121,19 +122,7 @@ fn build_welded_adjacency(mesh: &TriMesh) -> (Vec<u32>, HashMap<u32, Vec<usize>>
         }
     }
 
-    let mut tri_neighbors = vec![Vec::new(); mesh.indices.len()];
-    for tris in edge_to_tris.values() {
-        if tris.len() < 2 {
-            continue;
-        }
-        for &t1 in tris {
-            for &t2 in tris {
-                if t1 != t2 && !tri_neighbors[t1].contains(&t2) {
-                    tri_neighbors[t1].push(t2);
-                }
-            }
-        }
-    }
+    let tri_neighbors = crate::mesh_edit::build_tri_neighbors(mesh.indices.len(), edge_to_tris);
 
     (vert_to_weld, weld_to_tris, tri_neighbors)
 }

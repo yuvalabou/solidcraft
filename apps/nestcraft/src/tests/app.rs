@@ -649,6 +649,12 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         let win_fast = "Reply from 192.115.0.100: bytes=32 time<1ms TTL=128";
         assert_eq!(parse_ping_reply(true, win_fast), Some(Some(0)));
 
+        // Windows IPv6 echo reply omits TTL=.
+        let win_v6 = "Pinging fe80::1%12 with 32 bytes of data:\r\nReply from fe80::1%12: time<1ms\r\n";
+        assert_eq!(parse_ping_reply(true, win_v6), Some(Some(0)));
+        let win_v6_ms = "Pinging 2001:db8::1 with 32 bytes of data:\r\nReply from 2001:db8::1: time=3ms\r\n";
+        assert_eq!(parse_ping_reply(true, win_v6_ms), Some(Some(3)));
+
         // Windows Destination host unreachable can exit with status 0; must be treated as offline.
         let win_unreach = "Reply from 192.115.0.5: Destination host unreachable.";
         assert_eq!(parse_ping_reply(true, win_unreach), None);

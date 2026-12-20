@@ -1255,7 +1255,7 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
     drop(islands);
     drop(impulse_joints);
     drop(multibody_joints);
-    let _ = ccd_solver;
+    drop(ccd_solver);
     drop(shape_cache);
 
     // Exact Bounds + Clearance + NBZ rollback fixed-point gate.

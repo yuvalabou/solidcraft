@@ -227,7 +227,58 @@ fn collect_object_meshes(
     res
 }
 
+fn root_model_target_from_rels(rels_xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(rels_xml);
+    reader.config_mut().trim_text(true);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e) | Event::Empty(ref e))
+                if e.local_name().as_ref() == b"Relationship" =>
+            {
+                let mut is_3dmodel = false;
+                let mut target: Option<String> = None;
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        b"Type" => {
+                            if let Ok(t) = std::str::from_utf8(&attr.value) {
+                                is_3dmodel = t.trim().to_ascii_lowercase().ends_with("/3dmodel");
+                            }
+                        }
+                        b"Target" => {
+                            if let Ok(v) = std::str::from_utf8(&attr.value) {
+                                target = Some(normalize_part_path(v.trim()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if is_3dmodel && let Some(t) = target.filter(|s| !s.is_empty()) {
+                    return Some(t);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn find_root_model_path(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<String> {
+    let rels_target = {
+        archive
+            .by_name("_rels/.rels")
+            .ok()
+            .and_then(|rels_entry| {
+                super::read_zip_entry_capped(rels_entry, 1024 * 1024, "3MF _rels/.rels").ok()
+            })
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|xml| root_model_target_from_rels(&xml))
+    };
+    if let Some(target) = rels_target
+        && archive.by_name(&target).is_ok()
+    {
+        return Ok(target);
+    }
     if archive.by_name("3D/3dmodel.model").is_ok() {
         return Ok("3D/3dmodel.model".to_owned());
     }

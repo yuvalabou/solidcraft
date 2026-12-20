@@ -163,3 +163,27 @@ fn expected_sha256_and_zip_swap_work() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn custom_feed_rejects_remote_http_but_allows_https_and_loopback() {
+    assert!(!is_allowed_url(
+        "http://evil.example/nestcraft.exe",
+        Some("http://evil.example/feed.json")
+    ));
+    assert!(!is_allowed_url(
+        "http://localhost.evil.example/nestcraft.exe",
+        Some("http://localhost.evil.example/feed.json")
+    ));
+    assert!(is_allowed_url(
+        "http://127.0.0.1:8080/nestcraft.exe",
+        Some("http://127.0.0.1:8080/feed.json")
+    ));
+    assert!(is_allowed_url(
+        "https://shop.local/nestcraft.exe",
+        Some("https://shop.local/feed.json")
+    ));
+    assert!(matches!(
+        fetch_latest(None, Some("http://updates.example.com/feed.json")),
+        Err(FetchError::Failed(msg)) if msg.contains("https://")
+    ));
+}

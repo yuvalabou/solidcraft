@@ -1110,6 +1110,8 @@ fn place_single_item(
         z_top: usize,
         orient_idx: usize,
         origin: [usize; 3],
+        stamp_hi_xy: [usize; 2],
+        from_fallback: bool,
         tf: Transform3x4,
         wb: Aabb,
         solid_aabb: VoxelAabb,
@@ -1329,6 +1331,8 @@ fn place_single_item(
                         z_top,
                         orient_idx,
                         origin: [ox, oy, oz],
+                        stamp_hi_xy: [ox, oy],
+                        from_fallback: false,
                         tf,
                         wb,
                         solid_aabb,
@@ -1515,14 +1519,16 @@ fn place_single_item(
                         if collides {
                             continue;
                         }
-                        let ox = (((tx + entry.grid_origin_mm[0] - env.tray_world_origin[0]) / env.pitch)
-                            .round()
-                            .max(0.0) as usize)
-                            .min(env.tray_nx.saturating_sub(entry.clearance_mask.nx));
-                        let oy = (((ty + entry.grid_origin_mm[1] - env.tray_world_origin[1]) / env.pitch)
-                            .round()
-                            .max(0.0) as usize)
-                            .min(env.tray_ny.saturating_sub(entry.clearance_mask.ny));
+                        let fx = (tx + entry.grid_origin_mm[0] - env.tray_world_origin[0]) / env.pitch;
+                        let fy = (ty + entry.grid_origin_mm[1] - env.tray_world_origin[1]) / env.pitch;
+                        let max_ox = env.tray_nx.saturating_sub(entry.clearance_mask.nx);
+                        let max_oy = env.tray_ny.saturating_sub(entry.clearance_mask.ny);
+                        let ox_lo = (fx.floor().max(0.0) as usize).min(max_ox);
+                        let ox_hi = (fx.ceil().max(0.0) as usize).min(max_ox);
+                        let oy_lo = (fy.floor().max(0.0) as usize).min(max_oy);
+                        let oy_hi = (fy.ceil().max(0.0) as usize).min(max_oy);
+                        let ox = (fx.round().max(0.0) as usize).min(max_ox);
+                        let oy = (fy.round().max(0.0) as usize).min(max_oy);
                         if env.cfg.prevent_interlocking {
                             collision_checks += 1;
                             if !can_candidate_peel_with_cluster(
@@ -1543,13 +1549,15 @@ fn place_single_item(
                             }
                         }
                         let solid_aabb = [
-                            [ox + s_lo[0], oy + s_lo[1], oz + s_lo[2]],
-                            [ox + s_hi[0], oy + s_hi[1], oz + s_hi[2]],
+                            [ox_lo + s_lo[0], oy_lo + s_lo[1], oz + s_lo[2]],
+                            [ox_hi + s_hi[0], oy_hi + s_hi[1], oz + s_hi[2]],
                         ];
                         best = Some(BestCand {
                             z_top: oz + s_hi[2],
                             orient_idx,
-                            origin: [ox, oy, oz],
+                            origin: [ox_lo, oy_lo, oz],
+                            stamp_hi_xy: [ox_hi, oy_hi],
+                            from_fallback: true,
                             tf,
                             wb,
                             solid_aabb,
@@ -1564,13 +1572,21 @@ fn place_single_item(
     if let Some(winner) = best {
         let entry = &catalog[winner.orient_idx];
         let [ox, oy, oz] = winner.origin;
-        let floor_entry = oz_floor_cache
-            .entry((item.catalog_key, winner.orient_idx))
-            .or_insert(0);
-        *floor_entry = (*floor_entry).max(oz);
-        tray_clearance.stamp_at(&entry.clearance_mask, ox, oy, oz);
-        coarse_tray.update_from_stamp(tray_clearance, &entry.clearance_mask, ox, oy, oz);
-        tray_solid.stamp_at(&entry.solid_mask, ox, oy, oz);
+        if !winner.from_fallback {
+            let floor_entry = oz_floor_cache
+                .entry((item.catalog_key, winner.orient_idx))
+                .or_insert(0);
+            *floor_entry = (*floor_entry).max(oz);
+        }
+        // For half-voxel fallback placements, stamp all integer corners touched by the shifted
+        // footprint so the voxel grid stays conservative relative to `winner.tf`.
+        for sy in oy..=winner.stamp_hi_xy[1] {
+            for sx in ox..=winner.stamp_hi_xy[0] {
+                tray_clearance.stamp_at(&entry.clearance_mask, sx, sy, oz);
+                coarse_tray.update_from_stamp(tray_clearance, &entry.clearance_mask, sx, sy, oz);
+                tray_solid.stamp_at(&entry.solid_mask, sx, sy, oz);
+            }
+        }
         placed_tray_solids.push(TraySolidPart {
             solid: Arc::clone(&entry.solid_mask),
             sparse: Arc::clone(&entry.sparse_solid),

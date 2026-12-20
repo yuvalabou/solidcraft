@@ -705,8 +705,10 @@ impl NestCraftApp {
         {
             if !self.quote_search.dirs.contains(&folder) {
                 self.quote_search.dirs.push(folder);
-                if let Some(cfg_dir) = nestcraft_data_dir() {
-                    let _ = save_quote_search_dirs_to_dir(&cfg_dir, &self.quote_search.dirs);
+                if let Some(cfg_dir) = nestcraft_data_dir()
+                    && let Err(e) = save_quote_search_dirs_to_dir(&cfg_dir, &self.quote_search.dirs)
+                {
+                    self.status = format!("Warning: failed to save search folders: {e}");
                 }
             }
             self.quote_search.nestc_cache.clear();
@@ -715,8 +717,10 @@ impl NestCraftApp {
             && idx < self.quote_search.dirs.len()
         {
             self.quote_search.dirs.remove(idx);
-            if let Some(cfg_dir) = nestcraft_data_dir() {
-                let _ = save_quote_search_dirs_to_dir(&cfg_dir, &self.quote_search.dirs);
+            if let Some(cfg_dir) = nestcraft_data_dir()
+                && let Err(e) = save_quote_search_dirs_to_dir(&cfg_dir, &self.quote_search.dirs)
+            {
+                self.status = format!("Warning: failed to save search folders: {e}");
             }
             self.quote_search.nestc_cache.clear();
             self.quote_search.index_dirty = true;

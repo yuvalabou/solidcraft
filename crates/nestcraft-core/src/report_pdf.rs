@@ -1045,10 +1045,42 @@ fn sanitize_pdf_ascii(s: &str) -> String {
             '×' => out.push('x'),
             '—' | '–' => out.push('-'),
             '₪' => out.push_str("ILS"),
+            '€' => out.push_str("EUR"),
+            '£' => out.push_str("GBP"),
+            '°' => out.push_str(" deg"),
+            'µ' | 'μ' => out.push('u'),
+            '±' => out.push_str("+/-"),
+            '‘' | '’' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            '…' => out.push_str("..."),
             _ => out.push('?'),
         }
     }
     out
+}
+
+impl BuildReport {
+    /// Returns `true` if any text rendered into the PDF contains characters that cannot be
+    /// represented in Type1 Helvetica and will fall back to `'?'`.
+    pub fn has_non_ascii_pdf_text(&self) -> bool {
+        let loses_chars = |s: &str| sanitize_pdf_ascii(s).contains('?') && !s.contains('?');
+        if loses_chars(&self.machine_name)
+            || loses_chars(&self.config.company_name)
+            || loses_chars(&self.metadata.quote_number)
+            || loses_chars(&self.metadata.bed_name)
+            || loses_chars(&self.metadata.customer)
+            || loses_chars(&self.metadata.prepared_by)
+            || loses_chars(&self.metadata.notes)
+        {
+            return true;
+        }
+        self.part_rows.iter().any(|r| {
+            loses_chars(&r.name) || loses_chars(&r.finish_summary) || loses_chars(&r.notes)
+        }) || self
+            .post_process_breakdown
+            .iter()
+            .any(|p| loses_chars(&p.label))
+    }
 }
 
 fn fit_box(

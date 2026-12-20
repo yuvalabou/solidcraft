@@ -15,32 +15,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-
-function Find-VcVars64 {
-  $candidates = @(
-    'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
-  )
-  return ($candidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
-}
-
-function Invoke-Native([string] $What, [scriptblock] $Block) {
-  Write-Output "==> $What"
-  $prevEap = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  try {
-    & $Block
-    $code = $LASTEXITCODE
-  } finally {
-    $ErrorActionPreference = $prevEap
-  }
-  if ($code -ne 0) { throw "$What failed with exit code $code" }
-}
+. (Join-Path $PSScriptRoot 'build-helpers.ps1')
 
 if (-not $Version) {
   $Version = $env:NESTCRAFT_VERSION
@@ -76,17 +51,17 @@ if (-not $SkipBuild) {
   try {
     $hasLinker = $null -ne (Get-Command link.exe -ErrorAction SilentlyContinue)
     if ($hasLinker) {
-      Invoke-Native "cargo build --release --locked -p nestcraft --target $Target" {
+      Invoke-Checked "cargo build --release --locked -p nestcraft --target $Target" {
         cargo build --release --locked -p nestcraft --target $Target
       }
     } else {
       $vcvars = Find-VcVars64
       if ($vcvars) {
-        Invoke-Native "cargo build --release --locked -p nestcraft --target $Target (MSVC env)" {
+        Invoke-Checked "cargo build --release --locked -p nestcraft --target $Target (MSVC env)" {
           cmd /c "call `"$vcvars`" >nul && cargo build --release --locked -p nestcraft --target $Target"
         }
       } else {
-        Invoke-Native "cargo build --release --locked -p nestcraft --target $Target" {
+        Invoke-Checked "cargo build --release --locked -p nestcraft --target $Target" {
           cargo build --release --locked -p nestcraft --target $Target
         }
       }
@@ -104,7 +79,7 @@ Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
 Copy-Item $Bin (Join-Path $Stage 'nestcraft.exe')
-foreach ($doc in @('LICENSE', 'THIRD-PARTY-LICENSES.txt')) {
+foreach ($doc in @('LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-LICENSES.txt')) {
   $p = Join-Path $Root $doc
   if (Test-Path $p) { Copy-Item $p $Stage }
 }

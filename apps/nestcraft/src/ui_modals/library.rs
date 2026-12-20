@@ -12,6 +12,10 @@ impl NestCraftApp {
         if !self.library.open {
             return;
         }
+        self.poll_library_scan();
+        if !self.library.loaded {
+            self.refresh_library_entries(ctx);
+        }
 
         let mut open = self.library.open;
         let mut close_now = false;
@@ -371,7 +375,7 @@ impl NestCraftApp {
             self.save_selected_part_to_library();
         }
         if refresh_list {
-            self.refresh_library_entries();
+            self.refresh_library_entries(ctx);
         }
         if let Some(idx) = insert_idx
             && let Some(entry) = self.library.entries.get(idx).cloned()
@@ -388,7 +392,7 @@ impl NestCraftApp {
                 Ok(()) => {
                     self.library.last_error = None;
                     self.status = format!("Removed {} from Library", entry.name);
-                    self.refresh_library_entries();
+                    self.refresh_library_entries(ctx);
                 }
                 Err(err) => {
                     self.library.last_error = Some(err);

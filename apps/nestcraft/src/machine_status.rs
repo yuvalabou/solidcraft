@@ -33,13 +33,20 @@ pub(crate) fn validate_ip(raw: &str) -> Option<IpAddr> {
 /// and extract the round-trip time in milliseconds when available.
 ///
 /// Windows `ping.exe` can exit with status `0` even on `Destination host unreachable`,
-/// so we require a `TTL=` token in stdout in addition to a zero exit status.
+/// and Windows IPv6 replies omit `TTL=`. We accept `ttl=`, `time=`, or `time<` while
+/// explicitly rejecting unreachable/timeout messages.
 pub(crate) fn parse_ping_reply(success: bool, stdout: &str) -> Option<Option<u32>> {
     if !success {
         return None;
     }
     let lower = stdout.to_ascii_lowercase();
-    if !lower.contains("ttl=") {
+    if lower.contains("unreachable")
+        || lower.contains("timed out")
+        || lower.contains("general failure")
+    {
+        return None;
+    }
+    if !lower.contains("ttl=") && !lower.contains("time=") && !lower.contains("time<") {
         return None;
     }
     let rtt_ms = extract_rtt_ms(&lower);

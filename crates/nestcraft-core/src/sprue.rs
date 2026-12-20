@@ -554,7 +554,6 @@ pub fn compute_sprue_preview(
                             label_top_center,
                             tangent_dir,
                             axis_dir,
-                            branch_dir,
                             p.r_spine,
                             &tag_text,
                             p.label_depth,
@@ -646,7 +645,6 @@ pub fn compute_sprue_preview(
                             spine_end,
                             tangent_dir,
                             axis_dir,
-                            branch_dir,
                             p.r_spine,
                             &tag_text,
                             p.label_depth,
@@ -963,7 +961,6 @@ fn append_label_tag(
     anchor_top: [f32; 3],
     u_dir: [f32; 3],
     v_dir: [f32; 3],
-    n_dir: [f32; 3],
     r_spine: f32,
     text: &str,
     emboss_depth: f32,
@@ -996,7 +993,6 @@ fn append_label_tag(
     let u = u_v.to_array();
     let v = v_v.to_array();
     let n = n_v.to_array();
-    let _ = n_dir;
 
     // Overlap slightly into the spine/ring top so the tag fuses cleanly.
     let v_start = -r_spine.min(1.0);

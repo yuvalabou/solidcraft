@@ -52,37 +52,10 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $Root 'packaging\windows\build-helpers.ps1')
 
 function Write-Step([string] $Message) {
   Write-Host "==> $Message" -ForegroundColor Cyan
-}
-
-function Invoke-Checked([string] $Label, [scriptblock] $Block) {
-  Write-Step $Label
-  $prevEap = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  try {
-    & $Block
-    $code = $LASTEXITCODE
-  } finally {
-    $ErrorActionPreference = $prevEap
-  }
-  if ($code -ne 0) {
-    throw "$Label failed (exit code $code)"
-  }
-}
-
-function Find-VcVars64 {
-  $candidates = @(
-    'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat',
-    'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
-  )
-  return ($candidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
 }
 
 function Get-HighestNestCraftVersion {
@@ -219,19 +192,23 @@ function Publish-GitHubRelease(
     $existingAssets = @($release.assets)
   }
 
-  $files = @(Get-ChildItem -Path $DistDir -File | Sort-Object Name)
+  # Always upload SHA256SUMS.txt last so live checksums never point to old binaries.
+  $files = @(Get-ChildItem -Path $DistDir -File | Sort-Object @{ Expression = { $_.Name -eq 'SHA256SUMS.txt' } }, Name)
   if ($files.Count -eq 0) {
     throw "No release artifacts found in $DistDir"
   }
 
   foreach ($file in $files) {
     $dup = $existingAssets | Where-Object { $_.name -eq $file.Name } | Select-Object -First 1
+    $uploadName = if ($dup) { "$($file.Name).new" } else { $file.Name }
     if ($dup) {
-      Write-Step "Replacing existing asset '$($file.Name)'"
-      Invoke-RestMethod `
-        -Method Delete `
-        -Uri "https://api.github.com/repos/$OwnerRepo/releases/assets/$($dup.id)" `
-        -Headers $headers | Out-Null
+      $staleNew = $existingAssets | Where-Object { $_.name -eq $uploadName } | Select-Object -First 1
+      if ($staleNew) {
+        Invoke-RestMethod `
+          -Method Delete `
+          -Uri "https://api.github.com/repos/$OwnerRepo/releases/assets/$($staleNew.id)" `
+          -Headers $headers | Out-Null
+      }
     }
 
     $contentType = switch ($file.Extension.ToLowerInvariant()) {
@@ -239,16 +216,31 @@ function Publish-GitHubRelease(
       '.txt' { 'text/plain; charset=utf-8' }
       default { 'application/octet-stream' }
     }
-    $escapedName = [System.Uri]::EscapeDataString($file.Name)
+    $escapedName = [System.Uri]::EscapeDataString($uploadName)
     $uploadUrl = "https://uploads.github.com/repos/$OwnerRepo/releases/$($release.id)/assets?name=$escapedName"
     $sizeMb = [math]::Round($file.Length / 1MB, 2)
     Write-Step "Uploading $($file.Name) ($sizeMb MB)"
-    Invoke-RestMethod `
+    $uploaded = Invoke-RestMethod `
       -Method Post `
       -Uri $uploadUrl `
       -Headers $headers `
       -ContentType $contentType `
-      -InFile $file.FullName | Out-Null
+      -InFile $file.FullName
+
+    if ($dup) {
+      Write-Step "Swapping existing asset '$($file.Name)'"
+      Invoke-RestMethod `
+        -Method Delete `
+        -Uri "https://api.github.com/repos/$OwnerRepo/releases/assets/$($dup.id)" `
+        -Headers $headers | Out-Null
+      $renameBody = [System.Text.Encoding]::UTF8.GetBytes((@{ name = $file.Name } | ConvertTo-Json))
+      Invoke-RestMethod `
+        -Method Patch `
+        -Uri "https://api.github.com/repos/$OwnerRepo/releases/assets/$($uploaded.id)" `
+        -Headers $headers `
+        -ContentType 'application/json; charset=utf-8' `
+        -Body $renameBody | Out-Null
+    }
   }
 
   return $release

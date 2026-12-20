@@ -182,6 +182,13 @@ fn split4(region: &mut [u8], v: usize) -> [&mut [u8]; 4] {
     [a, b, c, d]
 }
 
+fn split4_ref(buf: &[u8], v: usize) -> [&[u8]; 4] {
+    let (p0, r) = buf.split_at(v);
+    let (p1, r) = r.split_at(v);
+    let (p2, p3) = r.split_at(v);
+    [p0, p1, p2, p3]
+}
+
 fn write_uvarint(mut v: u64, out: &mut Vec<u8>) {
     loop {
         let byte = (v & 0x7f) as u8;
@@ -260,19 +267,13 @@ pub fn decode_nmesh(bytes: &[u8]) -> Result<TriMesh> {
     positions
         .try_reserve_exact(v_count)
         .map_err(|_| NestCraftError::InvalidInput(".nmesh vertex allocation failed".to_owned()))?;
-    fn split4(buf: &[u8], n: usize) -> [&[u8]; 4] {
-        let (p0, r) = buf.split_at(n);
-        let (p1, r) = r.split_at(n);
-        let (p2, p3) = r.split_at(n);
-        [p0, p1, p2, p3]
-    }
     let axis_stride = v_count * 4;
     let (x_planes, rest) = pos_slice.split_at(axis_stride);
     let (y_planes, z_planes) = rest.split_at(axis_stride);
     let [xp, yp, zp] = [
-        split4(x_planes, v_count),
-        split4(y_planes, v_count),
-        split4(z_planes, v_count),
+        split4_ref(x_planes, v_count),
+        split4_ref(y_planes, v_count),
+        split4_ref(z_planes, v_count),
     ];
     for i in 0..v_count {
         let f = |p: [&[u8]; 4]| f32::from_le_bytes([p[0][i], p[1][i], p[2][i], p[3][i]]);
@@ -730,6 +731,20 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
     Ok(job)
 }
 
+fn reserve_mesh_budget(total_mesh_bytes: &AtomicU64, amount: u64) -> Result<()> {
+    total_mesh_bytes
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            let next = used.checked_add(amount)?;
+            (next <= MAX_NESTC_TOTAL_MESH_BYTES).then_some(next)
+        })
+        .map(|_| ())
+        .map_err(|_| {
+            NestCraftError::InvalidInput(format!(
+                ".nestc total uncompressed mesh size exceeds limit ({MAX_NESTC_TOTAL_MESH_BYTES} bytes)"
+            ))
+        })
+}
+
 fn read_and_decode_mesh_entry(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     path: &str,
@@ -738,19 +753,35 @@ fn read_and_decode_mesh_entry(
     let mut entry = archive
         .by_name(path)
         .map_err(|e| NestCraftError::InvalidInput(format!("missing mesh entry '{path}' in .nestc: {e}")))?;
-    let used = total_mesh_bytes.load(Ordering::Relaxed);
-    if used >= MAX_NESTC_TOTAL_MESH_BYTES {
+    let declared = entry.size();
+    if declared > MAX_NESTC_MESH_BYTES {
         return Err(NestCraftError::InvalidInput(format!(
-            ".nestc total uncompressed mesh size exceeds limit ({MAX_NESTC_TOTAL_MESH_BYTES} bytes)"
+            "mesh entry '{path}' exceeds size limit ({MAX_NESTC_MESH_BYTES} bytes)"
         )));
     }
-    let cap = MAX_NESTC_MESH_BYTES.min(MAX_NESTC_TOTAL_MESH_BYTES.saturating_sub(used));
-    let buf = read_zip_entry_capped(&mut entry, cap, &format!("mesh entry '{path}'"))?;
-    let prev = total_mesh_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
-    if prev.saturating_add(buf.len() as u64) > MAX_NESTC_TOTAL_MESH_BYTES {
-        return Err(NestCraftError::InvalidInput(format!(
-            ".nestc total uncompressed mesh size exceeds limit ({MAX_NESTC_TOTAL_MESH_BYTES} bytes)"
-        )));
+    // Reserve budget before decompressing so concurrent workers cannot overshoot the global cap.
+    let claim = if declared > 0 {
+        declared
+    } else {
+        MAX_NESTC_MESH_BYTES
+    };
+    reserve_mesh_budget(total_mesh_bytes, claim)?;
+
+    let buf = match read_zip_entry_capped(&mut entry, MAX_NESTC_MESH_BYTES, &format!("mesh entry '{path}'")) {
+        Ok(b) => b,
+        Err(e) => {
+            total_mesh_bytes.fetch_sub(claim, Ordering::Release);
+            return Err(e);
+        }
+    };
+    let actual = buf.len() as u64;
+    if actual < claim {
+        total_mesh_bytes.fetch_sub(claim - actual, Ordering::Release);
+    } else if actual > claim
+        && let Err(e) = reserve_mesh_budget(total_mesh_bytes, actual - claim)
+    {
+        total_mesh_bytes.fetch_sub(claim, Ordering::Release);
+        return Err(e);
     }
     Ok(Arc::new(decode_nmesh(&buf)?))
 }

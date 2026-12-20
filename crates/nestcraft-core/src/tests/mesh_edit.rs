@@ -156,3 +156,28 @@ fn hostile_inputs_return_errors_without_panicking() {
     let out_of_range = HashSet::from([9999]);
     assert!(delete_and_heal(&mesh, &out_of_range, &HealOptions::default()).is_err());
 }
+
+#[test]
+fn delete_and_heal_keeps_unrelated_shell_between_distant_deleted_clusters() {
+    // Two small separated deleted triangles at x=0 and x=40, plus an unrelated small island at x=20.
+    let positions = vec![
+        // Large base slab (keeps component count > 1 and stays largest).
+        [0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [50.0, 50.0, 0.0], [0.0, 50.0, 0.0],
+        // Deleted triangle cluster A near x=0.
+        [0.0, 0.0, 10.0], [2.0, 0.0, 10.0], [1.0, 2.0, 10.0],
+        // Deleted triangle cluster B near x=40.
+        [40.0, 0.0, 10.0], [42.0, 0.0, 10.0], [41.0, 2.0, 10.0],
+        // Unrelated small island sitting between A and B at x=20.
+        [20.0, 0.0, 10.0], [22.0, 0.0, 10.0], [21.0, 2.0, 10.0],
+    ];
+    let indices = vec![
+        [0, 1, 2], [0, 2, 3],
+        [4, 5, 6],
+        [7, 8, 9],
+        [10, 11, 12],
+    ];
+    let mesh = TriMesh::from_indexed(positions, indices).unwrap();
+    let selected = HashSet::from([2, 3]);
+    let (_healed, rep) = delete_and_heal(&mesh, &selected, &HealOptions::default()).unwrap();
+    assert_eq!(rep.removed_island_tris, 0);
+}
