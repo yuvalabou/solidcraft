@@ -237,6 +237,8 @@ mod tests {
     fn make_single_box_step() -> Vec<u8> {
         let body = box_solid(Vec3::ZERO, Vec3::new(20.0, 15.0, 10.0)).expect("box solid");
         let products = vec![ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Bracket".into(),
             bodies: vec![ExportBody {
                 name: "Body1".into(),
@@ -263,6 +265,8 @@ mod tests {
         };
         let products = vec![
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Frame".into(),
                 bodies: Vec::new(),
                 children: vec![
@@ -272,6 +276,8 @@ mod tests {
                 ],
             },
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Plate".into(),
                 bodies: vec![ExportBody {
                     name: "Body1".into(),
@@ -281,6 +287,8 @@ mod tests {
                 children: Vec::new(),
             },
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Post".into(),
                 bodies: vec![ExportBody {
                     name: "Body1".into(),

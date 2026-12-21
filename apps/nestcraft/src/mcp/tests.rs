@@ -427,6 +427,8 @@ fn mcp_import_step_file() {
     let dir = TempDir::new("step_import");
     let body = box_solid(Vec3::ZERO, Vec3::new(25.0, 20.0, 12.0)).expect("box");
     let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Housing".into(),
         bodies: vec![ExportBody {
             name: "Body1".into(),

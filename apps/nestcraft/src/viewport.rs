@@ -217,6 +217,7 @@ fn pbr_part_color(scene: &mut GpuScene, rgba: [u8; 4]) -> PaletteIndex {
             two_sided: false,
             turn: None,
             sphere: false,
+            strip: None,
         },
     );
     idx
