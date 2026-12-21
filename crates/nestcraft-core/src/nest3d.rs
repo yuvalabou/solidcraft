@@ -94,6 +94,7 @@ pub struct Nest3dConfig {
     pub allow_micro_rotations: bool,
     pub max_tilt_deg: f32,
     pub time_limit_secs: f32,
+    pub part_time_limit_secs: f32,
     pub cpu_budget: CpuBudget,
     pub max_memory_bytes: Option<usize>,
 }
@@ -125,6 +126,7 @@ impl Default for Nest3dConfig {
             allow_micro_rotations: false,
             max_tilt_deg: 10.0,
             time_limit_secs: 20.0,
+            part_time_limit_secs: 20.0,
             cpu_budget: CpuBudget::Balanced,
             max_memory_bytes: None,
         }
@@ -1044,6 +1046,7 @@ struct PlacementEnv<'a> {
     nbz_exact: &'a Option<(Arc<TriMesh>, Arc<MeshBvh>, Transform3x4, Aabb, f32)>,
     interlock_cfg: InterlockConfig,
     stage1_deadline: Option<Instant>,
+    part_time_limit: Option<Duration>,
     tray_world_origin: [f32; 3],
     tray_min: [f32; 3],
     tray_max: [f32; 3],
@@ -1061,6 +1064,7 @@ struct PlaceItemOutcome {
     placed: Option<(Transform3x4, Aabb, usize)>,
     interlock_rejections: usize,
     stopped: bool,
+    timed_out: bool,
     orientation_count: usize,
     candidates_tested: u64,
     collision_checks: u64,
@@ -1084,6 +1088,7 @@ fn place_single_item(
         placed: None,
         interlock_rejections: 0,
         stopped: false,
+        timed_out: false,
         orientation_count: 0,
         candidates_tested: 0,
         collision_checks: 0,
@@ -1130,11 +1135,15 @@ fn place_single_item(
     };
     let shared_best_key = std::sync::atomic::AtomicU64::new(u64::MAX);
     let deadline_hit = |deadline: Option<Instant>| deadline.is_some_and(|d| Instant::now() >= d);
+    let item_deadline = env
+        .part_time_limit
+        .and_then(|d| Instant::now().checked_add(d));
 
     struct OrientEvalOutcome {
         best: Option<BestCand>,
         interlock_rej: usize,
         stopped: bool,
+        timed_out: bool,
         candidates_tested: u64,
         collision_checks: u64,
     }
@@ -1144,6 +1153,7 @@ fn place_single_item(
             best: None,
             interlock_rej: 0,
             stopped: false,
+            timed_out: false,
             candidates_tested: 0,
             collision_checks: 0,
         };
@@ -1153,6 +1163,12 @@ fn place_single_item(
         if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
             return OrientEvalOutcome {
                 stopped: true,
+                ..empty_orient
+            };
+        }
+        if deadline_hit(item_deadline) {
+            return OrientEvalOutcome {
+                timed_out: true,
                 ..empty_orient
             };
         }
@@ -1204,12 +1220,17 @@ fn place_single_item(
         let mut local_best: Option<BestCand> = None;
         let mut local_interlock_rej = 0_usize;
         let mut local_stopped = false;
+        let mut local_timed_out = false;
         let mut candidates_tested = 0_u64;
         let mut collision_checks = 0_u64;
 
         'oz_loop: for oz in oz_min..=oz_max {
             if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
                 local_stopped = true;
+                break;
+            }
+            if deadline_hit(item_deadline) {
+                local_timed_out = true;
                 break;
             }
             let z_top = oz + s_hi[2];
@@ -1229,6 +1250,14 @@ fn place_single_item(
             }
 
             for oy in oy_min..=oy_max {
+                if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
+                    local_stopped = true;
+                    break 'oz_loop;
+                }
+                if deadline_hit(item_deadline) {
+                    local_timed_out = true;
+                    break 'oz_loop;
+                }
                 let ty = env.tray_world_origin[1] + (oy as f32) * env.pitch - entry.grid_origin_mm[1];
                 if ty + local_rot_wb[0][1] < env.tray_min[1] - BEPS
                     || ty + local_rot_wb[1][1] > env.tray_max[1] + BEPS
@@ -1301,6 +1330,14 @@ fn place_single_item(
                     }
 
                     if env.cfg.prevent_interlocking {
+                        if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
+                            local_stopped = true;
+                            break 'oz_loop;
+                        }
+                        if deadline_hit(item_deadline) {
+                            local_timed_out = true;
+                            break 'oz_loop;
+                        }
                         collision_checks += 1;
                         if !can_candidate_peel_with_cluster(
                             tray_solid_ref,
@@ -1346,6 +1383,7 @@ fn place_single_item(
             best: local_best,
             interlock_rej: local_interlock_rej,
             stopped: local_stopped,
+            timed_out: local_timed_out,
             candidates_tested,
             collision_checks,
         }
@@ -1362,11 +1400,13 @@ fn place_single_item(
     let mut best: Option<BestCand> = None;
     let mut interlock_rejections = 0_usize;
     let mut stopped = false;
+    let mut timed_out = false;
     let mut candidates_tested = 0_u64;
     let mut collision_checks = 0_u64;
     for res in orient_results {
         interlock_rejections += res.interlock_rej;
         stopped |= res.stopped;
+        timed_out |= res.timed_out;
         candidates_tested += res.candidates_tested;
         collision_checks += res.collision_checks;
         if let Some(cand) = res.best {
@@ -1383,7 +1423,7 @@ fn place_single_item(
         }
     }
 
-    if best.is_none() && !stopped && env.pitch >= 2.0 {
+    if best.is_none() && !stopped && !timed_out && env.pitch >= 2.0 {
         // Sub-voxel half-pitch XY exact-BVH fallback for coarse resolutions where conservative
         // integer voxel dilation rejects narrow valid corridors.
         let half_a = env.cfg.part_half_clearance_xy_z(proto.mesh.volume_mm3);
@@ -1415,6 +1455,10 @@ fn place_single_item(
         'fallback_orient: for (orient_idx, entry) in catalog.iter().enumerate() {
             if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
                 stopped = true;
+                break;
+            }
+            if deadline_hit(item_deadline) {
+                timed_out = true;
                 break;
             }
             let s_lo = entry.tight_solid[0];
@@ -1453,6 +1497,10 @@ fn place_single_item(
                     stopped = true;
                     break 'fallback_orient;
                 }
+                if deadline_hit(item_deadline) {
+                    timed_out = true;
+                    break 'fallback_orient;
+                }
                 let mut tz = env.tray_world_origin[2] + (oz as f32) * env.pitch - entry.grid_origin_mm[2];
                 let min_wz = tz + local_rot_wb[0][2];
                 if min_wz < env.tray_min[2] {
@@ -1462,12 +1510,30 @@ fn place_single_item(
                     break;
                 }
                 for iy in 0..=ny_steps {
+                    if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
+                        stopped = true;
+                        break 'fallback_orient;
+                    }
+                    if deadline_hit(item_deadline) {
+                        timed_out = true;
+                        break 'fallback_orient;
+                    }
                     let wy0 = env.tray_min[1] + (iy as f32) * step;
                     let ty = wy0 - local_rot_wb[0][1];
                     if ty + local_rot_wb[1][1] > env.tray_max[1] + BEPS {
                         continue;
                     }
                     for ix in 0..=nx_steps {
+                        if ix & 15 == 0 {
+                            if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
+                                stopped = true;
+                                break 'fallback_orient;
+                            }
+                            if deadline_hit(item_deadline) {
+                                timed_out = true;
+                                break 'fallback_orient;
+                            }
+                        }
                         let wx0 = env.tray_min[0] + (ix as f32) * step;
                         let tx = wx0 - local_rot_wb[0][0];
                         if tx + local_rot_wb[1][0] > env.tray_max[0] + BEPS {
@@ -1602,6 +1668,7 @@ fn place_single_item(
             placed: Some((winner.tf, winner.wb, winner.orient_idx)),
             interlock_rejections,
             stopped,
+            timed_out: false,
             orientation_count,
             candidates_tested,
             collision_checks,
@@ -1611,6 +1678,7 @@ fn place_single_item(
             placed: None,
             interlock_rejections,
             stopped,
+            timed_out,
             orientation_count,
             candidates_tested,
             collision_checks,
@@ -2296,6 +2364,11 @@ pub fn nest_3d_with_callbacks(
     } else {
         None
     };
+    let part_time_limit = if cfg.part_time_limit_secs.is_finite() && cfg.part_time_limit_secs > 0.0 {
+        Some(Duration::from_secs_f32(cfg.part_time_limit_secs.min(3600.0)))
+    } else {
+        None
+    };
 
     let env = PlacementEnv {
         job,
@@ -2311,6 +2384,7 @@ pub fn nest_3d_with_callbacks(
             use_diagonals: true,
         },
         stage1_deadline,
+        part_time_limit,
         tray_world_origin,
         tray_min,
         tray_max,
@@ -2459,13 +2533,19 @@ pub fn nest_3d_with_callbacks(
                 } else {
                     0.0
                 };
+                let label = if outcome.timed_out {
+                    format!(
+                        "Constructive BLBF ({}/{}): part #{} timed out, set aside",
+                        step_idx + 1,
+                        perm.len(),
+                        base_items[item_pos].id.0
+                    )
+                } else {
+                    format!("Constructive BLBF ({}/{})...", step_idx + 1, perm.len())
+                };
                 emit_full(
                     Nest3dPhase::Constructive,
-                    format!(
-                        "Constructive BLBF ({}/{})...",
-                        step_idx + 1,
-                        perm.len()
-                    ),
+                    label,
                     done_now.min(total_stage1_steps),
                     total_stage1_steps,
                     max_z_mm,

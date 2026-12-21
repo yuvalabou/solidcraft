@@ -1110,3 +1110,68 @@ fn nest_3d_moves_grouped_parts_as_rigid_unit() {
         "grouped parts must preserve relative distance ({dist_before:.3} -> {dist_after:.3})"
     );
 }
+
+#[test]
+fn blbf_per_part_timeout_sets_part_aside_and_continues() {
+    assert_eq!(Nest3dConfig::default().part_time_limit_secs, 20.0);
+
+    // Usable chamber is 160x160x160 (bed 170, wall_margin 5).
+    // A small locked cube sits in the exact center [80..90, 80..90, 80..90], leaving 75mm on
+    // each side. The large 110x110x110 box passes the AABB-vs-chamber check but cannot fit
+    // anywhere, forcing an exhaustive scan (plus exact-BVH fallback). With a tight per-part
+    // timeout it must be put aside into the +X overflow strip WITHOUT stopping the run, and
+    // the subsequent small cube must still be placed on the bed.
+    let mut job = BuildJob::new(MachineProfile::custom("PartTimeoutTray", [170.0, 170.0, 170.0]));
+    job.wall_margin_mm = 5.0;
+    job.clearance_mm = 2.0;
+
+    let blocker_pid = job.add_part("Blocker", box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]));
+    let blocker_id = job
+        .add_instance(
+            blocker_pid,
+            transform_from_translation_euler_deg([80.0, 80.0, 80.0], [0.0; 3]),
+        )
+        .expect("blocker");
+    if let Some(inst) = job.instances.iter_mut().find(|i| i.id == blocker_id) {
+        inst.locked = true;
+        inst.constraint = RotationConstraint::Fixed;
+    }
+
+    let big_pid = job.add_part("BigUnfit", box_mesh([0.0, 0.0, 0.0], [110.0, 110.0, 110.0]));
+    let big_id = job.add_instance(big_pid, IDENTITY_TRANSFORM).expect("big");
+    let small_pid = job.add_part("SmallFit", box_mesh([0.0, 0.0, 0.0], [12.0, 12.0, 12.0]));
+    let small_id = job.add_instance(small_pid, IDENTITY_TRANSFORM).expect("small");
+
+    let mut cfg = Nest3dConfig::from_job(&job);
+    cfg.resolution_mm = 2.5;
+    cfg.gravity_settle_after = false;
+    cfg.time_limit_secs = 0.0;
+    cfg.part_time_limit_secs = 0.02;
+
+    let saw_timeout_label = AtomicBool::new(false);
+    let cb = |prog: Nest3dProgress| {
+        if prog.label.contains("timed out, set aside") {
+            saw_timeout_label.store(true, Ordering::Relaxed);
+        }
+    };
+
+    let res = nest_3d_with_callbacks(&mut job, &cfg, None, None, None, Some(&cb))
+        .expect("timeout nest ok");
+
+    assert!(!res.stopped_early, "per-part timeout must not stop the whole BLBF run");
+    assert_eq!(res.placed_count, 1, "small part should still be placed after timeout");
+    assert_eq!(res.overflow_count, 1, "timed-out part should be put aside as overflow");
+    assert!(
+        saw_timeout_label.load(Ordering::Relaxed),
+        "expected progress label reporting timed-out part"
+    );
+
+    let ([_, _], [bx1, _]) = job.bed_xy_bounds();
+    let big_wb = job
+        .instance(big_id)
+        .expect("big")
+        .mesh_world_bounds(&job.part(big_pid).expect("big proto").mesh);
+    assert!(big_wb[0][0] > bx1 + 5.0, "timed-out part must be routed to +X overflow strip: {big_wb:?}");
+    assert!(job.is_instance_in_bounds(small_id), "small part must be placed inside build bed");
+    let _ = small_pid;
+}

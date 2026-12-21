@@ -218,6 +218,39 @@ impl NestCraftApp {
                             });
                         });
 
+                        solidcraft_ui_kit::with_row_label_tooltip(
+                            ui,
+                            "Max seconds to place a single part in BLBF before setting it aside into overflow",
+                            |ui| {
+                                row(ui, "Per-Part Timeout", |ui| {
+                                    ui.horizontal(|ui| {
+                                        let mut limited =
+                                            self.nest3d_config.part_time_limit_secs > 0.0;
+                                        if ui.checkbox(&mut limited, "Limit").changed() {
+                                            self.nest3d_config.part_time_limit_secs =
+                                                if limited { 20.0 } else { 0.0 };
+                                        }
+                                        if limited {
+                                            ui.add(
+                                                egui::DragValue::new(
+                                                    &mut self.nest3d_config.part_time_limit_secs,
+                                                )
+                                                .range(1.0..=3600.0)
+                                                .speed(1.0)
+                                                .suffix(" s"),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                egui::RichText::new("Unlimited")
+                                                    .small()
+                                                    .color(t.text_dim),
+                                            );
+                                        }
+                                    });
+                                });
+                            },
+                        );
+
                         ui.add_space(4.0);
                         let adv = egui::CollapsingHeader::new("Advanced Options")
                             .id_salt("nest3d_adv_hdr")

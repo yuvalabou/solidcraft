@@ -257,7 +257,7 @@ fn mcp_end_to_end_sls_workflow() {
         &mut server,
         15,
         "nest_3d",
-        json!({"preset": "fast", "resolution_mm": 3.0, "gravity_settle_after": false, "time_limit_secs": 5.0}),
+        json!({"preset": "fast", "resolution_mm": 3.0, "gravity_settle_after": false, "time_limit_secs": 5.0, "part_time_limit_secs": 20.0}),
     );
     assert_eq!(n3["placed_count"], 3);
     assert_eq!(n3["overflow_count"], 0);

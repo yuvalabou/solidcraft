@@ -226,6 +226,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "gravity_settle_after": boolean("Run physics gravity compaction after constructive packing (default: true)"),
                     "keep_in_bounds_fixed": boolean("Keep parts already inside the machine fixed in place (default: false)"),
                     "time_limit_secs": number("Soft time budget in seconds (1.0..=300.0)"),
+                    "part_time_limit_secs": number("Per-part BLBF timeout in seconds before setting the part aside (0 disables, default: 20.0)"),
                     "instance_ids": id_array("Optional subset of instance IDs to nest (keeps others fixed)")
                 }),
                 &[],

@@ -864,6 +864,9 @@ fn handle_nest_3d(
     if let Some(v) = opt_f32(args, "time_limit_secs")? {
         cfg.time_limit_secs = v.clamp(1.0, 300.0);
     }
+    if let Some(v) = opt_f32(args, "part_time_limit_secs")? {
+        cfg.part_time_limit_secs = if v <= 0.0 { 0.0 } else { v.clamp(0.5, 3600.0) };
+    }
     let subset = opt_instance_ids(args, "instance_ids")?;
     cfg.selected_only = subset.as_ref().is_some_and(|s| !s.is_empty());
 
