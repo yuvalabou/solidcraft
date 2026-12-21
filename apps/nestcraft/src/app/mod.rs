@@ -594,6 +594,19 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn nest3d_default_max_z_limit_mm(&self) -> f32 {
+        let [_, _, machine_z] = self.job.machine.size_mm();
+        let min_z_floor = self.nest3d_config.min_z_mm.max(0.0);
+        let max_z_ceiling =
+            (machine_z - self.job.wall_margin_mm.max(0.0)).max(min_z_floor + 1.0);
+        let bed = self.job.bed_metrics();
+        if bed.on_bed_count > 0 && bed.max_z_mm.is_finite() {
+            bed.max_z_mm.clamp(min_z_floor + 1.0, max_z_ceiling)
+        } else {
+            max_z_ceiling
+        }
+    }
+
     pub(crate) fn open_nest3d_dialog(&mut self) {
         if self.is_nest3d_running() {
             return;
@@ -614,9 +627,7 @@ impl NestCraftApp {
         self.gravity_settle_config.min_distance_mm = self.job.clearance_mm.max(0.0);
         self.gravity_settle_config.wall_margin_mm = self.job.wall_margin_mm.max(0.0);
         self.gravity_settle_config.min_z_mm = self.job.min_z_mm.max(0.0);
-        if self.selected_set.is_empty() {
-            self.gravity_settle_config.selected_only = false;
-        }
+        self.gravity_settle_config.selected_only = !self.selected_set.is_empty();
         self.gravity_settle_dialog_open = true;
     }
 

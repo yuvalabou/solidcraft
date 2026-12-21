@@ -114,12 +114,13 @@ impl NestCraftApp {
                             });
                         });
 
+                        let default_max_z = self.nest3d_default_max_z_limit_mm();
                         if super::optional_some_drag_row(
                             ui,
                             "Z Ceiling",
                             "Limit Max Z",
                             &mut self.nest3d_config.max_z_limit_mm,
-                            max_z_ceiling,
+                            default_max_z,
                             (min_z_floor + 1.0)..=max_z_ceiling,
                             1.0,
                             " mm",

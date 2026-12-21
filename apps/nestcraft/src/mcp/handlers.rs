@@ -911,6 +911,7 @@ fn handle_gravity_settle(mcp: &mut NestCraftMcp, args: &Value) -> Result<Value, 
         cfg.allow_micro_rotations = v;
     }
     let subset = opt_instance_ids(args, "instance_ids")?;
+    cfg.selected_only = subset.as_ref().is_some_and(|s| !s.is_empty());
 
     mcp.push_undo();
     let res = gravity_settle(&mut mcp.job, &cfg, subset.as_ref(), None)

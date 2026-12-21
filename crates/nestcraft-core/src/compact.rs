@@ -74,7 +74,7 @@ pub struct GravitySettleConfig {
 impl Default for GravitySettleConfig {
     fn default() -> Self {
         Self {
-            selected_only: false,
+            selected_only: true,
             keep_in_bounds_fixed: false,
             direction: SettleDirection::DownZ,
             min_distance_mm: 2.5,

@@ -2008,6 +2008,102 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     }
 
     #[test]
+    fn nest3d_default_max_z_limit_uses_on_bed_max_z_and_falls_back_to_ceiling() {
+        use nestcraft_core::model::transform_from_translation_euler_deg;
+        let box_of_height = |h: f32| {
+            let p = vec![
+                [0.0, 0.0, 0.0],
+                [20.0, 0.0, 0.0],
+                [20.0, 20.0, 0.0],
+                [0.0, 20.0, 0.0],
+                [0.0, 0.0, h],
+                [20.0, 0.0, h],
+                [20.0, 20.0, h],
+                [0.0, 20.0, h],
+            ];
+            let i = vec![
+                [0, 3, 2], [0, 2, 1], [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+            ];
+            Arc::new(TriMesh::from_indexed(p, i).expect("box"))
+        };
+        let mut app = NestCraftApp::new();
+        app.job.wall_margin_mm = 5.0;
+        app.job.min_z_mm = 0.0;
+        let [wx, _, machine_z] = app.job.machine.size_mm();
+        let ceiling = machine_z - app.job.wall_margin_mm;
+
+        // Empty bed falls back to machine Z ceiling.
+        assert!((app.nest3d_default_max_z_limit_mm() - ceiling).abs() < 1e-3);
+
+        let [cx, cy] = app.job.bed_center_xy();
+        let on_bed = app.job.add_part("OnBed", box_of_height(42.0));
+        let _ = app
+            .job
+            .add_instance(on_bed, transform_from_translation_euler_deg([cx, cy, 0.0], [0.0; 3]))
+            .expect("on_bed");
+        assert!((app.nest3d_default_max_z_limit_mm() - 42.0).abs() < 1e-3);
+
+        // Taller part outside the bed is ignored.
+        let off_bed = app.job.add_part("OffBed", box_of_height(180.0));
+        let _ = app
+            .job
+            .add_instance(off_bed, transform_from_translation_euler_deg([wx + 80.0, cy, 0.0], [0.0; 3]))
+            .expect("off_bed");
+        assert!((app.nest3d_default_max_z_limit_mm() - 42.0).abs() < 1e-3);
+
+        // Hidden taller part on the bed is ignored.
+        let hidden = app.job.add_part("Hidden", box_of_height(150.0));
+        let hidden_id = app
+            .job
+            .add_instance(hidden, transform_from_translation_euler_deg([cx + 25.0, cy, 0.0], [0.0; 3]))
+            .expect("hidden");
+        app.job.instances.iter_mut().find(|i| i.id == hidden_id).expect("inst").hidden = true;
+        assert!((app.nest3d_default_max_z_limit_mm() - 42.0).abs() < 1e-3);
+
+        // On-bed height exceeding machine ceiling clamps to ceiling.
+        app.job.wall_margin_mm = 200.0;
+        let clamped_ceiling = (machine_z - 200.0).max(1.0);
+        let tall_bed = app.job.add_part("TallBed", box_of_height(clamped_ceiling - 1.0));
+        let _ = app
+            .job
+            .add_instance(tall_bed, transform_from_translation_euler_deg([cx, cy, 2.0], [0.0; 3]))
+            .expect("tall_bed");
+        assert!((app.nest3d_default_max_z_limit_mm() - clamped_ceiling).abs() < 1e-3);
+    }
+
+    #[test]
+    fn nesting_and_gravity_settle_default_to_selected_only() {
+        assert!(nestcraft_core::nest2d::Nest2dConfig::default().selected_only);
+        assert!(nestcraft_core::nest3d::Nest3dConfig::default().selected_only);
+        assert!(nestcraft_core::compact::GravitySettleConfig::default().selected_only);
+
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        assert!(!app.selected_set.is_empty());
+
+        app.nest2d_config.selected_only = false;
+        app.nest3d_config.selected_only = false;
+        app.gravity_settle_config.selected_only = false;
+        app.open_nest2d_dialog();
+        app.open_nest3d_dialog();
+        app.open_gravity_settle_dialog();
+        assert!(app.nest2d_config.selected_only);
+        assert!(app.nest3d_config.selected_only);
+        assert!(app.gravity_settle_config.selected_only);
+
+        app.select_instance(None);
+        assert!(app.selected_set.is_empty());
+        app.open_nest2d_dialog();
+        app.open_nest3d_dialog();
+        app.open_gravity_settle_dialog();
+        assert!(!app.nest2d_config.selected_only);
+        assert!(!app.nest3d_config.selected_only);
+        assert!(!app.gravity_settle_config.selected_only);
+    }
+
+    #[test]
     fn poll_nest3d_task_coalesces_live_transforms_and_dirties_scene() {
         let mut app = NestCraftApp::new();
         app.add_sample_part();
