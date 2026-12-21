@@ -4160,7 +4160,7 @@ dependencies = [
 
 [[package]]
 name = "nestcraft"
-version = "0.65.0"
+version = "0.69.0"
 dependencies = [
  "cad-values",
  "eframe",
@@ -4189,7 +4189,7 @@ dependencies = [
 
 [[package]]
 name = "nestcraft-core"
-version = "0.65.0"
+version = "0.69.0"
 dependencies = [
  "ferroform-core",
  "flate2",
