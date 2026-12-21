@@ -291,10 +291,13 @@ impl NestCraftApp {
                                 self.open_cleaning_sheet_dialog(false);
                             }
                             if icon_label_button(ui, "Import", "sls_import_mesh", self.load_task.is_none() && !running_3d, false)
-                                .backing_on_hover_text("Import STL or 3MF meshes into the build chamber")
+                                .backing_on_hover_text("Import STL, 3MF, or STEP files into the build chamber")
                                 .clicked()
                                 && let Some(paths) = rfd::FileDialog::new()
-                                    .add_filter("3D Mesh", &["stl", "STL", "3mf", "3MF", "nestc"])
+                                    .add_filter(
+                                        "3D Part / Project",
+                                        &["stl", "STL", "3mf", "3MF", "step", "STEP", "stp", "STP", "nestc"],
+                                    )
                                     .pick_files()
                             {
                                 self.start_import_files(paths, ctx);

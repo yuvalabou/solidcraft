@@ -1013,7 +1013,10 @@ impl NestCraftApp {
                                 NbzMenuAction::ZoomAll => self.zoom_to_all(),
                                 NbzMenuAction::Import => {
                                     if let Some(paths) = rfd::FileDialog::new()
-                                        .add_filter("3D Mesh", &["stl", "STL", "3mf", "3MF", "nestc"])
+                                        .add_filter(
+                                        "3D Part / Project",
+                                        &["stl", "STL", "3mf", "3MF", "step", "STEP", "stp", "STP", "nestc"],
+                                    )
                                         .pick_files()
                                     {
                                         self.start_import_files(paths, ctx);
@@ -1128,7 +1131,10 @@ impl NestCraftApp {
                             match act {
                                 EmptyMenuAction::Import => {
                                     if let Some(paths) = rfd::FileDialog::new()
-                                        .add_filter("3D Mesh", &["stl", "STL", "3mf", "3MF", "nestc"])
+                                        .add_filter(
+                                        "3D Part / Project",
+                                        &["stl", "STL", "3mf", "3MF", "step", "STEP", "stp", "STP", "nestc"],
+                                    )
                                         .pick_files()
                                     {
                                         self.start_import_files(paths, ctx);

@@ -18,6 +18,7 @@ mod library;
 mod machine_status;
 mod mcp;
 mod report_views;
+mod step_import;
 #[cfg(test)]
 #[path = "tests/app.rs"]
 mod tests;

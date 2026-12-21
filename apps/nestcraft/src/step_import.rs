@@ -1,0 +1,345 @@
+//! STEP (`.step` / `.stp`) CAD file import powered by SolidCraft's kernel (`solidcraft-kernel`).
+//!
+//! Parses exact B-rep solids and assemblies with `solidcraft_kernel::step_import_unchecked` and
+//! tessellates each body into a NestCraft [`TriMesh`] using SolidCraft's export mesher.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use cad_values::Vec3;
+use nestcraft_core::io::threemf::ThreeMfLoadedItem;
+use nestcraft_core::model::{IDENTITY_TRANSFORM, TriMesh};
+use solidcraft_kernel::{
+    CurvedFaces, FaceModes, MeshSpec, MeshTolerance, PlanarFaces, step_import_unchecked,
+};
+
+/// Largest STEP file read by default (512 MiB, matching `solidcraft_io::MAX_STEP_BYTES`).
+const MAX_STEP_BYTES: usize = 512 << 20;
+/// Minimum chord tolerance in mm (1 µm, matching `solidcraft_io::MIN_CHORD`).
+const MIN_CHORD_MM: f64 = 1e-3;
+
+/// Return `true` when `ext` (lowercased, without leading dot) is a STEP file extension.
+pub(crate) fn is_step_ext(ext: &str) -> bool {
+    matches!(ext, "step" | "stp")
+}
+
+/// Read a STEP file into one or more tessellated [`ThreeMfLoadedItem`]s.
+pub(crate) fn read_step(bytes: &[u8], file_name: &str) -> Result<Vec<ThreeMfLoadedItem>, String> {
+    read_step_with_progress(bytes, file_name, &|_, _| {})
+}
+
+/// Read a STEP file into tessellated [`ThreeMfLoadedItem`]s while reporting progress in `0.0..=1.0`.
+pub(crate) fn read_step_with_progress(
+    bytes: &[u8],
+    file_name: &str,
+    on_progress: &(dyn Fn(f32, String) + Sync),
+) -> Result<Vec<ThreeMfLoadedItem>, String> {
+    if bytes.is_empty() {
+        return Err("STEP file is empty".to_owned());
+    }
+    if bytes.len() > MAX_STEP_BYTES {
+        return Err(format!(
+            "STEP file exceeds maximum supported size ({} MiB)",
+            MAX_STEP_BYTES >> 20
+        ));
+    }
+
+    on_progress(0.20, format!("Decoding STEP {file_name}..."));
+    let text = String::from_utf8_lossy(bytes);
+
+    on_progress(0.30, format!("Parsing STEP geometry {file_name}..."));
+    let imp = step_import_unchecked(&text)
+        .map_err(|e| format!("STEP parse failed: {e}"))?;
+
+    if imp.bodies.is_empty() {
+        let detail = imp
+            .warnings
+            .first()
+            .map(|w| format!(": {w}"))
+            .unwrap_or_default();
+        return Err(format!("STEP file contains no importable solid bodies{detail}"));
+    }
+
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("STEP Part")
+        .to_owned();
+
+    let any_visible = imp.bodies.iter().any(|b| !b.hidden);
+    let selected_bodies: Vec<_> = imp
+        .bodies
+        .iter()
+        .filter(|b| !any_visible || !b.hidden)
+        .collect();
+
+    let face_modes = FaceModes {
+        planar: PlanarFaces::Compact,
+        curved: CurvedFaces::default(),
+    };
+
+    let total = selected_bodies.len().max(1);
+    let mut items = Vec::with_capacity(selected_bodies.len());
+    let mut errors = Vec::new();
+
+    for (idx, imported) in selected_bodies.iter().enumerate() {
+        let frac = 0.35 + 0.35 * ((idx + 1) as f32 / total as f32);
+        on_progress(
+            frac,
+            format!("Tessellating STEP body ({file_name} {}/{total})...", idx + 1),
+        );
+
+        let body_size = imported.body.size();
+        let chord = (body_size * 2e-4).max(MIN_CHORD_MM);
+        let spec = MeshSpec::chord(chord);
+        let sc_mesh = match imported.body.export_mesh_with(&spec, face_modes) {
+            Ok((m, _)) if !m.triangles.is_empty() => m,
+            Ok(_) | Err(_) => match imported.body.mesh(&MeshTolerance::export_of(body_size)) {
+                Ok(m) if !m.triangles.is_empty() => m,
+                Ok(_) => {
+                    errors.push(format!("body {} produced 0 triangles", idx + 1));
+                    continue;
+                }
+                Err(e) => {
+                    errors.push(format!("body {} tessellation failed: {e}", idx + 1));
+                    continue;
+                }
+            },
+        };
+
+        let tri_mesh = match solidcraft_mesh_to_trimesh(&sc_mesh.positions, &sc_mesh.triangles) {
+            Ok(tm) => tm,
+            Err(e) => {
+                errors.push(format!("body {} mesh conversion failed: {e}", idx + 1));
+                continue;
+            }
+        };
+
+        let name = choose_body_name(imported, &stem);
+        items.push(ThreeMfLoadedItem {
+            name,
+            mesh: Arc::new(tri_mesh),
+            transform: IDENTITY_TRANSFORM,
+        });
+    }
+
+    if items.is_empty() {
+        let detail = errors
+            .first()
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
+        return Err(format!("STEP file produced no valid meshes{detail}"));
+    }
+
+    Ok(items)
+}
+
+fn solidcraft_mesh_to_trimesh(
+    raw_positions: &[Vec3],
+    triangles: &[[u32; 3]],
+) -> Result<TriMesh, String> {
+    // SolidCraft's mesher splits vertices across B-rep face seams (for sharp display normals).
+    // Weld coincident quantized f32 vertices so closed STEP solids import as watertight manifolds.
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(raw_positions.len());
+    let mut intern: HashMap<[u32; 3], u32> = HashMap::with_capacity(raw_positions.len());
+    let mut remap: Vec<u32> = Vec::with_capacity(raw_positions.len());
+
+    for p in raw_positions {
+        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+            return Err("tessellated STEP mesh contains non-finite vertex".to_owned());
+        }
+        let v = [
+            if p.x as f32 == 0.0 { 0.0 } else { p.x as f32 },
+            if p.y as f32 == 0.0 { 0.0 } else { p.y as f32 },
+            if p.z as f32 == 0.0 { 0.0 } else { p.z as f32 },
+        ];
+        let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
+        let idx = if let Some(&existing) = intern.get(&key) {
+            existing
+        } else {
+            let next = u32::try_from(positions.len())
+                .map_err(|_| "tessellated STEP mesh exceeds u32 vertex limit".to_owned())?;
+            positions.push(v);
+            intern.insert(key, next);
+            next
+        };
+        remap.push(idx);
+    }
+
+    let mut indices = Vec::with_capacity(triangles.len());
+    for tri in triangles {
+        let Some(&i0) = remap.get(tri[0] as usize) else {
+            return Err("tessellated STEP triangle index out of bounds".to_owned());
+        };
+        let Some(&i1) = remap.get(tri[1] as usize) else {
+            return Err("tessellated STEP triangle index out of bounds".to_owned());
+        };
+        let Some(&i2) = remap.get(tri[2] as usize) else {
+            return Err("tessellated STEP triangle index out of bounds".to_owned());
+        };
+        if i0 != i1 && i1 != i2 && i2 != i0 {
+            indices.push([i0, i1, i2]);
+        }
+    }
+
+    TriMesh::from_indexed(positions, indices).map_err(|e| e.to_string())
+}
+
+fn choose_body_name(body: &solidcraft_kernel::ImportedBody, fallback_stem: &str) -> String {
+    let usable = |s: &str| {
+        let t = s.trim();
+        !t.is_empty() && !is_generic_step_name(t)
+    };
+
+    if usable(&body.name) {
+        return body.name.trim().to_owned();
+    }
+    if let Some(part) = body.path.iter().rev().find(|p| usable(p)) {
+        return part.trim().to_owned();
+    }
+    if let Some(inst) = body.instance.as_deref().filter(|s| usable(s)) {
+        return inst.trim().to_owned();
+    }
+    if let Some(face) = body.common_face_name.as_deref().filter(|s| usable(s)) {
+        return face.trim().to_owned();
+    }
+    fallback_stem.to_owned()
+}
+
+fn is_generic_step_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "none" || lower.starts_with("=>[") {
+        return true;
+    }
+    if lower.contains("step translator") || lower.contains("step processor") {
+        return true;
+    }
+    for prefix in ["body", "solid", "shell", "brep", "manifold_solid_brep"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let trimmed = rest.trim_matches(|c: char| c.is_ascii_whitespace() || c == '_' || c == '-');
+            if trimmed.is_empty() || trimmed.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nestcraft_core::manifold;
+    use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+    fn make_single_box_step() -> Vec<u8> {
+        let body = box_solid(Vec3::ZERO, Vec3::new(20.0, 15.0, 10.0)).expect("box solid");
+        let products = vec![ExportProduct {
+            name: "Bracket".into(),
+            bodies: vec![ExportBody {
+                name: "Body1".into(),
+                body: &body,
+                color: None,
+            }],
+            children: Vec::new(),
+        }];
+        step_export_products(&products, 0, &StepHeader::default())
+            .expect("step export")
+            .into_bytes()
+    }
+
+    fn make_assembly_step() -> Vec<u8> {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0)).expect("plate");
+        let post = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).expect("post");
+        let at = |x: f64| {
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [x, 0.0, 0.0, 1.0],
+            ]
+        };
+        let products = vec![
+            ExportProduct {
+                name: "Frame".into(),
+                bodies: Vec::new(),
+                children: vec![
+                    (1, at(0.0), "Plate-1".into()),
+                    (2, at(20.0), "Post-1".into()),
+                    (2, at(35.0), "Post-2".into()),
+                ],
+            },
+            ExportProduct {
+                name: "Plate".into(),
+                bodies: vec![ExportBody {
+                    name: "Body1".into(),
+                    body: &plate,
+                    color: None,
+                }],
+                children: Vec::new(),
+            },
+            ExportProduct {
+                name: "Post".into(),
+                bodies: vec![ExportBody {
+                    name: "Body1".into(),
+                    body: &post,
+                    color: None,
+                }],
+                children: Vec::new(),
+            },
+        ];
+        step_export_products(&products, 0, &StepHeader::default())
+            .expect("assembly step export")
+            .into_bytes()
+    }
+
+    #[test]
+    fn step_extension_detection() {
+        assert!(is_step_ext("step"));
+        assert!(is_step_ext("stp"));
+        assert!(!is_step_ext("stl"));
+        assert!(!is_step_ext("3mf"));
+    }
+
+    #[test]
+    fn read_single_solid_step() {
+        let bytes = make_single_box_step();
+        let items = read_step(&bytes, "bracket.step").expect("read single STEP");
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.name, "Bracket");
+        let dims = item.mesh.dimensions();
+        assert!((dims[0] - 20.0).abs() < 1e-2, "dx={}", dims[0]);
+        assert!((dims[1] - 15.0).abs() < 1e-2, "dy={}", dims[1]);
+        assert!((dims[2] - 10.0).abs() < 1e-2, "dz={}", dims[2]);
+        assert!(
+            (item.mesh.volume_mm3 - 3000.0).abs() < 1.0,
+            "volume={}",
+            item.mesh.volume_mm3
+        );
+        let report = manifold::analyze_mesh(&item.mesh);
+        assert!(report.is_watertight_manifold(), "STEP box should be watertight manifold");
+    }
+
+    #[test]
+    fn read_multi_body_assembly_step() {
+        let bytes = make_assembly_step();
+        let items = read_step(&bytes, "frame.stp").expect("read assembly STEP");
+        assert_eq!(items.len(), 3);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["Plate", "Post", "Post"]);
+        // Verify relative assembly placements along X are preserved.
+        let min_xs: Vec<f32> = items.iter().map(|i| i.mesh.bounds[0][0]).collect();
+        assert!((min_xs[0] - 0.0).abs() < 1e-2);
+        assert!((min_xs[1] - 20.0).abs() < 1e-2);
+        assert!((min_xs[2] - 35.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn rejects_empty_and_invalid_step() {
+        assert!(read_step(b"", "empty.step").is_err());
+        assert!(read_step(b"not a step file", "bad.step").is_err());
+    }
+}

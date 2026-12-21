@@ -39,8 +39,8 @@ pub(crate) const CUSTOM_MACHINE_SLOT: usize = 5;
 /// Effective Formiga P110 / P110 Velocis / P100 build envelope after scaling (`mm`).
 pub(crate) const FORMIGA_EFFECTIVE_SIZE_MM: [f32; 3] = [195.0, 240.0, 300.0];
 pub(crate) const FORMIGA_WALL_MARGIN_MM: f32 = 10.0;
-pub(crate) const FARSOON_WALL_MARGIN_MM: f32 = 17.0;
-pub(crate) const CURRENT_MACHINE_PRESET_VERSION: u32 = 5;
+pub(crate) const FARSOON_WALL_MARGIN_MM: f32 = 19.0;
+pub(crate) const CURRENT_MACHINE_PRESET_VERSION: u32 = 6;
 
 /// Default network IP address for each built-in machine slot (from shop wiki).
 pub(crate) fn default_ip_for_slot(slot: usize) -> Option<&'static str> {
@@ -87,6 +87,9 @@ fn normalize_machine_presets(presets: &mut [MachinePresetConfig; MACHINE_SLOT_CO
         }
         if preset.version < 5 && preset.ip_address.is_none() {
             preset.ip_address = default_ip_for_slot(slot).map(str::to_owned);
+        }
+        if preset.version < 6 && matches!(slot, 3 | 4) && (preset.wall_margin_mm - 17.0).abs() < 1e-3 {
+            preset.wall_margin_mm = FARSOON_WALL_MARGIN_MM;
         }
         preset.version = CURRENT_MACHINE_PRESET_VERSION;
     }

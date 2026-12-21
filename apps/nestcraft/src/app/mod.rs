@@ -213,7 +213,7 @@ impl NestCraftApp {
             align_face_target: None,
             hovered_face: None,
             scene_dirty: true,
-            status: "Ready — import an STL/3MF or add a part from the Library.".to_owned(),
+            status: "Ready — import an STL/3MF/STEP or add a part from the Library.".to_owned(),
             euler_edit: HashMap::new(),
             dup: DupDialogState::default(),
             move_dlg: MoveDialogState::default(),

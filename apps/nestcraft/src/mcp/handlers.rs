@@ -384,9 +384,28 @@ fn handle_import_parts(mcp: &mut NestCraftMcp, args: &Value) -> Result<Value, St
                     })
                     .collect()
             }
+            "step" | "stp" => {
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("part.step");
+                let items = crate::step_import::read_step(&bytes, file_name)
+                    .map_err(|e| format!("failed to parse STEP `{}`: {e}", path.display()))?;
+                items
+                    .into_iter()
+                    .map(|it| {
+                        let name = if it.name.trim().is_empty() {
+                            stem.clone()
+                        } else {
+                            it.name
+                        };
+                        (name, it.mesh)
+                    })
+                    .collect()
+            }
             _ => {
                 return Err(format!(
-                    "unsupported file extension `.{ext}` for `{}` (expected `.stl` or `.3mf`)",
+                    "unsupported file extension `.{ext}` for `{}` (expected `.stl`, `.3mf`, `.step`, or `.stp`)",
                     path.display()
                 ));
             }

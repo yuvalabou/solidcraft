@@ -117,12 +117,12 @@ pub(crate) fn definitions() -> Vec<Value> {
         tool(
             "import_parts",
             "Import Mesh Parts",
-            "Import one or more `.stl` or `.3mf` mesh files from allowed directories into the build job.",
+            "Import one or more `.stl`, `.3mf`, or `.step`/`.stp` files from allowed directories into the build job.",
             object(
                 json!({
                     "paths": {
                         "type": "array",
-                        "description": "List of `.stl` or `.3mf` file paths to import",
+                        "description": "List of `.stl`, `.3mf`, or `.step`/`.stp` file paths to import",
                         "items": {"type": "string"}
                     },
                     "quantity": integer("Number of instances to place per imported part (default: 1, max: 500)"),

@@ -9,6 +9,7 @@ publish = false
 default-run = "nestcraft"
 
 [dependencies]
+cad-values = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "links", "clipboard"] }
 egui = { workspace = true }
 egui-wgpu = { workspace = true }
@@ -20,6 +21,7 @@ semver = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+solidcraft-kernel = { workspace = true, features = ["solidcore"] }
 solidcraft-look = { workspace = true }
 solidcraft-mcp-server = { workspace = true }
 solidcraft-theme = { workspace = true }

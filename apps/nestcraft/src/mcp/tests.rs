@@ -418,3 +418,35 @@ fn mcp_collision_gate_and_hostile_inputs() {
     );
     assert!(bad_move.contains("not found"));
 }
+
+#[test]
+fn mcp_import_step_file() {
+    use cad_values::Vec3;
+    use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+    let dir = TempDir::new("step_import");
+    let body = box_solid(Vec3::ZERO, Vec3::new(25.0, 20.0, 12.0)).expect("box");
+    let products = vec![ExportProduct {
+        name: "Housing".into(),
+        bodies: vec![ExportBody {
+            name: "Body1".into(),
+            body: &body,
+            color: None,
+        }],
+        children: Vec::new(),
+    }];
+    let step_text = step_export_products(&products, 0, &StepHeader::default()).expect("step export");
+    let step_path = dir.0.join("housing.step");
+    std::fs::write(&step_path, step_text.as_bytes()).expect("write step");
+
+    let mut server = make_server(dir.0.clone());
+    let imported = call_tool_ok(
+        &mut server,
+        1,
+        "import_parts",
+        json!({"paths": ["housing.step"], "quantity": 2}),
+    );
+    assert_eq!(imported["total_instances"], 2);
+    assert_eq!(imported["imported"][0]["name"], "Housing");
+    assert_eq!(imported["imported"][0]["is_watertight"], true);
+}

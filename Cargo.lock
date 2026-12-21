@@ -4095,6 +4095,7 @@ dependencies = [
 name = "nestcraft"
 version = "0.65.0"
 dependencies = [
+ "cad-values",
  "eframe",
  "egui",
  "egui-wgpu",
@@ -4106,6 +4107,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solidcraft-kernel",
  "solidcraft-look",
  "solidcraft-mcp-server",
  "solidcraft-theme",

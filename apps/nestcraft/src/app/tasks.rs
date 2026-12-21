@@ -36,9 +36,18 @@ pub(crate) fn load_single_file_outcome_with_progress(
             }
             Err(e) => BackgroundLoadOutcome::Failed(format!("Open bed error: {e}")),
         }
-    } else if ext == "3mf" {
-        on_progress(0.35, format!("Parsing 3MF {file_name}..."));
-        match threemf::read_threemf(&bytes) {
+    } else if ext == "3mf" || crate::step_import::is_step_ext(&ext) {
+        let is_step = crate::step_import::is_step_ext(&ext);
+        let loaded = if is_step {
+            crate::step_import::read_step_with_progress(&bytes, &file_name, on_progress)
+                .map_err(|e| format!("STEP import error: {e}"))
+        } else {
+            on_progress(0.35, format!("Parsing 3MF {file_name}..."));
+            threemf::read_threemf(&bytes).map_err(|e| format!("3MF import error: {e}"))
+        };
+        let norm_base = if is_step { 0.72_f32 } else { 0.55_f32 };
+        let norm_span = 0.95_f32 - norm_base;
+        match loaded {
             Ok(items) => {
                 let mut unique_meshes: Vec<(usize, Arc<TriMesh>)> = Vec::new();
                 let mut seen_ptrs: HashSet<usize> = HashSet::new();
@@ -56,7 +65,7 @@ pub(crate) fn load_single_file_outcome_with_progress(
                             .into_iter()
                             .enumerate()
                             .map(|(idx, (key, mesh))| {
-                                let frac = 0.55 + 0.40 * ((idx + 1) as f32 / n_unique as f32);
+                                let frac = norm_base + norm_span * ((idx + 1) as f32 / n_unique as f32);
                                 on_progress(
                                     frac,
                                     format!("Building normals ({file_name} {}/{n_unique})...", idx + 1),
@@ -82,7 +91,7 @@ pub(crate) fn load_single_file_outcome_with_progress(
                                         };
                                         local.push((*key, viewport::mesh_to_shared_tris(mesh)));
                                         let done = done_meshes.fetch_add(1, Ordering::Relaxed) + 1;
-                                        let frac = 0.55 + 0.40 * (done as f32 / n_unique as f32);
+                                        let frac = norm_base + norm_span * (done as f32 / n_unique as f32);
                                         on_progress(
                                             frac,
                                             format!(
@@ -113,7 +122,7 @@ pub(crate) fn load_single_file_outcome_with_progress(
                     kind: ImportedKind::ThreeMf(prepared),
                 }
             }
-            Err(e) => BackgroundLoadOutcome::Failed(format!("3MF import error: {e}")),
+            Err(e) => BackgroundLoadOutcome::Failed(e),
         }
     } else if ext == "stl" {
         on_progress(0.35, format!("Parsing STL {file_name}..."));
@@ -137,7 +146,7 @@ pub(crate) fn load_single_file_outcome_with_progress(
         }
     } else {
         BackgroundLoadOutcome::Failed(format!(
-            "Unsupported file '{}' (expected .stl, .3mf, or .nestc)",
+            "Unsupported file '{}' (expected .stl, .3mf, .step, .stp, or .nestc)",
             path.display()
         ))
     }

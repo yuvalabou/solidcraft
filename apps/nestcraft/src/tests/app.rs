@@ -78,8 +78,17 @@ impl NestCraftApp {
         if ext == "nestc" {
             self.open_bed_file(path);
             Ok((self.job.instances.len(), format!("Opened bed {}", path.display())))
-        } else if ext == "3mf" {
-            let items = threemf::read_threemf(&bytes).map_err(|e| format!("3MF import error: {e}"))?;
+        } else if ext == "3mf" || crate::step_import::is_step_ext(&ext) {
+            let items = if crate::step_import::is_step_ext(&ext) {
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("part.step");
+                crate::step_import::read_step(&bytes, file_name)
+                    .map_err(|e| format!("STEP import error: {e}"))?
+            } else {
+                threemf::read_threemf(&bytes).map_err(|e| format!("3MF import error: {e}"))?
+            };
             let count = items.len();
             for item in items {
                 let (pid, _) = self.job.add_or_reuse_part(item.name, item.mesh);
@@ -111,7 +120,7 @@ impl NestCraftApp {
             }
             Ok((1, format!("Imported '{name}'")))
         } else {
-            Err(format!("Unsupported file '{}' (expected .stl or .3mf)", path.display()))
+            Err(format!("Unsupported file '{}' (expected .stl, .3mf, .step, or .stp)", path.display()))
         }
     }
 
@@ -607,8 +616,8 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
             assert_eq!(migrated[slot].version, CURRENT_MACHINE_PRESET_VERSION);
         }
         assert_eq!(migrated[3].size_mm, [400.0, 400.0, 450.0]);
-        assert_eq!(migrated[3].wall_margin_mm, 17.0);
-        assert_eq!(migrated[4].wall_margin_mm, 17.0);
+        assert_eq!(migrated[3].wall_margin_mm, 19.0);
+        assert_eq!(migrated[4].wall_margin_mm, 19.0);
         assert_eq!(migrated[5].wall_margin_mm, 5.0);
         assert_eq!(migrated[0].ip_address.as_deref(), Some("192.115.0.101"));
         assert_eq!(migrated[1].ip_address.as_deref(), Some("192.115.0.105"));
@@ -1657,11 +1666,11 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(presets[1].material_id, "pa2200");
         assert_eq!(presets[2].material_id, "pa3200gb");
 
-        // HT403P and SS403P share [400, 400, 450] Center origin with 17 mm wall margin and distinct default materials.
+        // HT403P and SS403P share [400, 400, 450] Center origin with 19 mm wall margin and distinct default materials.
         assert_eq!(presets[3].size_mm, [400.0, 400.0, 450.0]);
         assert_eq!(presets[4].size_mm, [400.0, 400.0, 450.0]);
-        assert_eq!(presets[3].wall_margin_mm, 17.0);
-        assert_eq!(presets[4].wall_margin_mm, 17.0);
+        assert_eq!(presets[3].wall_margin_mm, 19.0);
+        assert_eq!(presets[4].wall_margin_mm, 19.0);
         assert_eq!(presets[3].bed_origin, nestcraft_core::model::BedOrigin::Center);
         assert_eq!(presets[4].bed_origin, nestcraft_core::model::BedOrigin::Center);
         assert_eq!(presets[3].material_id, "pa2200");
