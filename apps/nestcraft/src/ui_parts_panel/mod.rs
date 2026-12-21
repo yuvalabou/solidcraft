@@ -12,7 +12,7 @@ use crate::app::{
 use nestcraft_core::model::{BuildJob, GroupId, InstanceId, PartGroup, PartId};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Edge, Surface};
-use solidcraft_ui_kit::{Button, button, catalog_footer_with_tip, icon_label_button};
+use solidcraft_ui_kit::{Button, button, catalog_footer_with_tip};
 use tree::{PartsPanelCache, TreeAction, TreeRenderCtx, draw_parts_tree};
 
 /// Hash the job's no-build zone state into a fingerprint hasher.
@@ -45,7 +45,6 @@ pub(crate) struct InstanceContextMenuInfo {
     pub(crate) in_group: bool,
     pub(crate) is_selected: bool,
     pub(crate) selected_count: usize,
-    pub(crate) from_viewport: bool,
 }
 
 /// Unified action emitted by the shared instance context menu (used by both 3D viewport and Parts Browser).
@@ -54,7 +53,6 @@ pub(crate) enum InstanceContextAction {
     OpenMove(InstanceId),
     OpenScale(InstanceId),
     OpenDuplicate(InstanceId),
-    QuickDuplicate(InstanceId),
     DropToFloor(InstanceId),
     CenterXy(InstanceId),
     PutAside(InstanceId),
@@ -103,53 +101,39 @@ pub(crate) fn draw_shared_instance_context_menu(
             ui.close();
         };
 
-        if info.from_viewport {
+        if ui.button("Duplicate... (Ctrl+D)").clicked() {
+            emit(ui, InstanceContextAction::OpenDuplicate(info.id));
+        }
+        if ui.button("Drop to Min Z (Ctrl+Down)").clicked() {
+            emit(ui, InstanceContextAction::DropToFloor(info.id));
+        }
+        if ui.button("Center XY (C)").clicked() {
+            emit(ui, InstanceContextAction::CenterXy(info.id));
+        }
+        if ui.button("Put Aside").clicked() {
+            emit(ui, InstanceContextAction::PutAside(info.id));
+        }
+        if ui.button(if info.hidden { "Show (H)" } else { "Hide (H)" }).clicked() {
+            emit(ui, InstanceContextAction::ToggleHidden(info.id, !info.hidden));
+        }
+        if ui.button(if info.locked { "Unlock (L)" } else { "Lock (L)" }).clicked() {
+            emit(ui, InstanceContextAction::ToggleLock(info.id, !info.locked));
+        }
+
+        ui.separator();
+
+        show_submenu(ui, "Transform", |ui| {
             if ui.button("Move... (M)").clicked() {
                 emit(ui, InstanceContextAction::OpenMove(info.id));
             }
             if ui.button("Scale... (Ctrl+S)").clicked() {
                 emit(ui, InstanceContextAction::OpenScale(info.id));
             }
-            if ui.button("Duplicate... (Ctrl+D)").clicked() {
-                emit(ui, InstanceContextAction::OpenDuplicate(info.id));
+            if ui.button("Rotate +90° Z (R)").clicked() {
+                emit(ui, InstanceContextAction::RotateZ90(info.id));
             }
-        } else if ui.button("Duplicate").clicked() {
-            emit(ui, InstanceContextAction::QuickDuplicate(info.id));
-        }
-
-        let drop_lbl = if info.from_viewport {
-            "Drop to Min Z (Ctrl+Down)"
-        } else {
-            "Drop to Z = 0"
-        };
-        if ui.button(drop_lbl).clicked() {
-            emit(ui, InstanceContextAction::DropToFloor(info.id));
-        }
-        let center_lbl = if info.from_viewport {
-            "Center XY (C)"
-        } else {
-            "Center XY"
-        };
-        if ui.button(center_lbl).clicked() {
-            emit(ui, InstanceContextAction::CenterXy(info.id));
-        }
-        if ui.button("Put Aside").clicked() {
-            emit(ui, InstanceContextAction::PutAside(info.id));
-        }
-        if info.from_viewport && ui.button("Rotate +90° Z (R)").clicked() {
-            emit(ui, InstanceContextAction::RotateZ90(info.id));
-        }
-
-        ui.separator();
-
-        show_submenu(ui, "Transform & Orient", |ui| {
-            if !info.from_viewport && ui.button("Move...").clicked() {
-                emit(ui, InstanceContextAction::OpenMove(info.id));
-            }
-            if ui.button("Scale... (Ctrl+S)").clicked() {
-                emit(ui, InstanceContextAction::OpenScale(info.id));
-            }
-            if icon_label_button(ui, "Align Face to Z", "sls_orient_lock", true, false).clicked() {
+            ui.separator();
+            if ui.button("Align Face to Z").clicked() {
                 emit(ui, InstanceContextAction::AlignFace(info.id));
             }
             if ui.button("Min Bounding-Box Orientation").clicked() {
@@ -158,24 +142,53 @@ pub(crate) fn draw_shared_instance_context_menu(
             if ui.button("Reset Orientation").clicked() {
                 emit(ui, InstanceContextAction::ResetOrientation(info.id));
             }
-            if icon_label_button(ui, "Cut / Split...", "resize", true, false).clicked() {
+        });
+
+        show_submenu(ui, "Mesh & Inspect", |ui| {
+            if ui.button("Edit Mesh...").clicked() {
+                emit(ui, InstanceContextAction::OpenEditMesh(info.id));
+            }
+            if ui.button("Move Face...").clicked() {
+                emit(ui, InstanceContextAction::OpenMoveFace(info.id));
+            }
+            if ui.button("Cut / Split...").clicked() {
                 emit(ui, InstanceContextAction::OpenSplit(info.id));
             }
             if ui.button("Shells to Parts").clicked() {
                 emit(ui, InstanceContextAction::ShellsToParts(info.id));
             }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    info.selected_count >= 2,
+                    egui::Button::new("Merge Selected Parts"),
+                )
+                .clicked()
+            {
+                emit(ui, InstanceContextAction::MergeSelected);
+            }
+            if ui
+                .add_enabled(info.selected_count >= 2, egui::Button::new("Boolean..."))
+                .clicked()
+            {
+                emit(ui, InstanceContextAction::OpenBoolean);
+            }
+            ui.separator();
+            if ui.button("Repair Mesh").clicked() {
+                emit(ui, InstanceContextAction::RepairMesh(info.part_id));
+            }
+            if ui.button("Show Mesh Errors").clicked() {
+                emit(
+                    ui,
+                    InstanceContextAction::InspectErrors(info.part_id, Some(info.id)),
+                );
+            }
+            if ui.button("Measure...").clicked() {
+                emit(ui, InstanceContextAction::OpenMeasure(info.id));
+            }
         });
 
-        show_submenu(ui, "Visibility & Group", |ui| {
-            let hide_lbl = match (info.hidden, info.from_viewport) {
-                (true, true) => "Show (H)",
-                (false, true) => "Hide (H)",
-                (true, false) => "Show",
-                (false, false) => "Hide",
-            };
-            if ui.button(hide_lbl).clicked() {
-                emit(ui, InstanceContextAction::ToggleHidden(info.id, !info.hidden));
-            }
+        show_submenu(ui, "Appearance & Group", |ui| {
             let trans_lbl = if info.transparent {
                 "Opaque"
             } else {
@@ -186,15 +199,6 @@ pub(crate) fn draw_shared_instance_context_menu(
                     ui,
                     InstanceContextAction::ToggleTransparent(info.id, !info.transparent),
                 );
-            }
-            let lock_lbl = match (info.locked, info.from_viewport) {
-                (true, true) => "Unlock (L)",
-                (false, true) => "Lock (L)",
-                (true, false) => "Unlock",
-                (false, false) => "Lock",
-            };
-            if ui.button(lock_lbl).clicked() {
-                emit(ui, InstanceContextAction::ToggleLock(info.id, !info.locked));
             }
             if let Some(choice) = show_color_submenu(ui) {
                 emit(
@@ -222,10 +226,7 @@ pub(crate) fn draw_shared_instance_context_menu(
                             emit(ui, InstanceContextAction::SetGroup(info.id, Some(g.id)));
                         }
                     }
-                    if !info.from_viewport
-                        && info.in_group
-                        && ui.button("None (Ungroup)").clicked()
-                    {
+                    if info.in_group && ui.button("None (Ungroup)").clicked() {
                         emit(ui, InstanceContextAction::SetGroup(info.id, None));
                     }
                 });
@@ -235,92 +236,33 @@ pub(crate) fn draw_shared_instance_context_menu(
             }
         });
 
-        show_submenu(ui, "Build & Mesh Tools", |ui| {
-            if icon_label_button(ui, "Edit Mesh...", "sls_hollow", true, false).clicked() {
-                emit(ui, InstanceContextAction::OpenEditMesh(info.id));
-            }
-            if icon_label_button(ui, "Move Face...", "resize", true, false).clicked() {
-                emit(ui, InstanceContextAction::OpenMoveFace(info.id));
-            }
-            if info.from_viewport
-                && icon_label_button(ui, "Measure...", "resize", true, false).clicked()
-            {
-                emit(ui, InstanceContextAction::OpenMeasure(info.id));
-            }
-            if ui.button("Repair Mesh").clicked() {
-                emit(ui, InstanceContextAction::RepairMesh(info.part_id));
-            }
-            if ui.button("Show Mesh Errors").clicked() {
-                emit(
-                    ui,
-                    InstanceContextAction::InspectErrors(info.part_id, Some(info.id)),
-                );
-            }
-            ui.separator();
-            if ui
-                .add_enabled(
-                    info.selected_count >= 2,
-                    egui::Button::new("Merge Selected Parts"),
-                )
-                .clicked()
-            {
-                emit(ui, InstanceContextAction::MergeSelected);
-            }
-            if ui
-                .add_enabled(info.selected_count >= 2, egui::Button::new("Boolean..."))
-                .clicked()
-            {
-                emit(ui, InstanceContextAction::OpenBoolean);
-            }
-            ui.separator();
-            if icon_label_button(ui, "Create Sinterbox...", "sls_sinterbox", true, false).clicked() {
+        show_submenu(ui, "Prepare & Export", |ui| {
+            if ui.button("Create Sinterbox...").clicked() {
                 emit(ui, InstanceContextAction::OpenSinterbox(info.id));
             }
-            if icon_label_button(ui, "Create Sprue Tree...", "sls_sinterbox", true, false)
-                .clicked()
-            {
+            if ui.button("Create Sprue Tree...").clicked() {
                 emit(ui, InstanceContextAction::OpenSprue(info.id));
             }
-            if icon_label_button(ui, "AMT Blast Hanger...", "sls_sinterbox", true, false).clicked() {
+            if ui.button("AMT Blast Hanger...").clicked() {
                 emit(ui, InstanceContextAction::OpenAmtHanger(info.id));
+            }
+            ui.separator();
+            let export_count = if info.is_selected {
+                info.selected_count
+            } else {
+                1
+            };
+            if ui.button(export_part_menu_label(export_count)).clicked() {
+                emit(ui, InstanceContextAction::ExportParts(info.id));
+            }
+            if ui.button("Cleaning Sheet (Selected)...").clicked() {
+                emit(ui, InstanceContextAction::CleaningSheet(info.id));
             }
         });
 
         ui.separator();
 
-        if icon_label_button(ui, "Edit Mesh...", "sls_hollow", true, false).clicked() {
-            emit(ui, InstanceContextAction::OpenEditMesh(info.id));
-        }
-        if info.from_viewport
-            && icon_label_button(ui, "Measure...", "resize", true, false).clicked()
-        {
-            emit(ui, InstanceContextAction::OpenMeasure(info.id));
-        }
-        let export_count = if info.is_selected {
-            info.selected_count
-        } else {
-            1
-        };
-        if ui.button(export_part_menu_label(export_count)).clicked() {
-            emit(ui, InstanceContextAction::ExportParts(info.id));
-        }
-        if icon_label_button(
-            ui,
-            "Cleaning Sheet (Selected)...",
-            "sls_cleaning_sheet",
-            true,
-            false,
-        )
-        .clicked()
-        {
-            emit(ui, InstanceContextAction::CleaningSheet(info.id));
-        }
-        let del_lbl = if info.from_viewport {
-            "Delete (Del)"
-        } else {
-            "Delete"
-        };
-        if ui.button(del_lbl).clicked() {
+        if ui.button("Delete (Del)").clicked() {
             emit(ui, InstanceContextAction::Delete(info.id));
         }
     });
@@ -508,30 +450,6 @@ impl NestCraftApp {
             InstanceContextAction::OpenDuplicate(id) => {
                 self.ensure_instance_selected(id);
                 self.open_duplicate_dialog();
-            }
-            InstanceContextAction::QuickDuplicate(id) => {
-                self.push_undo();
-                if self.selected_set.contains(&id) && self.selected_set.len() > 1 {
-                    let mut sel_ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
-                    sel_ids.sort_by_key(|inst_id| inst_id.0);
-                    let gap = [self.job.clearance_mm; 3];
-                    if let Ok(ids) = self.job.duplicate_instances_grid(&sel_ids, [2, 1, 1], gap, None) {
-                        if !ids.is_empty() {
-                            self.select_instances(&ids);
-                            for &new_id in &ids {
-                                if let Some(inst) = self.job.instances.iter().find(|i| i.id == new_id) {
-                                    self.euler_edit.insert(new_id, inst.euler_deg());
-                                }
-                            }
-                        }
-                        self.mark_dirty();
-                        self.status = format!("Duplicated {} instance(s)", ids.len());
-                    }
-                } else if let Ok(ids) = self.job.duplicate_instance(id, 1) {
-                    self.select_instance(ids.last().copied());
-                    self.mark_dirty();
-                    self.status = format!("Duplicated #{}", id.0);
-                }
             }
             InstanceContextAction::DropToFloor(id) => {
                 self.push_undo();

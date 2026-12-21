@@ -11,7 +11,7 @@ use nestcraft_core::manifold::ManifoldReport;
 use nestcraft_core::model::{BuildJob, GroupId, InstanceId, PartGroup, PartId, PartInstance};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
-use solidcraft_ui_kit::{StatusTone, icon_label_button, status_line};
+use solidcraft_ui_kit::{StatusTone, status_line};
 
 pub(super) enum TreeAction {
     Select(InstanceId),
@@ -423,26 +423,16 @@ pub(super) fn draw_parts_tree(
                                     actions.push(TreeAction::SelectGroup(*group_id));
                                     ui.close();
                                 }
-                                if icon_label_button(
-                                    ui,
-                                    "Create Sinterbox for Group...",
-                                    "sls_sinterbox",
-                                    *count > 0,
-                                    false,
-                                )
-                                .clicked()
+                                if ui
+                                    .add_enabled(*count > 0, egui::Button::new("Create Sinterbox for Group..."))
+                                    .clicked()
                                 {
                                     actions.push(TreeAction::OpenSinterboxGroup(*group_id));
                                     ui.close();
                                 }
-                                if icon_label_button(
-                                    ui,
-                                    "Cleaning Sheet for Group...",
-                                    "sls_cleaning_sheet",
-                                    *count > 0,
-                                    false,
-                                )
-                                .clicked()
+                                if ui
+                                    .add_enabled(*count > 0, egui::Button::new("Cleaning Sheet for Group..."))
+                                    .clicked()
                                 {
                                     actions.push(TreeAction::CleaningSheetGroup(*group_id));
                                     ui.close();
@@ -677,7 +667,6 @@ fn draw_instance_context_menu(
         in_group: inst.group_id.is_some(),
         is_selected: is_sel,
         selected_count: rc.selected_set.len(),
-        from_viewport: false,
     };
     if let Some(action) = draw_shared_instance_context_menu(rc.ctx, resp, info, rc.groups) {
         actions.push(TreeAction::Instance(action));

@@ -1,4 +1,4 @@
-//! Top, Edit, Analyze, View, and Status bars.
+//! Top, Edit, Nest, Analyze, and Status bars.
 
 use crate::app::*;
 use crate::machine_status::{PingState, tooltip_text as machine_status_tooltip};
@@ -481,78 +481,6 @@ impl NestCraftApp {
             .clamp(0.02, 1.0);
         self.camera.distance = (self.camera.distance * scale).clamp(15.0, 5000.0);
         self.status = "Zoomed to selection rectangle".to_owned();
-    }
-
-    pub(crate) fn draw_view_bar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {
-        draw_toolbar_strip(ui, t, "sls_view_bar", "sls_view_scroll", 36.0, "View", |ui| {
-                            let has_visible_parts = self.job.instances.iter().any(|i| self.job.is_instance_visible(i));
-                            if icon_label_button(ui, "Zoom to All Parts", "sls_zoom_parts", has_visible_parts, false)
-                                .backing_on_hover_text("Frame all visible parts in the viewport")
-                                .clicked()
-                            {
-                                self.zoom_to_all_parts();
-                            }
-                            if icon_label_button(
-                                ui,
-                                "Zoom to Selected",
-                                "sls_zoom_selected",
-                                !self.selected_set.is_empty(),
-                                false,
-                            )
-                            .backing_on_hover_text("Frame the currently selected part(s)")
-                            .clicked()
-                            {
-                                self.zoom_to_selected();
-                            }
-                            if icon_label_button(ui, "Zoom to Platform", "sls_zoom_platform", true, false)
-                                .backing_on_hover_text("Frame the machine build platform")
-                                .clicked()
-                            {
-                                self.zoom_to_platform();
-                            }
-                            if icon_label_button(ui, "Zoom to All", "sls_zoom_all", true, false)
-                                .backing_on_hover_text("Frame the platform and all visible parts")
-                                .clicked()
-                            {
-                                self.zoom_to_all();
-                            }
-                            if icon_label_button(
-                                ui,
-                                "Zoom to Selection",
-                                "sls_zoom_selection",
-                                true,
-                                self.zoom_rect_mode,
-                            )
-                            .backing_on_hover_text(
-                                "Toggle rectangle zoom: right-drag a rectangle in the viewport to zoom into it (Esc to cancel)",
-                            )
-                            .clicked()
-                            {
-                                self.zoom_rect_mode = !self.zoom_rect_mode;
-                                self.zoom_rect = None;
-                                self.status = if self.zoom_rect_mode {
-                                    "Right-drag a rectangle in the viewport to zoom (Esc to cancel)".to_owned()
-                                } else {
-                                    "Cancelled zoom to selection".to_owned()
-                                };
-                            }
-                            StageBar::separator(ui);
-                            let is_ortho = self.camera.fov <= 0.0;
-                            if icon_label_button(
-                                ui,
-                                if is_ortho { "Isometric" } else { "Perspective" },
-                                "sls_view_ortho",
-                                true,
-                                is_ortho,
-                            )
-                            .backing_on_hover_text(
-                                "Toggle camera projection between Perspective and Isometric (Orthographic)",
-                            )
-                            .clicked()
-                            {
-                                self.toggle_projection();
-                            }
-        });
     }
 
     pub(crate) fn draw_edit_bar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, t: &Tokens) {

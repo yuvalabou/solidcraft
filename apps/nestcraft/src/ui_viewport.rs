@@ -8,6 +8,7 @@ use nestcraft_core::model::{InstanceId, RotationConstraint};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
 use solidcraft_ui_kit::view_compass::{self, Compass, ViewAction, ViewAxes};
+use solidcraft_ui_kit::StageBar;
 use solidcraft_viewport::vec::Vec3Ops as _;
 use solidcraft_viewport_egui::{ViewportCallback, paint_background};
 use solidcraft_viewport_gpu::view::Frame;
@@ -892,7 +893,6 @@ impl NestCraftApp {
                                 }),
                                 is_selected: true,
                                 selected_count: self.selected_set.len(),
-                                from_viewport: true,
                             };
                             if let Some(action) =
                                 draw_shared_instance_context_menu(ctx, &resp, info, &self.job.groups)
@@ -1502,12 +1502,22 @@ impl NestCraftApp {
                 }
             }
 
-            if rect.width() >= 260.0 && rect.height() >= 80.0 {
+            if !isolated_view && rect.width() >= 260.0 && rect.height() >= 80.0 {
                 let current_view = self.current_standard_view();
+                let has_visible_parts = self.job.instances.iter().any(|i| self.job.is_instance_visible(i));
+                let has_selected = !self.selected_set.is_empty();
+                let is_ortho = self.camera.fov <= 0.0;
                 let bar_max_rect = egui::Rect::from_min_max(
                     rect.left_top() + egui::vec2(10.0, 10.0),
-                    egui::pos2((rect.right() - 120.0).max(rect.left() + 220.0), rect.top() + 46.0),
+                    egui::pos2((rect.right() - 120.0).max(rect.left() + 220.0), rect.top() + 80.0),
                 );
+                let mut do_zoom_parts = false;
+                let mut do_zoom_selected = false;
+                let mut do_zoom_platform = false;
+                let mut do_zoom_all = false;
+                let mut do_toggle_zoom_rect = false;
+                let mut do_toggle_proj = false;
+
                 let bar_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(bar_max_rect), |ui| {
                     egui::Frame::new()
                         .fill(t.panel.gamma_multiply(0.92))
@@ -1515,11 +1525,8 @@ impl NestCraftApp {
                         .corner_radius(t.radius_sm)
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let hint = current_view.map_or("Custom", view_label);
-                                ui.label(egui::RichText::new(format!("View: {hint}")).small().strong().color(t.text))
-                                    .backing_on_hover_text("Current camera view — press Space to cycle, or right-drag to orbit freely");
-                                ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = t.space_4;
                                 for &v in &VIEW_CYCLE {
                                     let active = current_view == Some(v);
                                     let text = egui::RichText::new(view_label(v)).small().color(if active {
@@ -1535,11 +1542,92 @@ impl NestCraftApp {
                                         self.set_standard_view(v);
                                     }
                                 }
+                                StageBar::separator(ui);
+                                if ui
+                                    .add_enabled_ui(has_visible_parts, |ui| {
+                                        StageBar::icon_action(ui, "sls_zoom_parts", "Zoom to All Parts")
+                                            .backing_on_hover_text("Zoom to All Parts — frame all visible parts")
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    do_zoom_parts = true;
+                                }
+                                if ui
+                                    .add_enabled_ui(has_selected, |ui| {
+                                        StageBar::icon_action(ui, "sls_zoom_selected", "Zoom to Selected")
+                                            .backing_on_hover_text("Zoom to Selected — frame selected part(s)")
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    do_zoom_selected = true;
+                                }
+                                if StageBar::icon_action(ui, "sls_zoom_platform", "Zoom to Platform")
+                                    .backing_on_hover_text("Zoom to Platform — frame the machine build platform")
+                                    .clicked()
+                                {
+                                    do_zoom_platform = true;
+                                }
+                                if StageBar::icon_action(ui, "sls_zoom_all", "Zoom to All")
+                                    .backing_on_hover_text("Zoom to All — frame the platform and all visible parts")
+                                    .clicked()
+                                {
+                                    do_zoom_all = true;
+                                }
+                                let zoom_sel_resp = StageBar::icon_action(ui, "sls_zoom_selection", "Zoom to Selection")
+                                    .backing_on_hover_text(
+                                        "Zoom to Selection — right-drag a rectangle in the viewport to zoom (Esc to cancel)",
+                                    );
+                                if self.zoom_rect_mode {
+                                    ui.painter().rect_stroke(
+                                        zoom_sel_resp.rect,
+                                        t.control_radius,
+                                        egui::Stroke::new(1.5, t.accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if zoom_sel_resp.clicked() {
+                                    do_toggle_zoom_rect = true;
+                                }
+                                StageBar::separator(ui);
+                                let proj_text = egui::RichText::new(if is_ortho { "Ortho" } else { "Persp" })
+                                    .small()
+                                    .color(if is_ortho { t.accent } else { t.text_dim });
+                                if ui
+                                    .selectable_label(is_ortho, proj_text)
+                                    .backing_on_hover_text(
+                                        "Toggle camera projection between Perspective and Isometric (Orthographic)",
+                                    )
+                                    .clicked()
+                                {
+                                    do_toggle_proj = true;
+                                }
                             });
                         })
                         .response
                 });
                 self.view_bar_rect = Some(bar_resp.inner.rect);
+
+                if do_zoom_parts {
+                    self.zoom_to_all_parts();
+                } else if do_zoom_selected {
+                    self.zoom_to_selected();
+                } else if do_zoom_platform {
+                    self.zoom_to_platform();
+                } else if do_zoom_all {
+                    self.zoom_to_all();
+                } else if do_toggle_zoom_rect {
+                    self.zoom_rect_mode = !self.zoom_rect_mode;
+                    self.zoom_rect = None;
+                    self.status = if self.zoom_rect_mode {
+                        "Right-drag a rectangle in the viewport to zoom (Esc to cancel)".to_owned()
+                    } else {
+                        "Cancelled zoom to selection".to_owned()
+                    };
+                } else if do_toggle_proj {
+                    self.toggle_projection();
+                }
             } else {
                 self.view_bar_rect = None;
             }

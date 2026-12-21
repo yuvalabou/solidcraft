@@ -129,7 +129,6 @@ impl eframe::App for NestCraftApp {
         self.draw_edit_bar(ui, &ctx, &t);
         self.draw_nest_bar(ui, &ctx, &t);
         self.draw_analyze_bar(ui, &ctx, &t);
-        self.draw_view_bar(ui, &ctx, &t);
         self.draw_bottom_bar(ui, &ctx, &t);
         self.draw_nest3d_progress_bar(ui, &ctx, &t);
         self.draw_parts_browser(ui, &ctx, &t);
