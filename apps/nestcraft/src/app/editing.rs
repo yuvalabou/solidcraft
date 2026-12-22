@@ -252,6 +252,10 @@ impl NestCraftApp {
         self.measure_ui.bvh_cache.clear();
         self.measure_ui.heatmap_report = None;
         self.measure_ui.heatmap_visible = false;
+        self.compare_ui.open = false;
+        self.compare_ui.clear_transient();
+        self.compare_ui.external_b = None;
+        self.compare_ui.face_pairs.clear();
         self.studio_hud_rect = None;
     }
 
@@ -263,7 +267,8 @@ impl NestCraftApp {
             || self.move_face_ui.open
             || self.sprue_ui.open
             || self.hanger_ui.open
-            || self.measure_ui.open;
+            || self.measure_ui.open
+            || self.compare_ui.open;
         if !was_open {
             return;
         }

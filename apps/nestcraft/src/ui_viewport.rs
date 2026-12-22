@@ -91,6 +91,7 @@ impl NestCraftApp {
             let sprue_studio = self.sprue_ui.open;
             let hanger_studio = self.hanger_ui.open;
             let measure_studio = self.measure_ui.open;
+            let compare_studio = self.compare_ui.open;
             let edit_mesh_studio = self.edit_mesh_ui.open;
             let move_face_studio = self.move_face_ui.open;
             let isolated_view = inspecting_errors
@@ -98,6 +99,7 @@ impl NestCraftApp {
                 || sprue_studio
                 || hanger_studio
                 || measure_studio
+                || compare_studio
                 || edit_mesh_studio
                 || move_face_studio;
             let gizmo = if !isolated_view && self.rotate_gizmo_open && self.align_face_target.is_none() && !self.zoom_rect_mode {
@@ -483,7 +485,8 @@ impl NestCraftApp {
             let hanger_active_iid = self.hanger_ui.target_instance_id;
             let split_picking = self.split_ui.open && self.split_ui.picking_face;
             let studio_picking = label_picking || sprue_picking || hanger_picking || split_picking;
-            if (studio_picking || measure_studio || edit_mesh_studio || move_face_studio)
+            let compare_picking = compare_studio && self.compare_ui.picking_faces;
+            if (studio_picking || measure_studio || compare_picking || edit_mesh_studio || move_face_studio)
                 && !over_compass
                 && !over_view_bar
                 && !over_studio_hud
@@ -511,6 +514,31 @@ impl NestCraftApp {
                     );
                 } else {
                     self.on_move_face_hover(None, None);
+                }
+            }
+            if compare_picking
+                && !over_compass
+                && !over_view_bar
+                && !over_studio_hud
+                && self.compass_drag.at.is_none()
+            {
+                if let Some(pos) = resp.hover_pos()
+                    && let Some(pair) = self.resolve_compare_pair()
+                {
+                    let side = self.compare_ui.active_pick_side();
+                    let hit = viewport::pick_compare_triangle(
+                        &pair.mesh_a,
+                        &pair.tf_a,
+                        &pair.mesh_b,
+                        &pair.tf_b,
+                        &self.camera,
+                        rect,
+                        pos,
+                        side,
+                    );
+                    self.on_compare_hover(hit.map(|ti| (side, ti)));
+                } else {
+                    self.on_compare_hover(None);
                 }
             }
             if edit_mesh_studio
@@ -683,7 +711,7 @@ impl NestCraftApp {
             }
 
             let primary_click = resp.clicked_by(egui::PointerButton::Primary)
-                || ((studio_picking || measure_studio)
+                || ((studio_picking || measure_studio || compare_picking)
                     && resp.drag_stopped_by(egui::PointerButton::Primary));
             if !editing_locked
                 && !over_compass
@@ -768,6 +796,22 @@ impl NestCraftApp {
                         viewport::pick_measure_snap(&self.job, &self.camera, rect, pos, &self.measure_ui)
                     {
                         self.on_measure_click(snap);
+                    }
+                } else if compare_picking {
+                    if let Some(pair) = self.resolve_compare_pair() {
+                        let side = self.compare_ui.active_pick_side();
+                        if let Some(tri_idx) = viewport::pick_compare_triangle(
+                            &pair.mesh_a,
+                            &pair.tf_a,
+                            &pair.mesh_b,
+                            &pair.tf_b,
+                            &self.camera,
+                            rect,
+                            pos,
+                            side,
+                        ) {
+                            self.on_compare_click(side, tri_idx);
+                        }
                     }
                 } else if edit_mesh_studio {
                     let (shift, ctrl) =
@@ -2076,6 +2120,112 @@ impl NestCraftApp {
                 }
                 if do_exit {
                     self.close_measure_studio();
+                }
+            } else if self.compare_ui.open
+                && let Some(ref_id) = self.compare_ui.ref_instance_id
+            {
+                let name_a = instance_part_name(&self.job, ref_id);
+                let name_b = if let Some((ext_name, _)) = &self.compare_ui.external_b {
+                    ext_name.clone()
+                } else if let Some(cmp_id) = self.compare_ui.cmp_instance_id {
+                    instance_part_name(&self.job, cmp_id)
+                } else {
+                    "No Mesh B".to_owned()
+                };
+                let align_txt = if self.compare_ui.alignment
+                    == nestcraft_core::compare::CompareAlignmentMode::AlignFaces
+                {
+                    format!("● Align Face(s) ({}/3)", self.compare_ui.face_pairs.len())
+                } else {
+                    format!("● {}", self.compare_ui.alignment.label())
+                };
+                let can_swap = self.compare_ui.external_b.is_none()
+                    && self.compare_ui.cmp_instance_id.is_some();
+                let has_pair = self.compare_ui.external_b.is_some()
+                    || self.compare_ui.cmp_instance_id.is_some();
+                let picking_now = self.compare_ui.picking_faces;
+                let mut do_frame = false;
+                let mut do_toggle_pick = false;
+                let mut do_swap = false;
+
+                let (hud_rect, do_exit) = draw_studio_hud(
+                    ui,
+                    rect,
+                    t,
+                    t.accent,
+                    &format!("Compare: {name_a} vs {name_b}"),
+                    300.0,
+                    |ui| {
+                        ui.separator();
+                        ui.label(egui::RichText::new(&align_txt).small().color(t.accent));
+                        if picking_now {
+                            ui.separator();
+                            let side_txt = if self.compare_ui.pending_face_a.is_some() {
+                                "Pick face on B"
+                            } else {
+                                "Pick face on A"
+                            };
+                            ui.label(egui::RichText::new(side_txt).small().strong().color(t.warning));
+                        }
+                    },
+                    |ui| {
+                        if ui
+                            .small_button("Frame")
+                            .backing_on_hover_text("Frame camera on both meshes")
+                            .clicked()
+                        {
+                            do_frame = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                has_pair,
+                                egui::Button::new(if picking_now {
+                                    "Stop Picking"
+                                } else {
+                                    "Align Face(s)"
+                                })
+                                .small(),
+                            )
+                            .backing_on_hover_text("Pick corresponding planar face pairs on A and B")
+                            .clicked()
+                        {
+                            do_toggle_pick = true;
+                        }
+                        if ui
+                            .add_enabled(can_swap, egui::Button::new("Swap A↔B").small())
+                            .backing_on_hover_text("Swap Reference A and Compared B")
+                            .clicked()
+                        {
+                            do_swap = true;
+                        }
+                    },
+                );
+                self.studio_hud_rect = Some(hud_rect);
+
+                if do_frame {
+                    self.frame_compare_studio();
+                }
+                if do_toggle_pick {
+                    self.compare_ui.picking_faces = !picking_now;
+                    if self.compare_ui.picking_faces {
+                        self.compare_ui.alignment =
+                            nestcraft_core::compare::CompareAlignmentMode::AlignFaces;
+                        if self.compare_ui.pending_face_a.is_none() {
+                            self.compare_ui.pending_pick_side =
+                                crate::ui_modals::compare::ComparePickSide::RefA;
+                        }
+                    } else {
+                        self.compare_ui.hovered_tri = None;
+                        self.compare_ui.hovered_pick = None;
+                    }
+                    self.refresh_compare_highlight();
+                    self.mark_dirty();
+                }
+                if do_swap {
+                    self.swap_compare_meshes();
+                }
+                if do_exit {
+                    self.close_compare_studio();
                 }
             }
         });

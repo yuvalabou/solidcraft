@@ -3187,6 +3187,84 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     }
 
     #[test]
+    fn compare_studio_origin_default_face_align_swap_and_close() {
+        use crate::ui_modals::compare::ComparePickSide;
+        use nestcraft_core::compare::CompareAlignmentMode;
+        use nestcraft_core::model::transform_from_translation_euler_deg;
+        use nestcraft_core::primitives::box_mesh;
+        use std::sync::Arc;
+
+        let mut app = NestCraftApp::new();
+        let mesh_a = Arc::new(box_mesh(20.0, 20.0, 10.0).unwrap());
+        let shifted = transform_from_translation_euler_deg([40.0, 10.0, 0.0], [0.0, 0.0, 90.0]);
+        let mesh_b = Arc::new(mesh_a.transformed(&shifted).unwrap());
+
+        let pa = app.job.add_part("RefBox", mesh_a);
+        let pb = app.job.add_part("ShiftedBox", mesh_b);
+        let ia = app
+            .job
+            .add_instance(pa, transform_from_translation_euler_deg([10.0, 10.0, 0.0], [0.0; 3]))
+            .unwrap();
+        let ib = app
+            .job
+            .add_instance(pb, transform_from_translation_euler_deg([90.0, 30.0, 0.0], [0.0; 3]))
+            .unwrap();
+
+        app.select_instance(Some(ia));
+        app.selected_set.insert(ib);
+        let orig_cam = app.camera;
+
+        app.open_compare_studio();
+        assert!(app.compare_ui.open);
+        assert_eq!(app.compare_ui.alignment, CompareAlignmentMode::OriginToOrigin);
+        assert_eq!(app.compare_ui.ref_instance_id, Some(ia));
+        assert_eq!(app.compare_ui.cmp_instance_id, Some(ib));
+        assert!(app.compare_ui.report.is_some());
+
+        // Pick matching top faces on A and B.
+        let top_a = app
+            .job
+            .part(pa)
+            .unwrap()
+            .mesh
+            .tri_normals
+            .iter()
+            .position(|n| n[2] > 0.9)
+            .unwrap();
+        let top_b = app
+            .job
+            .part(pb)
+            .unwrap()
+            .mesh
+            .tri_normals
+            .iter()
+            .position(|n| n[2] > 0.9)
+            .unwrap();
+        app.compare_ui.picking_faces = true;
+        app.on_compare_click(ComparePickSide::RefA, top_a);
+        assert!(app.compare_ui.pending_face_a.is_some());
+        assert_eq!(app.compare_ui.pending_pick_side, ComparePickSide::CmpB);
+        app.on_compare_click(ComparePickSide::CmpB, top_b);
+        assert_eq!(app.compare_ui.face_pairs.len(), 1);
+        assert_eq!(app.compare_ui.alignment, CompareAlignmentMode::AlignFaces);
+        let aligned_rep = app.compare_ui.report.as_ref().unwrap();
+        assert!(aligned_rep.stats.max_abs_mm < 0.01, "max_abs={}", aligned_rep.stats.max_abs_mm);
+
+        // Swap A <-> B cleanly swaps ids and face pairs.
+        app.swap_compare_meshes();
+        assert_eq!(app.compare_ui.ref_instance_id, Some(ib));
+        assert_eq!(app.compare_ui.cmp_instance_id, Some(ia));
+        assert_eq!(app.compare_ui.face_pairs.len(), 1);
+
+        // Exit restores camera and clears caches.
+        app.close_compare_studio();
+        assert!(!app.compare_ui.open);
+        assert_eq!(app.camera.distance, orig_cam.distance);
+        assert!(app.compare_ui.bvh_a_cache.is_none());
+        assert!(app.compare_ui.report.is_none());
+    }
+
+    #[test]
     fn firewall_preview_delete_and_apply_groups_in_tree() {
         let mut app = NestCraftApp::new();
         // Default machine is Formiga P110 -> Firewall should refuse to open.

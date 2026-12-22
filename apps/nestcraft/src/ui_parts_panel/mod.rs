@@ -74,6 +74,7 @@ pub(crate) enum InstanceContextAction {
     OpenEditMesh(InstanceId),
     OpenMoveFace(InstanceId),
     OpenMeasure(InstanceId),
+    OpenCompare(InstanceId),
     ShellsToParts(InstanceId),
     RepairMesh(PartId),
     InspectErrors(PartId, Option<InstanceId>),
@@ -185,6 +186,9 @@ pub(crate) fn draw_shared_instance_context_menu(
             }
             if ui.button("Measure...").clicked() {
                 emit(ui, InstanceContextAction::OpenMeasure(info.id));
+            }
+            if ui.button("Compare Meshes...").clicked() {
+                emit(ui, InstanceContextAction::OpenCompare(info.id));
             }
         });
 
@@ -603,6 +607,10 @@ impl NestCraftApp {
             InstanceContextAction::OpenMeasure(id) => {
                 self.ensure_instance_selected(id);
                 self.open_measure_studio(None);
+            }
+            InstanceContextAction::OpenCompare(id) => {
+                self.ensure_instance_selected(id);
+                self.open_compare_studio();
             }
             InstanceContextAction::ShellsToParts(id) => {
                 let ids = if self.selected_set.contains(&id) {

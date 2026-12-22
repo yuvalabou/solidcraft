@@ -2247,6 +2247,85 @@ impl MeshBvh {
 
     /// Collect up to `max_segments` triangle-triangle intersection segments between `mesh_a`
     /// and `mesh_b` under world transforms `tf_a` and `tf_b`.
+    /// Find the closest surface point `(closest_point, distance, tri_index)` on `mesh` to
+    /// local-space `point`.
+    pub fn closest_point(
+        &self,
+        mesh: &TriMesh,
+        point: [f32; 3],
+    ) -> Option<([f32; 3], f32, usize)> {
+        if self.nodes.is_empty() || !point.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut best_d2 = f32::INFINITY;
+        let mut best_pt = [0.0_f32; 3];
+        let mut best_tri = None;
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        stack.push(0);
+
+        while let Some(idx) = stack.pop() {
+            let Some(node) = self.nodes.get(idx as usize) else {
+                continue;
+            };
+            if aabb_min_dist_sq(node.bounds, [point, point]) >= best_d2 {
+                continue;
+            }
+            if node.is_leaf {
+                let start = node.left_or_first as usize;
+                let end = start
+                    .saturating_add(node.count_or_right as usize)
+                    .min(self.tri_order.len());
+                for &tri_u32 in &self.tri_order[start..end] {
+                    let tri_i = tri_u32 as usize;
+                    let Some(&[i0, i1, i2]) = mesh.indices.get(tri_i) else {
+                        continue;
+                    };
+                    let (Some(&a), Some(&b), Some(&c)) = (
+                        mesh.positions.get(i0 as usize),
+                        mesh.positions.get(i1 as usize),
+                        mesh.positions.get(i2 as usize),
+                    ) else {
+                        continue;
+                    };
+                    let (proj, d2) = crate::model::point_tri_closest(point, [a, b, c]);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_pt = proj;
+                        best_tri = Some(tri_i);
+                    }
+                }
+            } else {
+                let l_idx = node.left_or_first;
+                let r_idx = node.count_or_right;
+                let dl = self
+                    .nodes
+                    .get(l_idx as usize)
+                    .map_or(f32::INFINITY, |n| aabb_min_dist_sq(n.bounds, [point, point]));
+                let dr = self
+                    .nodes
+                    .get(r_idx as usize)
+                    .map_or(f32::INFINITY, |n| aabb_min_dist_sq(n.bounds, [point, point]));
+                if dl <= dr {
+                    if dr < best_d2 {
+                        stack.push(r_idx);
+                    }
+                    if dl < best_d2 {
+                        stack.push(l_idx);
+                    }
+                } else {
+                    if dl < best_d2 {
+                        stack.push(l_idx);
+                    }
+                    if dr < best_d2 {
+                        stack.push(r_idx);
+                    }
+                }
+            }
+        }
+
+        best_tri.map(|ti| (best_pt, best_d2.max(0.0).sqrt(), ti))
+    }
+
     pub fn intersect_segments_between(
         bvh_a: &Self,
         mesh_a: &TriMesh,

@@ -149,6 +149,7 @@ impl eframe::App for NestCraftApp {
         self.draw_sprue_modal(&ctx);
         self.draw_amt_hanger_modal(&ctx);
         self.draw_measure_modal(&ctx);
+        self.draw_compare_modal(&ctx);
         self.draw_boolean_modal(&ctx);
         self.draw_shell_modal(&ctx);
         self.draw_z_comp_modal(&ctx);

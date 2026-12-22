@@ -1146,6 +1146,255 @@ pub fn append_thickness_heatmap(
     );
 }
 
+/// Append signed-deviation comparison heatmap faces into `scene`.
+pub fn append_deviation_heatmap(
+    scene: &mut GpuScene,
+    rep: &nestcraft_core::compare::CompareReport,
+) {
+    if rep.faces.is_empty() {
+        return;
+    }
+    append_banded_faces::<{ nestcraft_core::compare::DEVIATION_BANDS }>(
+        scene,
+        nestcraft_core::compare::deviation_band_rgba,
+        rep.faces.iter().map(|f| (f.band as usize, f.verts, f.normal)),
+    );
+}
+
+fn emit_tri_subset_highlight(
+    scene: &mut GpuScene,
+    transform: &Transform3x4,
+    mesh: &TriMesh,
+    tris: &[usize],
+    col: PaletteIndex,
+) {
+    let m = transform;
+    for &ti in tris {
+        let Some(&[i0, i1, i2]) = mesh.indices.get(ti) else {
+            continue;
+        };
+        let (Some(&a), Some(&b), Some(&c)) = (
+            mesh.positions.get(i0 as usize),
+            mesh.positions.get(i1 as usize),
+            mesh.positions.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let ln = mesh.tri_normals.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
+        let wn = [
+            m[0][0] * ln[0] + m[0][1] * ln[1] + m[0][2] * ln[2],
+            m[1][0] * ln[0] + m[1][1] * ln[1] + m[1][2] * ln[2],
+            m[2][0] * ln[0] + m[2][1] * ln[1] + m[2][2] * ln[2],
+        ];
+        scene.hover_face_tri(transform_point(m, a), wn, col);
+        scene.hover_face_tri(transform_point(m, b), wn, col);
+        scene.hover_face_tri(transform_point(m, c), wn, col);
+    }
+}
+
+/// Build an isolated 3D scene for the Compare Meshes Studio viewport.
+pub fn build_compare_studio_scene(
+    mesh_a: &TriMesh,
+    part_id_a: PartId,
+    tf_a: Transform3x4,
+    mesh_b: &TriMesh,
+    part_id_b: Option<PartId>,
+    tf_b: Transform3x4,
+    state: &crate::ui_modals::compare::CompareUiState,
+    tokens: &Tokens,
+    cache: &mut SceneCache,
+) -> GpuScene {
+    use crate::ui_modals::compare::CompareViewMode;
+
+    let mut scene = GpuScene::with_palette(Palette::default());
+    let tris_a = cache.part_tris(part_id_a, mesh_a);
+    let tris_b = match part_id_b {
+        Some(pid_b) => cache.part_tris(pid_b, mesh_b),
+        None => mesh_to_shared_tris(mesh_b),
+    };
+
+    match state.view_mode {
+        CompareViewMode::DeviationHeatmap => {
+            if state.ref_xray {
+                let col_a = scene.color([120, 152, 198, 92]);
+                scene.instanced.push(single_instance_mesh(
+                    0x434D_5041_0000_0001,
+                    tris_a,
+                    InstanceLook::Faded,
+                    false,
+                    tf_a,
+                    col_a,
+                ));
+            } else {
+                let col_a = pbr_part_color(&mut scene, [168, 178, 192, 255]);
+                scene.instanced.push(single_instance_mesh(
+                    0x434D_5041_0000_0001,
+                    tris_a,
+                    InstanceLook::Pbr,
+                    false,
+                    tf_a,
+                    col_a,
+                ));
+            }
+            if let Some(rep) = &state.report {
+                append_deviation_heatmap(&mut scene, rep);
+            } else {
+                let col_b = pbr_part_color(&mut scene, [242, 156, 56, 255]);
+                scene.instanced.push(single_instance_mesh(
+                    0x434D_5042_0000_0002,
+                    tris_b,
+                    InstanceLook::Pbr,
+                    false,
+                    tf_b,
+                    col_b,
+                ));
+            }
+        }
+        CompareViewMode::Overlay => {
+            let col_a = if state.ref_xray {
+                scene.color([58, 148, 240, 165])
+            } else {
+                pbr_part_color(&mut scene, [58, 148, 240, 255])
+            };
+            let col_b = scene.color([248, 140, 42, 165]);
+            scene.instanced.push(single_instance_mesh(
+                0x434D_5041_0000_0001,
+                tris_a,
+                if state.ref_xray {
+                    InstanceLook::Faded
+                } else {
+                    InstanceLook::Pbr
+                },
+                false,
+                tf_a,
+                col_a,
+            ));
+            scene.instanced.push(single_instance_mesh(
+                0x434D_5042_0000_0002,
+                tris_b,
+                InstanceLook::Faded,
+                false,
+                tf_b,
+                col_b,
+            ));
+        }
+        CompareViewMode::ReferenceOnly => {
+            let col_a = pbr_part_color(&mut scene, [58, 148, 240, 255]);
+            scene.instanced.push(single_instance_mesh(
+                0x434D_5041_0000_0001,
+                tris_a,
+                InstanceLook::Pbr,
+                false,
+                tf_a,
+                col_a,
+            ));
+        }
+        CompareViewMode::ComparedOnly => {
+            let col_b = pbr_part_color(&mut scene, [248, 140, 42, 255]);
+            scene.instanced.push(single_instance_mesh(
+                0x434D_5042_0000_0002,
+                tris_b,
+                InstanceLook::Pbr,
+                false,
+                tf_b,
+                col_b,
+            ));
+        }
+    }
+
+    let wb_a = mesh_a.world_bounds(&tf_a);
+    let wb_b = mesh_b.world_bounds(&tf_b);
+    let wb = [
+        [
+            wb_a[0][0].min(wb_b[0][0]),
+            wb_a[0][1].min(wb_b[0][1]),
+            wb_a[0][2].min(wb_b[0][2]),
+        ],
+        [
+            wb_a[1][0].max(wb_b[1][0]),
+            wb_a[1][1].max(wb_b[1][1]),
+            wb_a[1][2].max(wb_b[1][2]),
+        ],
+    ];
+    let [ax_x, ax_y, ax_z] =
+        draw_studio_bounds_and_triad(&mut scene, wb, tokens, 0.20, (6.0, 45.0), 2.2);
+
+    if state.show_origin_cross {
+        let diag = aabb_diag(wb).max(10.0);
+        let arm = (diag * 0.10).clamp(4.0, 32.0);
+        scene.line([0.0, 0.0, 0.0], [arm, 0.0, 0.0], ax_x, 2.2, true);
+        scene.line([0.0, 0.0, 0.0], [0.0, arm, 0.0], ax_y, 2.2, true);
+        scene.line([0.0, 0.0, 0.0], [0.0, 0.0, arm], ax_z, 2.2, true);
+    }
+
+    scene
+}
+
+/// Build an overlay [`GpuScene`] highlighting picked face pairs, pending face A, and hovered face
+/// in Compare Meshes Studio.
+pub fn build_compare_highlight_scene(
+    mesh_a: &TriMesh,
+    tf_a: &Transform3x4,
+    mesh_b: &TriMesh,
+    tf_b: &Transform3x4,
+    state: &crate::ui_modals::compare::CompareUiState,
+    tokens: &Tokens,
+) -> GpuScene {
+    use crate::ui_modals::compare::ComparePickSide;
+
+    let mut scene = GpuScene::with_palette(Palette::default());
+    let pair_palette: [[u8; 4]; 3] = [
+        [36, 184, 245, 195],
+        [232, 72, 210, 195],
+        [72, 218, 108, 195],
+    ];
+    for (idx, pair) in state.face_pairs.iter().enumerate() {
+        let col = scene.color(pair_palette[idx % pair_palette.len()]);
+        emit_tri_subset_highlight(&mut scene, tf_a, mesh_a, &pair.face_a.tri_indices, col);
+        emit_tri_subset_highlight(&mut scene, tf_b, mesh_b, &pair.face_b.tri_indices, col);
+    }
+    if let Some(pending) = &state.pending_face_a {
+        let col = scene.color([tokens.accent.r(), tokens.accent.g(), tokens.accent.b(), 200]);
+        emit_tri_subset_highlight(&mut scene, tf_a, mesh_a, &pending.tri_indices, col);
+    }
+    if let Some((side, tris)) = &state.hovered_pick {
+        let col = scene.color([tokens.accent.r(), tokens.accent.g(), tokens.accent.b(), 145]);
+        match side {
+            ComparePickSide::RefA => {
+                emit_tri_subset_highlight(&mut scene, tf_a, mesh_a, tris, col);
+            }
+            ComparePickSide::CmpB => {
+                emit_tri_subset_highlight(&mut scene, tf_b, mesh_b, tris, col);
+            }
+        }
+    }
+    scene
+}
+
+/// Raycast against the active Compare Studio mesh (`RefA` or `CmpB`) in its display transform.
+pub fn pick_compare_triangle(
+    mesh_a: &TriMesh,
+    tf_a: &Transform3x4,
+    mesh_b: &TriMesh,
+    tf_b: &Transform3x4,
+    cam: &Camera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    side: crate::ui_modals::compare::ComparePickSide,
+) -> Option<usize> {
+    use crate::ui_modals::compare::ComparePickSide;
+
+    let (ray_origin, ray_dir) = screen_ray(cam, rect, pointer)?;
+    let (mesh, tf) = match side {
+        ComparePickSide::RefA => (mesh_a, tf_a),
+        ComparePickSide::CmpB => (mesh_b, tf_b),
+    };
+    let wb = mesh.world_bounds(tf);
+    ray_aabb_intersect(ray_origin, ray_dir, wb)?;
+    let (local_origin, local_dir) = inverse_transform_ray(tf, ray_origin, ray_dir);
+    ray_pick_mesh(local_origin, local_dir, mesh).map(|(_, tri_i)| tri_i)
+}
+
 /// Build an isolated 3D scene for the Measure Studio viewport showing only the selected
 /// target part(s), optional sharp edges, optional wall-thickness heatmap, and all active
 /// 3D measurement graphics.

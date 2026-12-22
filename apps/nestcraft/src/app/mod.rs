@@ -59,6 +59,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) sprue_ui: crate::ui_modals::sprue::SprueUiState,
     pub(crate) hanger_ui: crate::ui_modals::hanger::AmtHangerDialogState,
     pub(crate) measure_ui: crate::ui_modals::measure::MeasureUiState,
+    pub(crate) compare_ui: crate::ui_modals::compare::CompareUiState,
     pub(crate) boolean_ui: crate::ui_modals::boolean::BooleanUiState,
     pub(crate) shell_ui: crate::ui_modals::shell::ShellUiState,
     pub(crate) z_comp_ui: crate::ui_modals::compensate::ZCompUiState,
@@ -224,6 +225,7 @@ impl NestCraftApp {
             sprue_ui: crate::ui_modals::sprue::SprueUiState::default(),
             hanger_ui: crate::ui_modals::hanger::AmtHangerDialogState::default(),
             measure_ui: crate::ui_modals::measure::MeasureUiState::default(),
+            compare_ui: crate::ui_modals::compare::CompareUiState::default(),
             boolean_ui: crate::ui_modals::boolean::BooleanUiState::default(),
             shell_ui: crate::ui_modals::shell::ShellUiState::default(),
             z_comp_ui: crate::ui_modals::compensate::ZCompUiState::default(),
@@ -746,6 +748,7 @@ impl NestCraftApp {
             || self.sprue_ui.open
             || self.hanger_ui.open
             || self.measure_ui.open
+            || self.compare_ui.open
             || self.boolean_ui.open
             || self.shell_ui.open
             || self.z_comp_ui.open
@@ -1163,6 +1166,20 @@ impl NestCraftApp {
             viewport::build_measure_studio_scene(
                 &self.job,
                 &self.measure_ui,
+                &tokens,
+                &mut self.scene_cache,
+            )
+        } else if self.compare_ui.open
+            && let Some(pair) = self.resolve_compare_pair()
+        {
+            viewport::build_compare_studio_scene(
+                &pair.mesh_a,
+                pair.part_id_a,
+                pair.tf_a,
+                &pair.mesh_b,
+                pair.part_id_b,
+                pair.tf_b,
+                &self.compare_ui,
                 &tokens,
                 &mut self.scene_cache,
             )

@@ -838,6 +838,25 @@ impl NestCraftApp {
                                 }
                             }
 
+                            if icon_label_button(
+                                ui,
+                                "Compare",
+                                "sls_auto_nest",
+                                !self.job.instances.is_empty() || self.compare_ui.open,
+                                self.compare_ui.open,
+                            )
+                            .backing_on_hover_text(
+                                "Open isolated Compare Meshes Studio (origin-to-origin default, face alignment, deviation heatmap)",
+                            )
+                            .clicked()
+                            {
+                                if self.compare_ui.open {
+                                    self.close_compare_studio();
+                                } else {
+                                    self.open_compare_studio();
+                                }
+                            }
+
         });
     }
 
