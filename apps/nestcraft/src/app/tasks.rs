@@ -444,7 +444,7 @@ impl NestCraftApp {
         }
     }
 
-    fn spawn_nest3d_task(
+    pub(crate) fn spawn_nest3d_task(
         &mut self,
         ctx: &egui::Context,
         initial_progress: nestcraft_core::nest3d::Nest3dProgress,
@@ -479,7 +479,21 @@ impl NestCraftApp {
         let ctx_bg = ctx.clone();
         let started_at = std::time::Instant::now();
         std::thread::spawn(move || {
-            let msg = work(job, sel, cancel_bg, stop_bg, tx.clone(), ctx_bg.clone(), started_at);
+            let msg = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                work(job, sel, cancel_bg, stop_bg, tx.clone(), ctx_bg.clone(), started_at)
+            })) {
+                Ok(msg) => msg,
+                Err(payload) => {
+                    let detail = if let Some(s) = payload.downcast_ref::<&str>() {
+                        *s
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.as_str()
+                    } else {
+                        "unknown panic"
+                    };
+                    Nest3dMsg::Failed(format!("worker panic: {detail}"))
+                }
+            };
             let _ = tx.send(msg);
             ctx_bg.request_repaint();
         });
@@ -694,7 +708,9 @@ impl NestCraftApp {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    finished = Some(Nest3dMsg::Cancelled);
+                    finished = Some(Nest3dMsg::Failed(
+                        "3D Nest worker stopped unexpectedly".to_owned(),
+                    ));
                     break;
                 }
             }

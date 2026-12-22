@@ -2166,6 +2166,85 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     }
 
     #[test]
+    fn nest3d_worker_panic_and_disconnect_report_failure_not_cancel() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let original_tf = app.job.instances[0].transform;
+        let ctx = egui::Context::default();
+
+        // 1. Channel disconnect without a terminal message reports an error and restores the bed.
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        app.job.instances[0].transform[0][3] += 25.0;
+        app.nest3d_task = Some(ActiveNest3dTask {
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop_and_apply: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pre_nest_snapshot: {
+                let mut snap = app.snapshot();
+                snap.job.instances[0].transform = original_tf;
+                snap
+            },
+            started_at: std::time::Instant::now(),
+            latest: nestcraft_core::nest3d::Nest3dProgress {
+                phase: nestcraft_core::nest3d::Nest3dPhase::Compacting,
+                label: "Compacting".to_owned(),
+                done: 0,
+                total: 1,
+                best_max_z_mm: 20.0,
+                best_density_pct: 5.0,
+                best_placed: 1,
+                best_overflow: 0,
+                generation: 0,
+                elapsed_ms: 0,
+                live_transforms: None,
+                catalog_snapshot: None,
+                latest_instance_profile: None,
+            },
+            rx,
+        });
+        app.poll_nest3d_task(&ctx);
+        assert!(app.nest3d_task.is_none());
+        assert_eq!(app.job.instances[0].transform, original_tf);
+        assert!(
+            app.status.contains("3D Nest error:") && app.status.contains("unexpectedly"),
+            "unexpected disconnect status: {}",
+            app.status
+        );
+
+        // 2. Worker panic is caught by catch_unwind and surfaced in status.
+        let initial_progress = nestcraft_core::nest3d::Nest3dProgress {
+            phase: nestcraft_core::nest3d::Nest3dPhase::Compacting,
+            label: "Compacting".to_owned(),
+            done: 0,
+            total: 1,
+            best_max_z_mm: 20.0,
+            best_density_pct: 5.0,
+            best_placed: 1,
+            best_overflow: 0,
+            generation: 0,
+            elapsed_ms: 0,
+            live_transforms: None,
+            catalog_snapshot: None,
+            latest_instance_profile: None,
+        };
+        app.spawn_nest3d_task(&ctx, initial_progress, "running...", |_, _, _, _, _, _, _| {
+            panic!("boom in settle");
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.nest3d_task.is_some() && std::time::Instant::now() < deadline {
+            app.poll_nest3d_task(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.nest3d_task.is_none());
+        assert_eq!(app.job.instances[0].transform, original_tf);
+        assert!(
+            app.status.contains("worker panic: boom in settle"),
+            "unexpected panic status: {}",
+            app.status
+        );
+    }
+
+    #[test]
     fn nested_parts_are_deselected_while_overflow_stays_selected() {
         let mut app = NestCraftApp::new();
         app.add_sample_part();
