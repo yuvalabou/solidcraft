@@ -549,12 +549,19 @@ impl NestCraftApp {
         }
 
         let t = Tokens::get();
-        let y_offset = if self.thin_wall_warnings.is_empty() { 52.0 } else { 96.0 };
+        let screen = ctx.content_rect();
+        let offset = match self.viewport_rect {
+            Some(vp) if vp.width() > 0.0 && vp.height() > 0.0 => [
+                (vp.left() + 12.0) - screen.left(),
+                (vp.bottom() - 10.0) - screen.bottom(),
+            ],
+            _ => [12.0, -40.0],
+        };
         let mut reopen = false;
         let mut dismiss = false;
 
         egui::Area::new(egui::Id::NULL.with("sls_quote_search_scan_banner"))
-            .anchor(egui::Align2::CENTER_TOP, [0.0, y_offset])
+            .anchor(egui::Align2::LEFT_BOTTOM, offset)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::NONE

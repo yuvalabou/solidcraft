@@ -55,6 +55,7 @@ impl NestCraftApp {
         let central = Container::new(ctx, Surface::Viewport).central();
         central.show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();
+            self.viewport_rect = Some(rect);
             self.viewport_aspect = f64::from(rect.width() / rect.height().max(1.0));
             let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
 
