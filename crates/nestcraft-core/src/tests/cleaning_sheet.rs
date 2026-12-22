@@ -75,7 +75,7 @@ fn collect_groups_identical_parts_and_respects_scope() {
     assert_eq!(sheet_sel.items[0].name, "Housing");
     assert_eq!(sheet_sel.items[1].name, "Clip");
 
-    // AllVisible + grouped: id1 & id4 share (part_id, group, color=None), id2 has red color
+    // AllVisible + grouped: viewport color does not split identical parts (id1, id2, id4 group together)
     let sheet_all = CleaningSheet::collect(
         &job,
         &selected,
@@ -88,9 +88,10 @@ fn collect_groups_identical_parts_and_respects_scope() {
     );
     assert_eq!(sheet_all.job_title, "Untitled Bed");
     assert_eq!(sheet_all.total_instances, 4);
-    assert_eq!(sheet_all.items.len(), 3);
-    assert_eq!(sheet_all.items[0].qty, 2);
+    assert_eq!(sheet_all.items.len(), 2);
+    assert_eq!(sheet_all.items[0].qty, 3);
     assert_eq!(sheet_all.items[0].name, "Clip");
+    assert_eq!(sheet_all.items[0].color_rgb, None);
 
     // InsideMachine excludes id4 (oob)
     let sheet_in = CleaningSheet::collect(

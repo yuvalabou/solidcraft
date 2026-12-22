@@ -131,7 +131,7 @@ pub struct CleaningSheet {
     pub config: CleaningSheetConfig,
 }
 
-type GroupKey = (PartId, Option<GroupId>, Option<[u8; 3]>);
+type GroupKey = (PartId, Option<GroupId>);
 
 impl CleaningSheet {
     /// Collect and sort matching parts from `job` according to `config`.
@@ -211,7 +211,7 @@ impl CleaningSheet {
             total_instances += 1;
 
             if config.group_identical {
-                let key: GroupKey = (inst.part_id, inst.group_id, inst.color);
+                let key: GroupKey = (inst.part_id, inst.group_id);
                 if let Some(&idx) = grouped_index
                     .get(&key)
                     .and_then(|indices| indices.iter().find(|&&i| item_quotings[i] == *eff_quoting))
@@ -219,6 +219,9 @@ impl CleaningSheet {
                     if let Some(existing) = items.get_mut(idx) {
                         existing.qty += 1;
                         existing.instance_ids.push(inst.id);
+                        if existing.color_rgb != inst.color {
+                            existing.color_rgb = None;
+                        }
                     }
                     continue;
                 }
