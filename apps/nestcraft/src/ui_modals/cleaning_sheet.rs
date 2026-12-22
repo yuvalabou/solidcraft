@@ -104,7 +104,7 @@ impl NestCraftApp {
 
             ui.add_space(4.0);
             egui::CollapsingHeader::new("Bed & Quote Info")
-                .default_open(false)
+                .default_open(true)
                 .show(ui, |ui| {
                     egui::Grid::new("cs_bed_metadata_grid")
                         .num_columns(2)

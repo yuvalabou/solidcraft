@@ -165,3 +165,47 @@ fn small_part_hint_omitted_when_any_dimension_reaches_25mm() {
     let html = sheet.to_html();
     assert!(!html.contains("Small part (&lt;25 mm)"));
 }
+
+#[test]
+fn to_html_renders_large_job_info_banner_with_machine_material_order_and_customer() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    job.metadata.order_number = "ORD-9021".to_owned();
+    job.metadata.customer = "Acme <Robotics>".to_owned();
+    let pid = job.add_part("Cover", box_mesh(40.0, 30.0, 10.0));
+    let tr = transform_from_translation_euler_deg([10.0, 10.0, 0.0], [0.0, 0.0, 0.0]);
+    let id1 = job.add_instance(pid, tr).expect("id1");
+    let selected = HashSet::from([id1]);
+
+    let html = CleaningSheet::collect(
+        &job,
+        &selected,
+        "Shop Bed".to_owned(),
+        CleaningSheetConfig::default(),
+    )
+    .to_html();
+    assert!(html.contains("job-banner"));
+    assert!(html.contains("font-size: 18pt"));
+    assert!(html.contains("Machine"));
+    assert!(html.contains("Material"));
+    assert!(html.contains("Order #"));
+    assert!(html.contains("Customer"));
+    assert!(html.contains("Formiga P110"));
+    assert!(!html.contains("200&times;250&times;330 mm"));
+    assert!(html.contains("ORD-9021"));
+    assert!(html.contains("Acme &lt;Robotics&gt;"));
+
+    // Blank order/customer still render write-in slots so shop staff can fill them by hand.
+    let mut blank_job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid2 = blank_job.add_part("Cover", box_mesh(40.0, 30.0, 10.0));
+    let id2 = blank_job.add_instance(pid2, tr).expect("id2");
+    let blank_html = CleaningSheet::collect(
+        &blank_job,
+        &HashSet::from([id2]),
+        "Blank Bed".to_owned(),
+        CleaningSheetConfig::default(),
+    )
+    .to_html();
+    assert!(blank_html.contains("job-blank"));
+    assert!(blank_html.contains("Order #"));
+    assert!(blank_html.contains("Customer"));
+}

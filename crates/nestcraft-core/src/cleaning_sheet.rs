@@ -292,29 +292,29 @@ impl CleaningSheet {
         let show_vol = self.config.show_volume;
         let is_dual = self.config.view_mode == CleaningSheetViewMode::DualIsoAndOpposite;
 
-        let mut extra_meta_parts = Vec::new();
-        if !self.metadata.order_number.trim().is_empty() {
-            extra_meta_parts.push(format!(
-                "Order #: <strong>{}</strong>",
+        let order_html = if self.metadata.order_number.trim().is_empty() {
+            "<span class=\"job-blank\" aria-label=\"Order number\"></span>".to_owned()
+        } else {
+            format!(
+                "<span dir=\"auto\">{}</span>",
                 escape_xml(self.metadata.order_number.trim())
-            ));
-        }
-        if !self.metadata.customer.trim().is_empty() {
-            extra_meta_parts.push(format!(
-                "Customer: <strong>{}</strong>",
+            )
+        };
+        let customer_html = if self.metadata.customer.trim().is_empty() {
+            "<span class=\"job-blank\" aria-label=\"Customer\"></span>".to_owned()
+        } else {
+            format!(
+                "<span dir=\"auto\">{}</span>",
                 escape_xml(self.metadata.customer.trim())
-            ));
-        }
-        if !self.metadata.notes.trim().is_empty() {
-            extra_meta_parts.push(format!(
-                "Notes: {}",
-                escape_xml(self.metadata.notes.trim())
-            ));
-        }
-        let extra_meta_html = if extra_meta_parts.is_empty() {
+            )
+        };
+        let notes_banner_html = if self.metadata.notes.trim().is_empty() {
             String::new()
         } else {
-            format!("<div class=\"sheet-meta\" style=\"margin-top:2px;\">{}</div>", extra_meta_parts.join(" &nbsp;|&nbsp; "))
+            format!(
+                "<div class=\"job-notes\"><span class=\"job-notes-label\">Notes:</span> <span dir=\"auto\">{}</span></div>",
+                escape_xml(self.metadata.notes.trim())
+            )
         };
         let operator_html = if self.metadata.prepared_by.trim().is_empty() {
             "<span class=\"write-line\"></span>".to_owned()
@@ -558,26 +558,86 @@ impl CleaningSheet {
     border-bottom: 2px solid #111827;\n\
   }}\n\
   .sheet-title {{\n\
-    margin: 0 0 3px 0;\n\
-    font-size: 15pt;\n\
-    font-weight: 700;\n\
-    letter-spacing: -0.01em;\n\
+    margin: 0 0 2px 0;\n\
+    font-size: 19pt;\n\
+    font-weight: 800;\n\
+    letter-spacing: -0.015em;\n\
   }}\n\
   .sheet-meta {{\n\
-    font-size: 9pt;\n\
-    color: #374151;\n\
+    font-size: 11pt;\n\
+    color: #1f2937;\n\
+    font-weight: 600;\n\
   }}\n\
   .sheet-signoff {{\n\
     text-align: right;\n\
-    font-size: 8.5pt;\n\
-    color: #374151;\n\
+    font-size: 10.5pt;\n\
+    color: #1f2937;\n\
     white-space: nowrap;\n\
   }}\n\
   .write-line {{\n\
     display: inline-block;\n\
-    min-width: 34mm;\n\
-    border-bottom: 1px solid #6b7280;\n\
+    min-width: 38mm;\n\
+    border-bottom: 1.5px solid #334155;\n\
     margin-left: 4px;\n\
+  }}\n\
+  .job-banner {{\n\
+    display: grid;\n\
+    grid-template-columns: repeat(2, minmax(0, 1fr));\n\
+    border: 2px solid #0f172a;\n\
+    border-radius: 6px;\n\
+    overflow: hidden;\n\
+    margin-bottom: 10px;\n\
+    background: #ffffff;\n\
+  }}\n\
+  .job-cell {{\n\
+    padding: 8px 12px 10px;\n\
+    border-right: 1.5px solid #cbd5e1;\n\
+    border-bottom: 1.5px solid #cbd5e1;\n\
+    min-width: 0;\n\
+  }}\n\
+  .job-cell:nth-child(2n) {{\n\
+    border-right: none;\n\
+  }}\n\
+  .job-cell:nth-last-child(-n+2) {{\n\
+    border-bottom: none;\n\
+  }}\n\
+  .job-label {{\n\
+    font-size: 9.5pt;\n\
+    font-weight: 700;\n\
+    text-transform: uppercase;\n\
+    letter-spacing: 0.06em;\n\
+    color: #475569;\n\
+    margin-bottom: 2px;\n\
+  }}\n\
+  .job-value {{\n\
+    font-size: 18pt;\n\
+    font-weight: 800;\n\
+    line-height: 1.15;\n\
+    color: #0f172a;\n\
+    word-break: break-word;\n\
+  }}\n\
+  .job-blank {{\n\
+    display: block;\n\
+    min-height: 22px;\n\
+    border-bottom: 1.5px solid #94a3b8;\n\
+    margin-top: 4px;\n\
+  }}\n\
+  .job-notes {{\n\
+    margin: -4px 0 10px;\n\
+    padding: 6px 10px;\n\
+    border: 1.5px solid #94a3b8;\n\
+    border-radius: 5px;\n\
+    background: #f8fafc;\n\
+    font-size: 11pt;\n\
+    color: #0f172a;\n\
+  }}\n\
+  .job-notes-label {{\n\
+    font-weight: 700;\n\
+    text-transform: uppercase;\n\
+    font-size: 9.5pt;\n\
+    letter-spacing: 0.04em;\n\
+    color: #334155;\n\
+    margin-right: 4px;\n\
   }}\n\
   table.parts-table {{\n\
     width: 100%;\n\
@@ -793,18 +853,32 @@ impl CleaningSheet {
     <header class=\"sheet-header\">\n\
       <div>\n\
         <h1 class=\"sheet-title\">Cleaning Sheet &mdash; {title}</h1>\n\
-        <div class=\"sheet-meta\">\n\
-          Machine: <strong>{machine}</strong> ({mx:.0}&times;{my:.0}&times;{mz:.0} mm) &nbsp;|&nbsp;\n\
-          Material: <strong>{material}</strong> &nbsp;|&nbsp;\n\
-          <strong>{count_summary}</strong>\n\
-        </div>\n\
-        {extra_meta_html}\n\
+        <div class=\"sheet-meta\">{count_summary}</div>\n\
       </div>\n\
       <div class=\"sheet-signoff\">\n\
         <div>Operator: {operator_html}</div>\n\
         <div style=\"margin-top:4px;\">Date / Batch: <span class=\"write-line\"></span></div>\n\
       </div>\n\
     </header>\n\
+    <section class=\"job-banner\" aria-label=\"Job Summary\">\n\
+      <div class=\"job-cell\">\n\
+        <div class=\"job-label\">Machine</div>\n\
+        <div class=\"job-value\">{machine}</div>\n\
+      </div>\n\
+      <div class=\"job-cell\">\n\
+        <div class=\"job-label\">Material</div>\n\
+        <div class=\"job-value\">{material}</div>\n\
+      </div>\n\
+      <div class=\"job-cell\">\n\
+        <div class=\"job-label\">Order #</div>\n\
+        <div class=\"job-value\">{order_html}</div>\n\
+      </div>\n\
+      <div class=\"job-cell\">\n\
+        <div class=\"job-label\">Customer</div>\n\
+        <div class=\"job-value\">{customer_html}</div>\n\
+      </div>\n\
+    </section>\n\
+    {notes_banner_html}\n\
     {empty_notice}\n\
     <table class=\"parts-table\">\n\
       <thead>\n\
@@ -868,12 +942,11 @@ impl CleaningSheet {
             initial_layout_json = if initial_layout == "table" { "'table'" } else { "'grid-3'" },
             initial_orient_json = if initial_orient == "landscape" { "'landscape'" } else { "'portrait'" },
             machine = escape_xml(&self.machine_name),
-            mx = self.machine_size_mm[0],
-            my = self.machine_size_mm[1],
-            mz = self.machine_size_mm[2],
             material = escape_xml(&self.material_name),
             count_summary = count_summary,
-            extra_meta_html = extra_meta_html,
+            order_html = order_html,
+            customer_html = customer_html,
+            notes_banner_html = notes_banner_html,
             operator_html = operator_html,
             empty_notice = empty_notice,
             dims_th = dims_th,

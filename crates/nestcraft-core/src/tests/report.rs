@@ -561,7 +561,8 @@ fn bed_metadata_roundtrips_nestc_and_flows_to_report_outputs() {
     );
     let cs_html = cs.to_html();
     assert!(cs_html.contains("Bed-04 / PA2200"));
-    assert!(cs_html.contains("Order #: <strong>ORD-1042</strong>"));
+    assert!(cs_html.contains("Order #"));
+    assert!(cs_html.contains("ORD-1042"));
     assert!(!cs_html.contains("Quote #:"));
     assert!(cs_html.contains("Acme Robotics"));
     assert!(cs_html.contains("Alex"));
