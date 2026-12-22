@@ -193,6 +193,59 @@ fn micro_rotation_tilt_cap_clamps_within_max_tilt_deg() {
 }
 
 #[test]
+fn cap_z_only_locks_xy_tilt_even_with_micro_rotations_enabled() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    job.clearance_mm = 1.5;
+    let tall = box_mesh([-5.0, -5.0, 0.0], [5.0, 5.0, 30.0]);
+    let pid = job.add_part("Tall", tall);
+    let id = job
+        .add_instance(pid, transform_from_translation_euler_deg([40.0, 40.0, 20.0], [0.0, 0.0, 0.0]))
+        .expect("tall");
+    // Place off-balance over a locked step edge so gravity tries to tip it in X/Y.
+    let step_pid = job.add_part("Step", box_mesh([0.0, 0.0, 0.0], [30.0, 30.0, 12.0]));
+    let base_id = job
+        .add_instance(
+            step_pid,
+            transform_from_translation_euler_deg([13.0, 25.0, 0.0], [0.0, 0.0, 0.0]),
+        )
+        .expect("step");
+    inst_mut(&mut job, base_id).expect("step").locked = true;
+    inst_mut(&mut job, id).expect("tall").constraint = RotationConstraint::Free;
+
+    let max_tilt = 8.0_f32;
+    let cfg = GravitySettleConfig {
+        min_distance_mm: 1.5,
+        allow_micro_rotations: true,
+        max_tilt_deg: max_tilt,
+        max_steps: 180,
+        ..GravitySettleConfig::default()
+    };
+    let _ = gravity_settle_with_orientation_freedom(
+        &mut job,
+        &cfg,
+        OrientationFreedom::CapZOnly,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("settle");
+
+    let rot = rotation_from_transform(&inst_ref(&job, id).expect("tall").transform);
+    assert!(
+        (rot[2][2] - 1.0).abs() < 1e-4,
+        "CapZOnly must keep local Z upright (no X/Y tilt), got {rot:?}"
+    );
+    let q_after = mat3_to_quat(rot);
+    let yaw_deg = Quat::IDENTITY.angle_between(q_after).to_degrees();
+    assert!(
+        yaw_deg <= max_tilt + 0.5,
+        "Z micro-yaw {yaw_deg} deg exceeded cap {max_tilt} deg"
+    );
+}
+
+#[test]
 fn fixed_and_no_build_zone_obstacles_are_respected() {
     let mut job = BuildJob::new(MachineProfile::FormigaP110);
     job.clearance_mm = 2.0;

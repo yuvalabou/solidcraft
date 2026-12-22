@@ -52,6 +52,8 @@ pub enum ClearanceMode {
 pub enum OrientationFreedom {
     #[default]
     RespectPartConstraints,
+    /// Respect per-part locks while capping `Free` parts to Z-axis yaw only (locks X/Y tilt).
+    CapZOnly,
     ForceFixed,
     ForceZOnly,
     ForceFree,
@@ -208,12 +210,20 @@ impl Nest3dConfig {
     }
 
     /// Resolve Stage 3 physics orientation freedom from `respect_part_constraints` and XY/Z sliders.
+    ///
+    /// When `xy_rotation_step` is `0°` or `180°`, X/Y tilt is always locked during gravity settling
+    /// to avoid layer stair-stepping, while Z-axis micro-yaw remains allowed if `z_rotation_step != 0°`.
     pub fn effective_orientation_freedom(&self) -> OrientationFreedom {
-        match (self.respect_part_constraints, self.xy_rotation_step, self.z_rotation_step) {
-            (_, XyRotationStep::Locked0, ZRotationStep::Locked0) => OrientationFreedom::ForceFixed,
-            (false, XyRotationStep::Locked0, _) => OrientationFreedom::ForceZOnly,
-            (false, _, _) => OrientationFreedom::ForceFree,
-            (true, _, _) => OrientationFreedom::RespectPartConstraints,
+        let xy_tilt_locked = matches!(
+            self.xy_rotation_step,
+            XyRotationStep::Locked0 | XyRotationStep::Deg180
+        );
+        match (self.respect_part_constraints, xy_tilt_locked, self.z_rotation_step) {
+            (_, true, ZRotationStep::Locked0) => OrientationFreedom::ForceFixed,
+            (false, true, _) => OrientationFreedom::ForceZOnly,
+            (true, true, _) => OrientationFreedom::CapZOnly,
+            (false, false, _) => OrientationFreedom::ForceFree,
+            (true, false, _) => OrientationFreedom::RespectPartConstraints,
         }
     }
 

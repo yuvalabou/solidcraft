@@ -377,16 +377,46 @@ impl NestCraftApp {
                                     &mut self.nest3d_config.gravity_settle_after,
                                 );
                                 if self.nest3d_config.gravity_settle_after {
-                                    super::optional_drag_row(
-                                        ui,
-                                        "Micro-Tilt",
-                                        "Enable",
-                                        &mut self.nest3d_config.allow_micro_rotations,
-                                        &mut self.nest3d_config.max_tilt_deg,
-                                        0.0..=15.0,
-                                        0.5,
-                                        "°",
+                                    let xy_tilt_locked = matches!(
+                                        self.nest3d_config.xy_rotation_step,
+                                        XyRotationStep::Locked0 | XyRotationStep::Deg180
                                     );
+                                    let z_locked = self.nest3d_config.z_rotation_step
+                                        == ZRotationStep::Locked0;
+                                    let (micro_label, micro_tip) = if xy_tilt_locked && z_locked {
+                                        (
+                                            "Micro-Tilt",
+                                            "Rotation is locked by both XY and Z sliders (0°/180° XY, 0° Z)",
+                                        )
+                                    } else if xy_tilt_locked {
+                                        (
+                                            "Micro-Yaw (Z)",
+                                            "X/Y tilt is locked to avoid stair-stepping (XY is 0° or 180°); micro-rotation applies to Z-axis yaw only",
+                                        )
+                                    } else {
+                                        (
+                                            "Micro-Tilt",
+                                            "Allow small X/Y/Z micro-rotations during gravity settling",
+                                        )
+                                    };
+                                    ui.add_enabled_ui(!(xy_tilt_locked && z_locked), |ui| {
+                                        solidcraft_ui_kit::with_row_label_tooltip(
+                                            ui,
+                                            micro_tip,
+                                            |ui| {
+                                                super::optional_drag_row(
+                                                    ui,
+                                                    micro_label,
+                                                    "Enable",
+                                                    &mut self.nest3d_config.allow_micro_rotations,
+                                                    &mut self.nest3d_config.max_tilt_deg,
+                                                    0.0..=15.0,
+                                                    0.5,
+                                                    "°",
+                                                );
+                                            },
+                                        );
+                                    });
                                 }
                                 super::dense_segmented_enum_row(
                                     ui,

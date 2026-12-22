@@ -370,6 +370,10 @@ fn effective_constraint_for_orientation_freedom(
 ) -> RotationConstraint {
     match freedom {
         OrientationFreedom::RespectPartConstraints => inst_constraint,
+        OrientationFreedom::CapZOnly => match inst_constraint {
+            RotationConstraint::Fixed => RotationConstraint::Fixed,
+            RotationConstraint::ZOnly | RotationConstraint::Free => RotationConstraint::ZOnly,
+        },
         OrientationFreedom::ForceFixed => RotationConstraint::Fixed,
         OrientationFreedom::ForceZOnly => RotationConstraint::ZOnly,
         OrientationFreedom::ForceFree => RotationConstraint::Free,
@@ -1044,7 +1048,10 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
         let eff_constraint = effective_constraint_for_orientation_freedom(inst.constraint, freedom);
         let (locked_axes, clamp_tilt) = match eff_constraint {
             RotationConstraint::Fixed => (LockedAxes::ROTATION_LOCKED, false),
-            RotationConstraint::ZOnly => (LockedAxes::ROTATION_LOCKED_X | LockedAxes::ROTATION_LOCKED_Y, false),
+            RotationConstraint::ZOnly => (
+                LockedAxes::ROTATION_LOCKED_X | LockedAxes::ROTATION_LOCKED_Y,
+                cfg.allow_micro_rotations,
+            ),
             RotationConstraint::Free => {
                 if cfg.allow_micro_rotations {
                     (LockedAxes::empty(), true)

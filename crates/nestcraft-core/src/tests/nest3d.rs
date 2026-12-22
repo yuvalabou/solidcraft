@@ -407,6 +407,34 @@ fn xy_and_z_zero_deg_sliders_lock_rotation_without_fixed_mode() {
 }
 
 #[test]
+fn effective_orientation_freedom_locks_xy_tilt_for_0_and_180_xy_step() {
+    let mut cfg = Nest3dConfig::default();
+    for xy in [XyRotationStep::Locked0, XyRotationStep::Deg180] {
+        cfg.xy_rotation_step = xy;
+        cfg.z_rotation_step = ZRotationStep::Deg45;
+
+        cfg.respect_part_constraints = true;
+        assert_eq!(cfg.effective_orientation_freedom(), OrientationFreedom::CapZOnly);
+
+        cfg.respect_part_constraints = false;
+        assert_eq!(cfg.effective_orientation_freedom(), OrientationFreedom::ForceZOnly);
+
+        cfg.z_rotation_step = ZRotationStep::Locked0;
+        assert_eq!(cfg.effective_orientation_freedom(), OrientationFreedom::ForceFixed);
+    }
+
+    cfg.xy_rotation_step = XyRotationStep::Deg90;
+    cfg.z_rotation_step = ZRotationStep::Deg45;
+    cfg.respect_part_constraints = true;
+    assert_eq!(
+        cfg.effective_orientation_freedom(),
+        OrientationFreedom::RespectPartConstraints
+    );
+    cfg.respect_part_constraints = false;
+    assert_eq!(cfg.effective_orientation_freedom(), OrientationFreedom::ForceFree);
+}
+
+#[test]
 fn blbf_portfolios_defaults_to_one_clamps_and_controls_stage1_count() {
     let mut job = BuildJob::new(MachineProfile::custom("PortfolioTray", [100.0, 100.0, 100.0]));
     let pid = job.add_part("Cube", box_mesh([0.0, 0.0, 0.0], [18.0, 18.0, 18.0]));
