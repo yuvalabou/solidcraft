@@ -425,12 +425,14 @@ fn handle_import_parts(mcp: &mut NestCraftMcp, args: &Value) -> Result<Value, St
             let dims = mesh.dimensions();
             let vol_cm3 = mesh.volume_mm3 / 1000.0;
             let (part_id, reused) = mcp.job.add_or_reuse_part(name.clone(), mesh);
+            let part_color = crate::viewport::next_import_color(&mcp.job, part_id);
             let mut inst_ids = Vec::with_capacity(qty);
             for _ in 0..qty {
                 let iid = mcp
                     .job
                     .add_instance_on_floor_next(part_id)
                     .map_err(|e| format!("failed to place instance for `{name}`: {e}"))?;
+                mcp.job.set_instance_color(iid, Some(part_color));
                 inst_ids.push(iid.0);
             }
             imported.push(json!({

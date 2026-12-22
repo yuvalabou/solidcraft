@@ -841,6 +841,10 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         }
         assert!(app.load_task.is_none());
         assert_eq!(app.job.instances.len(), 2);
+        let c0 = app.job.instances[0].color;
+        let c1 = app.job.instances[1].color;
+        assert!(c0.is_some() && c1.is_some(), "imported parts must get colors");
+        assert_ne!(c0, c1, "distinct imported parts must get distinct colors");
         assert!(app.below_zero_import_dialog.is_empty());
         assert!(app.thin_wall_warnings.is_empty());
         let _ = std::fs::remove_dir_all(&dir);

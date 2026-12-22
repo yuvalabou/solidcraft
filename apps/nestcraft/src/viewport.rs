@@ -152,6 +152,120 @@ impl<'a> IdLookup<'a> {
 /// Default RGB color for parts that do not have a custom per-instance color.
 pub const DEFAULT_PART_RGB: [u8; 3] = [170, 200, 255];
 
+/// Curated matte-friendly distinct colors assigned to imported parts in order.
+/// Avoids bright orange/amber (selection highlight) and saturated red (collision/error).
+pub const IMPORT_PART_PALETTE: &[[u8; 3]] = &[
+    [96, 152, 224],  // Steel Blue
+    [88, 186, 134],  // Sage Green
+    [164, 120, 222], // Soft Violet
+    [66, 186, 200],  // Teal Cyan
+    [186, 184, 92],  // Olive Gold
+    [206, 126, 178], // Dusty Rose
+    [118, 198, 102], // Meadow Green
+    [112, 136, 224], // Periwinkle
+    [198, 148, 104], // Warm Sand
+    [92, 170, 178],  // Slate Teal
+    [152, 176, 118], // Moss
+    [146, 138, 204], // Lavender
+];
+
+fn hsv_to_rgb_u8(h_deg: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = if h < 1.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 {
+        (0.0, c, x)
+    } else if h < 4.0 {
+        (0.0, x, c)
+    } else if h < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    [
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Choose a distinct RGB color for an imported `part_id`.
+///
+/// Reuses the color of an existing instance of `part_id` when present so duplicate
+/// geometry shares one color. Otherwise picks the first unused color from
+/// [`IMPORT_PART_PALETTE`], falling back to a golden-angle HSV sequence.
+pub fn next_import_color(job: &BuildJob, part_id: PartId) -> [u8; 3] {
+    if let Some(existing) = job
+        .instances
+        .iter()
+        .find(|i| i.part_id == part_id)
+        .and_then(|i| i.color)
+    {
+        return existing;
+    }
+    let used: HashSet<[u8; 3]> = job.instances.iter().filter_map(|i| i.color).collect();
+    if let Some(&rgb) = IMPORT_PART_PALETTE.iter().find(|c| !used.contains(*c)) {
+        return rgb;
+    }
+    for offset in 0..512 {
+        let step = used.len() + offset;
+        let hue = (step as f32 * 137.508 + 195.0).rem_euclid(360.0);
+        if !(45.0..=340.0).contains(&hue) {
+            continue;
+        }
+        let candidate = hsv_to_rgb_u8(hue, 0.48, 0.84);
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+    }
+    hsv_to_rgb_u8(
+        (used.len() as f32 * 137.508 + 195.0).rem_euclid(360.0),
+        0.48,
+        0.84,
+    )
+}
+
+fn directional_light(dir: [f32; 3], intensity: f32) -> [f32; 16] {
+    [
+        dir[0], dir[1], dir[2], 0.0,
+        intensity, intensity, intensity, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ]
+}
+
+fn ambient_light(intensity: f32) -> [f32; 16] {
+    [
+        0.0, 0.0, 0.0, 4.0,
+        intensity, intensity, intensity, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ]
+}
+
+/// Viewport lighting rig for [`solidcraft_viewport_gpu::view::Frame::product_lights`].
+///
+/// Preserves the three upper studio lights and adds balanced lower fill lights plus subtle
+/// ambient illumination so undersides and overhangs remain clearly readable from below.
+pub fn viewport_lights() -> Vec<[f32; 16]> {
+    vec![
+        // Upper studio lights (matching `crates/viewport-gpu/src/pbr.rs`).
+        directional_light([0.6, 0.0, 0.8], 3.0),
+        directional_light([-0.8, 0.0, 0.6], 1.0),
+        directional_light([0.0, -0.6, 0.8], 1.5),
+        // Bottom fill lights so undersides are clearly lit when orbiting underneath.
+        directional_light([-0.4, 0.45, -0.8], 2.2),
+        directional_light([0.55, -0.45, -0.7], 1.3),
+        // Subtle ambient fill to keep deep creases readable.
+        ambient_light(0.30),
+    ]
+}
+
 /// Item(s) currently being dragged in a separate [`solidcraft_viewport_gpu::view::MovingLayer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DragExclude {

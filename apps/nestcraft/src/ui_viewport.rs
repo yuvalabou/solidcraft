@@ -1192,7 +1192,7 @@ impl NestCraftApp {
             let back = self.camera.back().to_f32();
 
             let cb = ViewportCallback(Frame {
-                product_lights: None,
+                product_lights: Some(viewport::viewport_lights()),
                 product: false,
                 upload_error: None,
                 key: self.scene_key,

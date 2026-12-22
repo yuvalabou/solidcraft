@@ -362,3 +362,49 @@ fn mesh_to_shared_tris_uses_exact_vertex_normals_without_flat_derivatives() {
         }
     }
 }
+
+#[test]
+fn viewport_lights_include_bottom_illumination_and_ambient_fill() {
+    let lights = viewport_lights();
+    assert!(
+        lights.len() <= 21,
+        "product_lights shader buffer holds at most 21 lights"
+    );
+    let has_bottom_dir = lights.iter().any(|l| l[3] == 0.0 && l[2] < -0.5 && l[4] > 0.0);
+    let has_top_dir = lights.iter().any(|l| l[3] == 0.0 && l[2] > 0.5 && l[4] > 0.0);
+    let has_ambient = lights.iter().any(|l| l[3] == 4.0 && l[4] > 0.0);
+    assert!(has_top_dir, "must preserve upper directional lighting");
+    assert!(has_bottom_dir, "must illuminate undersides from -Z");
+    assert!(has_ambient, "must include gentle ambient fill");
+}
+
+#[test]
+fn next_import_color_assigns_distinct_colors_and_reuses_same_part() {
+    let mut job = BuildJob::default();
+    let mesh = Arc::new(
+        TriMesh::from_indexed(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+        )
+        .expect("tet"),
+    );
+
+    let mut seen = HashSet::new();
+    let count = IMPORT_PART_PALETTE.len() + 6;
+    let mut first_pid = None;
+    let mut first_color = None;
+    for i in 0..count {
+        let pid = job.add_part(format!("part_{i}"), Arc::clone(&mesh));
+        let color = next_import_color(&job, pid);
+        assert!(seen.insert(color), "color {color:?} repeated at part {i}");
+        let iid = job.add_instance(pid, IDENTITY_TRANSFORM).expect("inst");
+        job.set_instance_color(iid, Some(color));
+        if i == 0 {
+            first_pid = Some(pid);
+            first_color = Some(color);
+        }
+    }
+
+    let reused = next_import_color(&job, first_pid.expect("first pid"));
+    assert_eq!(Some(reused), first_color, "existing part_id should reuse its color");
+}

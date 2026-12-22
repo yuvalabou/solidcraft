@@ -1665,8 +1665,10 @@ impl NestCraftApp {
                                     if created || !self.scene_cache.parts.contains_key(&pid) {
                                         self.scene_cache.parts.insert(pid, shared_tris);
                                     }
+                                    let part_color = viewport::next_import_color(&self.job, pid);
                                     let staging_x = self.staging_max_x();
                                     if let Ok(iid) = self.job.add_instance(pid, IDENTITY_TRANSFORM) {
+                                        self.job.set_instance_color(iid, Some(part_color));
                                         if let Some(max_x) = staging_x {
                                             self.place_in_staging(iid, max_x);
                                         }
@@ -1704,11 +1706,13 @@ impl NestCraftApp {
                                         if created || !self.scene_cache.parts.contains_key(&pid) {
                                             self.scene_cache.parts.insert(pid, shared_tris);
                                         }
+                                        let part_color = viewport::next_import_color(&self.job, pid);
                                         let mut tf = item.transform;
                                         if let Some(dx) = staging_dx {
                                             tf[0][3] += dx;
                                         }
                                         if let Ok(iid) = self.job.add_instance(pid, tf) {
+                                            self.job.set_instance_color(iid, Some(part_color));
                                             if let Some(min_z) = self.job.instance_min_z(iid)
                                                 && min_z < -1e-4
                                             {
