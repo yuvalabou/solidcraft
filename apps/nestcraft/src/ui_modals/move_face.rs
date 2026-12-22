@@ -75,27 +75,10 @@ impl Default for MoveFaceUiState {
 impl NestCraftApp {
     /// Open Move Face studio for the primary selected instance (or first visible instance).
     pub(crate) fn open_move_face_dialog(&mut self) {
-        let target_id = self
-            .ordered_selected_ids()
-            .into_iter()
-            .next()
-            .or_else(|| {
-                self.job
-                    .instances
-                    .iter()
-                    .find(|i| self.job.is_instance_visible(i))
-                    .map(|i| i.id)
-            });
-        let Some(iid) = target_id else {
-            self.status = "Select or import a part before opening Move Face.".to_owned();
+        let Some((inst, proto)) = self.pick_studio_target("Move Face") else {
             return;
         };
-        let Some(inst) = self.job.instance(iid).cloned() else {
-            return;
-        };
-        let Some(proto) = self.job.part(inst.part_id).cloned() else {
-            return;
-        };
+        let iid = inst.id;
 
         self.enter_isolated_studio();
         let wb = proto.mesh.world_bounds(&inst.transform);
@@ -334,24 +317,11 @@ impl NestCraftApp {
         if !self.move_face_ui.open {
             return;
         }
-        let Some(iid) = self.move_face_ui.target_instance_id else {
-            self.close_active_studio();
+        let Some((inst, proto, shared_count)) =
+            self.active_studio_target(self.move_face_ui.target_instance_id)
+        else {
             return;
         };
-        let Some(inst) = self.job.instance(iid).cloned() else {
-            self.close_active_studio();
-            return;
-        };
-        let Some(proto) = self.job.part(inst.part_id).cloned() else {
-            self.close_active_studio();
-            return;
-        };
-        let shared_count = self
-            .job
-            .instances
-            .iter()
-            .filter(|i| i.part_id == inst.part_id)
-            .count();
 
         let mut open = self.move_face_ui.open;
         let mut do_apply = false;

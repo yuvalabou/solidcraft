@@ -4,7 +4,11 @@
 use super::*;
 
 impl NestCraftApp {
-    pub(crate) fn orient_selected_to_min_bbox(&mut self) {
+    fn reorient_selected(
+        &mut self,
+        status_msg: impl FnOnce(usize) -> String,
+        rot_for: impl Fn(&nestcraft_core::model::PartInstance, &nestcraft_core::model::PartPrototype) -> [[f32; 3]; 3],
+    ) {
         let ids: Vec<InstanceId> = self
             .ordered_selected_ids()
             .into_iter()
@@ -34,7 +38,7 @@ impl NestCraftApp {
             let old_cy = 0.5 * (old_wb[0][1] + old_wb[1][1]);
             let old_min_z = old_wb[0][2];
 
-            let rot = nestcraft_core::voxel::min_bbox_orientation(&proto.mesh);
+            let rot = rot_for(inst, &proto);
             let mut tf = [
                 [rot[0][0], rot[0][1], rot[0][2], 0.0],
                 [rot[1][0], rot[1][1], rot[1][2], 0.0],
@@ -57,71 +61,35 @@ impl NestCraftApp {
         }
         if changed > 0 {
             self.mark_dirty();
-            self.status = format!("Oriented {changed} part(s) to minimum bounding box");
+            self.status = status_msg(changed);
         }
     }
 
+    pub(crate) fn orient_selected_to_min_bbox(&mut self) {
+        self.reorient_selected(
+            |n| format!("Oriented {n} part(s) to minimum bounding box"),
+            |_inst, proto| nestcraft_core::voxel::min_bbox_orientation(&proto.mesh),
+        );
+    }
+
     pub(crate) fn reset_selected_orientation(&mut self) {
-        let ids: Vec<InstanceId> = self
-            .ordered_selected_ids()
-            .into_iter()
-            .filter(|&iid| {
-                self.job.instance(iid).is_some_and(|i| {
-                    !i.locked && i.constraint != nestcraft_core::model::RotationConstraint::Fixed
-                })
-            })
-            .collect();
-        if ids.is_empty() {
-            if !self.selected_set.is_empty() {
-                self.status = "Selected part(s) have Fixed rotation or locked placement".to_owned();
-            }
-            return;
-        }
-        self.push_undo();
-        let mut changed = 0usize;
-        for iid in ids {
-            let Some(inst) = self.job.instance(iid) else {
-                continue;
-            };
-            let Some(proto) = self.job.part(inst.part_id).cloned() else {
-                continue;
-            };
-            let old_wb = inst.mesh_world_bounds(&proto.mesh);
-            let old_cx = 0.5 * (old_wb[0][0] + old_wb[1][0]);
-            let old_cy = 0.5 * (old_wb[0][1] + old_wb[1][1]);
-            let old_min_z = old_wb[0][2];
-
-            let col_len = |c: usize| -> f32 {
-                let len = (inst.transform[0][c].powi(2)
-                    + inst.transform[1][c].powi(2)
-                    + inst.transform[2][c].powi(2))
-                .sqrt();
-                if len.is_finite() && len > 1e-6 { len } else { 1.0 }
-            };
-            let mut tf = [
-                [col_len(0), 0.0, 0.0, 0.0],
-                [0.0, col_len(1), 0.0, 0.0],
-                [0.0, 0.0, col_len(2), 0.0],
-            ];
-            let mut dummy = inst.clone();
-            dummy.transform = tf;
-            let new_wb = dummy.mesh_world_bounds(&proto.mesh);
-            let new_cx = 0.5 * (new_wb[0][0] + new_wb[1][0]);
-            let new_cy = 0.5 * (new_wb[0][1] + new_wb[1][1]);
-            tf[0][3] = old_cx - new_cx;
-            tf[1][3] = old_cy - new_cy;
-            tf[2][3] = old_min_z - new_wb[0][2];
-
-            if let Some(inst_mut) = self.job.instances.iter_mut().find(|i| i.id == iid) {
-                inst_mut.transform = tf;
-                self.euler_edit.insert(iid, inst_mut.euler_deg());
-                changed += 1;
-            }
-        }
-        if changed > 0 {
-            self.mark_dirty();
-            self.status = format!("Reset orientation for {changed} part(s)");
-        }
+        self.reorient_selected(
+            |n| format!("Reset orientation for {n} part(s)"),
+            |inst, _proto| {
+                let col_len = |c: usize| -> f32 {
+                    let len = (inst.transform[0][c].powi(2)
+                        + inst.transform[1][c].powi(2)
+                        + inst.transform[2][c].powi(2))
+                    .sqrt();
+                    if len.is_finite() && len > 1e-6 { len } else { 1.0 }
+                };
+                [
+                    [col_len(0), 0.0, 0.0],
+                    [0.0, col_len(1), 0.0],
+                    [0.0, 0.0, col_len(2)],
+                ]
+            },
+        );
     }
 
     pub(crate) fn split_part_shells(&mut self, part_id: PartId) {
@@ -305,6 +273,51 @@ impl NestCraftApp {
         }
         self.clear_align_face_mode();
         self.mark_dirty();
+    }
+
+    pub(crate) fn pick_studio_target(
+        &mut self,
+        tool_name: &str,
+    ) -> Option<(nestcraft_core::model::PartInstance, nestcraft_core::model::PartPrototype)> {
+        let target_id = self.ordered_selected_ids().into_iter().next().or_else(|| {
+            self.job
+                .instances
+                .iter()
+                .find(|i| self.job.is_instance_visible(i))
+                .map(|i| i.id)
+        });
+        let Some(iid) = target_id else {
+            self.status = format!("Select or import a part before opening {tool_name}.");
+            return None;
+        };
+        let inst = self.job.instance(iid).cloned()?;
+        let proto = self.job.part(inst.part_id).cloned()?;
+        Some((inst, proto))
+    }
+
+    pub(crate) fn active_studio_target(
+        &mut self,
+        target_id: Option<InstanceId>,
+    ) -> Option<(nestcraft_core::model::PartInstance, nestcraft_core::model::PartPrototype, usize)> {
+        let Some(iid) = target_id else {
+            self.close_active_studio();
+            return None;
+        };
+        let Some(inst) = self.job.instance(iid).cloned() else {
+            self.close_active_studio();
+            return None;
+        };
+        let Some(proto) = self.job.part(inst.part_id).cloned() else {
+            self.close_active_studio();
+            return None;
+        };
+        let shared_count = self
+            .job
+            .instances
+            .iter()
+            .filter(|i| i.part_id == inst.part_id)
+            .count();
+        Some((inst, proto, shared_count))
     }
 
     pub(crate) fn open_error_inspection(&mut self, part_id: PartId, instance_id: Option<InstanceId>) {
@@ -854,12 +867,12 @@ impl NestCraftApp {
         }
     }
 
-    pub(crate) fn apply_move_selection(&mut self, absolute: bool, xyz: [f32; 3]) {
+    fn unlocked_transform_ids(&mut self) -> Vec<InstanceId> {
         if self.selected_set.is_empty() {
-            return;
+            return Vec::new();
         }
-        let transform_set = self.effective_transform_ids();
-        let ids: Vec<InstanceId> = transform_set
+        let ids: Vec<InstanceId> = self
+            .effective_transform_ids()
             .iter()
             .copied()
             .filter(|id| {
@@ -872,6 +885,13 @@ impl NestCraftApp {
             .collect();
         if ids.is_empty() {
             self.status = "Selected part(s) are locked".to_owned();
+        }
+        ids
+    }
+
+    pub(crate) fn apply_move_selection(&mut self, absolute: bool, xyz: [f32; 3]) {
+        let ids = self.unlocked_transform_ids();
+        if ids.is_empty() {
             return;
         }
         let delta = if absolute {
@@ -1431,23 +1451,8 @@ impl NestCraftApp {
     }
 
     pub(crate) fn nudge_selected(&mut self, delta: [f32; 3]) {
-        if self.selected_set.is_empty() {
-            return;
-        }
-        let transform_set = self.effective_transform_ids();
-        let ids: Vec<InstanceId> = transform_set
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.job
-                    .instances
-                    .iter()
-                    .find(|i| i.id == *id)
-                    .is_some_and(|i| !i.locked)
-            })
-            .collect();
+        let ids = self.unlocked_transform_ids();
         if ids.is_empty() {
-            self.status = "Selected part(s) are locked".to_owned();
             return;
         }
         self.push_undo();
@@ -1467,23 +1472,8 @@ impl NestCraftApp {
     }
 
     pub(crate) fn drop_selected_to_floor(&mut self) {
-        if self.selected_set.is_empty() {
-            return;
-        }
-        let transform_set = self.effective_transform_ids();
-        let ids: Vec<InstanceId> = transform_set
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.job
-                    .instances
-                    .iter()
-                    .find(|i| i.id == *id)
-                    .is_some_and(|i| !i.locked)
-            })
-            .collect();
+        let ids = self.unlocked_transform_ids();
         if ids.is_empty() {
-            self.status = "Selected part(s) are locked".to_owned();
             return;
         }
         self.push_undo();

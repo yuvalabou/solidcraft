@@ -2095,20 +2095,9 @@ impl MeshBvh {
 
         let wb_a = world_aabb_of_box(bvh_a.nodes[0].bounds, tf_a);
         let wb_b = world_aabb_of_box(bvh_b.nodes[0].bounds, tf_b);
-        bvh_pair_query(
-            bvh_a,
-            mesh_a,
-            tf_a,
-            0,
-            wb_a,
-            bvh_b,
-            mesh_b,
-            tf_b,
-            0,
-            wb_b,
-            &mut best_d2,
-            &mut best_pts,
-        );
+        let a = BvhCursor { bvh: bvh_a, mesh: mesh_a, tf: tf_a, idx: 0, wb: wb_a };
+        let b = BvhCursor { bvh: bvh_b, mesh: mesh_b, tf: tf_b, idx: 0, wb: wb_b };
+        bvh_pair_query(a, b, &mut best_d2, &mut best_pts);
 
         best_pts.map(|(pa, pb)| (pa, pb, best_d2.max(0.0).sqrt()))
     }
@@ -2163,23 +2152,9 @@ impl MeshBvh {
                 iso_thresh_d2,
             );
         }
-        bvh_clearance_violation_rec(
-            bvh_a,
-            mesh_a,
-            tf_a,
-            0,
-            wb_a,
-            bvh_b,
-            mesh_b,
-            tf_b,
-            0,
-            wb_b,
-            prune_d2,
-            isotropic,
-            iso_thresh_d2,
-            req_xy,
-            req_z,
-        )
+        let a = BvhCursor { bvh: bvh_a, mesh: mesh_a, tf: tf_a, idx: 0, wb: wb_a };
+        let b = BvhCursor { bvh: bvh_b, mesh: mesh_b, tf: tf_b, idx: 0, wb: wb_b };
+        bvh_clearance_violation_rec(a, b, prune_d2, isotropic, iso_thresh_d2, req_xy, req_z)
     }
 
     /// Count forward ray intersections (`t > 0`) along `(origin, dir)` in local mesh space.
@@ -2287,20 +2262,9 @@ impl MeshBvh {
         let wb_a = world_aabb_of_box(bvh_a.nodes[0].bounds, tf_a);
         let wb_b = world_aabb_of_box(bvh_b.nodes[0].bounds, tf_b);
         let mut out = Vec::new();
-        bvh_intersect_rec(
-            bvh_a,
-            mesh_a,
-            tf_a,
-            0,
-            wb_a,
-            bvh_b,
-            mesh_b,
-            tf_b,
-            0,
-            wb_b,
-            max_segments,
-            &mut out,
-        );
+        let a = BvhCursor { bvh: bvh_a, mesh: mesh_a, tf: tf_a, idx: 0, wb: wb_a };
+        let b = BvhCursor { bvh: bvh_b, mesh: mesh_b, tf: tf_b, idx: 0, wb: wb_b };
+        bvh_intersect_rec(a, b, max_segments, &mut out);
         out
     }
 }
@@ -2452,40 +2416,67 @@ fn aabb_min_dist_sq(a: Aabb, b: Aabb) -> f32 {
     d2
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct BvhCursor<'a> {
+    bvh: &'a MeshBvh,
+    mesh: &'a TriMesh,
+    tf: &'a Transform3x4,
+    idx: u32,
+    wb: Aabb,
+}
+
+impl<'a> BvhCursor<'a> {
+    fn node(self) -> &'a BvhNode {
+        &self.bvh.nodes[self.idx as usize]
+    }
+
+    fn children(self) -> [Self; 2] {
+        let n = self.node();
+        let make = |idx: u32| Self {
+            idx,
+            wb: world_aabb_of_box(self.bvh.nodes[idx as usize].bounds, self.tf),
+            ..self
+        };
+        [make(n.left_or_first), make(n.count_or_right)]
+    }
+
+    fn split_b(self, other: Self) -> bool {
+        let na = self.node();
+        let nb = other.node();
+        na.is_leaf || (!nb.is_leaf && aabb_volume(nb.bounds) >= aabb_volume(na.bounds))
+    }
+
+    fn sort_pair_by_dist(pair: [Self; 2], other_wb: Aabb) -> [Self; 2] {
+        if aabb_min_dist_sq(pair[0].wb, other_wb) <= aabb_min_dist_sq(pair[1].wb, other_wb) {
+            pair
+        } else {
+            [pair[1], pair[0]]
+        }
+    }
+}
+
 fn bvh_pair_query(
-    bvh_a: &MeshBvh,
-    mesh_a: &TriMesh,
-    tf_a: &Transform3x4,
-    idx_a: u32,
-    wb_a: Aabb,
-    bvh_b: &MeshBvh,
-    mesh_b: &TriMesh,
-    tf_b: &Transform3x4,
-    idx_b: u32,
-    wb_b: Aabb,
+    a: BvhCursor<'_>,
+    b: BvhCursor<'_>,
     best_d2: &mut f32,
     best_pts: &mut Option<([f32; 3], [f32; 3])>,
 ) {
-    if *best_d2 <= 1e-10 {
+    if *best_d2 <= 1e-10 || aabb_min_dist_sq(a.wb, b.wb) >= *best_d2 {
         return;
     }
-    let na = &bvh_a.nodes[idx_a as usize];
-    let nb = &bvh_b.nodes[idx_b as usize];
-    if aabb_min_dist_sq(wb_a, wb_b) >= *best_d2 {
-        return;
-    }
+    let na = a.node();
+    let nb = b.node();
 
     if na.is_leaf && nb.is_leaf {
         let a_start = na.left_or_first as usize;
         let a_end = a_start + na.count_or_right as usize;
         // Transform b's leaf triangles & AABBs once instead of once per a-triangle.
-        let (tb_cache, nb_tris) = load_leaf_tris(mesh_b, bvh_b, nb, Some(tf_b));
-        for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
-            let ia = mesh_a.indices[ta_idx as usize];
-            let p0 = transform_point(tf_a, mesh_a.positions[ia[0] as usize]);
-            let p1 = transform_point(tf_a, mesh_a.positions[ia[1] as usize]);
-            let p2 = transform_point(tf_a, mesh_a.positions[ia[2] as usize]);
+        let (tb_cache, nb_tris) = load_leaf_tris(b.mesh, b.bvh, nb, Some(b.tf));
+        for &ta_idx in &a.bvh.tri_order[a_start..a_end] {
+            let ia = a.mesh.indices[ta_idx as usize];
+            let p0 = transform_point(a.tf, a.mesh.positions[ia[0] as usize]);
+            let p1 = transform_point(a.tf, a.mesh.positions[ia[1] as usize]);
+            let p2 = transform_point(a.tf, a.mesh.positions[ia[2] as usize]);
             let ta = [p0, p1, p2];
             let ba = tri_aabb(p0, p1, p2);
             for &(tb, bb) in &tb_cache[..nb_tris] {
@@ -2505,35 +2496,13 @@ fn bvh_pair_query(
         return;
     }
 
-    if na.is_leaf || (!nb.is_leaf && aabb_volume(nb.bounds) >= aabb_volume(na.bounds)) {
-        let bl = nb.left_or_first;
-        let br = nb.count_or_right;
-        let wl = world_aabb_of_box(bvh_b.nodes[bl as usize].bounds, tf_b);
-        let wr = world_aabb_of_box(bvh_b.nodes[br as usize].bounds, tf_b);
-        let order = if aabb_min_dist_sq(wb_a, wl) <= aabb_min_dist_sq(wb_a, wr) {
-            [(bl, wl), (br, wr)]
-        } else {
-            [(br, wr), (bl, wl)]
-        };
-        for (child, wb) in order {
-            bvh_pair_query(
-                bvh_a, mesh_a, tf_a, idx_a, wb_a, bvh_b, mesh_b, tf_b, child, wb, best_d2, best_pts,
-            );
+    if a.split_b(b) {
+        for child in BvhCursor::sort_pair_by_dist(b.children(), a.wb) {
+            bvh_pair_query(a, child, best_d2, best_pts);
         }
     } else {
-        let al = na.left_or_first;
-        let ar = na.count_or_right;
-        let wl = world_aabb_of_box(bvh_a.nodes[al as usize].bounds, tf_a);
-        let wr = world_aabb_of_box(bvh_a.nodes[ar as usize].bounds, tf_a);
-        let order = if aabb_min_dist_sq(wl, wb_b) <= aabb_min_dist_sq(wr, wb_b) {
-            [(al, wl), (ar, wr)]
-        } else {
-            [(ar, wr), (al, wl)]
-        };
-        for (child, wb) in order {
-            bvh_pair_query(
-                bvh_a, mesh_a, tf_a, child, wb, bvh_b, mesh_b, tf_b, idx_b, wb_b, best_d2, best_pts,
-            );
+        for child in BvhCursor::sort_pair_by_dist(a.children(), b.wb) {
+            bvh_pair_query(child, b, best_d2, best_pts);
         }
     }
 }
@@ -2692,39 +2661,30 @@ fn bvh_clearance_violation_local_b_rec(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bvh_clearance_violation_rec(
-    bvh_a: &MeshBvh,
-    mesh_a: &TriMesh,
-    tf_a: &Transform3x4,
-    idx_a: u32,
-    wb_a: Aabb,
-    bvh_b: &MeshBvh,
-    mesh_b: &TriMesh,
-    tf_b: &Transform3x4,
-    idx_b: u32,
-    wb_b: Aabb,
+    a: BvhCursor<'_>,
+    b: BvhCursor<'_>,
     prune_d2: f32,
     isotropic: bool,
     iso_thresh_d2: f32,
     req_xy: f32,
     req_z: f32,
 ) -> bool {
-    if aabb_min_dist_sq(wb_a, wb_b) > prune_d2 {
+    if aabb_min_dist_sq(a.wb, b.wb) > prune_d2 {
         return false;
     }
-    let na = &bvh_a.nodes[idx_a as usize];
-    let nb = &bvh_b.nodes[idx_b as usize];
+    let na = a.node();
+    let nb = b.node();
 
     if na.is_leaf && nb.is_leaf {
         let a_start = na.left_or_first as usize;
         let a_end = a_start + na.count_or_right as usize;
-        let (tb_cache, nb_tris) = load_leaf_tris(mesh_b, bvh_b, nb, Some(tf_b));
-        for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
-            let ia = mesh_a.indices[ta_idx as usize];
-            let p0 = transform_point(tf_a, mesh_a.positions[ia[0] as usize]);
-            let p1 = transform_point(tf_a, mesh_a.positions[ia[1] as usize]);
-            let p2 = transform_point(tf_a, mesh_a.positions[ia[2] as usize]);
+        let (tb_cache, nb_tris) = load_leaf_tris(b.mesh, b.bvh, nb, Some(b.tf));
+        for &ta_idx in &a.bvh.tri_order[a_start..a_end] {
+            let ia = a.mesh.indices[ta_idx as usize];
+            let p0 = transform_point(a.tf, a.mesh.positions[ia[0] as usize]);
+            let p1 = transform_point(a.tf, a.mesh.positions[ia[1] as usize]);
+            let p2 = transform_point(a.tf, a.mesh.positions[ia[2] as usize]);
             let ta = [p0, p1, p2];
             let ba = tri_aabb(p0, p1, p2);
             for &(tb, bb) in &tb_cache[..nb_tris] {
@@ -2761,39 +2721,15 @@ fn bvh_clearance_violation_rec(
         return false;
     }
 
-    if na.is_leaf || (!nb.is_leaf && aabb_volume(nb.bounds) >= aabb_volume(na.bounds)) {
-        let bl = nb.left_or_first;
-        let br = nb.count_or_right;
-        let wl = world_aabb_of_box(bvh_b.nodes[bl as usize].bounds, tf_b);
-        let wr = world_aabb_of_box(bvh_b.nodes[br as usize].bounds, tf_b);
-        let order = if aabb_min_dist_sq(wb_a, wl) <= aabb_min_dist_sq(wb_a, wr) {
-            [(bl, wl), (br, wr)]
-        } else {
-            [(br, wr), (bl, wl)]
-        };
-        for (child, wb) in order {
-            if bvh_clearance_violation_rec(
-                bvh_a, mesh_a, tf_a, idx_a, wb_a, bvh_b, mesh_b, tf_b, child, wb,
-                prune_d2, isotropic, iso_thresh_d2, req_xy, req_z,
-            ) {
+    if a.split_b(b) {
+        for child in BvhCursor::sort_pair_by_dist(b.children(), a.wb) {
+            if bvh_clearance_violation_rec(a, child, prune_d2, isotropic, iso_thresh_d2, req_xy, req_z) {
                 return true;
             }
         }
     } else {
-        let al = na.left_or_first;
-        let ar = na.count_or_right;
-        let wl = world_aabb_of_box(bvh_a.nodes[al as usize].bounds, tf_a);
-        let wr = world_aabb_of_box(bvh_a.nodes[ar as usize].bounds, tf_a);
-        let order = if aabb_min_dist_sq(wl, wb_b) <= aabb_min_dist_sq(wr, wb_b) {
-            [(al, wl), (ar, wr)]
-        } else {
-            [(ar, wr), (al, wl)]
-        };
-        for (child, wb) in order {
-            if bvh_clearance_violation_rec(
-                bvh_a, mesh_a, tf_a, child, wb, bvh_b, mesh_b, tf_b, idx_b, wb_b,
-                prune_d2, isotropic, iso_thresh_d2, req_xy, req_z,
-            ) {
+        for child in BvhCursor::sort_pair_by_dist(a.children(), b.wb) {
+            if bvh_clearance_violation_rec(child, b, prune_d2, isotropic, iso_thresh_d2, req_xy, req_z) {
                 return true;
             }
         }
@@ -2861,36 +2797,27 @@ fn bvh_point_inside_x_ray_rec(
     bvh_point_inside_x_ray_rec(bvh, mesh, tf, node.count_or_right, p, hits);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bvh_intersect_rec(
-    bvh_a: &MeshBvh,
-    mesh_a: &TriMesh,
-    tf_a: &Transform3x4,
-    idx_a: u32,
-    wb_a: Aabb,
-    bvh_b: &MeshBvh,
-    mesh_b: &TriMesh,
-    tf_b: &Transform3x4,
-    idx_b: u32,
-    wb_b: Aabb,
+    a: BvhCursor<'_>,
+    b: BvhCursor<'_>,
     max_segments: usize,
     out: &mut Vec<([f32; 3], [f32; 3])>,
 ) {
-    if out.len() >= max_segments || !aabbs_overlap(wb_a, wb_b) {
+    if out.len() >= max_segments || !aabbs_overlap(a.wb, b.wb) {
         return;
     }
-    let na = &bvh_a.nodes[idx_a as usize];
-    let nb = &bvh_b.nodes[idx_b as usize];
+    let na = a.node();
+    let nb = b.node();
 
     if na.is_leaf && nb.is_leaf {
         let a_start = na.left_or_first as usize;
         let a_end = a_start + na.count_or_right as usize;
-        let (tb_cache, nb_tris) = load_leaf_tris(mesh_b, bvh_b, nb, Some(tf_b));
-        for &ta_idx in &bvh_a.tri_order[a_start..a_end] {
-            let ia = mesh_a.indices[ta_idx as usize];
-            let p0 = transform_point(tf_a, mesh_a.positions[ia[0] as usize]);
-            let p1 = transform_point(tf_a, mesh_a.positions[ia[1] as usize]);
-            let p2 = transform_point(tf_a, mesh_a.positions[ia[2] as usize]);
+        let (tb_cache, nb_tris) = load_leaf_tris(b.mesh, b.bvh, nb, Some(b.tf));
+        for &ta_idx in &a.bvh.tri_order[a_start..a_end] {
+            let ia = a.mesh.indices[ta_idx as usize];
+            let p0 = transform_point(a.tf, a.mesh.positions[ia[0] as usize]);
+            let p1 = transform_point(a.tf, a.mesh.positions[ia[1] as usize]);
+            let p2 = transform_point(a.tf, a.mesh.positions[ia[2] as usize]);
             let ta = [p0, p1, p2];
             let ba = tri_aabb(p0, p1, p2);
             for &(tb, bb) in &tb_cache[..nb_tris] {
@@ -2908,28 +2835,14 @@ fn bvh_intersect_rec(
         return;
     }
 
-    if na.is_leaf || (!nb.is_leaf && aabb_volume(nb.bounds) >= aabb_volume(na.bounds)) {
-        let bl = nb.left_or_first;
-        let br = nb.count_or_right;
-        let wl = world_aabb_of_box(bvh_b.nodes[bl as usize].bounds, tf_b);
-        let wr = world_aabb_of_box(bvh_b.nodes[br as usize].bounds, tf_b);
-        bvh_intersect_rec(
-            bvh_a, mesh_a, tf_a, idx_a, wb_a, bvh_b, mesh_b, tf_b, bl, wl, max_segments, out,
-        );
-        bvh_intersect_rec(
-            bvh_a, mesh_a, tf_a, idx_a, wb_a, bvh_b, mesh_b, tf_b, br, wr, max_segments, out,
-        );
+    if a.split_b(b) {
+        for child in b.children() {
+            bvh_intersect_rec(a, child, max_segments, out);
+        }
     } else {
-        let al = na.left_or_first;
-        let ar = na.count_or_right;
-        let wl = world_aabb_of_box(bvh_a.nodes[al as usize].bounds, tf_a);
-        let wr = world_aabb_of_box(bvh_a.nodes[ar as usize].bounds, tf_a);
-        bvh_intersect_rec(
-            bvh_a, mesh_a, tf_a, al, wl, bvh_b, mesh_b, tf_b, idx_b, wb_b, max_segments, out,
-        );
-        bvh_intersect_rec(
-            bvh_a, mesh_a, tf_a, ar, wr, bvh_b, mesh_b, tf_b, idx_b, wb_b, max_segments, out,
-        );
+        for child in a.children() {
+            bvh_intersect_rec(child, b, max_segments, out);
+        }
     }
 }
 

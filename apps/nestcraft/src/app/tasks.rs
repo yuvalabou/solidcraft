@@ -1952,6 +1952,33 @@ impl NestCraftApp {
         self.export_individual_stls_verified(dir)
     }
 
+    fn unique_export_stl_stem(
+        &self,
+        proto_name: &str,
+        inst_id: u32,
+        used_names: &mut HashSet<String>,
+    ) -> String {
+        let mut stem = format_export_stl_stem(
+            &self.export_stl.prefix,
+            proto_name,
+            inst_id,
+            self.export_stl.include_id,
+            &self.export_stl.suffix,
+        );
+        if !used_names.insert(stem.to_ascii_lowercase()) {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{stem}_{n}");
+                if used_names.insert(candidate.to_ascii_lowercase()) {
+                    stem = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        stem
+    }
+
     #[cfg(test)]
     pub(crate) fn export_individual_stls_verified(&self, dir: &Path) -> Result<usize, String> {
         let instances: Vec<&nestcraft_core::model::PartInstance> = self
@@ -1972,24 +1999,7 @@ impl NestCraftApp {
             let Some(proto) = self.job.part(inst.part_id) else {
                 continue;
             };
-            let mut stem = format_export_stl_stem(
-                &self.export_stl.prefix,
-                &proto.name,
-                inst.id.0,
-                self.export_stl.include_id,
-                &self.export_stl.suffix,
-            );
-            if !used_names.insert(stem.to_ascii_lowercase()) {
-                let mut n = 2usize;
-                loop {
-                    let candidate = format!("{stem}_{n}");
-                    if used_names.insert(candidate.to_ascii_lowercase()) {
-                        stem = candidate;
-                        break;
-                    }
-                    n += 1;
-                }
-            }
+            let stem = self.unique_export_stl_stem(&proto.name, inst.id.0, &mut used_names);
             let tf = self.export_stl.apply_transform.then_some(&inst.transform);
             let bytes = stl::write_binary_stl(&proto.mesh, tf).map_err(|e| format!("STL write error: {e}"))?;
             let out_path = dir.join(format!("{stem}.stl"));
@@ -2019,24 +2029,7 @@ impl NestCraftApp {
             let Some(proto) = self.job.part(inst.part_id) else {
                 continue;
             };
-            let mut stem = format_export_stl_stem(
-                &self.export_stl.prefix,
-                &proto.name,
-                inst.id.0,
-                self.export_stl.include_id,
-                &self.export_stl.suffix,
-            );
-            if !used_names.insert(stem.to_ascii_lowercase()) {
-                let mut n = 2usize;
-                loop {
-                    let candidate = format!("{stem}_{n}");
-                    if used_names.insert(candidate.to_ascii_lowercase()) {
-                        stem = candidate;
-                        break;
-                    }
-                    n += 1;
-                }
-            }
+            let stem = self.unique_export_stl_stem(&proto.name, inst.id.0, &mut used_names);
             let tf = self.export_stl.apply_transform.then_some(inst.transform);
             plan.push((Arc::clone(&proto.mesh), tf, stem));
         }

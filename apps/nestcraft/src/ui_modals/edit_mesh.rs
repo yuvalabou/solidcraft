@@ -73,27 +73,10 @@ impl Default for EditMeshUiState {
 impl NestCraftApp {
     /// Open Edit Mesh studio for the primary selected instance (or first visible instance).
     pub(crate) fn open_edit_mesh_dialog(&mut self) {
-        let target_id = self
-            .ordered_selected_ids()
-            .into_iter()
-            .next()
-            .or_else(|| {
-                self.job
-                    .instances
-                    .iter()
-                    .find(|i| self.job.is_instance_visible(i))
-                    .map(|i| i.id)
-            });
-        let Some(iid) = target_id else {
-            self.status = "Select or import a part before opening Edit Mesh.".to_owned();
+        let Some((inst, proto)) = self.pick_studio_target("Edit Mesh") else {
             return;
         };
-        let Some(inst) = self.job.instance(iid).cloned() else {
-            return;
-        };
-        let Some(proto) = self.job.part(inst.part_id).cloned() else {
-            return;
-        };
+        let iid = inst.id;
 
         self.enter_isolated_studio();
         let wb = proto.mesh.world_bounds(&inst.transform);
@@ -289,24 +272,11 @@ impl NestCraftApp {
         if !self.edit_mesh_ui.open {
             return;
         }
-        let Some(iid) = self.edit_mesh_ui.target_instance_id else {
-            self.close_active_studio();
+        let Some((inst, proto, shared_count)) =
+            self.active_studio_target(self.edit_mesh_ui.target_instance_id)
+        else {
             return;
         };
-        let Some(inst) = self.job.instance(iid).cloned() else {
-            self.close_active_studio();
-            return;
-        };
-        let Some(proto) = self.job.part(inst.part_id).cloned() else {
-            self.close_active_studio();
-            return;
-        };
-        let shared_count = self
-            .job
-            .instances
-            .iter()
-            .filter(|i| i.part_id == inst.part_id)
-            .count();
         let manifold_rep = analyze_mesh(&proto.mesh);
 
         let mut open = self.edit_mesh_ui.open;
