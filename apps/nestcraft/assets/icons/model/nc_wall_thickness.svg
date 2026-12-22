@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Wall thickness</title>
+  <path d="M24.5 9L39.5 9A2.5 2.5 0 0 1 42 11.5L42 52.5A2.5 2.5 0 0 1 39.5 55L24.5 55A2.5 2.5 0 0 1 22 52.5L22 11.5A2.5 2.5 0 0 1 24.5 9Z" fill="#b8c3cf"/>
+  <path d="M33.5 9L40.5 9A1.5 1.5 0 0 1 42 10.5L42 53.5A1.5 1.5 0 0 1 40.5 55L33.5 55A1.5 1.5 0 0 1 32 53.5L32 10.5A1.5 1.5 0 0 1 33.5 9Z" fill="#8e9faf"/>
+  <path d="M24.5 9L39.5 9A2.5 2.5 0 0 1 42 11.5L42 52.5A2.5 2.5 0 0 1 39.5 55L24.5 55A2.5 2.5 0 0 1 22 52.5L22 11.5A2.5 2.5 0 0 1 24.5 9Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M5 32L13.7 32" fill="none" stroke="#236ead" stroke-width="2.81" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M21 32L12.5 37.25L12.5 26.75Z" fill="#236ead"/>
+  <path d="M21 32L12.5 37.25L12.5 26.75Z" fill="none" stroke="#236ead" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M59 32L50.3 32" fill="none" stroke="#236ead" stroke-width="2.81" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M43 32L51.5 26.75L51.5 37.25Z" fill="#236ead"/>
+  <path d="M43 32L51.5 26.75L51.5 37.25Z" fill="none" stroke="#236ead" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

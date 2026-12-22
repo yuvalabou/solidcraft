@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Move face</title>
+  <path d="M8.58 18.48L25.7 28.36L25.7 53.32L8.58 43.44Z" fill="#b8c3cf"/>
+  <path d="M47.31 15.88L25.7 28.36L25.7 53.32L47.31 40.84Z" fill="#8e9faf"/>
+  <path d="M30.2 6L47.31 15.88L25.7 28.36L8.58 18.48Z" fill="#e2e8ef"/>
+  <path d="M30.2 6L47.31 15.88L47.31 40.84L25.7 53.32L8.58 43.44L8.58 18.48Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.58 18.48L25.7 28.36L47.31 15.88" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25.7 28.36L25.7 53.32" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25.7 28.36L32.9 32.52L32.9 57.48L25.7 53.32Z" fill="#328bd3"/>
+  <path d="M54.52 20.04L32.9 32.52L32.9 57.48L54.52 45Z" fill="#236ead"/>
+  <path d="M47.31 15.88L54.52 20.04L32.9 32.52L25.7 28.36Z" fill="#b9ddf8"/>
+  <path d="M47.31 15.88L54.52 20.04L54.52 45L32.9 57.48L25.7 53.32L25.7 28.36Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25.7 28.36L32.9 32.52L54.52 20.04" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32.9 32.52L32.9 57.48" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38.3 35.64L51.65 40.39" fill="none" stroke="#ffffff" stroke-width="5.81" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M59 43L48.68 45.17L52.36 34.8Z" fill="#ffffff" stroke="#ffffff" stroke-width="2.9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38.3 35.64L51.65 40.39" fill="none" stroke="#236ead" stroke-width="2.9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M59 43L48.68 45.17L52.36 34.8Z" fill="#236ead"/>
+  <path d="M59 43L48.68 45.17L52.36 34.8Z" fill="none" stroke="#236ead" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

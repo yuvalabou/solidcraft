@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Compare meshes</title>
+  <path d="M9.49 20.2L23 28L23 43.6L9.49 35.8Z" fill="#b8c3cf"/>
+  <path d="M36.51 20.2L23 28L23 43.6L36.51 35.8Z" fill="#8e9faf"/>
+  <path d="M23 12.4L36.51 20.2L23 28L9.49 20.2Z" fill="#e2e8ef"/>
+  <path d="M23 12.4L36.51 20.2L36.51 35.8L23 43.6L9.49 35.8L9.49 20.2Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.49 20.2L23 28L36.51 20.2" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M23 28L23 43.6" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27.49 29.2L41 37L41 52.6L27.49 44.8Z" fill="#328bd3"/>
+  <path d="M54.51 29.2L41 37L41 52.6L54.51 44.8Z" fill="#236ead"/>
+  <path d="M41 21.4L54.51 29.2L41 37L27.49 29.2Z" fill="#b9ddf8"/>
+  <path d="M41 21.4L54.51 29.2L54.51 44.8L41 52.6L27.49 44.8L27.49 29.2Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27.49 29.2L41 37L54.51 29.2" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M41 37L41 52.6" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M23 10L39 18" fill="none" stroke="#236ead" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2.6 3.0"/>
+</svg>

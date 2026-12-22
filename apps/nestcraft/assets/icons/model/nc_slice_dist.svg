@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Slice distribution</title>
+  <path d="M11 48L27 48A2 2 0 0 1 29 50L29 51.2A2 2 0 0 1 27 53.2L11 53.2A2 2 0 0 1 9 51.2L9 50A2 2 0 0 1 11 48Z" fill="#e2e8ef"/>
+  <path d="M11 48L27 48A2 2 0 0 1 29 50L29 51.2A2 2 0 0 1 27 53.2L11 53.2A2 2 0 0 1 9 51.2L9 50A2 2 0 0 1 11 48Z" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8 39L30 39A2 2 0 0 1 32 41L32 42.2A2 2 0 0 1 30 44.2L8 44.2A2 2 0 0 1 6 42.2L6 41A2 2 0 0 1 8 39Z" fill="#b8c3cf"/>
+  <path d="M8 39L30 39A2 2 0 0 1 32 41L32 42.2A2 2 0 0 1 30 44.2L8 44.2A2 2 0 0 1 6 42.2L6 41A2 2 0 0 1 8 39Z" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10 30L28 30A2 2 0 0 1 30 32L30 33.2A2 2 0 0 1 28 35.2L10 35.2A2 2 0 0 1 8 33.2L8 32A2 2 0 0 1 10 30Z" fill="#e2e8ef"/>
+  <path d="M10 30L28 30A2 2 0 0 1 30 32L30 33.2A2 2 0 0 1 28 35.2L10 35.2A2 2 0 0 1 8 33.2L8 32A2 2 0 0 1 10 30Z" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M13 21L25 21A2 2 0 0 1 27 23L27 24.2A2 2 0 0 1 25 26.2L13 26.2A2 2 0 0 1 11 24.2L11 23A2 2 0 0 1 13 21Z" fill="#b8c3cf"/>
+  <path d="M13 21L25 21A2 2 0 0 1 27 23L27 24.2A2 2 0 0 1 25 26.2L13 26.2A2 2 0 0 1 11 24.2L11 23A2 2 0 0 1 13 21Z" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16 12L22 12A2 2 0 0 1 24 14L24 15.2A2 2 0 0 1 22 17.2L16 17.2A2 2 0 0 1 14 15.2L14 14A2 2 0 0 1 16 12Z" fill="#e2e8ef"/>
+  <path d="M16 12L22 12A2 2 0 0 1 24 14L24 15.2A2 2 0 0 1 22 17.2L16 17.2A2 2 0 0 1 14 15.2L14 14A2 2 0 0 1 16 12Z" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38 10L38 55" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M39.5 48L46.5 48A1.5 1.5 0 0 1 48 49.5L48 51.7A1.5 1.5 0 0 1 46.5 53.2L39.5 53.2A1.5 1.5 0 0 1 38 51.7L38 49.5A1.5 1.5 0 0 1 39.5 48Z" fill="#328bd3"/>
+  <path d="M39.5 48L46.5 48A1.5 1.5 0 0 1 48 49.5L48 51.7A1.5 1.5 0 0 1 46.5 53.2L39.5 53.2A1.5 1.5 0 0 1 38 51.7L38 49.5A1.5 1.5 0 0 1 39.5 48Z" fill="none" stroke="#34465b" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M39.5 39L56.5 39A1.5 1.5 0 0 1 58 40.5L58 42.7A1.5 1.5 0 0 1 56.5 44.2L39.5 44.2A1.5 1.5 0 0 1 38 42.7L38 40.5A1.5 1.5 0 0 1 39.5 39Z" fill="#328bd3"/>
+  <path d="M39.5 39L56.5 39A1.5 1.5 0 0 1 58 40.5L58 42.7A1.5 1.5 0 0 1 56.5 44.2L39.5 44.2A1.5 1.5 0 0 1 38 42.7L38 40.5A1.5 1.5 0 0 1 39.5 39Z" fill="none" stroke="#34465b" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M39.5 30L52.5 30A1.5 1.5 0 0 1 54 31.5L54 33.7A1.5 1.5 0 0 1 52.5 35.2L39.5 35.2A1.5 1.5 0 0 1 38 33.7L38 31.5A1.5 1.5 0 0 1 39.5 30Z" fill="#328bd3"/>
+  <path d="M39.5 30L52.5 30A1.5 1.5 0 0 1 54 31.5L54 33.7A1.5 1.5 0 0 1 52.5 35.2L39.5 35.2A1.5 1.5 0 0 1 38 33.7L38 31.5A1.5 1.5 0 0 1 39.5 30Z" fill="none" stroke="#34465b" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M39.5 21L48.5 21A1.5 1.5 0 0 1 50 22.5L50 24.7A1.5 1.5 0 0 1 48.5 26.2L39.5 26.2A1.5 1.5 0 0 1 38 24.7L38 22.5A1.5 1.5 0 0 1 39.5 21Z" fill="#328bd3"/>
+  <path d="M39.5 21L48.5 21A1.5 1.5 0 0 1 50 22.5L50 24.7A1.5 1.5 0 0 1 48.5 26.2L39.5 26.2A1.5 1.5 0 0 1 38 24.7L38 22.5A1.5 1.5 0 0 1 39.5 21Z" fill="none" stroke="#34465b" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M39.5 12L42.5 12A1.5 1.5 0 0 1 44 13.5L44 15.7A1.5 1.5 0 0 1 42.5 17.2L39.5 17.2A1.5 1.5 0 0 1 38 15.7L38 13.5A1.5 1.5 0 0 1 39.5 12Z" fill="#328bd3"/>
+  <path d="M39.5 12L42.5 12A1.5 1.5 0 0 1 44 13.5L44 15.7A1.5 1.5 0 0 1 42.5 17.2L39.5 17.2A1.5 1.5 0 0 1 38 15.7L38 13.5A1.5 1.5 0 0 1 39.5 12Z" fill="none" stroke="#34465b" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

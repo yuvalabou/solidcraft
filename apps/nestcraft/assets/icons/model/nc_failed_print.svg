@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Failed print</title>
+  <path d="M32 6L54.52 19L32 32L9.48 19Z" fill="none" stroke="#6f879c" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3 3.5"/>
+  <path d="M32 17.92L32 6" fill="none" stroke="#6f879c" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3 3.5"/>
+  <path d="M54.52 30.92L54.52 19" fill="none" stroke="#6f879c" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3 3.5"/>
+  <path d="M32 43.92L32 32" fill="none" stroke="#6f879c" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3 3.5"/>
+  <path d="M9.48 30.92L9.48 19" fill="none" stroke="#6f879c" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3 3.5"/>
+  <path d="M9.48 31.46L32 44.46L32 58L9.48 45Z" fill="#b8c3cf"/>
+  <path d="M54.52 31.46L32 44.46L32 58L54.52 45Z" fill="#8e9faf"/>
+  <path d="M32 18.46L54.52 31.46L32 44.46L9.48 31.46Z" fill="#e2e8ef"/>
+  <path d="M32 18.46L54.52 31.46L54.52 45L32 58L9.48 45L9.48 31.46Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.48 31.46L32 44.46L54.52 31.46" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 44.46L32 58" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 16.18L57.89 31.13L32 46.08L6.11 31.13Z" fill="#b9ddf8"/>
+  <path d="M32 16.18L57.89 31.13L32 46.08L6.11 31.13Z" fill="none" stroke="#236ead" stroke-width="1.98" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 25.17L32 37.09" fill="none" stroke="#236ead" stroke-width="2.24" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M21.68 31.13L42.32 31.13" fill="none" stroke="#236ead" stroke-width="2.24" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

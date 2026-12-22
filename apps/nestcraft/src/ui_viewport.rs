@@ -1596,7 +1596,7 @@ impl NestCraftApp {
                                 StageBar::separator(ui);
                                 if ui
                                     .add_enabled_ui(has_visible_parts, |ui| {
-                                        StageBar::icon_action(ui, "sls_zoom_parts", "Zoom to All Parts")
+                                        StageBar::icon_action(ui, "nc_zoom_parts", "Zoom to All Parts")
                                             .backing_on_hover_text("Zoom to All Parts — frame all visible parts")
                                     })
                                     .inner
@@ -1606,7 +1606,7 @@ impl NestCraftApp {
                                 }
                                 if ui
                                     .add_enabled_ui(has_selected, |ui| {
-                                        StageBar::icon_action(ui, "sls_zoom_selected", "Zoom to Selected")
+                                        StageBar::icon_action(ui, "nc_zoom_selected", "Zoom to Selected")
                                             .backing_on_hover_text("Zoom to Selected — frame selected part(s)")
                                     })
                                     .inner
@@ -1614,19 +1614,19 @@ impl NestCraftApp {
                                 {
                                     do_zoom_selected = true;
                                 }
-                                if StageBar::icon_action(ui, "sls_zoom_platform", "Zoom to Platform")
+                                if StageBar::icon_action(ui, "nc_zoom_platform", "Zoom to Platform")
                                     .backing_on_hover_text("Zoom to Platform — frame the machine build platform")
                                     .clicked()
                                 {
                                     do_zoom_platform = true;
                                 }
-                                if StageBar::icon_action(ui, "sls_zoom_all", "Zoom to All")
+                                if StageBar::icon_action(ui, "nc_zoom_all", "Zoom to All")
                                     .backing_on_hover_text("Zoom to All — frame the platform and all visible parts")
                                     .clicked()
                                 {
                                     do_zoom_all = true;
                                 }
-                                let zoom_sel_resp = StageBar::icon_action(ui, "sls_zoom_selection", "Zoom to Selection")
+                                let zoom_sel_resp = StageBar::icon_action(ui, "nc_zoom_selection", "Zoom to Selection")
                                     .backing_on_hover_text(
                                         "Zoom to Selection — right-drag a rectangle in the viewport to zoom (Esc to cancel)",
                                     );

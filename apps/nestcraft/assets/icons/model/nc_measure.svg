@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Measure</title>
+  <path d="M8.51 31.15L35.06 46.49L35.06 63L8.51 47.67Z" fill="#b8c3cf"/>
+  <path d="M55.49 34.69L35.06 46.49L35.06 63L55.49 51.21Z" fill="#8e9faf"/>
+  <path d="M28.94 19.36L55.49 34.69L35.06 46.49L8.51 31.15Z" fill="#e2e8ef"/>
+  <path d="M28.94 19.36L55.49 34.69L55.49 51.21L35.06 63L8.51 47.67L8.51 31.15Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.51 31.15L35.06 46.49L55.49 34.69" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M35.06 46.49L35.06 63" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.5 8L54.5 8A2.5 2.5 0 0 1 57 10.5L57 18.5A2.5 2.5 0 0 1 54.5 21L9.5 21A2.5 2.5 0 0 1 7 18.5L7 10.5A2.5 2.5 0 0 1 9.5 8Z" fill="#b9ddf8"/>
+  <path d="M9.5 8L54.5 8A2.5 2.5 0 0 1 57 10.5L57 18.5A2.5 2.5 0 0 1 54.5 21L9.5 21A2.5 2.5 0 0 1 7 18.5L7 10.5A2.5 2.5 0 0 1 9.5 8Z" fill="none" stroke="#236ead" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M14 21L14 15" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M20 21L20 17" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M26 21L26 15" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 21L32 17" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38 21L38 15" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44 21L44 17" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M50 21L50 15" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10 21L10 32" fill="none" stroke="#6f879c" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2.5 2.5"/>
+  <path d="M54 21L54 32" fill="none" stroke="#6f879c" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2.5 2.5"/>
+</svg>

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Shell and lattice</title>
+  <path d="M8.62 18.5L32 32L32 59L8.62 45.5Z" fill="#b8c3cf"/>
+  <path d="M55.38 18.5L32 32L32 59L55.38 45.5Z" fill="#8e9faf"/>
+  <path d="M32 5L55.38 18.5L32 32L8.62 18.5Z" fill="#e2e8ef"/>
+  <path d="M32 5L55.38 18.5L55.38 45.5L32 59L8.62 45.5L8.62 18.5Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.62 18.5L32 32L55.38 18.5" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 32L32 59" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 9.27L47.98 18.5L32 27.73L16.02 18.5Z" fill="#b9ddf8"/>
+  <defs><clipPath id="nc-lat-clip"><path d="M32 9.27L47.98 18.5L32 27.73L16.02 18.5Z" fill="none"/></clipPath></defs>
+  <g clip-path="url(#nc-lat-clip)">
+  <path d="M37.85 10.62L18.36 21.88" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M26.15 10.62L45.64 21.88" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M41.74 12.88L22.26 24.12" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22.26 12.88L41.74 24.12" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M45.64 15.12L26.15 26.38" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M18.36 15.12L37.85 26.38" fill="none" stroke="#236ead" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+  <path d="M32 9.27L47.98 18.5L32 27.73L16.02 18.5Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M49.54 29.75L37.85 36.5L37.85 47.75L49.54 41Z" fill="#328bd3"/>
+  <defs><clipPath id="nc-lat-side"><path d="M49.54 29.75L37.85 36.5L37.85 47.75L49.54 41Z" fill="none"/></clipPath></defs>
+  <g clip-path="url(#nc-lat-side)">
+  <path d="M49.54 35.38L37.85 42.12" fill="none" stroke="#b9ddf8" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M43.69 33.12L43.69 44.38" fill="none" stroke="#b9ddf8" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+  <path d="M49.54 29.75L37.85 36.5L37.85 47.75L49.54 41Z" fill="none" stroke="#34465b" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

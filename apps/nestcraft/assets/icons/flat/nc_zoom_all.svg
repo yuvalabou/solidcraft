@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Zoom to all</title>
+  <path d="M7 19L7 7L19 7M45 7L57 7L57 19M57 45L57 57L45 57M19 57L7 57L7 45" fill="none" stroke="currentColor" stroke-width="3.43" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 34L47 41L32 48L17 41Z" fill="currentColor"/>
+  <path d="M27.4 19L36.6 19A2.4 2.4 0 0 1 39 21.4L39 29.6A2.4 2.4 0 0 1 36.6 32L27.4 32A2.4 2.4 0 0 1 25 29.6L25 21.4A2.4 2.4 0 0 1 27.4 19Z" fill="currentColor"/>
+</svg>

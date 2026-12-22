@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Boolean operations</title>
+  <path d="M10.5 18L10.5 40A12.5 6.5 0 0 0 35.5 40L35.5 18Z" fill="#b8c3cf"/>
+  <path d="M27.38 18L27.38 46.09A12.5 6.5 0 0 0 35.5 40L35.5 18Z" fill="#8e9faf"/>
+  <path d="M10.5 18L10.5 40A12.5 6.5 0 0 0 35.5 40L35.5 18Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10.5 18A12.5 6.5 0 1 0 35.5 18A12.5 6.5 0 1 0 10.5 18Z" fill="#e2e8ef" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22.55 29.55L39 39.05L39 59L22.55 49.5Z" fill="#328bd3"/>
+  <path d="M55.45 29.55L39 39.05L39 59L55.45 49.5Z" fill="#236ead"/>
+  <path d="M39 20.05L55.45 29.55L39 39.05L22.55 29.55Z" fill="#b9ddf8"/>
+  <path d="M39 20.05L55.45 29.55L55.45 49.5L39 59L22.55 49.5L22.55 29.55Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22.55 29.55L39 39.05L55.45 29.55" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M39 39.05L39 59" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

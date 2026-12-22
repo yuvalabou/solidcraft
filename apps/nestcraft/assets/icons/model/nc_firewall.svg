@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Thermal firewall</title>
+  <path d="M5 42.24L32 57.82L32 61.46L5 45.87Z" fill="#b8c3cf"/>
+  <path d="M59 42.24L32 57.82L32 61.46L59 45.87Z" fill="#8e9faf"/>
+  <path d="M32 26.65L59 42.24L32 57.82L5 42.24Z" fill="#e2e8ef"/>
+  <path d="M32 26.65L59 42.24L59 45.87L32 61.46L5 45.87L5 42.24Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M5 42.24L32 57.82L59 42.24" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 57.82L32 61.46" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M29.75 13.92L54.95 28.47L54.95 43.53L29.75 28.99Z" fill="#328bd3"/>
+  <path d="M57.2 27.17L54.95 28.47L54.95 43.53L57.2 42.24Z" fill="#236ead"/>
+  <path d="M32 12.62L57.2 27.17L54.95 28.47L29.75 13.92Z" fill="#b9ddf8"/>
+  <path d="M32 12.62L57.2 27.17L57.2 42.24L54.95 43.53L29.75 28.99L29.75 13.92Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M29.75 13.92L54.95 28.47L57.2 27.17" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M54.95 28.47L54.95 43.53" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M6.8 27.17L9.05 28.47L9.05 43.53L6.8 42.24Z" fill="#328bd3"/>
+  <path d="M34.25 13.92L9.05 28.47L9.05 43.53L34.25 28.99Z" fill="#236ead"/>
+  <path d="M32 12.62L34.25 13.92L9.05 28.47L6.8 27.17Z" fill="#b9ddf8"/>
+  <path d="M32 12.62L34.25 13.92L34.25 28.99L9.05 43.53L6.8 42.24L6.8 27.17Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M6.8 27.17L9.05 28.47L34.25 13.92" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.05 28.47L9.05 43.53" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M20.3 33.4L32 40.16L32 51.59L20.3 44.83Z" fill="#b8c3cf"/>
+  <path d="M43.7 33.4L32 40.16L32 51.59L43.7 44.83Z" fill="#8e9faf"/>
+  <path d="M32 26.65L43.7 33.4L32 40.16L20.3 33.4Z" fill="#e2e8ef"/>
+  <path d="M32 26.65L43.7 33.4L43.7 44.83L32 51.59L20.3 44.83L20.3 33.4Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M20.3 33.4L32 40.16L43.7 33.4" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 40.16L32 51.59" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

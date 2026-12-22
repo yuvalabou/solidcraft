@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Stair-step highlight</title>
+  <path d="M7 52L57 52L57 13L45 13L45 22L33 22L33 31L21 31L21 40L7 40Z" fill="#b8c3cf"/>
+  <path d="M7 52L57 52L57 13L45 13L45 22L33 22L33 31L21 31L21 40L7 40Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7 40L21 40L21 31" fill="none" stroke="#236ead" stroke-width="2.81" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M21 31L33 31L33 22" fill="none" stroke="#236ead" stroke-width="2.81" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M33 22L45 22L45 13" fill="none" stroke="#236ead" stroke-width="2.81" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7 40L54 10" fill="none" stroke="#6f879c" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3 3.2"/>
+</svg>

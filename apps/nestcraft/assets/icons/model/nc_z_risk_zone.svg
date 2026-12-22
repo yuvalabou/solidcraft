@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Z risk zone</title>
+  <path d="M9.55 30.92L32 43.88L32 59L9.55 46.04Z" fill="#b8c3cf"/>
+  <path d="M54.45 30.92L32 43.88L32 59L54.45 46.04Z" fill="#8e9faf"/>
+  <path d="M32 17.96L54.45 30.92L32 43.88L9.55 30.92Z" fill="#e2e8ef"/>
+  <path d="M32 17.96L54.45 30.92L54.45 46.04L32 59L9.55 46.04L9.55 30.92Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.55 30.92L32 43.88L54.45 30.92" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 43.88L32 59" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.55 17.96L32 30.92L32 43.88L9.55 30.92Z" fill="#328bd3"/>
+  <path d="M54.45 17.96L32 30.92L32 43.88L54.45 30.92Z" fill="#236ead"/>
+  <path d="M32 5L54.45 17.96L32 30.92L9.55 17.96Z" fill="#b9ddf8"/>
+  <path d="M32 5L54.45 17.96L54.45 30.92L32 43.88L9.55 30.92L9.55 17.96Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.55 17.96L32 30.92L54.45 17.96" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 30.92L32 43.88" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.55 26.6L32 34.16" fill="none" stroke="#ffffff" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.55 22.28L22.65 25.52" fill="none" stroke="#ffffff" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 39.56L54.45 21.2" fill="none" stroke="#ffffff" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M3.94 30.92L32 47.12L60.06 30.92" fill="none" stroke="#236ead" stroke-width="1.98" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3 3"/>
+</svg>

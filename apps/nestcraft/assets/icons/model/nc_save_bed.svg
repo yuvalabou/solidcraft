@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Save bed</title>
+  <path d="M6.78 44.66L32 59.22L32 64L6.78 49.44Z" fill="#b8c3cf"/>
+  <path d="M57.22 44.66L32 59.22L32 64L57.22 49.44Z" fill="#8e9faf"/>
+  <path d="M32 30.1L57.22 44.66L32 59.22L6.78 44.66Z" fill="#e2e8ef"/>
+  <path d="M32 30.1L57.22 44.66L57.22 49.44L32 64L6.78 49.44L6.78 44.66Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M6.78 44.66L32 59.22L57.22 44.66" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 59.22L32 64" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 34.26L36.5 36.86" fill="none" stroke="#6f879c" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 34.26L27.5 36.86" fill="none" stroke="#6f879c" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 55.06L27.5 52.46" fill="none" stroke="#6f879c" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 55.06L36.5 52.46" fill="none" stroke="#6f879c" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 9.5L32 33.19" fill="none" stroke="#ffffff" stroke-width="6.47" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 42.99L24.5 31.99L39.5 31.99Z" fill="#ffffff" stroke="#ffffff" stroke-width="3.17" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 9.5L32 33.19" fill="none" stroke="#236ead" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 42.99L24.5 31.99L39.5 31.99Z" fill="#236ead"/>
+  <path d="M32 42.99L24.5 31.99L39.5 31.99Z" fill="none" stroke="#236ead" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

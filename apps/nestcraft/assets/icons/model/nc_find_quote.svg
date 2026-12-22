@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Find quote</title>
+  <path d="M13 5L31 5L43 17L43 51A4 4 0 0 1 39 55L13 55A4 4 0 0 1 9 51L9 9A4 4 0 0 1 13 5Z" fill="#e2e8ef"/>
+  <path d="M40 18L43 18L43 51L40 51Z" fill="#b8c3cf"/>
+  <path d="M13 5L31 5L43 17L43 51A4 4 0 0 1 39 55L13 55A4 4 0 0 1 9 51L9 9A4 4 0 0 1 13 5Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M31 5L31 17L43 17Z" fill="#b8c3cf"/>
+  <path d="M31 5L31 17L43 17Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16 20L31 20" fill="none" stroke="#6f879c" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16 28L35 28" fill="none" stroke="#6f879c" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16 36L29 36" fill="none" stroke="#6f879c" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16 44L27 44" fill="none" stroke="#6f879c" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44 44L56.5 56.5" fill="none" stroke="#ffffff" stroke-width="5.81" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44 44L56.5 56.5" fill="none" stroke="#236ead" stroke-width="3.56" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25.7 37.5A11.8 11.8 0 1 0 49.3 37.5A11.8 11.8 0 1 0 25.7 37.5Z" fill="#ffffff" stroke="#ffffff" stroke-width="2.9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M26.3 37.5A11.2 11.2 0 1 0 48.7 37.5A11.2 11.2 0 1 0 26.3 37.5Z" fill="#b9ddf8" stroke="#236ead" stroke-width="2.81" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

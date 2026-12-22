@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Edit mesh</title>
+  <path d="M10.35 19.5L32 32L32 57L10.35 44.5Z" fill="#b8c3cf"/>
+  <path d="M53.65 19.5L32 32L32 57L53.65 44.5Z" fill="#8e9faf"/>
+  <path d="M32 7L53.65 19.5L32 32L10.35 19.5Z" fill="#e2e8ef"/>
+  <path d="M32 7L53.65 19.5L53.65 44.5L32 57L10.35 44.5L10.35 19.5Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10.35 19.5L32 32L53.65 19.5" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 32L32 57" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10.35 19.5L32 57" fill="none" stroke="#6f879c" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M53.65 19.5L32 57" fill="none" stroke="#6f879c" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10.35 19.5L53.65 19.5" fill="none" stroke="#6f879c" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M30.2 14.29L39.22 19.5L30.2 24.71L21.17 19.5Z" fill="#328bd3"/>
+  <path d="M30.2 14.29L39.22 19.5L30.2 24.71L21.17 19.5Z" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M45 7L53 15L36 32L28 24Z" fill="#ffffff" stroke="#ffffff" stroke-width="2.9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M45 7L53 15L36 32L28 24Z" fill="#328bd3"/>
+  <path d="M45 7L53 15L36 32L28 24Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M28 24L36 32L24 34Z" fill="#b9ddf8"/>
+  <path d="M28 24L36 32L24 34Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

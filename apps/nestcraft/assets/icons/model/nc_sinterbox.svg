@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Sinterbox</title>
+  <path d="M32 30.92L32 5" fill="none" stroke="#236ead" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M19.84 25.52L32 32.54L32 45.5L19.84 38.48Z" fill="#b8c3cf"/>
+  <path d="M44.16 25.52L32 32.54L32 45.5L44.16 38.48Z" fill="#8e9faf"/>
+  <path d="M32 18.5L44.16 25.52L32 32.54L19.84 25.52Z" fill="#e2e8ef"/>
+  <path d="M32 18.5L44.16 25.52L44.16 38.48L32 45.5L19.84 38.48L19.84 25.52Z" fill="none" stroke="#34465b" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M19.84 25.52L32 32.54L44.16 25.52" fill="none" stroke="#34465b" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 32.54L32 45.5" fill="none" stroke="#34465b" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 5L56.32 19.04L56.32 44.96L32 59L7.68 44.96L7.68 19.04Z" fill="none" stroke="#236ead" stroke-width="1.98" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7.68 19.04L32 33.08L56.32 19.04" fill="none" stroke="#236ead" stroke-width="1.98" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 33.08L32 59" fill="none" stroke="#236ead" stroke-width="1.98" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7.68 32L32 46.04L56.32 32" fill="none" stroke="#236ead" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M19.84 26.06L19.84 51.98" fill="none" stroke="#236ead" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44.16 26.06L44.16 51.98" fill="none" stroke="#236ead" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

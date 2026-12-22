@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Sprue tree</title>
+  <path d="M29.5 15L34.5 15L36.5 57L27.5 57Z" fill="#328bd3"/>
+  <path d="M29.5 15L34.5 15L36.5 57L27.5 57Z" fill="none" stroke="#34465b" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M30 31L15 25" fill="none" stroke="#236ead" stroke-width="2.51" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M34 36L49 28" fill="none" stroke="#236ead" stroke-width="2.51" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M30 46L17 48" fill="none" stroke="#236ead" stroke-width="2.51" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M6.07 19L13 23L13 31L6.07 27Z" fill="#b8c3cf"/>
+  <path d="M19.93 19L13 23L13 31L19.93 27Z" fill="#8e9faf"/>
+  <path d="M13 15L19.93 19L13 23L6.07 19Z" fill="#e2e8ef"/>
+  <path d="M13 15L19.93 19L19.93 27L13 31L6.07 27L6.07 19Z" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M6.07 19L13 23L19.93 19" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M13 23L13 31" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44.07 23L51 27L51 35L44.07 31Z" fill="#b8c3cf"/>
+  <path d="M57.93 23L51 27L51 35L57.93 31Z" fill="#8e9faf"/>
+  <path d="M51 19L57.93 23L51 27L44.07 23Z" fill="#e2e8ef"/>
+  <path d="M51 19L57.93 23L57.93 31L51 35L44.07 31L44.07 23Z" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44.07 23L51 27L57.93 23" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M51 27L51 35" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7.07 44L14 48L14 56L7.07 52Z" fill="#b8c3cf"/>
+  <path d="M20.93 44L14 48L14 56L20.93 52Z" fill="#8e9faf"/>
+  <path d="M14 40L20.93 44L14 48L7.07 44Z" fill="#e2e8ef"/>
+  <path d="M14 40L20.93 44L20.93 52L14 56L7.07 52L7.07 44Z" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7.07 44L14 48L20.93 44" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M14 48L14 56" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25.07 9L32 13L32 21L25.07 17Z" fill="#b8c3cf"/>
+  <path d="M38.93 9L32 13L32 21L38.93 17Z" fill="#8e9faf"/>
+  <path d="M32 5L38.93 9L32 13L25.07 9Z" fill="#e2e8ef"/>
+  <path d="M32 5L38.93 9L38.93 17L32 21L25.07 17L25.07 9Z" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25.07 9L32 13L38.93 9" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 13L32 21" fill="none" stroke="#34465b" stroke-width="1.32" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

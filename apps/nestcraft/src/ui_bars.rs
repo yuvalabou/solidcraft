@@ -199,7 +199,7 @@ impl NestCraftApp {
                             }
 
                             StageBar::separator(ui);
-                            if icon_label_button(ui, "Open Bed", "open", self.load_task.is_none() && !running_3d, false)
+                            if icon_label_button(ui, "Open Bed", "nc_open_bed", self.load_task.is_none() && !running_3d, false)
                                 .backing_on_hover_text("Open a saved .nestc bed project")
                                 .clicked()
                                 && let Some(path) = rfd::FileDialog::new()
@@ -244,7 +244,7 @@ impl NestCraftApp {
                                     let _ = save_recent_jobs_to_dir(&dir, &self.recent_jobs);
                                 }
                             }
-                            if icon_label_button(ui, "Save Bed", "save", self.save_task.is_none() && !running_3d, false)
+                            if icon_label_button(ui, "Save Bed", "nc_save_bed", self.save_task.is_none() && !running_3d, false)
                                 .backing_on_hover_text(
                                     "Save current bed, parts, and settings as .nestc (Ctrl+Shift+S). Quick-saves directly if machine and chamber settings are unchanged.",
                                 )
@@ -252,7 +252,7 @@ impl NestCraftApp {
                             {
                                 self.trigger_save_bed(ctx);
                             }
-                            if icon_label_button(ui, "Generate Report", "export", true, self.report_dialog_open)
+                            if icon_label_button(ui, "Generate Report", "nc_report", true, self.report_dialog_open)
                                 .backing_on_hover_text(
                                     "Generate build report mockup for parts inside the selected machine & material",
                                 )
@@ -260,7 +260,7 @@ impl NestCraftApp {
                             {
                                 self.open_report_dialog();
                             }
-                            if icon_label_button(ui, "Quoting DB", "settings", true, self.quoting_db_dialog_open)
+                            if icon_label_button(ui, "Quoting DB", "nc_quoting_db", true, self.quoting_db_dialog_open)
                                 .backing_on_hover_text(
                                     "Configure persistent quoting rates, inserts, materials, machines, formulas & quantity decay",
                                 )
@@ -268,7 +268,7 @@ impl NestCraftApp {
                             {
                                 self.open_quoting_db_dialog();
                             }
-                            if icon_label_button(ui, "Find Quote", "open", true, self.quote_search.open)
+                            if icon_label_button(ui, "Find Quote", "nc_find_quote", true, self.quote_search.open)
                                 .backing_on_hover_text(
                                     "Search configured directories for quote/order folders and open matching jobs",
                                 )
@@ -279,7 +279,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Cleaning Sheet",
-                                "sls_cleaning_sheet",
+                                "nc_cleaning_sheet",
                                 !self.job.instances.is_empty() && !running_3d && self.calc_task.is_none(),
                                 self.cleaning_sheet_dialog_open,
                             )
@@ -290,7 +290,7 @@ impl NestCraftApp {
                             {
                                 self.open_cleaning_sheet_dialog(false);
                             }
-                            if icon_label_button(ui, "Import", "sls_import_mesh", self.load_task.is_none() && !running_3d, false)
+                            if icon_label_button(ui, "Import", "nc_import_mesh", self.load_task.is_none() && !running_3d, false)
                                 .backing_on_hover_text("Import STL, 3MF, or STEP files into the build chamber")
                                 .clicked()
                                 && let Some(paths) = rfd::FileDialog::new()
@@ -305,7 +305,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Failed Print?",
-                                "sls_slice_z",
+                                "nc_failed_print",
                                 !running_3d,
                                 self.failed_print.open,
                             )
@@ -319,7 +319,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Library",
-                                "mesh_body",
+                                "nc_library",
                                 !running_3d,
                                 self.library.open,
                             )
@@ -330,7 +330,7 @@ impl NestCraftApp {
                             {
                                 self.open_library_dialog();
                             }
-                            if icon_label_button(ui, "Export 3MF", "export", !self.job.instances.is_empty(), false)
+                            if icon_label_button(ui, "Export 3MF", "nc_export_3mf", !self.job.instances.is_empty(), false)
                                 .backing_on_hover_text("Export build job to Production 3MF")
                                 .clicked()
                                 && let Some(path) = rfd::FileDialog::new()
@@ -340,7 +340,7 @@ impl NestCraftApp {
                             {
                                 self.export_threemf_file(&path);
                             }
-                            if icon_label_button(ui, "Export STLs", "export", !self.job.instances.is_empty(), false)
+                            if icon_label_button(ui, "Export STLs", "nc_export_stls", !self.job.instances.is_empty(), false)
                                 .backing_on_hover_text(
                                     "Export parts as individual STL files with configurable prefix/suffix",
                                 )
@@ -496,7 +496,7 @@ impl NestCraftApp {
                                 {
                                     self.open_move_dialog();
                                 }
-                                if icon_label_button(ui, "Scale", "resize", !self.selected_set.is_empty(), false)
+                                if icon_label_button(ui, "Scale", "nc_scale", !self.selected_set.is_empty(), false)
                                     .backing_on_hover_text("Scale selected part(s) uniformly or per-axis (Ctrl+S)")
                                     .clicked()
                                 {
@@ -505,7 +505,7 @@ impl NestCraftApp {
                                 if icon_label_button(
                                     ui,
                                     "Duplicate",
-                                    "sls_duplicate",
+                                    "nc_duplicate",
                                     !self.selected_set.is_empty() || self.selected.is_some(),
                                     false,
                                 )
@@ -514,7 +514,7 @@ impl NestCraftApp {
                                 {
                                     self.open_duplicate_dialog();
                                 }
-                                if icon_label_button(ui, "Drop Z=0", "sls_orient_lock", self.selected.is_some(), false)
+                                if icon_label_button(ui, "Drop Z=0", "nc_drop_floor", self.selected.is_some(), false)
                                     .backing_on_hover_text("Drop selected part to the build floor (Ctrl+Down)")
                                     .clicked()
                                 {
@@ -529,7 +529,7 @@ impl NestCraftApp {
                                 if icon_label_button(
                                     ui,
                                     "Align",
-                                    "sls_orient_lock",
+                                    "nc_align_face",
                                     self.selected.is_some(),
                                     self.align_face_target.is_some(),
                                 )
@@ -543,26 +543,26 @@ impl NestCraftApp {
                                         self.start_align_face_mode(sel);
                                     }
                                 }
-                                if icon_label_button(ui, "Shells to Parts", "mesh_body", !self.selected_set.is_empty(), false)
+                                if icon_label_button(ui, "Shells to Parts", "nc_shells_to_parts", !self.selected_set.is_empty(), false)
                                     .backing_on_hover_text("Split disconnected STL shells in selected part(s) into separate parts")
                                     .clicked()
                                 {
                                     let ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
                                     self.request_shells_to_parts(ids);
                                 }
-                                if icon_label_button(ui, "Merge Parts", "sls_auto_nest", self.selected_set.len() >= 2, false)
+                                if icon_label_button(ui, "Merge Parts", "nc_merge_parts", self.selected_set.len() >= 2, false)
                                     .backing_on_hover_text("Combine selected parts into a single merged mesh part")
                                     .clicked()
                                 {
                                     self.request_merge_selected_parts();
                                 }
-                                if icon_label_button(ui, "Repair Mesh", "sls_orient_lock", !self.selected_set.is_empty(), false)
+                                if icon_label_button(ui, "Repair Mesh", "nc_repair_mesh", !self.selected_set.is_empty(), false)
                                     .backing_on_hover_text("Auto-fix non-manifold edges, holes, and inverted normals on selected part(s)")
                                     .clicked()
                                 {
                                     self.repair_selected_parts();
                                 }
-                                if icon_label_button(ui, "Labels", "sls_emboss_id", !self.selected_set.is_empty(), self.label_ui.open)
+                                if icon_label_button(ui, "Labels", "nc_labels", !self.selected_set.is_empty(), self.label_ui.open)
                                     .backing_on_hover_text("Add extruded or subtracted 3D text labels & running serial numbers")
                                     .clicked()
                                 {
@@ -571,7 +571,7 @@ impl NestCraftApp {
                                 if icon_label_button(
                                     ui,
                                     "Boolean",
-                                    "sls_auto_nest",
+                                    "nc_boolean",
                                     self.job.instances.len() >= 2 && self.calc_task.is_none(),
                                     self.boolean_ui.open,
                                 )
@@ -585,7 +585,7 @@ impl NestCraftApp {
                                 if icon_label_button(
                                     ui,
                                     "Shell",
-                                    "sls_hollow",
+                                    "nc_shell_lattice",
                                     self.selected_set.len() == 1 && self.calc_task.is_none(),
                                     self.shell_ui.open,
                                 )
@@ -599,7 +599,7 @@ impl NestCraftApp {
                                 if icon_label_button(
                                     ui,
                                     "Z-Comp",
-                                    "sls_slice_z",
+                                    "nc_z_comp",
                                     !self.job.instances.is_empty() && self.calc_task.is_none(),
                                     self.z_comp_ui.open,
                                 )
@@ -617,7 +617,7 @@ impl NestCraftApp {
                                 if icon_label_button(
                                     ui,
                                     "Edit Mesh",
-                                    "sls_hollow",
+                                    "nc_edit_mesh",
                                     !self.job.instances.is_empty() && self.calc_task.is_none(),
                                     self.edit_mesh_ui.open,
                                 )
@@ -635,7 +635,7 @@ impl NestCraftApp {
                                 if icon_label_button(
                                     ui,
                                     "Move Face",
-                                    "resize",
+                                    "nc_move_face",
                                     !self.job.instances.is_empty() && self.calc_task.is_none(),
                                     self.move_face_ui.open,
                                 )
@@ -653,7 +653,7 @@ impl NestCraftApp {
                                 if icon_label_button(
                                     ui,
                                     "Cut / Split",
-                                    "resize",
+                                    "nc_split_part",
                                     !self.job.instances.is_empty() && self.calc_task.is_none(),
                                     self.split_ui.open,
                                 )
@@ -673,7 +673,7 @@ impl NestCraftApp {
                                 if icon_label_button(
                                     ui,
                                     "Firewall",
-                                    "sls_sinterbox",
+                                    "nc_firewall",
                                     is_farsoon && !self.job.instances.is_empty() && self.calc_task.is_none(),
                                     self.firewall_ui.open,
                                 )
@@ -700,7 +700,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Slice Distribution",
-                                "sls_slice_z",
+                                "nc_slice_dist",
                                 true,
                                 self.slice_dist.open,
                             )
@@ -718,7 +718,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Thermal Map",
-                                "sls_thermal_map",
+                                "nc_thermal_map",
                                 true,
                                 self.thermal_map_open,
                             )
@@ -733,7 +733,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Collision Check",
-                                "sls_collision",
+                                "nc_collision",
                                 true,
                                 self.collision_check_active,
                             )
@@ -748,7 +748,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Interlock Check",
-                                "sls_interlock",
+                                "nc_interlock",
                                 true,
                                 self.interlock_check_active,
                             )
@@ -763,7 +763,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Stair Highlight",
-                                "sls_stair_highlight",
+                                "nc_stair_highlight",
                                 true,
                                 self.stair.open,
                             )
@@ -779,7 +779,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Z Risk Zone",
-                                "sls_slice_z",
+                                "nc_z_risk_zone",
                                 z_warn_configured,
                                 z_warn_configured && self.show_z_warning_zone,
                             )
@@ -798,7 +798,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Measure",
-                                "resize",
+                                "nc_measure",
                                 has_sel || self.measure_ui.open,
                                 measure_active,
                             )
@@ -820,7 +820,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Wall Thickness",
-                                "mesh_body",
+                                "nc_wall_thickness",
                                 has_sel || self.measure_ui.open,
                                 heatmap_active,
                             )
@@ -841,7 +841,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Compare",
-                                "sls_auto_nest",
+                                "nc_compare",
                                 !self.job.instances.is_empty() || self.compare_ui.open,
                                 self.compare_ui.open,
                             )
@@ -867,7 +867,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "2D Nesting",
-                                "sls_auto_nest",
+                                "nc_nest_2d",
                                 can_run,
                                 self.nest2d_dialog_open,
                             )
@@ -881,7 +881,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "3D Nesting",
-                                "sls_auto_nest",
+                                "nc_nest_3d",
                                 can_run,
                                 self.nest3d_dialog_open || running_3d,
                             )
@@ -895,7 +895,7 @@ impl NestCraftApp {
                             if icon_label_button(
                                 ui,
                                 "Gravity Settle",
-                                "sls_auto_nest",
+                                "nc_gravity_settle",
                                 can_run,
                                 self.gravity_settle_dialog_open,
                             )
@@ -908,19 +908,19 @@ impl NestCraftApp {
                             }
                             StageBar::separator(ui);
                             ui.label(egui::RichText::new("Prepare").strong().color(t.text));
-                            if icon_label_button(ui, "Sinterbox", "sls_sinterbox", !self.selected_set.is_empty(), self.sinterbox.open)
+                            if icon_label_button(ui, "Sinterbox", "nc_sinterbox", !self.selected_set.is_empty(), self.sinterbox.open)
                                 .backing_on_hover_text("Wrap selected part(s) in a perforated Sinterbox cage with optional 3D label")
                                 .clicked()
                             {
                                 self.open_sinterbox_dialog();
                             }
-                            if icon_label_button(ui, "Sprue Tree", "sls_sinterbox", !self.selected_set.is_empty(), self.sprue_ui.open)
+                            if icon_label_button(ui, "Sprue Tree", "nc_sprue_tree", !self.selected_set.is_empty(), self.sprue_ui.open)
                                 .backing_on_hover_text("Attach tapered breakaway branches and link parts into a radial Wheel or Tree sprue group")
                                 .clicked()
                             {
                                 self.open_sprue_studio();
                             }
-                            if icon_label_button(ui, "AMT Hanger", "sls_sinterbox", !self.selected_set.is_empty(), self.hanger_ui.open)
+                            if icon_label_button(ui, "AMT Hanger", "nc_amt_hanger", !self.selected_set.is_empty(), self.hanger_ui.open)
                                 .backing_on_hover_text("Attach an AMT blast hanger eyelet/hook or multi-part rack bar above selected part(s)")
                                 .clicked()
                             {

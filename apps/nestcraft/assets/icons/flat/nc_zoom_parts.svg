@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Zoom to parts</title>
+  <path d="M8 19L8 8L19 8M45 8L56 8L56 19M56 45L56 56L45 56M19 56L8 56L8 45" fill="none" stroke="currentColor" stroke-width="3.43" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22.2 20L28.8 20A2.2 2.2 0 0 1 31 22.2L31 28.8A2.2 2.2 0 0 1 28.8 31L22.2 31A2.2 2.2 0 0 1 20 28.8L20 22.2A2.2 2.2 0 0 1 22.2 20Z" fill="currentColor"/>
+  <path d="M36.2 24L41.8 24A2.2 2.2 0 0 1 44 26.2L44 31.8A2.2 2.2 0 0 1 41.8 34L36.2 34A2.2 2.2 0 0 1 34 31.8L34 26.2A2.2 2.2 0 0 1 36.2 24Z" fill="currentColor"/>
+  <path d="M27.2 34L35.8 34A2.2 2.2 0 0 1 38 36.2L38 42.8A2.2 2.2 0 0 1 35.8 45L27.2 45A2.2 2.2 0 0 1 25 42.8L25 36.2A2.2 2.2 0 0 1 27.2 34Z" fill="currentColor"/>
+</svg>

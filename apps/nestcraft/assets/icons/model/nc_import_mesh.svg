@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Import mesh</title>
+  <path d="M8.65 45.19L32 58.67L32 63L8.65 49.52Z" fill="#b8c3cf"/>
+  <path d="M55.35 45.19L32 58.67L32 63L55.35 49.52Z" fill="#8e9faf"/>
+  <path d="M32 31.7L55.35 45.19L32 58.67L8.65 45.19Z" fill="#e2e8ef"/>
+  <path d="M32 31.7L55.35 45.19L55.35 49.52L32 63L8.65 49.52L8.65 45.19Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.65 45.19L32 58.67L55.35 45.19" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 58.67L32 63" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16.99 25.44L32 34.11L32 48.56L16.99 39.89Z" fill="#328bd3"/>
+  <path d="M47.01 25.44L32 34.11L32 48.56L47.01 39.89Z" fill="#236ead"/>
+  <path d="M32 16.78L47.01 25.44L32 34.11L16.99 25.44Z" fill="#b9ddf8"/>
+  <path d="M32 16.78L47.01 25.44L47.01 39.89L32 48.56L16.99 39.89L16.99 25.44Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16.99 25.44L32 34.11L47.01 25.44" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 34.11L32 48.56" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16.99 25.44L32 48.56" fill="none" stroke="#34465b" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M47.01 25.44L32 48.56" fill="none" stroke="#34465b" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16.99 25.44L47.01 25.44" fill="none" stroke="#34465b" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 4.5L32 13.7" fill="none" stroke="#ffffff" stroke-width="5.81" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 21.5L26.25 12.5L37.75 12.5Z" fill="#ffffff" stroke="#ffffff" stroke-width="2.9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 4.5L32 13.7" fill="none" stroke="#236ead" stroke-width="2.9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 21.5L26.25 12.5L37.75 12.5Z" fill="#236ead"/>
+  <path d="M32 21.5L26.25 12.5L37.75 12.5Z" fill="none" stroke="#236ead" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

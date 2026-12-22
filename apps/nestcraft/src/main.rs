@@ -12,6 +12,7 @@
 
 
 mod app;
+mod app_icon;
 mod cleaning_sheet;
 mod icons;
 mod library;
@@ -54,11 +55,15 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("NestCraft")
+        .with_inner_size([1280.0, 820.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = app_icon::window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("NestCraft")
-            .with_inner_size([1280.0, 820.0])
-            .with_drag_and_drop(true),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         depth_buffer: 0,
         stencil_buffer: 0,

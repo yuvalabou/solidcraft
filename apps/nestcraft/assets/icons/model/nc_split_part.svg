@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Cut or split part</title>
+  <path d="M7.68 17.96L17.5 23.63L17.5 49.55L7.68 43.88Z" fill="#b8c3cf"/>
+  <path d="M39.95 10.67L17.5 23.63L17.5 49.55L39.95 36.59Z" fill="#8e9faf"/>
+  <path d="M30.13 5L39.95 10.67L17.5 23.63L7.68 17.96Z" fill="#e2e8ef"/>
+  <path d="M30.13 5L39.95 10.67L39.95 36.59L17.5 49.55L7.68 43.88L7.68 17.96Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7.68 17.96L17.5 23.63L39.95 10.67" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M17.5 23.63L17.5 49.55" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M45.09 9.32L18.91 24.44L18.91 54.68L45.09 39.56Z" fill="#b9ddf8"/>
+  <path d="M45.09 9.32L18.91 24.44L18.91 54.68L45.09 39.56Z" fill="none" stroke="#236ead" stroke-width="1.98" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M24.05 27.41L33.87 33.08L33.87 59L24.05 53.33Z" fill="#b8c3cf"/>
+  <path d="M56.32 20.12L33.87 33.08L33.87 59L56.32 46.04Z" fill="#8e9faf"/>
+  <path d="M46.5 14.45L56.32 20.12L33.87 33.08L24.05 27.41Z" fill="#e2e8ef"/>
+  <path d="M46.5 14.45L56.32 20.12L56.32 46.04L33.87 59L24.05 53.33L24.05 27.41Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M24.05 27.41L33.87 33.08L56.32 20.12" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M33.87 33.08L33.87 59" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

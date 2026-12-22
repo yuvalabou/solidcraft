@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Export 3MF</title>
+  <path d="M8.55 45.73L32 59.27L32 65L8.55 51.46Z" fill="#b8c3cf"/>
+  <path d="M55.45 45.73L32 59.27L32 65L55.45 51.46Z" fill="#8e9faf"/>
+  <path d="M32 32.19L55.45 45.73L32 59.27L8.55 45.73Z" fill="#e2e8ef"/>
+  <path d="M32 32.19L55.45 45.73L55.45 51.46L32 65L8.55 51.46L8.55 45.73Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.55 45.73L32 59.27L55.45 45.73" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 59.27L32 65" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.55 38.23L32 51.77L32 57.5L8.55 43.96Z" fill="#b8c3cf"/>
+  <path d="M55.45 38.23L32 51.77L32 57.5L55.45 43.96Z" fill="#8e9faf"/>
+  <path d="M32 24.69L55.45 38.23L32 51.77L8.55 38.23Z" fill="#e2e8ef"/>
+  <path d="M32 24.69L55.45 38.23L55.45 43.96L32 57.5L8.55 43.96L8.55 38.23Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.55 38.23L32 51.77L55.45 38.23" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 51.77L32 57.5" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.55 30.73L32 44.27L32 50L8.55 36.46Z" fill="#328bd3"/>
+  <path d="M55.45 30.73L32 44.27L32 50L55.45 36.46Z" fill="#236ead"/>
+  <path d="M32 17.19L55.45 30.73L32 44.27L8.55 30.73Z" fill="#b9ddf8"/>
+  <path d="M32 17.19L55.45 30.73L55.45 36.46L32 50L8.55 36.46L8.55 30.73Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.55 30.73L32 44.27L55.45 30.73" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 44.27L32 50" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 27L32 14.8" fill="none" stroke="#ffffff" stroke-width="6.73" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 5L39.5 16L24.5 16Z" fill="#ffffff" stroke="#ffffff" stroke-width="3.43" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 27L32 14.8" fill="none" stroke="#236ead" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 5L39.5 16L24.5 16Z" fill="#236ead"/>
+  <path d="M32 5L39.5 16L24.5 16Z" fill="none" stroke="#236ead" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

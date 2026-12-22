@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Repair mesh</title>
+  <path d="M9.48 19L32 32L32 58L9.48 45Z" fill="#b8c3cf"/>
+  <path d="M54.52 19L32 32L32 58L54.52 45Z" fill="#8e9faf"/>
+  <path d="M32 6L54.52 19L32 32L9.48 19Z" fill="#e2e8ef"/>
+  <path d="M32 6L54.52 19L54.52 45L32 58L9.48 45L9.48 19Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.48 19L32 32L54.52 19" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 32L32 58" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.48 19L32 58" fill="none" stroke="#6f879c" stroke-width="1.19" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M54.52 19L32 58" fill="none" stroke="#6f879c" stroke-width="1.19" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.48 19L54.52 19" fill="none" stroke="#6f879c" stroke-width="1.19" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9.48 19L32 32L32 58Z" fill="#328bd3"/>
+  <path d="M9.48 19L32 32L32 58Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M35.2 47A11.8 11.8 0 1 0 58.8 47A11.8 11.8 0 1 0 35.2 47Z" fill="#ffffff" stroke="#ffffff" stroke-width="2.51" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M36.2 47A10.8 10.8 0 1 0 57.8 47A10.8 10.8 0 1 0 36.2 47Z" fill="#328bd3" stroke="#34465b" stroke-width="1.58" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M42 47.4L45.4 51L52 43.2" fill="none" stroke="#ffffff" stroke-width="2.11" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

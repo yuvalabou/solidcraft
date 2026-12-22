@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Z compensation</title>
+  <path d="M10.38 44.48L32 56.96L53.62 44.48" fill="none" stroke="#6f879c" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3 3"/>
+  <path d="M10.38 33.56L32 46.04L32 51.24L10.38 38.76Z" fill="#328bd3"/>
+  <path d="M53.62 33.56L32 46.04L32 51.24L53.62 38.76Z" fill="#236ead"/>
+  <path d="M32 21.08L53.62 33.56L32 46.04L10.38 33.56Z" fill="#b9ddf8"/>
+  <path d="M32 21.08L53.62 33.56L53.62 38.76L32 51.24L10.38 38.76L10.38 33.56Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10.38 33.56L32 46.04L53.62 33.56" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 46.04L32 51.24" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10.38 19.52L32 32L32 46.04L10.38 33.56Z" fill="#b8c3cf"/>
+  <path d="M53.62 19.52L32 32L32 46.04L53.62 33.56Z" fill="#8e9faf"/>
+  <path d="M32 7.04L53.62 19.52L32 32L10.38 19.52Z" fill="#e2e8ef"/>
+  <path d="M32 7.04L53.62 19.52L53.62 33.56L32 46.04L10.38 33.56L10.38 19.52Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M10.38 19.52L32 32L53.62 19.52" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 32L32 46.04" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 59L32 46.3" fill="none" stroke="#ffffff" stroke-width="5.81" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 39L37.5 47.5L26.5 47.5Z" fill="#ffffff" stroke="#ffffff" stroke-width="2.9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 59L32 46.3" fill="none" stroke="#236ead" stroke-width="2.9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 39L37.5 47.5L26.5 47.5Z" fill="#236ead"/>
+  <path d="M32 39L37.5 47.5L26.5 47.5Z" fill="none" stroke="#236ead" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

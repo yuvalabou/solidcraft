@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Align face to floor</title>
+  <path d="M6.98 43.51L32 57.96L32 62L6.98 47.56Z" fill="#b8c3cf"/>
+  <path d="M57.02 43.51L32 57.96L32 62L57.02 47.56Z" fill="#8e9faf"/>
+  <path d="M32 29.07L57.02 43.51L32 57.96L6.98 43.51Z" fill="#e2e8ef"/>
+  <path d="M32 29.07L57.02 43.51L57.02 47.56L32 62L6.98 47.56L6.98 43.51Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M6.98 43.51L32 57.96L57.02 43.51" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 57.96L32 62" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M17 17L33 10L47 18L31 25Z" fill="#e2e8ef"/>
+  <path d="M17 17L31 25L27 36L13 28Z" fill="#b8c3cf"/>
+  <path d="M31 25L47 18L43 29L27 36Z" fill="#8e9faf"/>
+  <path d="M17 17L33 10L47 18L31 25Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M17 17L31 25L27 36L13 28Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M31 25L47 18L43 29L27 36Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M13 28L27 36L43 29" fill="none" stroke="#236ead" stroke-width="2.81" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M52.88 20.17A12 12 0 0 1 52.36 40.18" fill="none" stroke="#ffffff" stroke-width="4.62" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M48.63 42.51L53.16 34.66L57.66 41.87Z" fill="#ffffff" stroke="#ffffff" stroke-width="2.11" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M52.88 20.17A12 12 0 0 1 52.36 40.18" fill="none" stroke="#236ead" stroke-width="2.51" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M48.63 42.51L53.16 34.66L57.66 41.87Z" fill="#236ead"/>
+  <path d="M48.63 42.51L53.16 34.66L57.66 41.87Z" fill="none" stroke="#236ead" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

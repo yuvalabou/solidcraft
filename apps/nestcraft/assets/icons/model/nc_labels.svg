@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>3D labels</title>
+  <path d="M13 12L51 12A5 5 0 0 1 56 17L56 47A5 5 0 0 1 51 52L13 52A5 5 0 0 1 8 47L8 17A5 5 0 0 1 13 12Z" fill="#e2e8ef"/>
+  <path d="M11 46L53 46A3 3 0 0 1 56 49L56 49A3 3 0 0 1 53 52L11 52A3 3 0 0 1 8 49L8 49A3 3 0 0 1 11 46Z" fill="#b8c3cf"/>
+  <path d="M13 12L51 12A5 5 0 0 1 56 17L56 47A5 5 0 0 1 51 52L13 52A5 5 0 0 1 8 47L8 17A5 5 0 0 1 13 12Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16 17L48 17A3 3 0 0 1 51 20L51 42A3 3 0 0 1 48 45L16 45A3 3 0 0 1 13 42L13 20A3 3 0 0 1 16 17Z" fill="#b9ddf8"/>
+  <path d="M16 17L48 17A3 3 0 0 1 51 20L51 42A3 3 0 0 1 48 45L16 45A3 3 0 0 1 13 42L13 20A3 3 0 0 1 16 17Z" fill="none" stroke="#236ead" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M20 39L26.5 22.5L33 39" fill="none" stroke="#236ead" stroke-width="2.64" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22.5 33.5L30.5 33.5" fill="none" stroke="#236ead" stroke-width="2.24" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38 26L46 26" fill="none" stroke="#236ead" stroke-width="2.11" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38 33L46 33" fill="none" stroke="#236ead" stroke-width="2.11" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38 40L44 40" fill="none" stroke="#236ead" stroke-width="2.11" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

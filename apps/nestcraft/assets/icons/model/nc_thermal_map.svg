@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Thermal density map</title>
+  <path d="M23.4 12.6A5.6 5.6 0 0 1 34.6 12.6L34.6 34.16A12.2 12.2 0 1 1 23.4 34.16Z" fill="#e2e8ef"/>
+  <path d="M31.7 10.5L31.9 10.5A1.5 1.5 0 0 1 33.4 12L33.4 34.66A1.5 1.5 0 0 1 31.9 36.16L31.7 36.16A1.5 1.5 0 0 1 30.2 34.66L30.2 12A1.5 1.5 0 0 1 31.7 10.5Z" fill="#b8c3cf"/>
+  <path d="M21.4 45A7.6 7.6 0 1 0 36.6 45A7.6 7.6 0 1 0 21.4 45Z" fill="#c06f00"/>
+  <path d="M29 45L29 20.5" fill="none" stroke="#c06f00" stroke-width="3.83" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="26.4" cy="42.4" r="2" fill="#f1d2af"/>
+  <path d="M23.4 12.6A5.6 5.6 0 0 1 34.6 12.6L34.6 34.16A12.2 12.2 0 1 1 23.4 34.16Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38.2 16.5L47.2 16.5" fill="none" stroke="#236ead" stroke-width="1.72" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38.2 22L44.4 22" fill="none" stroke="#236ead" stroke-width="1.72" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38.2 27.5L47.2 27.5" fill="none" stroke="#236ead" stroke-width="1.72" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38.2 33L44.4 33" fill="none" stroke="#236ead" stroke-width="1.72" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

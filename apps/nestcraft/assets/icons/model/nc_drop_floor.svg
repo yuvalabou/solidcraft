@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Drop to Z=0</title>
+  <path d="M8.62 41.64L32 55.14L32 59L8.62 45.5Z" fill="#b8c3cf"/>
+  <path d="M55.38 41.64L32 55.14L32 59L55.38 45.5Z" fill="#8e9faf"/>
+  <path d="M32 28.14L55.38 41.64L32 55.14L8.62 41.64Z" fill="#e2e8ef"/>
+  <path d="M32 28.14L55.38 41.64L55.38 45.5L32 59L8.62 45.5L8.62 41.64Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.62 41.64L32 55.14L55.38 41.64" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 55.14L32 59" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M19.47 18.5L32 25.73L32 37.79L19.47 30.55Z" fill="#328bd3"/>
+  <path d="M44.53 18.5L32 25.73L32 37.79L44.53 30.55Z" fill="#236ead"/>
+  <path d="M32 11.27L44.53 18.5L32 25.73L19.47 18.5Z" fill="#b9ddf8"/>
+  <path d="M32 11.27L44.53 18.5L44.53 30.55L32 37.79L19.47 30.55L19.47 18.5Z" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M19.47 18.5L32 25.73L44.53 18.5" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 25.73L32 37.79" fill="none" stroke="#34465b" stroke-width="1.68" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 31.04L32 34.36" fill="none" stroke="#ffffff" stroke-width="5.54" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 41.16L26.5 33.16L37.5 33.16Z" fill="#ffffff" stroke="#ffffff" stroke-width="2.64" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 31.04L32 34.36" fill="none" stroke="#236ead" stroke-width="2.9" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 41.16L26.5 33.16L37.5 33.16Z" fill="#236ead"/>
+  <path d="M32 41.16L26.5 33.16L37.5 33.16Z" fill="none" stroke="#236ead" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
