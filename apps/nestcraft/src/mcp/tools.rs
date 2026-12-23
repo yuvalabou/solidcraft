@@ -304,16 +304,48 @@ pub(crate) fn definitions() -> Vec<Value> {
         tool(
             "generate_quote",
             "Generate SLS Quote & Report",
-            "Compute Pentaho-compatible SLS build & part quotation, optionally writing `.pdf`, `.html`, or `.csv` to an allowed path.",
+            "Compute Pentaho-compatible SLS build & part quotation. Supports both headless in-process execution (default) and interactive windowed GUI execution (`headless: false`) that visually imports, auto-selects Formiga vs. Farsoon, checks DFM (oversize, thin walls, solid blocks, suspected text/logos), nests, saves `<quote_name>.html`/`.txt`/`.nestc` to `quote_dir`, opens in browser, and stays open. Supports parallel quotes via `quote_dirs` and multi-material filtering via `materials` (non-SLS materials like SLA/FDM are skipped and noted).",
             object(
                 json!({
-                    "material_id": string("Optional SLS material ID override"),
+                    "headless": boolean("Run headless in-process (default: true). Set false to launch live NestCraft GUI window(s) that import, nest, generate GPU-rendered report(s), open in browser, and stay open."),
+                    "quote_dir": string("Quote directory inside allowed paths. Auto-discovers .stl/.3mf/.step/.stp (or .nestc) if `paths` is omitted and saves `<quote_name>.html`, `<quote_name>.txt`, and `<quote_name>.nestc` here."),
+                    "quote_dirs": {
+                        "type": "array",
+                        "description": "Optional list of multiple quote directories to process in parallel (spawning one NestCraft window per folder when `headless: false`).",
+                        "items": {"type": "string"}
+                    },
+                    "paths": {
+                        "type": "array",
+                        "description": "Optional explicit `.stl`, `.3mf`, `.step`/`.stp`, or `.nestc` file paths to import before nesting and quoting.",
+                        "items": {"type": "string"}
+                    },
+                    "quantity": integer("Default quantity per imported part (default: 1, max: 500)"),
+                    "quantities": {
+                        "type": "object",
+                        "description": "Optional map of part filename or stem to integer quantity override",
+                        "additionalProperties": {"type": "integer"}
+                    },
+                    "repair": boolean("Automatically repair non-manifold meshes on import (default: false)"),
+                    "machine": string_enum("Machine profile (`auto` selects Formiga vs. Farsoon by part OBB size and material)", &["auto", "formiga_p110", "formiga_p100", "farsoon_ht403p", "custom"]),
+                    "name": string("Custom machine name (when machine is 'custom')"),
+                    "size_mm": vec3("Custom machine build envelope [width_x, depth_y, height_z] in mm (when machine is 'custom')"),
+                    "nest": string_enum("Nesting step to run before quoting (default: '3d' when importing/windowed, else 'none')", &["3d", "2d", "none"]),
+                    "nest_preset": string_enum("3D nesting preset when `nest` is '3d' (default: 'balanced')", &["fast", "balanced", "refined"]),
+                    "material_id": string("Optional single SLS material ID or name (non-SLS materials are skipped with an explanation)"),
+                    "materials": {
+                        "type": "array",
+                        "description": "Optional list of requested materials. Non-SLS materials (SLA, FDM, etc.) are skipped and explained; multiple SLS materials generate one report (and window) each.",
+                        "items": {"type": "string"}
+                    },
                     "customer": string("Optional customer name for report metadata"),
                     "project": string("Optional project name for report metadata"),
                     "order_id": string("Optional order / SO / PQ identifier"),
                     "scope": string_enum("Quoting scope", &["on_bed_only", "full_order_shared", "full_order_dedicated"]),
-                    "format": string_enum("Output file format when output_path is set", &["json", "html", "csv", "pdf"]),
-                    "output_path": string("Optional destination file path inside an allowed directory")
+                    "format": string_enum("Output file format (default: 'html' when quote_dir is set)", &["json", "html", "csv", "pdf"]),
+                    "output_path": string("Optional explicit destination file path inside an allowed directory"),
+                    "open_in_browser": boolean("Open generated report in default browser/viewer (default: true when `headless: false` or `quote_dir` is set, else false)"),
+                    "write_summary_txt": boolean("Write `<quote_name>.txt` explaining everything performed alongside the report (default: true when `quote_dir` is set)"),
+                    "save_nestc": boolean("Save nested build job as `<quote_name>.nestc` in `quote_dir` (default: true when `quote_dir` is set)")
                 }),
                 &[],
             ),

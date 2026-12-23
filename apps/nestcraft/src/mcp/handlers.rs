@@ -1,8 +1,11 @@
 //! Tool handler implementations for the NestCraft MCP server.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use nestcraft_core::cleaning_sheet::{CleaningSheet, CleaningSheetConfig, CleaningSheetScope};
 use nestcraft_core::collision;
@@ -17,16 +20,29 @@ use nestcraft_core::model::{
 use nestcraft_core::nest2d::{Nest2dConfig, Nest2dTarget, nest_2d};
 use nestcraft_core::nest3d::{Nest3dConfig, Nest3dPreset, nest_3d_with_callbacks};
 use nestcraft_core::primitives::{ParametricShape, generate_primitive_mesh};
-use nestcraft_core::report::{BuildReport, QuoteOptions, QuoteScope, QuotingConfig};
+use nestcraft_core::report::{
+    BuildReport, QuoteOptions, QuoteScope, QuotingConfig, material_by_id,
+};
 use nestcraft_core::slice::SliceDistribution;
 use nestcraft_core::thermal::ThermalMapReport;
 use nestcraft_core::voxel::min_bbox_orientation;
 use serde_json::{Value, json};
 use solidcraft_mcp_server::{ProgressReporter, text_result};
 
+use crate::app::write_bytes_atomic;
+use crate::ui_modals::open_file_in_default_app;
+use crate::workflow::{
+    ImportedPartAudit, NestingAudit, SkippedMaterial, WorkflowAuditLog, WorkflowDfmReport,
+    WorkflowMachineSpec, WorkflowNestMode, WorkflowResult, WorkflowSpec, analyze_job_dfm,
+    classify_materials, derive_quote_name, discover_quote_dir_inputs, format_explanation,
+    lookup_part_quantity, parse_nest3d_preset, parse_quote_scope, quote_summary_json,
+    select_machine_for_job,
+};
+
 use super::NestCraftMcp;
 
 const MAX_IMPORT_QTY: usize = 500;
+static WORKFLOW_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn ok_json(v: Value) -> Value {
     text_result(v.to_string(), false)
@@ -211,7 +227,7 @@ pub(crate) fn dispatch(
         "check_collisions" => handle_check_collisions(mcp, args),
         "check_interlocking" => handle_check_interlocking(mcp, args),
         "analyze_build" => handle_analyze_build(mcp, args),
-        "generate_quote" => handle_generate_quote(mcp, args),
+        "generate_quote" => handle_generate_quote(mcp, args, progress),
         "generate_cleaning_sheet" => handle_generate_cleaning_sheet(mcp, args),
         "export_job" => handle_export_job(mcp, args),
         "undo" => handle_undo(mcp),
@@ -1082,118 +1098,1125 @@ fn handle_analyze_build(mcp: &mut NestCraftMcp, args: &Value) -> Result<Value, S
     }
 }
 
-fn handle_generate_quote(mcp: &mut NestCraftMcp, args: &Value) -> Result<Value, String> {
-    let cfg = mcp.quoting.clone();
-    let scope = match opt_str(args, "scope") {
-        None | Some("on_bed_only") => QuoteScope::OnBedOnly,
-        Some("full_order_shared") => QuoteScope::FullOrderShared,
-        Some("full_order_dedicated") => QuoteScope::FullOrderDedicated,
-        Some(other) => return Err(format!("unknown quote scope `{other}`")),
+fn opt_string_vec(args: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(v) = args.get(key) else {
+        return Ok(None);
     };
-
-    let mut job_for_report = mcp.job.clone();
-    if let Some(mat) = opt_str(args, "material_id") {
-        job_for_report.material_id = mat.to_owned();
+    if v.is_null() {
+        return Ok(None);
     }
-    if let Some(c) = opt_str(args, "customer") {
-        job_for_report.metadata.customer = c.to_owned();
-    }
-    if let Some(p) = opt_str(args, "project") {
-        job_for_report.metadata.bed_name = p.to_owned();
-    }
-    if let Some(o) = opt_str(args, "order_id") {
-        job_for_report.metadata.order_number = o.to_owned();
-    }
-
-    let opts = QuoteOptions {
-        scope,
-        ..QuoteOptions::default()
+    let Some(arr) = v.as_array() else {
+        return Err(format!("`{key}` must be an array of strings"));
     };
-    let report = BuildReport::generate_with_options(&job_for_report, &cfg, &opts);
-
-    let mut written_path: Option<String> = None;
-    if let Some(raw_out) = opt_str(args, "output_path") {
-        let out_path = mcp.scope.resolve_write(raw_out)?;
-        let format = opt_str(args, "format").unwrap_or_else(|| {
-            match out_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("pdf") => "pdf",
-                Some("csv") => "csv",
-                Some("html" | "htm") => "html",
-                _ => "json",
-            }
-        });
-        match format {
-            "pdf" => {
-                let bytes = report
-                    .to_pdf()
-                    .map_err(|e| format!("failed to render PDF quote: {e}"))?;
-                std::fs::write(&out_path, bytes)
-                    .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
-            }
-            "html" => {
-                std::fs::write(&out_path, report.to_html())
-                    .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
-            }
-            "csv" => {
-                std::fs::write(&out_path, report.to_csv())
-                    .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
-            }
-            "json" => {
-                let summary = quote_summary_json(&report, None);
-                std::fs::write(&out_path, summary.to_string())
-                    .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
-            }
-            other => return Err(format!("unsupported quote format `{other}`")),
-        }
-        written_path = Some(out_path.display().to_string());
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(format!("each entry in `{key}` must be a string"));
+        };
+        out.push(s.to_owned());
     }
-
-    Ok(quote_summary_json(&report, written_path))
+    Ok(Some(out))
 }
 
-fn quote_summary_json(report: &BuildReport, output_path: Option<String>) -> Value {
-    let rows: Vec<Value> = report
-        .part_rows
-        .iter()
-        .map(|r| {
-            json!({
-                "part_id": r.part_id,
-                "name": r.name,
-                "qty": r.qty,
-                "on_bed_qty": r.on_bed_qty,
-                "overflow_qty": r.overflow_qty,
-                "volume_cm3": r.volume_cm3,
-                "is_manifold": r.is_manifold,
-                "unit_price": r.unit_price,
-                "line_total": r.line_total,
+fn opt_quantities_map(args: &Value) -> Result<HashMap<String, usize>, String> {
+    let Some(v) = args.get("quantities") else {
+        return Ok(HashMap::new());
+    };
+    if v.is_null() {
+        return Ok(HashMap::new());
+    }
+    let Some(obj) = v.as_object() else {
+        return Err("`quantities` must be an object mapping part name to positive integer".to_owned());
+    };
+    let mut out = HashMap::with_capacity(obj.len());
+    for (k, val) in obj {
+        let Some(n) = val.as_u64() else {
+            return Err(format!("`quantities.{k}` must be a positive integer"));
+        };
+        out.insert(k.clone(), (n as usize).clamp(1, MAX_IMPORT_QTY));
+    }
+    Ok(out)
+}
+
+fn parse_workflow_machine(args: &Value, default_auto: bool) -> Result<WorkflowMachineSpec, String> {
+    match opt_str(args, "machine") {
+        None => Ok(if default_auto {
+            WorkflowMachineSpec::Auto
+        } else {
+            WorkflowMachineSpec::Custom {
+                name: String::new(),
+                size_mm: [0.0; 3],
+            }
+        }),
+        Some("auto") => Ok(WorkflowMachineSpec::Auto),
+        Some("formiga_p110") => Ok(WorkflowMachineSpec::FormigaP110),
+        Some("formiga_p100") => Ok(WorkflowMachineSpec::FormigaP100),
+        Some("farsoon_ht403p") => Ok(WorkflowMachineSpec::FarsoonHT403P),
+        Some("custom") => {
+            let name = opt_str(args, "name").unwrap_or("Custom Chamber").to_owned();
+            let size_mm = opt_vec3(args, "size_mm")?.unwrap_or([200.0, 250.0, 330.0]);
+            Ok(WorkflowMachineSpec::Custom { name, size_mm })
+        }
+        Some(other) => Err(format!("unknown machine profile `{other}`")),
+    }
+}
+
+fn parse_workflow_nest(args: &Value, default_nest_3d: bool) -> Result<WorkflowNestMode, String> {
+    let preset = opt_str(args, "nest_preset").unwrap_or("balanced");
+    // Validate preset early even if nest is overridden.
+    let _ = parse_nest3d_preset(preset)?;
+    match opt_str(args, "nest") {
+        None => {
+            if default_nest_3d {
+                Ok(WorkflowNestMode::Nest3d {
+                    preset: preset.to_owned(),
+                })
+            } else {
+                Ok(WorkflowNestMode::None)
+            }
+        }
+        Some("none") => Ok(WorkflowNestMode::None),
+        Some("2d") => Ok(WorkflowNestMode::Nest2d),
+        Some("3d") => Ok(WorkflowNestMode::Nest3d {
+            preset: preset.to_owned(),
+        }),
+        Some(other) => Err(format!("unknown nest mode `{other}` (expected '3d', '2d', or 'none')")),
+    }
+}
+
+fn import_files_into_job(
+    job: &mut BuildJob,
+    paths: &[PathBuf],
+    default_qty: usize,
+    quantities: &HashMap<String, usize>,
+    auto_repair: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ImportedPartAudit>, String> {
+    let mut audits = Vec::new();
+    for path in paths {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("part")
+            .to_owned();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imported Part")
+            .to_owned();
+
+        if ext == "nestc" {
+            let loaded = nestc::read_nestc(&bytes)
+                .map_err(|e| format!("failed to parse `.nestc` `{}`: {e}", path.display()))?;
+            *job = loaded;
+            for proto in &job.parts {
+                let mrep = manifold::analyze_mesh(&proto.mesh);
+                let qty = job.instances.iter().filter(|i| i.part_id == proto.id).count();
+                audits.push(ImportedPartAudit {
+                    name: proto.name.clone(),
+                    source: file_name.clone(),
+                    qty,
+                    dims_mm: proto.mesh.dimensions(),
+                    volume_cm3: proto.mesh.volume_mm3 / 1000.0,
+                    is_watertight: mrep.is_watertight_manifold(),
+                    repaired: false,
+                });
+            }
+            continue;
+        }
+
+        let meshes: Vec<(String, Arc<nestcraft_core::model::TriMesh>)> = match ext.as_str() {
+            "stl" => {
+                let mesh = stl::parse_stl(&bytes)
+                    .map_err(|e| format!("failed to parse STL `{}`: {e}", path.display()))?;
+                vec![(stem.clone(), Arc::new(mesh))]
+            }
+            "3mf" => {
+                let items = threemf::read_threemf(&bytes)
+                    .map_err(|e| format!("failed to parse 3MF `{}`: {e}", path.display()))?;
+                items
+                    .into_iter()
+                    .map(|it| {
+                        let name = if it.name.trim().is_empty() {
+                            stem.clone()
+                        } else {
+                            it.name
+                        };
+                        (name, it.mesh)
+                    })
+                    .collect()
+            }
+            "step" | "stp" => {
+                let items = crate::step_import::read_step(&bytes, &file_name)
+                    .map_err(|e| format!("failed to parse STEP `{}`: {e}", path.display()))?;
+                items
+                    .into_iter()
+                    .map(|it| {
+                        let name = if it.name.trim().is_empty() {
+                            stem.clone()
+                        } else {
+                            it.name
+                        };
+                        (name, it.mesh)
+                    })
+                    .collect()
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported file extension `.{ext}` for `{}` (expected `.stl`, `.3mf`, `.step`, `.stp`, or `.nestc`)",
+                    path.display()
+                ));
+            }
+        };
+
+        for (name, mut mesh) in meshes {
+            let mut mrep = manifold::analyze_mesh(&mesh);
+            let mut repaired = false;
+            if auto_repair
+                && !mrep.is_watertight_manifold()
+                && let Ok((fixed, _)) = manifold::repair_mesh(&mesh)
+            {
+                mesh = Arc::new(fixed);
+                mrep = manifold::analyze_mesh(&mesh);
+                repaired = true;
+            }
+            if !mrep.is_watertight_manifold() {
+                warnings.push(format!("Part `{name}` is non-manifold (check mesh integrity)"));
+            }
+            let qty = lookup_part_quantity(&name, default_qty, quantities)
+                .max(lookup_part_quantity(&file_name, default_qty, quantities));
+            let dims = mesh.dimensions();
+            let vol_cm3 = mesh.volume_mm3 / 1000.0;
+            let (part_id, _) = job.add_or_reuse_part(name.clone(), mesh);
+            let part_color = crate::viewport::next_import_color(job, part_id);
+            for _ in 0..qty {
+                let iid = job
+                    .add_instance_on_floor_next(part_id)
+                    .map_err(|e| format!("failed to place instance for `{name}`: {e}"))?;
+                job.set_instance_color(iid, Some(part_color));
+            }
+            audits.push(ImportedPartAudit {
+                name,
+                source: file_name.clone(),
+                qty,
+                dims_mm: dims,
+                volume_cm3: vol_cm3,
+                is_watertight: mrep.is_watertight_manifold(),
+                repaired,
+            });
+        }
+    }
+    Ok(audits)
+}
+
+fn render_report_assets_headless(job: &BuildJob, cfg: &QuotingConfig, report: &mut BuildReport) {
+    report.logo_png = cfg
+        .logo_png_path
+        .as_deref()
+        .and_then(|p| std::fs::read(p).ok());
+    report.views = crate::report_views::render_platform_views(job, None);
+    report.part_thumbnails = crate::report_views::render_part_thumbnails(job, report, None);
+}
+
+fn write_report_file(report: &BuildReport, out_path: &Path, format: &str) -> Result<(), String> {
+    match format {
+        "pdf" => {
+            let bytes = report
+                .to_pdf()
+                .map_err(|e| format!("failed to render PDF quote: {e}"))?;
+            write_bytes_atomic(out_path, &bytes)
+                .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))
+        }
+        "html" => write_bytes_atomic(out_path, report.to_html().as_bytes())
+            .map_err(|e| format!("failed to write `{}`: {e}", out_path.display())),
+        "csv" => write_bytes_atomic(out_path, report.to_csv().as_bytes())
+            .map_err(|e| format!("failed to write `{}`: {e}", out_path.display())),
+        "json" => {
+            let summary = quote_summary_json(report, None);
+            write_bytes_atomic(out_path, summary.to_string().as_bytes())
+                .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))
+        }
+        other => Err(format!("unsupported quote format `{other}`")),
+    }
+}
+
+struct PlannedQuoteJob {
+    quote_dir: PathBuf,
+    quote_name: String,
+    output_stem: String,
+    material_id: String,
+    import_paths: Vec<PathBuf>,
+    use_session_job: bool,
+}
+
+fn handle_generate_quote(
+    mcp: &mut NestCraftMcp,
+    args: &Value,
+    progress: Option<&ProgressReporter>,
+) -> Result<Value, String> {
+    let headless = opt_bool(args, "headless").unwrap_or(true);
+    let scope_str = opt_str(args, "scope").unwrap_or("on_bed_only");
+    let scope = parse_quote_scope(Some(scope_str))?;
+
+    let raw_quote_dir = opt_str(args, "quote_dir");
+    let raw_quote_dirs = opt_string_vec(args, "quote_dirs")?;
+    let raw_paths = opt_string_vec(args, "paths")?;
+    let raw_materials = opt_string_vec(args, "materials")?;
+    let raw_material_id = opt_str(args, "material_id");
+    let raw_output_path = opt_str(args, "output_path");
+
+    // 1. Classify requested materials (skipping non-SLS like SLA/FDM).
+    let requested_materials: Vec<String> = if let Some(mats) = raw_materials {
+        mats
+    } else if let Some(mat) = raw_material_id {
+        vec![mat.to_owned()]
+    } else {
+        Vec::new()
+    };
+
+    let (sls_materials, skipped_materials): (Vec<String>, Vec<SkippedMaterial>) =
+        if requested_materials.is_empty() {
+            (vec![mcp.job.material_id.clone()], Vec::new())
+        } else {
+            let res = classify_materials(&requested_materials, &mcp.quoting.materials);
+            (res.sls_materials, res.skipped_non_sls)
+        };
+
+    // 2. Resolve target quote directories (if any).
+    let mut target_quote_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(qdirs) = raw_quote_dirs {
+        for raw in qdirs {
+            target_quote_dirs.push(mcp.scope.resolve_dir(&raw)?);
+        }
+    }
+    if let Some(qdir) = raw_quote_dir {
+        let resolved = mcp.scope.resolve_dir(qdir)?;
+        if !target_quote_dirs.contains(&resolved) {
+            target_quote_dirs.push(resolved);
+        }
+    }
+
+    // 3. If ALL requested materials were non-SLS, do not generate a bogus SLS quote.
+    if sls_materials.is_empty() {
+        let mut summary_paths = Vec::new();
+        let mut explanations = Vec::new();
+        let dirs_to_note: Vec<PathBuf> = if target_quote_dirs.is_empty() {
+            vec![PathBuf::from(".")]
+        } else {
+            target_quote_dirs.clone()
+        };
+        for dir in &dirs_to_note {
+            let qname = derive_quote_name(dir);
+            let txt_path = if !target_quote_dirs.is_empty() {
+                Some(dir.join(format!("{qname}.txt")))
+            } else {
+                None
+            };
+            let audit = WorkflowAuditLog {
+                quote_name: qname.clone(),
+                quote_dir: dir.clone(),
+                mode_label: if headless { "Headless" } else { "Windowed GUI" }.to_owned(),
+                machine_name: "None (skipped)".to_owned(),
+                machine_size_mm: [0.0; 3],
+                usable_envelope_mm: [0.0; 3],
+                machine_reason: "No SLS material requested".to_owned(),
+                material_label: "None (all requested materials were non-SLS)".to_owned(),
+                scope_label: format!("{scope:?}"),
+                skipped_materials: skipped_materials.clone(),
+                imported_parts: Vec::new(),
+                oversized_parts: Vec::new(),
+                dfm: WorkflowDfmReport::default(),
+                nesting: None,
+                report_summary: None,
+                report_path: None,
+                nestc_path: None,
+                summary_txt_path: txt_path.clone(),
+                opened_in_browser: false,
+                warnings: vec![
+                    "No SLS materials found to quote; all requested materials were skipped."
+                        .to_owned(),
+                ],
+            };
+            let text = format_explanation(&audit);
+            if let Some(p) = &txt_path {
+                let _ = write_bytes_atomic(p, text.as_bytes());
+                summary_paths.push(p.display().to_string());
+            }
+            explanations.push(text);
+        }
+        return Ok(json!({
+            "mode": if headless { "headless" } else { "windowed" },
+            "skipped": true,
+            "reason": "All requested materials are non-SLS (SLA/FDM quoting not yet implemented)",
+            "skipped_materials": skipped_materials,
+            "summary_txt_paths": summary_paths,
+            "explanation": explanations.join("\n\n"),
+        }));
+    }
+
+    // 4. Legacy bare headless call (no quote_dir, no quote_dirs, no paths, no nest, headless == true).
+    let has_workflow_opts = !target_quote_dirs.is_empty()
+        || raw_paths.is_some()
+        || !headless
+        || opt_str(args, "nest").is_some()
+        || opt_str(args, "machine").is_some()
+        || sls_materials.len() > 1;
+
+    if !has_workflow_opts {
+        let cfg = mcp.quoting.clone();
+        let mut job_for_report = mcp.job.clone();
+        if let Some(mat) = sls_materials.first() {
+            job_for_report.material_id = mat.clone();
+        }
+        if let Some(c) = opt_str(args, "customer") {
+            job_for_report.metadata.customer = c.to_owned();
+        }
+        if let Some(p) = opt_str(args, "project") {
+            job_for_report.metadata.bed_name = p.to_owned();
+        }
+        if let Some(o) = opt_str(args, "order_id") {
+            job_for_report.metadata.order_number = o.to_owned();
+        }
+        let opts = QuoteOptions {
+            scope,
+            ..QuoteOptions::default()
+        };
+        let mut report = BuildReport::generate_with_options(&job_for_report, &cfg, &opts);
+        let mut written_path: Option<String> = None;
+        let open_in_browser = opt_bool(args, "open_in_browser").unwrap_or(false);
+        let mut opened = false;
+        if let Some(raw_out) = raw_output_path {
+            let out_path = mcp.scope.resolve_write(raw_out)?;
+            let format = opt_str(args, "format").unwrap_or_else(|| {
+                match out_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("pdf") => "pdf",
+                    Some("csv") => "csv",
+                    Some("html" | "htm") => "html",
+                    _ => "json",
+                }
+            });
+            if matches!(format, "html" | "pdf") {
+                render_report_assets_headless(&job_for_report, &cfg, &mut report);
+            }
+            write_report_file(&report, &out_path, format)?;
+            if open_in_browser && open_file_in_default_app(&out_path).is_ok() {
+                opened = true;
+            }
+            written_path = Some(out_path.display().to_string());
+        }
+        let mut summary = quote_summary_json(&report, written_path);
+        if let Some(obj) = summary.as_object_mut() {
+            obj.insert("mode".to_owned(), json!("headless"));
+            obj.insert("opened_in_browser".to_owned(), json!(opened));
+            if !skipped_materials.is_empty() {
+                obj.insert("skipped_materials".to_owned(), json!(skipped_materials));
+            }
+        }
+        return Ok(summary);
+    }
+
+    // 5. Full workflow mode (headless or windowed, single or parallel).
+    let explicit_paths: Vec<PathBuf> = match raw_paths {
+        Some(list) => {
+            let mut resolved = Vec::with_capacity(list.len());
+            for raw in list {
+                resolved.push(mcp.scope.resolve_read(&raw)?);
+            }
+            resolved
+        }
+        None => Vec::new(),
+    };
+
+    // Derive fallback quote_dir from output_path if needed.
+    let mut explicit_stem_override: Option<String> = None;
+    if target_quote_dirs.is_empty() {
+        if let Some(raw_out) = raw_output_path {
+            let resolved_out = mcp.scope.resolve_write(raw_out)?;
+            if let Some(parent) = resolved_out.parent() {
+                target_quote_dirs.push(parent.to_path_buf());
+            }
+            if let Some(stem) = resolved_out.file_stem().and_then(|s| s.to_str()) {
+                explicit_stem_override = Some(stem.to_owned());
+            }
+        } else if !headless {
+            return Err(
+                "windowed mode (`headless: false`) requires `quote_dir`, `quote_dirs`, or `output_path`"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let quantity = opt_u32(args, "quantity")?
+        .unwrap_or(1)
+        .clamp(1, MAX_IMPORT_QTY as u32) as usize;
+    let quantities = opt_quantities_map(args)?;
+    let repair = opt_bool(args, "repair").unwrap_or(false);
+    let default_auto_machine = !target_quote_dirs.is_empty() || !explicit_paths.is_empty();
+    let machine_spec = parse_workflow_machine(args, default_auto_machine)?;
+    let default_nest = !headless || !target_quote_dirs.is_empty() || !explicit_paths.is_empty();
+    let nest_mode = parse_workflow_nest(args, default_nest)?;
+    let format = opt_str(args, "format").unwrap_or("html").to_owned();
+    let open_in_browser =
+        opt_bool(args, "open_in_browser").unwrap_or(!headless || !target_quote_dirs.is_empty());
+    let write_summary_txt =
+        opt_bool(args, "write_summary_txt").unwrap_or(!target_quote_dirs.is_empty() || !headless);
+    let save_nestc = opt_bool(args, "save_nestc").unwrap_or(!target_quote_dirs.is_empty());
+
+    let mut planned: Vec<PlannedQuoteJob> = Vec::new();
+    let multi_sls = sls_materials.len() > 1;
+    let dirs_iter: Vec<PathBuf> = if target_quote_dirs.is_empty() {
+        vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))]
+    } else {
+        target_quote_dirs.clone()
+    };
+
+    for dir in &dirs_iter {
+        let quote_name = explicit_stem_override
+            .clone()
+            .unwrap_or_else(|| derive_quote_name(dir));
+
+        let (import_paths, use_session_job) = if !explicit_paths.is_empty() {
+            (explicit_paths.clone(), false)
+        } else if !target_quote_dirs.is_empty() {
+            let discovered = discover_quote_dir_inputs(dir)?;
+            if !discovered.mesh_paths.is_empty() {
+                (discovered.mesh_paths, false)
+            } else if let Some(nf) = discovered.fallback_nestc {
+                (vec![nf], false)
+            } else if !mcp.job.instances.is_empty() && dirs_iter.len() == 1 {
+                (Vec::new(), true)
+            } else {
+                return Err(format!(
+                    "no `.stl`, `.3mf`, `.step`/`.stp`, or `.nestc` files found in `{}`",
+                    dir.display()
+                ));
+            }
+        } else if !mcp.job.instances.is_empty() {
+            (Vec::new(), true)
+        } else {
+            return Err("no parts in current session and no `paths` or `quote_dir` provided".to_owned());
+        };
+
+        for mat_id in &sls_materials {
+            let output_stem = if multi_sls {
+                let code = material_by_id(mat_id).short_code;
+                format!("{quote_name}_{code}")
+            } else {
+                quote_name.clone()
+            };
+            planned.push(PlannedQuoteJob {
+                quote_dir: dir.clone(),
+                quote_name: quote_name.clone(),
+                output_stem,
+                material_id: mat_id.clone(),
+                import_paths: import_paths.clone(),
+                use_session_job,
+            });
+        }
+    }
+
+    if !headless {
+        return run_windowed_quote_jobs(
+            mcp,
+            &planned,
+            &skipped_materials,
+            &machine_spec,
+            &nest_mode,
+            scope_str,
+            &format,
+            quantity,
+            &quantities,
+            repair,
+            opt_str(args, "customer").map(str::to_owned),
+            opt_str(args, "project").map(str::to_owned),
+            opt_str(args, "order_id").map(str::to_owned),
+            open_in_browser,
+            write_summary_txt,
+            save_nestc,
+            progress,
+        );
+    }
+
+    // Headless execution of planned jobs.
+    let mut results = Vec::with_capacity(planned.len());
+    let single_job = planned.len() == 1;
+    for pj in &planned {
+        let res = run_single_headless_quote_job(
+            mcp,
+            pj,
+            &skipped_materials,
+            &machine_spec,
+            &nest_mode,
+            scope,
+            &format,
+            quantity,
+            &quantities,
+            repair,
+            opt_str(args, "customer"),
+            opt_str(args, "project"),
+            opt_str(args, "order_id"),
+            open_in_browser,
+            write_summary_txt,
+            save_nestc,
+            single_job,
+            progress,
+        )?;
+        results.push(res);
+    }
+
+    if results.len() == 1 {
+        Ok(results.remove(0))
+    } else {
+        Ok(json!({
+            "mode": "headless",
+            "parallel_count": results.len(),
+            "skipped_materials": skipped_materials,
+            "jobs": results,
+        }))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_headless_quote_job(
+    mcp: &mut NestCraftMcp,
+    pj: &PlannedQuoteJob,
+    skipped_materials: &[SkippedMaterial],
+    machine_spec: &WorkflowMachineSpec,
+    nest_mode: &WorkflowNestMode,
+    scope: QuoteScope,
+    format: &str,
+    quantity: usize,
+    quantities: &HashMap<String, usize>,
+    repair: bool,
+    customer: Option<&str>,
+    project: Option<&str>,
+    order_id: Option<&str>,
+    open_in_browser: bool,
+    write_summary_txt: bool,
+    save_nestc: bool,
+    update_session: bool,
+    progress: Option<&ProgressReporter>,
+) -> Result<Value, String> {
+    let mut warnings = Vec::new();
+    let mut job = if pj.use_session_job {
+        mcp.job.clone()
+    } else {
+        BuildJob::new(MachineProfile::FormigaP110)
+    };
+    job.material_id = pj.material_id.clone();
+
+    let imported_audit = if pj.use_session_job {
+        job.parts
+            .iter()
+            .map(|p| {
+                let mrep = manifold::analyze_mesh(&p.mesh);
+                let qty = job.instances.iter().filter(|i| i.part_id == p.id).count();
+                ImportedPartAudit {
+                    name: p.name.clone(),
+                    source: "MCP session".to_owned(),
+                    qty,
+                    dims_mm: p.mesh.dimensions(),
+                    volume_cm3: p.mesh.volume_mm3 / 1000.0,
+                    is_watertight: mrep.is_watertight_manifold(),
+                    repaired: false,
+                }
             })
-        })
-        .collect();
-    json!({
-        "created_at": report.created_at,
-        "machine": report.machine_name,
-        "material": report.material.short_code,
-        "currency": report.config.currency_code,
-        "order_part_count": report.order_part_count,
-        "estimated_beds": report.estimated_beds,
-        "build_max_z_mm": report.build_max_z_mm,
-        "total_part_volume_cm3": report.total_part_volume_cm3,
-        "platform_density_pct": report.platform_density_pct,
-        "est_build_hours": report.est_build_hours,
-        "total_build_cost": report.total_build_cost,
-        "margin_build_price": report.margin_build_price,
-        "total_parts_cost": report.total_parts_cost,
-        "margin_parts_price": report.margin_parts_price,
-        "parts_table_total": report.parts_table_total(),
-        "excluded_oob_count": report.excluded_oob_count,
-        "parts": rows,
-        "output_path": output_path,
-    })
+            .collect()
+    } else {
+        import_files_into_job(
+            &mut job,
+            &pj.import_paths,
+            quantity,
+            quantities,
+            repair,
+            &mut warnings,
+        )?
+    };
+
+    if let Some(c) = customer {
+        job.metadata.customer = c.to_owned();
+    }
+    job.metadata.bed_name = project
+        .map(str::to_owned)
+        .unwrap_or_else(|| pj.quote_name.clone());
+    job.metadata.order_number = order_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| pj.quote_name.clone());
+    if job.metadata.quote_number.trim().is_empty() {
+        job.metadata.quote_number = pj.quote_name.clone();
+    }
+
+    // Machine selection & oversize detection.
+    let effective_machine_spec = match machine_spec {
+        WorkflowMachineSpec::Custom { name, .. } if name.is_empty() => WorkflowMachineSpec::Custom {
+            name: job.machine.name().to_owned(),
+            size_mm: job.machine.size_mm(),
+        },
+        other => other.clone(),
+    };
+    let sel = select_machine_for_job(&job, &pj.material_id, &effective_machine_spec);
+    job.machine = sel.profile.clone();
+    job.wall_margin_mm = sel.wall_margin_mm;
+    job.bed_origin = sel.bed_origin;
+
+    for ov in &sel.oversized_parts {
+        warnings.push(format!(
+            "Oversized part `{}` ({:.1}×{:.1}×{:.1} mm) does not fit {} usable envelope ({:.0}×{:.0}×{:.0} mm) — excluded from nesting and kept off-bed",
+            ov.name,
+            ov.obb_dims_mm[0],
+            ov.obb_dims_mm[1],
+            ov.obb_dims_mm[2],
+            sel.profile.name(),
+            ov.usable_envelope_mm[0],
+            ov.usable_envelope_mm[1],
+            ov.usable_envelope_mm[2],
+        ));
+    }
+
+    // DFM analysis (thin walls, solid blocks, suspected embossed/debossed text or logos).
+    let dfm = analyze_job_dfm(&job);
+    for tw in &dfm.thin_wall_parts {
+        warnings.push(format!("{}: {}", tw.name, tw.note));
+    }
+    for sb in &dfm.solid_block_parts {
+        warnings.push(format!("{}: {}", sb.name, sb.suggestion));
+    }
+
+    // Nest fitting parts only (excluding oversized parts).
+    let has_fitting = !sel.fitting_instance_ids.is_empty();
+    let subset_opt = if !sel.oversized_parts.is_empty() {
+        Some(&sel.fitting_instance_ids)
+    } else {
+        None
+    };
+
+    let nesting_audit = if has_fitting {
+        match nest_mode {
+            WorkflowNestMode::Nest3d { preset } => {
+                let mut cfg = Nest3dConfig::from_job(&job);
+                cfg.apply_preset(parse_nest3d_preset(preset)?);
+                cfg.selected_only = subset_opt.is_some();
+                let cb = |p: nestcraft_core::nest3d::Nest3dProgress| {
+                    if let Some(rep) = progress {
+                        rep.report(p.done as f64, Some(p.total.max(1) as f64), Some(&p.label));
+                    }
+                };
+                let pref: Option<&(dyn Fn(nestcraft_core::nest3d::Nest3dProgress) + Sync)> =
+                    if progress.is_some() { Some(&cb) } else { None };
+                let res = nest_3d_with_callbacks(&mut job, &cfg, subset_opt, None, None, pref)
+                    .map_err(|e| format!("3D nesting failed: {e}"))?;
+                let collision_pairs =
+                    collision::detect_exact_bvh_bed_collisions(&job, subset_opt).len();
+                if collision_pairs > 0 {
+                    warnings.push(format!(
+                        "Exact-BVH collision check detected {collision_pairs} colliding pair(s) after nesting"
+                    ));
+                }
+                Some(NestingAudit {
+                    algorithm: format!("3D Auto-Nest ({preset})"),
+                    placed_count: res.placed_count,
+                    overflow_count: res.overflow_count,
+                    max_z_mm: res.max_z_mm,
+                    density_pct: res.packing_density_pct,
+                    elapsed_ms: res.elapsed_ms,
+                    collision_pairs,
+                })
+            }
+            WorkflowNestMode::Nest2d => {
+                let cfg = Nest2dConfig {
+                    min_distance_mm: job.clearance_mm,
+                    wall_margin_mm: job.wall_margin_mm,
+                    selected_only: subset_opt.is_some(),
+                    drop_to_min_z: true,
+                    ..Nest2dConfig::default()
+                };
+                let res = nest_2d(&mut job, &cfg, subset_opt)
+                    .map_err(|e| format!("2D nesting failed: {e}"))?;
+                let collision_pairs =
+                    collision::detect_exact_bvh_bed_collisions(&job, subset_opt).len();
+                let metrics = job.bed_metrics();
+                Some(NestingAudit {
+                    algorithm: "2D Auto-Nest".to_owned(),
+                    placed_count: res.placed_count,
+                    overflow_count: res.overflow_count,
+                    max_z_mm: metrics.max_z_mm,
+                    density_pct: metrics.packing_density_pct,
+                    elapsed_ms: res.elapsed_ms,
+                    collision_pairs,
+                })
+            }
+            WorkflowNestMode::None => None,
+        }
+    } else {
+        None
+    };
+
+    let mut cfg = mcp.quoting.clone();
+    cfg.apply_machine_defaults(&job.machine);
+
+    let mut nestc_path: Option<PathBuf> = None;
+    if save_nestc {
+        let target = pj.quote_dir.join(format!("{}.nestc", pj.output_stem));
+        let bytes =
+            nestc::write_nestc(&job).map_err(|e| format!("failed to encode `.nestc`: {e}"))?;
+        write_bytes_atomic(&target, &bytes)
+            .map_err(|e| format!("failed to write `{}`: {e}", target.display()))?;
+        nestc_path = Some(target);
+    }
+
+    let mut report_opt: Option<BuildReport> = None;
+    let mut report_path: Option<PathBuf> = None;
+    let mut opened_in_browser = false;
+
+    if has_fitting {
+        let opts = QuoteOptions {
+            scope,
+            ..QuoteOptions::default()
+        };
+        let mut report = BuildReport::generate_with_options(&job, &cfg, &opts);
+        if matches!(format, "html" | "pdf") {
+            render_report_assets_headless(&job, &cfg, &mut report);
+        }
+        let ext = match format {
+            "pdf" => "pdf",
+            "csv" => "csv",
+            "json" => "json",
+            _ => "html",
+        };
+        let target = pj.quote_dir.join(format!("{}.{ext}", pj.output_stem));
+        write_report_file(&report, &target, format)?;
+        if open_in_browser {
+            match open_file_in_default_app(&target) {
+                Ok(()) => opened_in_browser = true,
+                Err(e) => warnings.push(format!("Could not open report in browser: {e}")),
+            }
+        }
+        report_path = Some(target);
+        report_opt = Some(report);
+    }
+
+    let summary_txt_path = if write_summary_txt {
+        Some(pj.quote_dir.join(format!("{}.txt", pj.output_stem)))
+    } else {
+        None
+    };
+
+    let material_label = report_opt
+        .as_ref()
+        .map(|r| format!("{} ({})", r.material.name, r.material.short_code))
+        .unwrap_or_else(|| pj.material_id.clone());
+
+    let audit = WorkflowAuditLog {
+        quote_name: pj.quote_name.clone(),
+        quote_dir: pj.quote_dir.clone(),
+        mode_label: "Headless".to_owned(),
+        machine_name: job.machine.name().to_owned(),
+        machine_size_mm: job.machine.size_mm(),
+        usable_envelope_mm: sel.usable_envelope_mm,
+        machine_reason: sel.reason.clone(),
+        material_label,
+        scope_label: format!("{scope:?}"),
+        skipped_materials: skipped_materials.to_vec(),
+        imported_parts: imported_audit,
+        oversized_parts: sel.oversized_parts.clone(),
+        dfm: dfm.clone(),
+        nesting: nesting_audit,
+        report_summary: report_opt.clone(),
+        report_path: report_path.clone(),
+        nestc_path: nestc_path.clone(),
+        summary_txt_path: summary_txt_path.clone(),
+        opened_in_browser,
+        warnings: warnings.clone(),
+    };
+    let explanation = format_explanation(&audit);
+    if let Some(txt_path) = &summary_txt_path {
+        write_bytes_atomic(txt_path, explanation.as_bytes())
+            .map_err(|e| format!("failed to write `{}`: {e}", txt_path.display()))?;
+    }
+
+    if update_session {
+        mcp.push_undo();
+        mcp.job = job;
+        mcp.quoting = cfg;
+        if let Some(np) = &nestc_path {
+            mcp.current_path = Some(np.clone());
+        }
+    }
+
+    let mut out = report_opt
+        .as_ref()
+        .map(|r| quote_summary_json(r, report_path.as_ref().map(|p| p.display().to_string())))
+        .unwrap_or_else(|| json!({}));
+
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("mode".to_owned(), json!("headless"));
+        obj.insert("quote_name".to_owned(), json!(pj.quote_name));
+        obj.insert("machine_name".to_owned(), json!(sel.profile.name()));
+        obj.insert("machine_reason".to_owned(), json!(sel.reason));
+        obj.insert("material_id".to_owned(), json!(pj.material_id));
+        obj.insert(
+            "report_path".to_owned(),
+            json!(report_path.as_ref().map(|p| p.display().to_string())),
+        );
+        obj.insert(
+            "summary_txt_path".to_owned(),
+            json!(summary_txt_path.as_ref().map(|p| p.display().to_string())),
+        );
+        obj.insert(
+            "nestc_path".to_owned(),
+            json!(nestc_path.as_ref().map(|p| p.display().to_string())),
+        );
+        obj.insert("opened_in_browser".to_owned(), json!(opened_in_browser));
+        obj.insert("skipped_materials".to_owned(), json!(skipped_materials));
+        obj.insert("oversized_parts".to_owned(), json!(sel.oversized_parts));
+        obj.insert("dfm".to_owned(), json!(dfm));
+        obj.insert("warnings".to_owned(), json!(warnings));
+        obj.insert("explanation".to_owned(), json!(explanation));
+    }
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_windowed_quote_jobs(
+    mcp: &mut NestCraftMcp,
+    planned: &[PlannedQuoteJob],
+    skipped_materials: &[SkippedMaterial],
+    machine_spec: &WorkflowMachineSpec,
+    nest_mode: &WorkflowNestMode,
+    scope_str: &str,
+    format: &str,
+    quantity: usize,
+    quantities: &HashMap<String, usize>,
+    repair: bool,
+    customer: Option<String>,
+    project: Option<String>,
+    order_id: Option<String>,
+    open_in_browser: bool,
+    write_summary_txt: bool,
+    save_nestc: bool,
+    progress: Option<&ProgressReporter>,
+) -> Result<Value, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("failed to locate nestcraft executable: {e}"))?;
+    let temp_dir = std::env::temp_dir();
+
+    struct SpawnedWindow {
+        quote_name: String,
+        pid: u32,
+        child: Child,
+        spec_path: PathBuf,
+        result_path: PathBuf,
+        staged_nestc: Option<PathBuf>,
+        result: Option<WorkflowResult>,
+    }
+
+    let mut windows: Vec<SpawnedWindow> = Vec::with_capacity(planned.len());
+
+    for pj in planned {
+        let seq = WORKFLOW_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let spec_path = temp_dir.join(format!("nestcraft-wf-spec-{pid}-{seq}.json"));
+        let result_path = temp_dir.join(format!("nestcraft-wf-res-{pid}-{seq}.json"));
+        let staged_nestc = if pj.use_session_job {
+            let p = temp_dir.join(format!("nestcraft-wf-stage-{pid}-{seq}.nestc"));
+            let bytes = nestc::write_nestc(&mcp.job)
+                .map_err(|e| format!("failed to stage current session to `.nestc`: {e}"))?;
+            write_bytes_atomic(&p, &bytes)
+                .map_err(|e| format!("failed to write staged `.nestc`: {e}"))?;
+            Some(p)
+        } else {
+            None
+        };
+
+        let effective_machine = match machine_spec {
+            WorkflowMachineSpec::Custom { name, .. } if name.is_empty() => {
+                WorkflowMachineSpec::Auto
+            }
+            other => other.clone(),
+        };
+
+        let spec = WorkflowSpec {
+            quote_dir: pj.quote_dir.clone(),
+            quote_name: pj.quote_name.clone(),
+            output_stem: pj.output_stem.clone(),
+            format: format.to_owned(),
+            machine: effective_machine,
+            material_id: pj.material_id.clone(),
+            skipped_materials: skipped_materials.to_vec(),
+            clearance_mm: None,
+            wall_margin_mm: None,
+            min_z_mm: None,
+            staged_nestc: staged_nestc.clone(),
+            import_paths: pj.import_paths.clone(),
+            quantity,
+            quantities: quantities.clone(),
+            repair,
+            nest: nest_mode.clone(),
+            scope: scope_str.to_owned(),
+            customer: customer.clone(),
+            project: project.clone(),
+            order_id: order_id.clone(),
+            open_in_browser,
+            write_summary_txt,
+            save_nestc,
+            result_path: result_path.clone(),
+        };
+
+        let spec_bytes = serde_json::to_vec_pretty(&spec)
+            .map_err(|e| format!("failed to serialize workflow spec: {e}"))?;
+        write_bytes_atomic(&spec_path, &spec_bytes)
+            .map_err(|e| format!("failed to write workflow spec `{}`: {e}", spec_path.display()))?;
+
+        let child = Command::new(&exe)
+            .arg("--run-workflow")
+            .arg(&spec_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to launch NestCraft window: {e}"))?;
+        let child_pid = child.id();
+        windows.push(SpawnedWindow {
+            quote_name: pj.quote_name.clone(),
+            pid: child_pid,
+            child,
+            spec_path,
+            result_path,
+            staged_nestc,
+            result: None,
+        });
+    }
+
+    // Poll all spawned windows concurrently until each writes its result file (or exits early).
+    let timeout = Duration::from_secs(900);
+    let started = Instant::now();
+    let total = windows.len();
+
+    loop {
+        let mut done_count = 0usize;
+        for w in &mut windows {
+            if w.result.is_some() {
+                done_count += 1;
+                continue;
+            }
+            if w.result_path.is_file()
+                && let Ok(bytes) = std::fs::read(&w.result_path)
+                && let Ok(parsed) = serde_json::from_slice::<WorkflowResult>(&bytes)
+            {
+                w.result = Some(parsed);
+                done_count += 1;
+                continue;
+            }
+            if let Ok(Some(status)) = w.child.try_wait() {
+                w.result = Some(WorkflowResult {
+                    ok: false,
+                    error: Some(format!(
+                        "NestCraft window for `{}` exited early ({status}) before writing workflow result",
+                        w.quote_name
+                    )),
+                    mode: "windowed".to_owned(),
+                    quote_name: w.quote_name.clone(),
+                    machine_name: String::new(),
+                    machine_reason: String::new(),
+                    material_id: String::new(),
+                    report_path: None,
+                    summary_txt_path: None,
+                    nestc_path: None,
+                    opened_in_browser: false,
+                    skipped_materials: skipped_materials.to_vec(),
+                    oversized_parts: Vec::new(),
+                    dfm: WorkflowDfmReport::default(),
+                    warnings: Vec::new(),
+                    explanation: String::new(),
+                    quote_summary: Value::Null,
+                });
+                done_count += 1;
+            }
+        }
+
+        if let Some(rep) = progress {
+            rep.report(
+                done_count as f64,
+                Some(total.max(1) as f64),
+                Some(&format!(
+                    "Windowed quote workflow: {done_count}/{total} finished"
+                )),
+            );
+        }
+
+        if done_count >= total {
+            break;
+        }
+        if started.elapsed() >= timeout {
+            for w in &windows {
+                let _ = std::fs::remove_file(&w.spec_path);
+                let _ = std::fs::remove_file(&w.result_path);
+                if let Some(st) = &w.staged_nestc {
+                    let _ = std::fs::remove_file(st);
+                }
+            }
+            return Err("timed out waiting for NestCraft window(s) to finish workflow".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    // Clean up temporary files (leaving the GUI windows open for the user!).
+    let mut json_results = Vec::with_capacity(windows.len());
+    for mut w in windows {
+        let _ = std::fs::remove_file(&w.spec_path);
+        let _ = std::fs::remove_file(&w.result_path);
+        if let Some(st) = &w.staged_nestc {
+            let _ = std::fs::remove_file(st);
+        }
+        let Some(res) = w.result.take() else {
+            continue;
+        };
+        if !res.ok && total == 1 {
+            return Err(res
+                .error
+                .unwrap_or_else(|| "windowed quote workflow failed".to_owned()));
+        }
+        // For single-job runs, sync the saved .nestc back into the MCP session.
+        if total == 1
+            && let Some(np) = &res.nestc_path
+            && let Ok(bytes) = std::fs::read(np)
+            && let Ok(loaded) = nestc::read_nestc(&bytes)
+        {
+            mcp.push_undo();
+            mcp.job = loaded;
+            mcp.current_path = Some(PathBuf::from(np));
+        }
+
+        let mut val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("window_pid".to_owned(), json!(w.pid));
+        }
+        json_results.push(val);
+    }
+
+    if json_results.len() == 1 {
+        Ok(json_results.remove(0))
+    } else {
+        Ok(json!({
+            "mode": "windowed",
+            "parallel_count": json_results.len(),
+            "skipped_materials": skipped_materials,
+            "jobs": json_results,
+        }))
+    }
 }
 
 fn handle_generate_cleaning_sheet(mcp: &mut NestCraftMcp, args: &Value) -> Result<Value, String> {

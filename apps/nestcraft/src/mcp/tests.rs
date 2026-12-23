@@ -452,3 +452,332 @@ fn mcp_import_step_file() {
     assert_eq!(imported["imported"][0]["name"], "Housing");
     assert_eq!(imported["imported"][0]["is_watertight"], true);
 }
+
+fn write_box_stl(path: &std::path::Path, w: f32, d: f32, h: f32) {
+    let shape = nestcraft_core::primitives::ParametricShape::Box {
+        width_mm: w,
+        depth_mm: d,
+        height_mm: h,
+    };
+    let mesh = nestcraft_core::primitives::generate_primitive_mesh(&shape).expect("box mesh");
+    let bytes = nestcraft_core::io::stl::write_binary_stl(&mesh, None).expect("encode stl");
+    std::fs::write(path, bytes).expect("write stl");
+}
+
+#[test]
+fn workflow_cli_arg_parsing() {
+    use crate::workflow::parse_cli_args as parse_wf;
+
+    assert!(parse_wf(&[]).is_none());
+    assert!(parse_wf(&["--mcp".into()]).is_none());
+
+    let p1 = parse_wf(&["--run-workflow".into(), "spec.json".into()])
+        .expect("some")
+        .expect("ok");
+    assert_eq!(p1, PathBuf::from("spec.json"));
+
+    let p2 = parse_wf(&["--run-workflow=C:/tmp/a.json".into()])
+        .expect("some")
+        .expect("ok");
+    assert_eq!(p2, PathBuf::from("C:/tmp/a.json"));
+
+    assert!(parse_wf(&["--run-workflow".into()]).expect("some").is_err());
+    assert!(parse_wf(&["--run-workflow=".into()]).expect("some").is_err());
+    assert!(
+        parse_wf(&["--run-workflow".into(), "a.json".into(), "--bogus".into()])
+            .expect("some")
+            .is_err()
+    );
+}
+
+#[test]
+fn generate_quote_headless_quote_dir_workflow() {
+    let root = TempDir::new("quote_dir_wf");
+    let quote_dir = root.0.join("PQ-2026-0099");
+    std::fs::create_dir_all(&quote_dir).expect("mkdir");
+    write_box_stl(&quote_dir.join("bracket.stl"), 40.0, 30.0, 20.0);
+
+    let mut server = make_server(root.0.clone());
+    init_server(&mut server);
+
+    let res = call_tool_ok(
+        &mut server,
+        2,
+        "generate_quote",
+        json!({
+            "quote_dir": quote_dir.display().to_string(),
+            "headless": true,
+            "open_in_browser": false,
+            "nest_preset": "fast"
+        }),
+    );
+
+    assert_eq!(res["mode"], "headless");
+    assert_eq!(res["quote_name"], "PQ-2026-0099");
+    assert_eq!(res["opened_in_browser"], false);
+    assert!(
+        res["machine_name"]
+            .as_str()
+            .expect("machine_name")
+            .contains("Formiga"),
+        "small part should auto-select Formiga: {res}"
+    );
+
+    let html_path = quote_dir.join("PQ-2026-0099.html");
+    let txt_path = quote_dir.join("PQ-2026-0099.txt");
+    let nestc_path = quote_dir.join("PQ-2026-0099.nestc");
+    assert!(html_path.is_file(), "HTML report must exist");
+    assert!(txt_path.is_file(), "explanation .txt must exist");
+    assert!(nestc_path.is_file(), "saved .nestc must exist");
+
+    let html = std::fs::read_to_string(&html_path).expect("read html");
+    assert!(
+        html.contains("data:image/png;base64,"),
+        "HTML report should embed rendered platform views"
+    );
+
+    let txt = std::fs::read_to_string(&txt_path).expect("read txt");
+    assert!(txt.contains("PQ-2026-0099"));
+    assert!(txt.contains("bracket"));
+    assert!(txt.contains("3D Auto-Nest"));
+    assert!(txt.contains("Quote Summary"));
+
+    let nestc_bytes = std::fs::read(&nestc_path).expect("read nestc");
+    let loaded = nestcraft_core::io::nestc::read_nestc(&nestc_bytes).expect("parse nestc");
+    assert_eq!(loaded.instances.len(), 1);
+}
+
+#[test]
+fn generate_quote_path_scope_enforced_and_windowed_requires_dir() {
+    let root = TempDir::new("scope_wf");
+    let outside = TempDir::new("outside_wf");
+    let mut server = make_server(root.0.clone());
+
+    let err_outside = call_tool_err(
+        &mut server,
+        1,
+        "generate_quote",
+        json!({
+            "quote_dir": outside.0.display().to_string(),
+            "headless": true,
+            "open_in_browser": false
+        }),
+    );
+    assert!(err_outside.contains("outside"), "expected scope refusal: {err_outside}");
+
+    let err_no_dir = call_tool_err(
+        &mut server,
+        2,
+        "generate_quote",
+        json!({
+            "headless": false
+        }),
+    );
+    assert!(
+        err_no_dir.contains("quote_dir"),
+        "expected missing quote_dir error: {err_no_dir}"
+    );
+}
+
+#[test]
+fn material_filtering_skips_non_sls_and_handles_multi_sls() {
+    let root = TempDir::new("mat_filter");
+    let quote_dir = root.0.join("PQ-2026-MAT");
+    std::fs::create_dir_all(&quote_dir).expect("mkdir");
+    write_box_stl(&quote_dir.join("clip.stl"), 35.0, 25.0, 15.0);
+
+    let mut server = make_server(root.0.clone());
+
+    // 1. All non-SLS materials -> skipped cleanly, writes explanation .txt, no .html
+    let skipped = call_tool_ok(
+        &mut server,
+        1,
+        "generate_quote",
+        json!({
+            "quote_dir": quote_dir.display().to_string(),
+            "materials": ["SLA Clear", "ABS (FDM)", "PLA"],
+            "headless": true,
+            "open_in_browser": false
+        }),
+    );
+    assert_eq!(skipped["skipped"], true);
+    assert_eq!(skipped["skipped_materials"].as_array().expect("arr").len(), 3);
+    assert!(!quote_dir.join("PQ-2026-MAT.html").exists());
+    let skip_txt = std::fs::read_to_string(quote_dir.join("PQ-2026-MAT.txt")).expect("read txt");
+    assert!(skip_txt.contains("SLA Clear"));
+    assert!(skip_txt.contains("ABS (FDM)"));
+
+    // 2. Mixed SLS + non-SLS -> quotes both SLS materials, skips SLA/FDM
+    let mixed = call_tool_ok(
+        &mut server,
+        2,
+        "generate_quote",
+        json!({
+            "quote_dir": quote_dir.display().to_string(),
+            "materials": ["PA2200", "SLA Tough 1500", "ABS (FDM)", "PA3200GB"],
+            "headless": true,
+            "open_in_browser": false,
+            "nest_preset": "fast"
+        }),
+    );
+    assert_eq!(mixed["parallel_count"], 2);
+    assert_eq!(mixed["skipped_materials"].as_array().expect("arr").len(), 2);
+    assert!(quote_dir.join("PQ-2026-MAT_PA2200.html").is_file());
+    assert!(quote_dir.join("PQ-2026-MAT_PA3200GB.html").is_file());
+    assert!(quote_dir.join("PQ-2026-MAT_PA2200.txt").is_file());
+    assert!(quote_dir.join("PQ-2026-MAT_PA3200GB.txt").is_file());
+}
+
+#[test]
+fn auto_machine_selection_picks_formiga_vs_farsoon_and_flags_oversized() {
+    use crate::workflow::{
+        FitResult, WorkflowMachineSpec, fits_usable_envelope, select_machine_for_job,
+    };
+
+    // Diagonal/vertical fit check: 420×40×30 slender bar fits Farsoon usable [362, 362, 450].
+    assert_ne!(
+        fits_usable_envelope([30.0, 40.0, 420.0], [362.0, 362.0, 450.0]),
+        FitResult::Oversized {
+            excess_mm: [0.0, 0.0, 0.0]
+        }
+    );
+    // 480×30×20 fits diagonally in Farsoon XY ( (480+30)/sqrt(2) = 360.6 <= 362, z=20 <= 450 ).
+    assert_eq!(
+        fits_usable_envelope([20.0, 30.0, 480.0], [362.0, 362.0, 450.0]),
+        FitResult::FitsDiagonal
+    );
+
+    // Medium-large part (280×250×100) exceeds Formiga (175×220×300) and auto-upgrades to Farsoon.
+    let mut big_job = nestcraft_core::model::BuildJob::new(
+        nestcraft_core::model::MachineProfile::FormigaP110,
+    );
+    let big_mesh = nestcraft_core::primitives::generate_primitive_mesh(
+        &nestcraft_core::primitives::ParametricShape::Box {
+            width_mm: 280.0,
+            depth_mm: 250.0,
+            height_mm: 100.0,
+        },
+    )
+    .expect("big box");
+    let (pid, _) = big_job.add_or_reuse_part("large_cover", std::sync::Arc::new(big_mesh));
+    big_job.add_instance_on_floor_next(pid).expect("inst");
+    let sel = select_machine_for_job(&big_job, "pa2200", &WorkflowMachineSpec::Auto);
+    assert!(sel.profile.is_farsoon(), "expected Farsoon upgrade: {}", sel.reason);
+    assert!(sel.oversized_parts.is_empty());
+
+    // End-to-end mixed fitting + oversized part in quote_dir.
+    let root = TempDir::new("oversize_wf");
+    let quote_dir = root.0.join("PQ-2026-OVERSIZE");
+    std::fs::create_dir_all(&quote_dir).expect("mkdir");
+    write_box_stl(&quote_dir.join("small_ok.stl"), 40.0, 30.0, 20.0);
+    write_box_stl(&quote_dir.join("huge_frame.stl"), 600.0, 400.0, 300.0);
+
+    let mut server = make_server(root.0.clone());
+    let res = call_tool_ok(
+        &mut server,
+        1,
+        "generate_quote",
+        json!({
+            "quote_dir": quote_dir.display().to_string(),
+            "headless": true,
+            "open_in_browser": false,
+            "nest_preset": "fast"
+        }),
+    );
+    assert!(
+        res["machine_name"]
+            .as_str()
+            .expect("machine_name")
+            .contains("Farsoon")
+    );
+    let oversized = res["oversized_parts"].as_array().expect("oversized array");
+    assert_eq!(oversized.len(), 1);
+    assert_eq!(oversized[0]["name"], "huge_frame");
+    // Fitting part was still quoted & saved!
+    assert!(quote_dir.join("PQ-2026-OVERSIZE.html").is_file());
+    let txt = std::fs::read_to_string(quote_dir.join("PQ-2026-OVERSIZE.txt")).expect("read txt");
+    assert!(txt.contains("OVERSIZED PARTS"));
+    assert!(txt.contains("huge_frame"));
+    assert!(txt.contains("Split Part"));
+}
+
+#[test]
+fn dfm_checks_flag_thin_walls_solid_blocks_and_suspected_text() {
+    use crate::workflow::{analyze_job_dfm, detect_suspected_text_or_logo};
+    use nestcraft_core::model::{BuildJob, MachineProfile, TriMesh};
+    use nestcraft_core::primitives::{ParametricShape, generate_primitive_mesh};
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+
+    // 1. Thin wall slab (0.4 mm < 0.6 mm threshold)
+    let thin = generate_primitive_mesh(&ParametricShape::Box {
+        width_mm: 40.0,
+        depth_mm: 40.0,
+        height_mm: 0.4,
+    })
+    .expect("thin slab");
+    let (p_thin, _) = job.add_or_reuse_part("thin_fin", std::sync::Arc::new(thin));
+    job.add_instance_on_floor_next(p_thin).expect("inst");
+
+    // 2. Solid bulky cube (60×60×60 mm = 216 cm³)
+    let cube = generate_primitive_mesh(&ParametricShape::Box {
+        width_mm: 60.0,
+        depth_mm: 60.0,
+        height_mm: 60.0,
+    })
+    .expect("cube");
+    let (p_cube, _) = job.add_or_reuse_part("heavy_block", std::sync::Arc::new(cube));
+    job.add_instance_on_floor_next(p_cube).expect("inst");
+
+    let dfm = analyze_job_dfm(&job);
+    assert!(
+        dfm.thin_wall_parts.iter().any(|p| p.name == "thin_fin"),
+        "expected thin_fin in thin_wall_parts: {dfm:?}"
+    );
+    assert!(
+        dfm.solid_block_parts.iter().any(|p| p.name == "heavy_block"),
+        "expected heavy_block in solid_block_parts: {dfm:?}"
+    );
+
+    // 3. Suspected embossed text/logo: host planar plate + 3 disconnected 4-tri glyph islands at +0.5 mm.
+    let mut positions = vec![
+        // Host face at z = 0 (20 × 20 mm = 400 mm²)
+        [0.0_f32, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [20.0, 20.0, 0.0],
+        [0.0, 20.0, 0.0],
+    ];
+    let mut indices = vec![[0u32, 1, 2], [0, 2, 3]];
+
+    let add_glyph_island = |pos: &mut Vec<[f32; 3]>, idx: &mut Vec<[u32; 3]>, x0: f32, y0: f32| {
+        let b = pos.len() as u32;
+        // 4 triangles forming a 2×3 mm diamond/letter patch at z = 0.5 mm
+        pos.push([x0, y0, 0.5]);
+        pos.push([x0 + 2.0, y0, 0.5]);
+        pos.push([x0 + 2.0, y0 + 3.0, 0.5]);
+        pos.push([x0, y0 + 3.0, 0.5]);
+        pos.push([x0 + 1.0, y0 + 1.5, 0.5]);
+        idx.push([b, b + 1, b + 4]);
+        idx.push([b + 1, b + 2, b + 4]);
+        idx.push([b + 2, b + 3, b + 4]);
+        idx.push([b + 3, b, b + 4]);
+    };
+
+    // Single boss -> should NOT trigger (minimal false positives).
+    add_glyph_island(&mut positions, &mut indices, 2.0, 5.0);
+    let single_boss = TriMesh::from_indexed(positions.clone(), indices.clone()).expect("mesh");
+    assert!(
+        detect_suspected_text_or_logo(&single_boss, 1, "one_boss").is_none(),
+        "single boss must not trigger suspected text"
+    );
+
+    // Add 2 more islands (total 3) -> should trigger suspected embossed text/logo!
+    add_glyph_island(&mut positions, &mut indices, 6.0, 5.0);
+    add_glyph_island(&mut positions, &mut indices, 10.0, 5.0);
+    let marked = TriMesh::from_indexed(positions, indices).expect("mesh");
+    let detected = detect_suspected_text_or_logo(&marked, 2, "labeled_plate")
+        .expect("3 glyph islands at +0.5 mm should trigger suspected text");
+    assert_eq!(detected.relief_kind, "embossed");
+    assert_eq!(detected.island_count, 3);
+    assert!((detected.step_depth_mm - 0.5).abs() < 0.05);
+}

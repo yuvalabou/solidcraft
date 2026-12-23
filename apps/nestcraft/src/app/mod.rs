@@ -156,6 +156,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) error_inspect: Option<MeshErrorInspection>,
     pub(crate) studio_prev_camera: Option<Camera>,
     pub(crate) studio_hud_rect: Option<egui::Rect>,
+    pub(crate) workflow: Option<crate::workflow::WorkflowRunner>,
 }
 
 impl NestCraftApp {
@@ -326,6 +327,18 @@ impl NestCraftApp {
             error_inspect: None,
             studio_prev_camera: None,
             studio_hud_rect: None,
+            workflow: None,
+        }
+    }
+
+    pub(crate) fn attach_workflow(&mut self, spec: crate::workflow::WorkflowSpec) {
+        self.workflow = Some(crate::workflow::WorkflowRunner::new(spec));
+    }
+
+    pub(crate) fn tick_workflow(&mut self, ctx: &egui::Context) {
+        if let Some(mut runner) = self.workflow.take() {
+            runner.tick(self, ctx);
+            self.workflow = Some(runner);
         }
     }
 

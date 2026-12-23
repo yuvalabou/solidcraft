@@ -30,6 +30,7 @@ mod ui_parts_panel;
 mod ui_viewport;
 mod update;
 mod viewport;
+mod workflow;
 
 use std::io::Write as _;
 
@@ -55,8 +56,38 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let startup_workflow: Option<workflow::WorkflowSpec> =
+        if let Some(res) = workflow::parse_cli_args(&raw_args) {
+            match res {
+                Ok(spec_path) => match std::fs::read(&spec_path)
+                    .map_err(|e| format!("failed to read workflow spec `{}`: {e}", spec_path.display()))
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<workflow::WorkflowSpec>(&bytes).map_err(|e| {
+                            format!("failed to parse workflow spec `{}`: {e}", spec_path.display())
+                        })
+                    }) {
+                    Ok(spec) => Some(spec),
+                    Err(msg) => {
+                        let _ = writeln!(std::io::stderr(), "{msg}");
+                        std::process::exit(2);
+                    }
+                },
+                Err(msg) => {
+                    let _ = writeln!(std::io::stderr(), "{msg}");
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            None
+        };
+
+    let window_title = startup_workflow
+        .as_ref()
+        .map(|s| format!("NestCraft — {}", s.quote_name))
+        .unwrap_or_else(|| "NestCraft".to_owned());
+
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("NestCraft")
+        .with_title(window_title.clone())
         .with_inner_size([1280.0, 820.0])
         .with_drag_and_drop(true);
     if let Some(icon) = app_icon::window_icon() {
@@ -72,9 +103,9 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "NestCraft",
+        &window_title,
         native_options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             icons::install_look_and_icons(&cc.egui_ctx);
             solidcraft_theme::set_dark(false);
             solidcraft_theme::apply(&cc.egui_ctx);
@@ -109,7 +140,11 @@ fn main() -> eframe::Result<()> {
             } else {
                 None
             };
-            Ok(Box::new(NestCraftApp::new_with_capturer(capturer)))
+            let mut app = NestCraftApp::new_with_capturer(capturer);
+            if let Some(spec) = startup_workflow {
+                app.attach_workflow(spec);
+            }
+            Ok(Box::new(app))
         }),
     )
 }
@@ -127,6 +162,7 @@ impl eframe::App for NestCraftApp {
         self.poll_save_task(&ctx);
         self.poll_calc_task(&ctx);
         self.poll_nest3d_task(&ctx);
+        self.tick_workflow(&ctx);
         self.poll_machine_pings(&ctx);
         self.updater.tick(&ctx);
         self.handle_shortcuts(&ctx);

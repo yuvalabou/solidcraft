@@ -240,6 +240,11 @@ impl NestCraftMcp {
         }
         let scope = PathScope::from_dirs(dirs);
         let mut session = Self::new(scope);
+        if let Some(cfg_dir) = crate::app::nestcraft_data_dir()
+            && let Some(persisted) = crate::app::load_quoting_config_from_dir(&cfg_dir)
+        {
+            session.quoting = persisted;
+        }
 
         if let Some(open) = cfg.open_path {
             let resolved = session.scope.resolve_read(&open.to_string_lossy())?;
@@ -247,7 +252,7 @@ impl NestCraftMcp {
                 .map_err(|e| format!("failed to read `{}`: {e}", resolved.display()))?;
             let job = nestc::read_nestc(&bytes)
                 .map_err(|e| format!("failed to open `{}`: {e}", resolved.display()))?;
-            session.quoting = QuotingConfig::for_job(&job);
+            session.quoting.apply_machine_defaults(&job.machine);
             session.job = job;
             session.current_path = Some(resolved);
         }
@@ -409,13 +414,15 @@ impl NestCraftMcp {
 
 impl Tools for NestCraftMcp {
     fn instructions(&self) -> String {
-        "NestCraft headless SLS powder-bed 3D nesting & build-preparation MCP server. \
+        "NestCraft SLS powder-bed 3D nesting & build-preparation MCP server. \
          Start with `job_inspect` to see the active machine and parts, `job_new` or `job_open` to \
          initialize a build, `import_parts` or `add_primitive` to load meshes, `check_manifold` / \
          `manage_parts` (action: \"repair\") to ensure watertightness, `nest_2d` / `nest_3d` / \
          `gravity_settle` to pack parts, `check_collisions` and `check_interlocking` to verify \
-         print safety, and `export_job`, `generate_quote`, or `generate_cleaning_sheet` to write \
-         production outputs."
+         print safety, and `export_job`, `generate_quote` (supports `headless: false` for live \
+         windowed GUI execution, `quote_dir`/`quote_dirs` for auto-discovery and parallel quotes, \
+         auto Formiga/Farsoon machine selection, non-SLS material filtering, and DFM notes), or \
+         `generate_cleaning_sheet` to write production outputs."
             .to_owned()
     }
 
