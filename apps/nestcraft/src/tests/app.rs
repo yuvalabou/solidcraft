@@ -1198,8 +1198,8 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     fn render_part_thumbnail_produces_shaded_20x20_image() {
         let mesh = create_sample_bracket_mesh(0).expect("sample mesh");
         let img = render_part_thumbnail(&mesh);
-        assert_eq!(img.size, [THUMB_PX, THUMB_PX]);
-        let opaque_pixels = img.pixels.iter().filter(|c| c.a() == 255).count();
+        assert_eq!(img.resolution(), [THUMB_PX, THUMB_PX]);
+        let opaque_pixels = img.pixels().iter().filter(|c| c.a() == 255).count();
         assert!(opaque_pixels > 20 && opaque_pixels < THUMB_PX * THUMB_PX);
     }
 
@@ -3450,8 +3450,8 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         )
         .expect("dogbone");
         let img = render_mesh_preview(&mesh, 120, 90, 0.65, 0.48, bg, [180, 185, 192]);
-        assert_eq!(img.size, [120, 90]);
-        assert!(img.pixels.iter().any(|&p| p != bg_col), "primitive preview must render mesh");
+        assert_eq!(img.resolution(), [120, 90]);
+        assert!(img.pixels().iter().any(|&p| p != bg_col), "primitive preview must render mesh");
 
         let shell_img = render_shell_cutaway_preview(
             ShellMode::Tpms,
@@ -3467,9 +3467,9 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
             0.48,
             bg,
         );
-        assert_eq!(shell_img.size, [120, 90]);
+        assert_eq!(shell_img.resolution(), [120, 90]);
         assert!(
-            shell_img.pixels.iter().any(|&p| p != bg_col),
+            shell_img.pixels().iter().any(|&p| p != bg_col),
             "shell cutaway preview must render geometry"
         );
     }
