@@ -1327,3 +1327,84 @@ fn multi_bed_manual_qty_override() {
     assert!((rep_shared.total_build_cost - rep_ded.total_build_cost).abs() < 1e-6);
     assert!((rep_shared.total_parts_cost - rep_ded.total_parts_cost).abs() < 1e-6);
 }
+
+#[test]
+fn amt_blast_bbox_volume_and_custom_formulas_reflected_in_sample_calculator() {
+    let mut quoting = PartQuotingParams::default();
+    quoting.amt_blast = true;
+    // Built-in sample dimensions: 50x40x30 mm -> bbox_vol = 60 cm³, vol = 25 cm³, area = 85 cm².
+    let input = SamplePartQuoteInput {
+        size_mm: [50.0, 40.0, 30.0],
+        volume_cm3: 25.0,
+        area_cm2: 85.0,
+        qty: 100,
+        quoting,
+        ..Default::default()
+    };
+
+    let make_cfg = |formula: FormulaTemplate, base_fee: f64, area_rate: f64, volume_rate: f64| {
+        let mut cfg = QuotingConfig::default();
+        if let Some(pp) = cfg.post_processes.iter_mut().find(|p| p.id == "amt_blast") {
+            pp.base_fee = base_fee;
+            pp.area_rate = area_rate;
+            pp.volume_rate = volume_rate;
+            pp.min_fee = 0.0;
+            pp.min_order_price = 0.0;
+            pp.formula = formula;
+        }
+        cfg
+    };
+
+    let amt_cost = |cfg: &QuotingConfig| -> f64 {
+        let preview = compute_sample_part_quote(&input, [200.0, 250.0], "pa2200", cfg);
+        preview
+            .addon_items
+            .iter()
+            .find(|(lbl, _, _)| lbl == "AMT BLAST")
+            .map(|&(_, c, _)| c)
+            .expect("AMT BLAST line")
+    };
+
+    // VolumeBased: 0 + 25 * 0.10 = 2.5
+    let cfg_vol = make_cfg(FormulaTemplate::VolumeBased, 0.0, 0.0, 0.10);
+    assert!((amt_cost(&cfg_vol) - 2.5).abs() < 1e-9);
+
+    // BoundingBoxVolume: 0 + 60 * 0.10 = 6.0 (not 2.5 from volume, not 0.0 from area_rate)
+    let cfg_bbox = make_cfg(FormulaTemplate::BoundingBoxVolume, 0.0, 0.0, 0.10);
+    assert!((amt_cost(&cfg_bbox) - 6.0).abs() < 1e-9);
+
+    // BoundingBoxVolume with non-zero area_rate still uses volume_rate and does not double-charge vol.
+    let cfg_bbox_both = make_cfg(FormulaTemplate::BoundingBoxVolume, 5.0, 0.50, 0.10);
+    assert!((amt_cost(&cfg_bbox_both) - 11.0).abs() < 1e-9);
+
+    // BoundingBoxVolume falls back to area_rate when volume_rate is 0.
+    let cfg_bbox_fallback = make_cfg(FormulaTemplate::BoundingBoxVolume, 5.0, 0.20, 0.0);
+    assert!((amt_cost(&cfg_bbox_fallback) - 17.0).abs() < 1e-9);
+
+    // Custom bbox_vol and volume formulas use volume_rate without double-charging vol.
+    let cfg_custom_bbox = make_cfg(
+        FormulaTemplate::Custom("base + bbox_vol * rate".to_owned()),
+        2.0,
+        0.0,
+        0.10,
+    );
+    assert!((amt_cost(&cfg_custom_bbox) - 8.0).abs() < 1e-9);
+
+    let cfg_custom_vol = make_cfg(
+        FormulaTemplate::Custom("base + volume * rate".to_owned()),
+        2.0,
+        0.0,
+        0.10,
+    );
+    assert!((amt_cost(&cfg_custom_vol) - 4.5).abs() < 1e-9);
+
+    // Custom formula mixing area and bbox_vol keeps area_rate for `rate` and does not add `+ vol * volume_rate`.
+    let cfg_custom_mixed = make_cfg(
+        FormulaTemplate::Custom("base + area * rate + bbox_vol * 0.05".to_owned()),
+        1.0,
+        0.10,
+        0.50,
+    );
+    // 1.0 + 85.0 * 0.10 + 60.0 * 0.05 = 1.0 + 8.5 + 3.0 = 12.5
+    assert!((amt_cost(&cfg_custom_mixed) - 12.5).abs() < 1e-9);
+}

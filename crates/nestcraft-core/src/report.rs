@@ -2666,9 +2666,14 @@ pub fn compute_part_addon_items_with_context(
                 return 0.0;
             }
             let uses_volume = formula_uses_volume(&pp.formula);
+            let use_volume_rate = pp.volume_rate > 0.0
+                && (matches!(
+                    pp.formula,
+                    FormulaTemplate::VolumeBased | FormulaTemplate::BoundingBoxVolume
+                ) || (uses_volume && !formula_uses_area(&pp.formula)));
             let ctx = FormulaContext {
                 base: pp.base_fee,
-                rate: if matches!(pp.formula, FormulaTemplate::VolumeBased) && pp.volume_rate > 0.0 {
+                rate: if use_volume_rate {
                     pp.volume_rate
                 } else {
                     pp.area_rate
@@ -3181,12 +3186,25 @@ fn post_process_label_matches(id: &str, label: &str, q: &PartQuotingParams) -> b
     }
 }
 
+fn formula_has_ident(expr: &str, targets: &[&str]) -> bool {
+    expr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| targets.iter().any(|t| tok.eq_ignore_ascii_case(t)))
+}
+
 fn formula_uses_volume(formula: &FormulaTemplate) -> bool {
     match formula {
-        FormulaTemplate::VolumeBased => true,
-        FormulaTemplate::Custom(expr) => expr
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|tok| tok.eq_ignore_ascii_case("volume") || tok.eq_ignore_ascii_case("vol")),
+        FormulaTemplate::VolumeBased | FormulaTemplate::BoundingBoxVolume => true,
+        FormulaTemplate::Custom(expr) => {
+            formula_has_ident(expr, &["volume", "vol", "bbox_vol", "bbox"])
+        }
+        _ => false,
+    }
+}
+
+fn formula_uses_area(formula: &FormulaTemplate) -> bool {
+    match formula {
+        FormulaTemplate::Standard | FormulaTemplate::AreaOnly => true,
+        FormulaTemplate::Custom(expr) => formula_has_ident(expr, &["area"]),
         _ => false,
     }
 }
