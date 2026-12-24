@@ -8,8 +8,9 @@
 use std::sync::atomic::Ordering;
 
 use nestcraft_core::cut::{
-    AlignmentPinOptions, CutAxis, CutKeep, CutOptions, CutPlane, PinSide, PlacedPin,
-    preview_cut_pins, split_mesh_by_plane,
+    AlignmentPinOptions, CastellatedAxis, CastellatedOptions, CutAxis, CutJointMode, CutKeep,
+    CutOptions, CutPlane, JointPreview, LipGrooveOptions, LipGrooveStyle, PinSide, PlacedPin,
+    preview_cut_castellated, preview_cut_pins, preview_cut_lip_groove, split_mesh_by_plane,
 };
 use nestcraft_core::model::{Aabb, InstanceId, TriMesh};
 use solidcraft_ui_kit::container::BackingTooltipExt as _;
@@ -42,6 +43,7 @@ pub(crate) struct SplitInstanceOutput {
     pub(crate) watertight_all: bool,
     pub(crate) repaired_any: bool,
     pub(crate) placed_pins: usize,
+    pub(crate) joint_summary: Option<String>,
     pub(crate) pin_note: Option<String>,
 }
 
@@ -60,8 +62,12 @@ pub(crate) struct SplitUiState {
     pub(crate) keep: CutKeep,
     pub(crate) keep_originals: bool,
     pub(crate) auto_repair: bool,
+    pub(crate) joint_mode: CutJointMode,
     pub(crate) pins: AlignmentPinOptions,
+    pub(crate) lip_groove: LipGrooveOptions,
+    pub(crate) castellated: CastellatedOptions,
     pub(crate) preview_pins: Vec<PlacedPin>,
+    pub(crate) preview_joint: Option<JointPreview>,
     pub(crate) preview_pin_note: Option<String>,
     pub(crate) last_error: Option<String>,
     preview_cache_key: u64,
@@ -84,8 +90,12 @@ impl Default for SplitUiState {
             keep: CutKeep::Both,
             keep_originals: false,
             auto_repair: true,
+            joint_mode: CutJointMode::None,
             pins: AlignmentPinOptions::default(),
+            lip_groove: LipGrooveOptions::default(),
+            castellated: CastellatedOptions::default(),
             preview_pins: Vec::new(),
+            preview_joint: None,
             preview_pin_note: None,
             last_error: None,
             preview_cache_key: 0,
@@ -127,6 +137,7 @@ impl NestCraftApp {
         self.split_ui.open = false;
         self.split_ui.picking_face = false;
         self.split_ui.preview_pins.clear();
+        self.split_ui.preview_joint = None;
         self.split_ui.preview_pin_note = None;
         self.split_ui.overlay_cache_key = 0;
         self.collision_overlay_nonempty = true;
@@ -248,13 +259,19 @@ impl NestCraftApp {
         Some(SplitOverlayPreview {
             plane,
             bounds,
-            pins: if self.split_ui.pins.enabled {
+            pins: if self.split_ui.joint_mode == CutJointMode::Pins {
                 self.split_ui.preview_pins.clone()
             } else {
                 Vec::new()
             },
             pin_side: self.split_ui.pins.pin_side,
             keep: self.split_ui.keep,
+            joint_preview: match self.split_ui.joint_mode {
+                CutJointMode::LipAndGroove | CutJointMode::Castellated => {
+                    self.split_ui.preview_joint.clone()
+                }
+                CutJointMode::None | CutJointMode::Pins => None,
+            },
         })
     }
 
@@ -270,17 +287,29 @@ impl NestCraftApp {
                 v.to_bits().hash(&mut h);
             }
         }
-        self.split_ui.pins.enabled.hash(&mut h);
+        (self.split_ui.joint_mode as u8).hash(&mut h);
         self.split_ui.pins.count.hash(&mut h);
         self.split_ui.pins.diameter_mm.to_bits().hash(&mut h);
         self.split_ui.pins.height_mm.to_bits().hash(&mut h);
         self.split_ui.pins.tolerance_mm.to_bits().hash(&mut h);
         (self.split_ui.pins.pin_side as u8).hash(&mut h);
+        (self.split_ui.lip_groove.style as u8).hash(&mut h);
+        self.split_ui.lip_groove.lip_width_mm.to_bits().hash(&mut h);
+        self.split_ui.lip_groove.outer_margin_mm.to_bits().hash(&mut h);
+        self.split_ui.lip_groove.height_mm.to_bits().hash(&mut h);
+        self.split_ui.lip_groove.tolerance_mm.to_bits().hash(&mut h);
+        (self.split_ui.lip_groove.lip_side as u8).hash(&mut h);
+        self.split_ui.castellated.tooth_width_mm.to_bits().hash(&mut h);
+        self.split_ui.castellated.height_mm.to_bits().hash(&mut h);
+        self.split_ui.castellated.tolerance_mm.to_bits().hash(&mut h);
+        (self.split_ui.castellated.axis as u8).hash(&mut h);
+        self.split_ui.castellated.angle_deg.to_bits().hash(&mut h);
+        self.split_ui.castellated.flip_phase.hash(&mut h);
         (self.split_ui.keep as u8).hash(&mut h);
         h.finish()
     }
 
-    /// Recompute alignment pin preview locations on the primary target part when parameters change.
+    /// Recompute alignment joint preview geometry on the primary target part when parameters change.
     pub(crate) fn refresh_split_preview(&mut self) {
         if !self.split_ui.open {
             return;
@@ -293,28 +322,52 @@ impl NestCraftApp {
         }
         self.split_ui.preview_cache_key = key;
 
-        if !self.split_ui.pins.enabled {
+        if self.split_ui.joint_mode == CutJointMode::None {
             self.split_ui.preview_pins.clear();
+            self.split_ui.preview_joint = None;
             self.split_ui.preview_pin_note = None;
             return;
         }
-        let Some(plane) = plane else {
+        let (Some(plane), Some(&primary_id)) = (plane, ids.first()) else {
             self.split_ui.preview_pins.clear();
+            self.split_ui.preview_joint = None;
             self.split_ui.preview_pin_note = None;
             return;
         };
-        let Some(&primary_id) = ids.first() else {
+        let Some(world_mesh) = self.snapshot_world_mesh(primary_id) else {
             self.split_ui.preview_pins.clear();
+            self.split_ui.preview_joint = None;
             self.split_ui.preview_pin_note = None;
             return;
         };
-        if let Some(world_mesh) = self.snapshot_world_mesh(primary_id) {
-            let (pins, note) = preview_cut_pins(&world_mesh, &plane, &self.split_ui.pins);
-            self.split_ui.preview_pins = pins;
-            self.split_ui.preview_pin_note = note;
-        } else {
-            self.split_ui.preview_pins.clear();
-            self.split_ui.preview_pin_note = None;
+        match self.split_ui.joint_mode {
+            CutJointMode::None => {
+                self.split_ui.preview_pins.clear();
+                self.split_ui.preview_joint = None;
+                self.split_ui.preview_pin_note = None;
+            }
+            CutJointMode::Pins => {
+                let mut opts = self.split_ui.pins;
+                opts.enabled = true;
+                let (pins, note) = preview_cut_pins(&world_mesh, &plane, &opts);
+                self.split_ui.preview_pins = pins;
+                self.split_ui.preview_joint = None;
+                self.split_ui.preview_pin_note = note;
+            }
+            CutJointMode::LipAndGroove => {
+                let (jp, note) =
+                    preview_cut_lip_groove(&world_mesh, &plane, &self.split_ui.lip_groove);
+                self.split_ui.preview_pins.clear();
+                self.split_ui.preview_joint = jp;
+                self.split_ui.preview_pin_note = note;
+            }
+            CutJointMode::Castellated => {
+                let (jp, note) =
+                    preview_cut_castellated(&world_mesh, &plane, &self.split_ui.castellated);
+                self.split_ui.preview_pins.clear();
+                self.split_ui.preview_joint = jp;
+                self.split_ui.preview_pin_note = note;
+            }
         }
     }
 
@@ -545,89 +598,311 @@ impl NestCraftApp {
 
                 ui.separator();
 
-                // 5. Alignment pins & sockets with configurable tolerance
-                if checkbox_row(
-                    ui,
-                    "split_enable_pins",
-                    "Add cylindrical alignment pins & sockets",
-                    self.split_ui.pins.enabled,
-                ) {
-                    self.split_ui.pins.enabled = !self.split_ui.pins.enabled;
-                }
+                // 5. Alignment joint selector & parameters
+                row(ui, "Joint", |ui| {
+                    segmented_enum(
+                        ui,
+                        &mut self.split_ui.joint_mode,
+                        &[
+                            (CutJointMode::None, "None"),
+                            (CutJointMode::Pins, "Pins"),
+                            (CutJointMode::LipAndGroove, "Lip/Groove"),
+                            (CutJointMode::Castellated, "Castellated"),
+                        ],
+                        Segments {
+                            dense: true,
+                            workspace_accent: true,
+                            ..Default::default()
+                        },
+                    );
+                });
 
-                if self.split_ui.pins.enabled {
-                    row(ui, "Pin count", |ui| {
-                        let mut cnt = self.split_ui.pins.count as u32;
-                        if ui
-                            .add(egui::DragValue::new(&mut cnt).range(1..=6).speed(0.1))
-                            .changed()
-                        {
-                            self.split_ui.pins.count = cnt.clamp(1, 6) as usize;
+                match self.split_ui.joint_mode {
+                    CutJointMode::None => {}
+                    CutJointMode::Pins => {
+                        row(ui, "Pin count", |ui| {
+                            let mut cnt = self.split_ui.pins.count as u32;
+                            if ui
+                                .add(egui::DragValue::new(&mut cnt).range(1..=6).speed(0.1))
+                                .changed()
+                            {
+                                self.split_ui.pins.count = cnt.clamp(1, 6) as usize;
+                            }
+                        });
+                        row(ui, "Diameter", |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.split_ui.pins.diameter_mm)
+                                    .range(1.0..=30.0)
+                                    .speed(0.1)
+                                    .suffix(" mm")
+                                    .max_decimals(2),
+                            );
+                        });
+                        row(ui, "Height", |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.split_ui.pins.height_mm)
+                                    .range(1.0..=30.0)
+                                    .speed(0.1)
+                                    .suffix(" mm")
+                                    .max_decimals(2),
+                            );
+                        });
+                        row(ui, "Tolerance", |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.split_ui.pins.tolerance_mm)
+                                    .range(0.0..=2.0)
+                                    .speed(0.01)
+                                    .suffix(" mm")
+                                    .max_decimals(2),
+                            )
+                            .backing_on_hover_text(
+                                "Radial and depth clearance added to female sockets (0.20–0.30 mm typical for SLS PA12)",
+                            );
+                        });
+                        row(ui, "Pins on", |ui| {
+                            segmented_enum(
+                                ui,
+                                &mut self.split_ui.pins.pin_side,
+                                &[
+                                    (PinSide::Negative, "- Side"),
+                                    (PinSide::Positive, "+ Side"),
+                                ],
+                                Segments {
+                                    dense: true,
+                                    workspace_accent: true,
+                                    ..Default::default()
+                                },
+                            );
+                        });
+
+                        if let Some(note) = &self.split_ui.preview_pin_note {
+                            if self.split_ui.preview_pins.is_empty() {
+                                status_line(ui, note, StatusTone::Warning);
+                            } else {
+                                ui.weak(note);
+                            }
+                        } else if !self.split_ui.preview_pins.is_empty() {
+                            status_line(
+                                ui,
+                                &format!(
+                                    "{} alignment pin(s) ready (socket Ø{:.2} mm × {:.2} mm deep)",
+                                    self.split_ui.preview_pins.len(),
+                                    self.split_ui.pins.diameter_mm
+                                        + 2.0 * self.split_ui.pins.tolerance_mm,
+                                    self.split_ui.pins.height_mm
+                                        + self.split_ui.pins.tolerance_mm,
+                                ),
+                                StatusTone::Dim,
+                            );
                         }
-                    });
-                    row(ui, "Diameter", |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.split_ui.pins.diameter_mm)
-                                .range(1.0..=30.0)
-                                .speed(0.1)
-                                .suffix(" mm")
-                                .max_decimals(2),
-                        );
-                    });
-                    row(ui, "Height", |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.split_ui.pins.height_mm)
-                                .range(1.0..=30.0)
-                                .speed(0.1)
-                                .suffix(" mm")
-                                .max_decimals(2),
-                        );
-                    });
-                    row(ui, "Tolerance", |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.split_ui.pins.tolerance_mm)
-                                .range(0.0..=2.0)
-                                .speed(0.01)
-                                .suffix(" mm")
-                                .max_decimals(2),
-                        )
-                        .backing_on_hover_text(
-                            "Radial and depth clearance added to female sockets (0.20–0.30 mm typical for SLS PA12)",
-                        );
-                    });
-                    row(ui, "Pins on", |ui| {
-                        segmented_enum(
-                            ui,
-                            &mut self.split_ui.pins.pin_side,
-                            &[
-                                (PinSide::Negative, "- Side"),
-                                (PinSide::Positive, "+ Side"),
-                            ],
-                            Segments {
-                                dense: true,
-                                workspace_accent: true,
-                                ..Default::default()
-                            },
-                        );
-                    });
+                    }
+                    CutJointMode::LipAndGroove => {
+                        row(ui, "Style", |ui| {
+                            segmented_enum(
+                                ui,
+                                &mut self.split_ui.lip_groove.style,
+                                &[
+                                    (LipGrooveStyle::Step, "Step (Rabbet)"),
+                                    (LipGrooveStyle::Tongue, "Tongue"),
+                                ],
+                                Segments {
+                                    dense: true,
+                                    workspace_accent: true,
+                                    ..Default::default()
+                                },
+                            );
+                        });
+                        match self.split_ui.lip_groove.style {
+                            LipGrooveStyle::Step => {
+                                row(ui, "Rim width", |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut self.split_ui.lip_groove.lip_width_mm,
+                                        )
+                                        .range(0.4..=20.0)
+                                        .speed(0.1)
+                                        .suffix(" mm")
+                                        .max_decimals(2),
+                                    )
+                                    .backing_on_hover_text(
+                                        "Flush outer rim thickness; inner wall steps into the lip/recess",
+                                    );
+                                });
+                            }
+                            LipGrooveStyle::Tongue => {
+                                row(ui, "Outer wall", |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut self.split_ui.lip_groove.outer_margin_mm,
+                                        )
+                                        .range(0.4..=20.0)
+                                        .speed(0.1)
+                                        .suffix(" mm")
+                                        .max_decimals(2),
+                                    )
+                                    .backing_on_hover_text(
+                                        "Solid wall margin kept on both outside and inside faces",
+                                    );
+                                });
+                                row(ui, "Tongue width", |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut self.split_ui.lip_groove.lip_width_mm,
+                                        )
+                                        .range(0.4..=20.0)
+                                        .speed(0.1)
+                                        .suffix(" mm")
+                                        .max_decimals(2),
+                                    );
+                                });
+                            }
+                        }
+                        row(ui, "Height", |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.split_ui.lip_groove.height_mm)
+                                    .range(0.5..=20.0)
+                                    .speed(0.1)
+                                    .suffix(" mm")
+                                    .max_decimals(2),
+                            );
+                        });
+                        row(ui, "Tolerance", |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.split_ui.lip_groove.tolerance_mm)
+                                    .range(0.0..=2.0)
+                                    .speed(0.01)
+                                    .suffix(" mm")
+                                    .max_decimals(2),
+                            )
+                            .backing_on_hover_text(
+                                "Radial and depth clearance between lip and groove (0.20 mm typical for SLS PA12)",
+                            );
+                        });
+                        row(ui, "Lip on", |ui| {
+                            segmented_enum(
+                                ui,
+                                &mut self.split_ui.lip_groove.lip_side,
+                                &[
+                                    (PinSide::Negative, "- Side"),
+                                    (PinSide::Positive, "+ Side"),
+                                ],
+                                Segments {
+                                    dense: true,
+                                    workspace_accent: true,
+                                    ..Default::default()
+                                },
+                            );
+                        });
 
-                    if let Some(note) = &self.split_ui.preview_pin_note {
-                        if self.split_ui.preview_pins.is_empty() {
+                        if let Some(note) = &self.split_ui.preview_pin_note {
+                            status_line(
+                                ui,
+                                note,
+                                if self.split_ui.preview_joint.is_none() {
+                                    StatusTone::Warning
+                                } else {
+                                    StatusTone::Dim
+                                },
+                            );
+                        } else if self.split_ui.preview_joint.is_some() {
+                            let label = match self.split_ui.lip_groove.style {
+                                LipGrooveStyle::Step => "Step lip & groove",
+                                LipGrooveStyle::Tongue => "Tongue & groove",
+                            };
+                            status_line(
+                                ui,
+                                &format!(
+                                    "{label} ready (groove {:.2} mm deep, {:.2} mm gap)",
+                                    self.split_ui.lip_groove.height_mm
+                                        + self.split_ui.lip_groove.tolerance_mm,
+                                    self.split_ui.lip_groove.tolerance_mm,
+                                ),
+                                StatusTone::Dim,
+                            );
+                        }
+                    }
+                    CutJointMode::Castellated => {
+                        row(ui, "Tooth width", |ui| {
+                            ui.add(
+                                egui::DragValue::new(
+                                    &mut self.split_ui.castellated.tooth_width_mm,
+                                )
+                                .range(1.0..=100.0)
+                                .speed(0.25)
+                                .suffix(" mm")
+                                .max_decimals(2),
+                            );
+                        });
+                        row(ui, "Height", |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.split_ui.castellated.height_mm)
+                                    .range(0.5..=30.0)
+                                    .speed(0.1)
+                                    .suffix(" mm")
+                                    .max_decimals(2),
+                            );
+                        });
+                        row(ui, "Tolerance", |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.split_ui.castellated.tolerance_mm)
+                                    .range(0.0..=2.0)
+                                    .speed(0.01)
+                                    .suffix(" mm")
+                                    .max_decimals(2),
+                            )
+                            .backing_on_hover_text(
+                                "Gap between mating tooth flanks and at `-` tooth tips (`+` teeth seat flush)",
+                            );
+                        });
+                        row(ui, "Direction", |ui| {
+                            segmented_enum(
+                                ui,
+                                &mut self.split_ui.castellated.axis,
+                                &[
+                                    (CastellatedAxis::Auto, "Auto"),
+                                    (CastellatedAxis::AlongU, "Along U"),
+                                    (CastellatedAxis::AlongV, "Along V"),
+                                ],
+                                Segments {
+                                    dense: true,
+                                    workspace_accent: true,
+                                    ..Default::default()
+                                },
+                            );
+                        });
+                        row(ui, "Angle", |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.split_ui.castellated.angle_deg)
+                                    .range(0.0..=180.0)
+                                    .speed(1.0)
+                                    .suffix("°")
+                                    .max_decimals(0),
+                            );
+                        });
+                        if checkbox_row(
+                            ui,
+                            "split_castellated_flip",
+                            "Flip tooth phase",
+                            self.split_ui.castellated.flip_phase,
+                        ) {
+                            self.split_ui.castellated.flip_phase =
+                                !self.split_ui.castellated.flip_phase;
+                        }
+
+                        if let Some(note) = &self.split_ui.preview_pin_note {
                             status_line(ui, note, StatusTone::Warning);
-                        } else {
-                            ui.weak(note);
+                        } else if let Some(JointPreview::Castellated { tooth_count, .. }) =
+                            &self.split_ui.preview_joint
+                        {
+                            status_line(
+                                ui,
+                                &format!(
+                                    "{tooth_count} interlocking teeth ready ({:.2} mm flank & tip gap)",
+                                    self.split_ui.castellated.tolerance_mm
+                                ),
+                                StatusTone::Dim,
+                            );
                         }
-                    } else if !self.split_ui.preview_pins.is_empty() {
-                        status_line(
-                            ui,
-                            &format!(
-                                "{} alignment pin(s) ready (socket Ø{:.2} mm × {:.2} mm deep)",
-                                self.split_ui.preview_pins.len(),
-                                self.split_ui.pins.diameter_mm + 2.0 * self.split_ui.pins.tolerance_mm,
-                                self.split_ui.pins.height_mm + self.split_ui.pins.tolerance_mm,
-                            ),
-                            StatusTone::Dim,
-                        );
                     }
                 }
 
@@ -708,9 +983,14 @@ impl NestCraftApp {
             return;
         }
 
+        let mut pins = self.split_ui.pins.sanitized();
+        pins.enabled = self.split_ui.joint_mode == CutJointMode::Pins;
         let options = CutOptions {
             keep: self.split_ui.keep,
-            pins: self.split_ui.pins.sanitized(),
+            joint_mode: self.split_ui.joint_mode,
+            pins,
+            lip_groove: self.split_ui.lip_groove.sanitized(),
+            castellated: self.split_ui.castellated.sanitized(),
             auto_repair: self.split_ui.auto_repair,
         };
         let keep_originals = self.split_ui.keep_originals;
@@ -742,6 +1022,7 @@ impl NestCraftApp {
                             watertight_all,
                             repaired_any,
                             placed_pins: res.placed_pins.len(),
+                            joint_summary: res.joint_summary,
                             pin_note: res.skipped_pins_reason,
                         });
                     }

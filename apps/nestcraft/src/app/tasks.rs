@@ -1122,6 +1122,8 @@ impl NestCraftApp {
                         keep_originals,
                     } => {
                         let total_pins: usize = results.iter().map(|r| r.placed_pins).sum();
+                        let first_joint_summary =
+                            results.iter().find_map(|r| r.joint_summary.clone());
                         let all_watertight = results.iter().all(|r| r.watertight_all);
                         let repaired_any = results.iter().any(|r| r.repaired_any);
                         let first_pin_note = results.iter().find_map(|r| r.pin_note.clone());
@@ -1151,7 +1153,9 @@ impl NestCraftApp {
                                 } else {
                                     "non-manifold — run Repair Mesh if needed"
                                 };
-                                let pin_str = if total_pins > 0 {
+                                let pin_str = if let Some(summary) = first_joint_summary {
+                                    format!(", {summary}")
+                                } else if total_pins > 0 {
                                     format!(", {total_pins} alignment pin(s)")
                                 } else if let Some(note) = first_pin_note {
                                     format!(" ({note})")

@@ -13,6 +13,13 @@ use crate::text_mesh::{point_in_ring, signed_area_2d, triangulate_loops};
 use crate::voxel::MeshBvh;
 use crate::{NestCraftError, Result};
 
+#[path = "cut_joints.rs"]
+mod cut_joints;
+pub use cut_joints::{
+    CastellatedAxis, CastellatedOptions, CutJointMode, JointPreview, LipGrooveOptions,
+    LipGrooveStyle, preview_cut_castellated, preview_cut_lip_groove,
+};
+
 /// Signed-distance epsilon (mm) for classifying vertices as lying on the cut plane.
 const PLANE_EPS: f64 = 1e-5;
 /// Tolerance (mm) for identifying open boundary edges that lie on the cut plane.
@@ -265,8 +272,17 @@ impl AlignmentPinOptions {
 pub struct CutOptions {
     /// Which half(s) to retain.
     pub keep: CutKeep,
+    /// Which interlocking joint geometry to generate along the split plane.
+    ///
+    /// Note: if `joint_mode` is [`CutJointMode::None`] and `pins.enabled` is `true`,
+    /// cylindrical alignment pins are still generated for backward compatibility.
+    pub joint_mode: CutJointMode,
     /// Optional cylindrical alignment pin & socket settings.
     pub pins: AlignmentPinOptions,
+    /// Optional perimeter lip & groove settings.
+    pub lip_groove: LipGrooveOptions,
+    /// Optional castellated (square-wave / finger joint) settings.
+    pub castellated: CastellatedOptions,
     /// Automatically run [`crate::manifold::repair_mesh`] if a resulting half is not watertight manifold.
     pub auto_repair: bool,
 }
@@ -275,7 +291,10 @@ impl Default for CutOptions {
     fn default() -> Self {
         Self {
             keep: CutKeep::Both,
+            joint_mode: CutJointMode::None,
             pins: AlignmentPinOptions::default(),
+            lip_groove: LipGrooveOptions::default(),
+            castellated: CastellatedOptions::default(),
             auto_repair: true,
         }
     }
@@ -318,8 +337,10 @@ pub struct CutResult {
     pub negative: Option<CutSideOutput>,
     /// Alignment pins placed on the cut plane (empty if disabled or none fit).
     pub placed_pins: Vec<PlacedPin>,
-    /// Optional diagnostic note when fewer pins than requested could fit.
+    /// Optional diagnostic note when fewer pins than requested could fit or a joint was skipped.
     pub skipped_pins_reason: Option<String>,
+    /// Concise summary of the generated joint feature (e.g. `"step lip & groove"` or `"castellated joint (5 teeth)"`).
+    pub joint_summary: Option<String>,
 }
 
 /// Split a world-space [`TriMesh`] along `plane` into capped watertight positive and/or negative halves.
@@ -334,6 +355,32 @@ pub fn split_mesh_by_plane(
         ));
     }
     let norm_plane = CutPlane::from_point_normal(plane.origin, plane.normal, 0.0)?;
+    let effective_joint = match options.joint_mode {
+        CutJointMode::None if options.pins.enabled => CutJointMode::Pins,
+        other => other,
+    };
+    match effective_joint {
+        CutJointMode::LipAndGroove => {
+            return cut_joints::split_lip_and_groove(
+                mesh,
+                &norm_plane,
+                options.keep,
+                &options.lip_groove,
+                options.auto_repair,
+            );
+        }
+        CutJointMode::Castellated => {
+            return cut_joints::split_castellated(
+                mesh,
+                &norm_plane,
+                options.keep,
+                &options.castellated,
+                options.auto_repair,
+            );
+        }
+        CutJointMode::None | CutJointMode::Pins => {}
+    }
+
     let (u, v, n) = norm_plane.basis();
 
     let (pos_raw, neg_raw) = clip_mesh_by_plane(mesh, &norm_plane);
@@ -349,7 +396,7 @@ pub fn split_mesh_by_plane(
     // If the plane does not intersect the mesh (everything lies strictly on one side),
     // return the intact mesh on whichever side it occupies without unnecessary remeshing.
     if !has_pos || !has_neg {
-        let pins_note = if options.pins.enabled {
+        let pins_note = if effective_joint == CutJointMode::Pins {
             Some("Cut plane does not intersect this part (no cross-section for pins)".to_owned())
         } else {
             None
@@ -370,6 +417,7 @@ pub fn split_mesh_by_plane(
             negative,
             placed_pins: Vec::new(),
             skipped_pins_reason: pins_note,
+            joint_summary: None,
         });
     }
 
@@ -379,7 +427,8 @@ pub fn split_mesh_by_plane(
     let pos_loops = extract_cut_loops(&pos_welded.positions, &pos_welded.indices, &norm_plane, u, v);
     let neg_loops = extract_cut_loops(&neg_welded.positions, &neg_welded.indices, &norm_plane, u, v);
 
-    let pin_opts = options.pins.sanitized();
+    let mut pin_opts = options.pins.sanitized();
+    pin_opts.enabled = effective_joint == CutJointMode::Pins;
     let (placed_pins, skipped_pins_reason) = if pin_opts.enabled {
         // Use the common cross-section loops (prefer whichever side has loops, typically identical).
         let ref_loops: Vec<Vec<[f32; 2]>> = if !pos_loops.is_empty() {
@@ -442,11 +491,14 @@ pub fn split_mesh_by_plane(
         None
     };
 
+    let joint_summary = (!placed_pins.is_empty())
+        .then(|| format!("{} alignment pin(s)", placed_pins.len()));
     Ok(CutResult {
         positive,
         negative,
         placed_pins,
         skipped_pins_reason,
+        joint_summary,
     })
 }
 
@@ -885,7 +937,7 @@ fn plan_alignment_pins(
         return (
             Vec::new(),
             Some(format!(
-                "No interior region fits Ø{:.1} mm pin + {:.2} mm tolerance + wall margin",
+                "No interior region fits Ø{:.1} mm pin + {:.2} mm tolerance + wall margin — try Lip/Groove or Castellated",
                 pin_opts.diameter_mm, pin_opts.tolerance_mm
             )),
         );

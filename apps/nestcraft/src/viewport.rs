@@ -2706,6 +2706,8 @@ pub struct SplitOverlayPreview {
     pub pin_side: nestcraft_core::cut::PinSide,
     /// Which side(s) will be kept.
     pub keep: nestcraft_core::cut::CutKeep,
+    /// Optional preview geometry for Lip & Groove or Castellated joints.
+    pub joint_preview: Option<nestcraft_core::cut::JointPreview>,
 }
 
 /// Append a translucent cutting plane quad, border, `+` normal arrow, and optional
@@ -2825,6 +2827,62 @@ pub fn append_split_preview(scene: &mut GpuScene, preview: &SplitOverlayPreview)
                 }
                 prev_base = Some(b_pt);
                 prev_top = Some(t_pt);
+            }
+        }
+    }
+
+    // Lip & Groove or Castellated preview markers.
+    if let Some(jp) = &preview.joint_preview {
+        let joint_col = scene.color([255, 165, 50, 255]);
+        let faint_col = scene.color([255, 165, 50, 150]);
+        match jp {
+            nestcraft_core::cut::JointPreview::LipAndGroove {
+                loops,
+                height_mm,
+                side,
+            } => {
+                let dir = match side {
+                    nestcraft_core::cut::PinSide::Negative => n,
+                    nestcraft_core::cut::PinSide::Positive => neg_n,
+                };
+                for ring in loops {
+                    let len = ring.len();
+                    if len < 2 {
+                        continue;
+                    }
+                    let tick_step = (len / 8).max(1);
+                    for i in 0..len {
+                        let a = ring[i];
+                        let b = ring[(i + 1) % len];
+                        let a_top = [
+                            a[0] + dir[0] * *height_mm,
+                            a[1] + dir[1] * *height_mm,
+                            a[2] + dir[2] * *height_mm,
+                        ];
+                        let b_top = [
+                            b[0] + dir[0] * *height_mm,
+                            b[1] + dir[1] * *height_mm,
+                            b[2] + dir[2] * *height_mm,
+                        ];
+                        scene.lifted_line(a, b, faint_col, 1.8, [[0.0; 3]; 2]);
+                        scene.lifted_line(a_top, b_top, joint_col, 2.2, [[0.0; 3]; 2]);
+                        if i % tick_step == 0 {
+                            scene.lifted_line(a, a_top, faint_col, 1.4, [[0.0; 3]; 2]);
+                        }
+                    }
+                }
+            }
+            nestcraft_core::cut::JointPreview::Castellated {
+                flank_segments,
+                wave_points,
+                ..
+            } => {
+                for &(a, b) in flank_segments {
+                    scene.lifted_line(a, b, faint_col, 1.6, [[0.0; 3]; 2]);
+                }
+                for pair in wave_points.windows(2) {
+                    scene.lifted_line(pair[0], pair[1], joint_col, 2.6, [[0.0; 3]; 2]);
+                }
             }
         }
     }
