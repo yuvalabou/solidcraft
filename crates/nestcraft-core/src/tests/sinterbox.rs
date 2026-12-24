@@ -234,6 +234,44 @@ fn create_sinterbox_groups_parts_lifts_above_floor_and_roundtrips_nestc() {
 }
 
 #[test]
+fn duplicating_sinterbox_creates_separate_groups_and_preserves_transparency() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let p = job.add_part("Gear", make_box_mesh(10.0, 10.0, 6.0));
+    let i1 = job
+        .add_instance(p, transform_from_translation_euler_deg([20.0, 20.0, 0.0], [0.0, 0.0, 0.0]))
+        .expect("i1");
+    let i2 = job
+        .add_instance(p, transform_from_translation_euler_deg([35.0, 20.0, 0.0], [0.0, 0.0, 0.0]))
+        .expect("i2");
+    let res = create_sinterbox(&mut job, &[i1, i2], &SinterboxConfig::default(), None).expect("created");
+    let members = [i1, i2, res.cage_instance_id];
+
+    // Duplicating the full sinterbox clones a new group per copy with transparent cage.
+    let created = job
+        .duplicate_instances_grid(&members, [3, 1, 1], [5.0, 0.0, 0.0], None)
+        .expect("dup");
+    assert_eq!(created.len(), 6);
+    assert_eq!(job.groups.len(), 3);
+    let summaries = job.sinterbox_group_summaries();
+    assert_eq!(summaries.len(), 3);
+    for copy in created.chunks_exact(3) {
+        let gid = job.instance(copy[0]).expect("c0").group_id.expect("grouped");
+        assert_ne!(gid, res.group_id);
+        assert!(copy.iter().all(|&id| job.instance(id).expect("inst").group_id == Some(gid)));
+        assert!(job.instance(copy[2]).expect("cage").transparent);
+        assert_eq!(summaries.get(&gid).expect("summary").enclosed_count, 2);
+    }
+
+    // Duplicating only a subset of a group does not create a partial group.
+    let single = job
+        .duplicate_instances_grid(&[i1], [2, 1, 1], [5.0, 0.0, 0.0], None)
+        .expect("single dup");
+    assert_eq!(single.len(), 1);
+    assert_eq!(job.groups.len(), 3);
+    assert_eq!(job.instance(single[0]).expect("single").group_id, None);
+}
+
+#[test]
 fn rejects_empty_or_invalid_inputs_without_panicking() {
     let job = BuildJob::new(MachineProfile::FormigaP110);
     let cfg = SinterboxConfig::default();

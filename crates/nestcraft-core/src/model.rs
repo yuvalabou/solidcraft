@@ -1459,6 +1459,28 @@ impl BuildJob {
         let nz = counts[2].max(1);
         let grid_max = nx.saturating_mul(ny).saturating_mul(nz).saturating_sub(1);
         let target_new_sets = max_new_sets.map_or(grid_max, |m| m.min(grid_max));
+        // Clone groups when all members of a multi-part group are duplicated together
+        // (e.g. Sinterbox, AMT Hanger, Sprue, Firewall, or user groups).
+        let mut seen_src: HashSet<InstanceId> = HashSet::with_capacity(source_ids.len());
+        let mut src_group_counts: std::collections::HashMap<GroupId, usize> =
+            std::collections::HashMap::new();
+        for src in &sources {
+            if seen_src.insert(src.id)
+                && let Some(gid) = src.group_id
+            {
+                *src_group_counts.entry(gid).or_insert(0) += 1;
+            }
+        }
+        let cloned_groups: Vec<(GroupId, String, bool)> = self
+            .groups
+            .iter()
+            .filter_map(|g| {
+                let &selected_n = src_group_counts.get(&g.id)?;
+                let total_n = self.instances.iter().filter(|i| i.group_id == Some(g.id)).count();
+                (total_n >= 2 && selected_n == total_n).then(|| (g.id, g.name.clone(), g.hidden))
+            })
+            .collect();
+
         let mut created = Vec::with_capacity(target_new_sets.saturating_mul(sources.len()).min(65_536));
         let mut sets_created = 0usize;
 
@@ -1474,6 +1496,15 @@ impl BuildJob {
                     let dx = steps[0] * ix as f32;
                     let dy = steps[1] * iy as f32;
                     let dz = steps[2] * iz as f32;
+                    let mut group_map: std::collections::HashMap<GroupId, GroupId> =
+                        std::collections::HashMap::with_capacity(cloned_groups.len());
+                    for &(old_gid, ref name, hidden) in &cloned_groups {
+                        let new_gid = self.create_group(name.clone());
+                        if hidden {
+                            self.set_group_hidden(new_gid, true);
+                        }
+                        group_map.insert(old_gid, new_gid);
+                    }
                     for src in &sources {
                         let mut transform = src.transform;
                         transform[0][3] += dx;
@@ -1481,7 +1512,10 @@ impl BuildJob {
                         transform[2][3] += dz;
                         let id = self.add_instance(src.part_id, transform)?;
                         if let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) {
+                            inst.transparent = src.transparent;
+                            inst.color = src.color;
                             inst.quoting = src.quoting.clone();
+                            inst.group_id = src.group_id.and_then(|g| group_map.get(&g).copied());
                         }
                         self.clamp_instance_above_floor(id);
                         created.push(id);
