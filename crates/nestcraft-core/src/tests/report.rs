@@ -1408,3 +1408,40 @@ fn amt_blast_bbox_volume_and_custom_formulas_reflected_in_sample_calculator() {
     // 1.0 + 85.0 * 0.10 + 60.0 * 0.05 = 1.0 + 8.5 + 3.0 = 12.5
     assert!((amt_cost(&cfg_custom_mixed) - 12.5).abs() < 1e-9);
 }
+
+#[test]
+fn per_part_build_price_matches_machine_quote_divided_by_parts() {
+    let empty_job = BuildJob::new(MachineProfile::FormigaP110);
+    let empty_rep = BuildReport::generate(&empty_job);
+    assert_eq!(empty_rep.per_part_build_price(), 0.0);
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Cube", unit_cube_mesh());
+    for i in 0..4 {
+        job.add_instance(
+            pid,
+            [
+                [1.0, 0.0, 0.0, 10.0 + (i as f32) * 20.0],
+                [0.0, 1.0, 0.0, 10.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        )
+        .expect("inst");
+    }
+
+    let rep = BuildReport::generate(&job);
+    let expected = rep.margin_build_price / (rep.order_part_count as f64);
+    assert!((rep.per_part_build_price() - expected).abs() < 1e-9);
+
+    let html = rep.to_html();
+    let per_part_b = format_money_1dp(expected);
+    assert!(html.contains(&format!(
+        "<tr><td class=\"lbl\">Part:</td><td class=\"num build-col\">{per_part_b}</td>"
+    )));
+
+    let csv = rep.to_csv();
+    assert!(csv.contains(&format!("Per Part Build Price,{expected:.2}")));
+
+    let pdf = rep.to_pdf().expect("pdf");
+    assert!(pdf.starts_with(b"%PDF-"));
+}

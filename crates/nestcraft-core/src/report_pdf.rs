@@ -317,8 +317,8 @@ fn build_page_content(
     draw_line(&mut c, 45.0, 682.0, 550.0, 682.0);
     // Short vertical divider between Build and Parts header.
     draw_line(&mut c, 434.0, 684.0, 434.0, 700.0);
-    // Vertical divider between Build and Parts numbers (Printing..Margin rows).
-    draw_line(&mut c, 434.0, 558.0, 434.0, 654.0);
+    // Vertical divider between Build and Parts numbers (Printing..Part rows).
+    draw_line(&mut c, 434.0, 533.0, 434.0, 654.0);
 
     // Left table horizontal row rules.
     c.set_line_width(0.55);
@@ -394,6 +394,7 @@ fn build_page_content(
 
     // Per-part row.
     draw_text_left(&mut c, b"F1", fs, 314.0, 537.0, "Part:");
+    draw_text_right(&mut c, b"F1", fs, 426.0, 537.0, &format_money_1dp(rep.per_part_build_price()));
     draw_text_right(&mut c, b"F1", fs, 498.0, 537.0, &format_money_1dp(rep.per_part_price));
     draw_text_right(&mut c, b"F1", fs, 550.0, 537.0, cur);
 

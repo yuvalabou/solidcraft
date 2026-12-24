@@ -2069,6 +2069,15 @@ impl BuildReport {
             .sum()
     }
 
+    /// Effective per-part price on the full-build (machine quote) basis (`margin_build_price / order_part_count`).
+    pub fn per_part_build_price(&self) -> f64 {
+        if self.order_part_count == 0 {
+            0.0
+        } else {
+            self.margin_build_price / (self.order_part_count as f64)
+        }
+    }
+
     /// Render a single-page A4 print-optimized HTML quote sheet modeled after `sample.pdf`.
     pub fn to_html(&self) -> String {
         let cur = escape_xml(&self.config.currency_code);
@@ -2445,7 +2454,7 @@ impl BuildReport {
             <tr><td class=\"lbl\">Material:</td><td class=\"num build-col\">{mat_b}</td><td class=\"num\">{mat_p}</td><td class=\"cur\">{cur}</td></tr>\n\
             <tr><td class=\"lbl\">Total:</td><td class=\"num build-col\">{tot_b}</td><td class=\"num\">{tot_p}</td><td class=\"cur\">{cur}</td></tr>\n\
             <tr><td class=\"lbl\">Margin:</td><td class=\"num build-col\">{mar_b}</td><td class=\"num\">{mar_p}</td><td class=\"cur\">{cur}</td></tr>\n\
-            <tr><td class=\"lbl\">Part:</td><td></td><td class=\"num\">{per_part}</td><td class=\"cur\">{cur}</td></tr>\n\
+            <tr><td class=\"lbl\">Part:</td><td class=\"num build-col\">{per_part_b}</td><td class=\"num\">{per_part}</td><td class=\"cur\">{cur}</td></tr>\n\
           </tbody>\n\
         </table>\n\
       </div>\n\
@@ -2475,6 +2484,7 @@ impl BuildReport {
             tot_p = format_money_1dp(self.total_parts_cost),
             mar_b = format_money_1dp(self.margin_build_price),
             mar_p = format_money_1dp(self.margin_parts_price),
+            per_part_b = format_money_1dp(self.per_part_build_price()),
             per_part = format_money_1dp(self.per_part_price),
             cur = cur,
             views_html = views_html,
@@ -2511,7 +2521,7 @@ impl BuildReport {
         };
         let _ = write!(
             out,
-            "Machine,{}\nMaterial,{}\nCurrency,{}\nQuote Scope,{}\nOrder Parts,{}\nEstimated Beds,{:.2}\nTotal Builds,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time / Bed (h),{:.2}\nEst Build Time Total (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Inserts,{}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Price,{:.2}\n\nQty,Line Type,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Line Total,Manifold\n",
+            "Machine,{}\nMaterial,{}\nCurrency,{}\nQuote Scope,{}\nOrder Parts,{}\nEstimated Beds,{:.2}\nTotal Builds,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time / Bed (h),{:.2}\nEst Build Time Total (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Inserts,{}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Build Price,{:.2}\nPer Part Price,{:.2}\n\nQty,Line Type,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Line Total,Manifold\n",
             csv_cell(&self.machine_name),
             csv_cell(&self.material.name),
             csv_cell(&self.config.currency_code),
@@ -2541,6 +2551,7 @@ impl BuildReport {
             self.total_parts_cost,
             self.margin_build_price,
             self.margin_parts_price,
+            self.per_part_build_price(),
             self.per_part_price,
         );
         for line in &self.quote_lines {

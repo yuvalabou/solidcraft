@@ -336,7 +336,11 @@ impl NestCraftApp {
                                 ui.end_row();
 
                                 ui.label(egui::RichText::new("Part:").strong());
-                                ui.label("");
+                                ui.label(
+                                    egui::RichText::new(format_money_1dp(rep.per_part_build_price()))
+                                        .strong()
+                                        .color(t.accent),
+                                );
                                 ui.label(
                                     egui::RichText::new(format_money_1dp(rep.per_part_price))
                                         .strong()
