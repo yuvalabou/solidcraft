@@ -4,6 +4,7 @@
 //! Wall Thickness Heatmap.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use super::{floating_tool_window, segmented_enum};
 use crate::app::NestCraftApp;
@@ -871,13 +872,14 @@ impl NestCraftApp {
         if copy_summary {
             let mut text = String::new();
             for entry in &self.measure_ui.measurements {
-                text.push_str(&format!(
-                    "#{} [{}] {} — {}\n",
+                let _ = writeln!(
+                    text,
+                    "#{} [{}] {} — {}",
                     entry.id,
                     entry.data.type_tag(),
                     entry.data.badge_label(),
                     entry.data.detail_line()
-                ));
+                );
             }
             ctx.copy_text(text);
             self.status = format!(

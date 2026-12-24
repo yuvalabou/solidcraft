@@ -448,7 +448,7 @@ fn mesh_is_closed(indices: &[[u32; 3]]) -> bool {
             *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
         }
     }
-    !edges.is_empty() && edges.values().all(|&n| n % 2 == 0)
+    !edges.is_empty() && edges.values().all(|&n| n.is_multiple_of(2))
 }
 
 #[allow(clippy::too_many_arguments)]

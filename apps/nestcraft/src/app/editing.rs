@@ -1462,17 +1462,22 @@ impl NestCraftApp {
         true
     }
 
-    pub(crate) fn duplicate_selected(&mut self) {
+    fn sorted_selected_ids(&self) -> Vec<InstanceId> {
         let mut sel_ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
         if sel_ids.is_empty()
             && let Some(sel) = self.selected
         {
             sel_ids.push(sel);
         }
+        sel_ids.sort_by_key(|id| id.0);
+        sel_ids
+    }
+
+    pub(crate) fn duplicate_selected(&mut self) {
+        let sel_ids = self.sorted_selected_ids();
         if sel_ids.is_empty() {
             return;
         }
-        sel_ids.sort_by_key(|id| id.0);
         self.push_undo();
         let counts = [
             if self.dup.axes[0] { self.dup.counts[0].max(1) } else { 1 },
@@ -1500,16 +1505,10 @@ impl NestCraftApp {
     /// Move selected unlocked part(s) into a tidy strip outside the build bed (+X side),
     /// preserving each part's current rotation and avoiding existing off-bed parts.
     pub(crate) fn put_aside_selected(&mut self) {
-        let mut sel_ids: Vec<InstanceId> = self.selected_set.iter().copied().collect();
-        if sel_ids.is_empty()
-            && let Some(sel) = self.selected
-        {
-            sel_ids.push(sel);
-        }
+        let sel_ids = self.sorted_selected_ids();
         if sel_ids.is_empty() {
             return;
         }
-        sel_ids.sort_by_key(|id| id.0);
         let sel_lookup: HashSet<InstanceId> = sel_ids.iter().copied().collect();
 
         let movable_ids: Vec<InstanceId> = sel_ids

@@ -1,6 +1,7 @@
 //! Failed-print / partial-build recovery classification and reprint job extraction.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use crate::model::{BuildJob, InstanceId, PartId};
 use crate::report::is_bounds_inside_machine;
@@ -150,10 +151,11 @@ impl FailedPrintReport {
                 FailedPrintStatus::Completed => (100.0, "Completed"),
             };
             let name = crate::report::csv_cell(&r.name);
-            out.push_str(&format!(
-                "{},{},{:.2},{:.2},{:.1},{}\n",
+            let _ = writeln!(
+                out,
+                "{},{},{:.2},{:.2},{:.1},{}",
                 r.instance_id.0, name, r.min_z_mm, r.max_z_mm, pct, reason
-            ));
+            );
         }
         out
     }

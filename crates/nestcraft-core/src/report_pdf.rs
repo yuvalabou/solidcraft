@@ -864,7 +864,7 @@ fn build_parts_pages(
         c.set_fill_rgb(0.06, 0.07, 0.10);
         draw_text_left(&mut c, b"F2", FS, PP_PROC_L, ty, "Total Post-Processing");
         if pp_inserts_sum > 0 {
-            draw_text_right(&mut c, b"F2", FS, PP_INSERTS_R, ty, &format!("{pp_inserts_sum}"));
+            draw_text_right(&mut c, b"F2", FS, PP_INSERTS_R, ty, &pp_inserts_sum.to_string());
         }
         draw_text_right(&mut c, b"F2", FS, PP_COST_R, ty, &format_money_1dp(pp_cost_sum));
         draw_text_right(

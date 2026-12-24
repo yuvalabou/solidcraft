@@ -250,11 +250,10 @@ pub fn preview_sinterbox_metrics(
 
     let params = validate_params(cfg)?;
     let plan = build_grid_plan(job, instance_ids, bounds, &params, false)?;
-    let outer = [
-        plan.coords[0].last().copied().unwrap_or(0.0) - plan.coords[0].first().copied().unwrap_or(0.0),
-        plan.coords[1].last().copied().unwrap_or(0.0) - plan.coords[1].first().copied().unwrap_or(0.0),
-        plan.coords[2].last().copied().unwrap_or(0.0) - plan.coords[2].first().copied().unwrap_or(0.0),
-    ];
+    let outer = plan
+        .coords
+        .each_ref()
+        .map(|c| c.last().copied().unwrap_or(0.0) - c.first().copied().unwrap_or(0.0));
     let rec_w = recommended_window_size_mm(min_dim);
     let rec_b = recommended_bar_thickness_mm(params.window_mm);
 
@@ -1134,13 +1133,13 @@ fn build_solid_subgrid(plan: &GridPlan) -> Vec<bool> {
 
     for sx in 0..sx_max {
         let xs = touches_axis(sx, plan.n[0]);
-        let ex = usize::from(sx % 2 == 0);
+        let ex = usize::from(sx.is_multiple_of(2));
         for sy in 0..sy_max {
             let ys = touches_axis(sy, plan.n[1]);
-            let ey = usize::from(sy % 2 == 0);
+            let ey = usize::from(sy.is_multiple_of(2));
             for sz in 0..sz_max {
                 let zs = touches_axis(sz, plan.n[2]);
-                let ez = usize::from(sz % 2 == 0);
+                let ez = usize::from(sz.is_multiple_of(2));
                 let even_count = ex + ey + ez;
                 if even_count < 2 {
                     continue;

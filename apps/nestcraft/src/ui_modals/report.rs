@@ -618,7 +618,7 @@ impl NestCraftApp {
                                     ui.label(&row.label);
                                     ui.label(format!("{}", row.part_qty));
                                     if let Some(ins_qty) = row.insert_qty {
-                                        ui.label(format!("{ins_qty}"));
+                                        ui.label(ins_qty.to_string());
                                     } else {
                                         ui.label(egui::RichText::new("-").color(t.text_dim));
                                     }
@@ -629,7 +629,7 @@ impl NestCraftApp {
                                 ui.label(egui::RichText::new("Total Post-Processing").strong());
                                 ui.label("");
                                 if inserts_sum > 0 {
-                                    ui.label(egui::RichText::new(format!("{inserts_sum}")).strong());
+                                    ui.label(egui::RichText::new(inserts_sum.to_string()).strong());
                                 } else {
                                     ui.label("");
                                 }

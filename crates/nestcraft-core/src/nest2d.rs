@@ -8,6 +8,7 @@ use rayon::prelude::*;
 
 use crate::Result;
 use crate::model::{BuildJob, InstanceId, RotationConstraint, Transform3x4, TriMesh};
+use crate::voxel::{FNV1A_OFFSET, fnv1a_u64};
 
 /// Where 2D auto-nest places the parts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -536,19 +537,16 @@ impl BitMask {
         let mut best_row = 0usize;
         let mut best_cnt = 0usize;
         let mut best_first_x = 0usize;
-        let mut h = 0xcbf29ce484222325_u64;
-        for v in [self.w as u64, self.h as u64] {
-            h ^= v;
-            h = h.wrapping_mul(0x100000001b3);
-        }
+        let mut h = [self.w as u64, self.h as u64]
+            .into_iter()
+            .fold(FNV1A_OFFSET, fnv1a_u64);
         for my in 0..self.h {
             let base = my * self.words_per_row;
             let mut row_cnt = 0usize;
             let mut first_x = None;
             for mw in 0..self.words_per_row {
                 let word = self.rows[base + mw];
-                h ^= word;
-                h = h.wrapping_mul(0x100000001b3);
+                h = fnv1a_u64(h, word);
                 if word != 0 {
                     row_cnt += word.count_ones() as usize;
                     if first_x.is_none() {

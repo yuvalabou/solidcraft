@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use cad_values::Vec3;
 use nestcraft_core::io::threemf::ThreeMfLoadedItem;
 use nestcraft_core::model::{IDENTITY_TRANSFORM, TriMesh};
 use solidcraft_kernel::{
@@ -110,7 +109,55 @@ pub(crate) fn read_step_with_progress(
             },
         };
 
-        let tri_mesh = match solidcraft_mesh_to_trimesh(&sc_mesh.positions, &sc_mesh.triangles) {
+        let tri_mesh = match (|| -> Result<TriMesh, String> {
+            // SolidCraft's mesher splits vertices across B-rep face seams (for sharp display normals).
+            // Weld coincident quantized f32 vertices so closed STEP solids import as watertight manifolds.
+            let raw_positions = &sc_mesh.positions;
+            let triangles = &sc_mesh.triangles;
+            let mut positions: Vec<[f32; 3]> = Vec::with_capacity(raw_positions.len());
+            let mut intern: HashMap<[u32; 3], u32> = HashMap::with_capacity(raw_positions.len());
+            let mut remap: Vec<u32> = Vec::with_capacity(raw_positions.len());
+
+            for p in raw_positions {
+                if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                    return Err("tessellated STEP mesh contains non-finite vertex".to_owned());
+                }
+                let v = [
+                    if p.x as f32 == 0.0 { 0.0 } else { p.x as f32 },
+                    if p.y as f32 == 0.0 { 0.0 } else { p.y as f32 },
+                    if p.z as f32 == 0.0 { 0.0 } else { p.z as f32 },
+                ];
+                let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
+                let idx = if let Some(&existing) = intern.get(&key) {
+                    existing
+                } else {
+                    let next = u32::try_from(positions.len())
+                        .map_err(|_| "tessellated STEP mesh exceeds u32 vertex limit".to_owned())?;
+                    positions.push(v);
+                    intern.insert(key, next);
+                    next
+                };
+                remap.push(idx);
+            }
+
+            let mut indices = Vec::with_capacity(triangles.len());
+            for tri in triangles {
+                let Some(&i0) = remap.get(tri[0] as usize) else {
+                    return Err("tessellated STEP triangle index out of bounds".to_owned());
+                };
+                let Some(&i1) = remap.get(tri[1] as usize) else {
+                    return Err("tessellated STEP triangle index out of bounds".to_owned());
+                };
+                let Some(&i2) = remap.get(tri[2] as usize) else {
+                    return Err("tessellated STEP triangle index out of bounds".to_owned());
+                };
+                if i0 != i1 && i1 != i2 && i2 != i0 {
+                    indices.push([i0, i1, i2]);
+                }
+            }
+
+            TriMesh::from_indexed(positions, indices).map_err(|e| e.to_string())
+        })() {
             Ok(tm) => tm,
             Err(e) => {
                 errors.push(format!("body {} mesh conversion failed: {e}", idx + 1));
@@ -135,57 +182,6 @@ pub(crate) fn read_step_with_progress(
     }
 
     Ok(items)
-}
-
-fn solidcraft_mesh_to_trimesh(
-    raw_positions: &[Vec3],
-    triangles: &[[u32; 3]],
-) -> Result<TriMesh, String> {
-    // SolidCraft's mesher splits vertices across B-rep face seams (for sharp display normals).
-    // Weld coincident quantized f32 vertices so closed STEP solids import as watertight manifolds.
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(raw_positions.len());
-    let mut intern: HashMap<[u32; 3], u32> = HashMap::with_capacity(raw_positions.len());
-    let mut remap: Vec<u32> = Vec::with_capacity(raw_positions.len());
-
-    for p in raw_positions {
-        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
-            return Err("tessellated STEP mesh contains non-finite vertex".to_owned());
-        }
-        let v = [
-            if p.x as f32 == 0.0 { 0.0 } else { p.x as f32 },
-            if p.y as f32 == 0.0 { 0.0 } else { p.y as f32 },
-            if p.z as f32 == 0.0 { 0.0 } else { p.z as f32 },
-        ];
-        let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
-        let idx = if let Some(&existing) = intern.get(&key) {
-            existing
-        } else {
-            let next = u32::try_from(positions.len())
-                .map_err(|_| "tessellated STEP mesh exceeds u32 vertex limit".to_owned())?;
-            positions.push(v);
-            intern.insert(key, next);
-            next
-        };
-        remap.push(idx);
-    }
-
-    let mut indices = Vec::with_capacity(triangles.len());
-    for tri in triangles {
-        let Some(&i0) = remap.get(tri[0] as usize) else {
-            return Err("tessellated STEP triangle index out of bounds".to_owned());
-        };
-        let Some(&i1) = remap.get(tri[1] as usize) else {
-            return Err("tessellated STEP triangle index out of bounds".to_owned());
-        };
-        let Some(&i2) = remap.get(tri[2] as usize) else {
-            return Err("tessellated STEP triangle index out of bounds".to_owned());
-        };
-        if i0 != i1 && i1 != i2 && i2 != i0 {
-            indices.push([i0, i1, i2]);
-        }
-    }
-
-    TriMesh::from_indexed(positions, indices).map_err(|e| e.to_string())
 }
 
 fn choose_body_name(body: &solidcraft_kernel::ImportedBody, fallback_stem: &str) -> String {
@@ -231,6 +227,7 @@ fn is_generic_step_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_values::Vec3;
     use nestcraft_core::manifold;
     use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
 

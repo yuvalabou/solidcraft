@@ -990,25 +990,22 @@ fn render_thumb_imgs_html(item: &CleaningSheetItem, is_dual: bool) -> String {
 fn sort_items(items: &mut [CleaningSheetItem], sort: CleaningSheetSort) {
     let bbox_vol = |s: [f32; 3]| f64::from(s[0]) * f64::from(s[1]) * f64::from(s[2]);
     let first_inst = |it: &CleaningSheetItem| it.instance_ids.first().map_or(0, |id| id.0);
+    let cmp_ci = |x: &str, y: &str| {
+        x.bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(y.bytes().map(|b| b.to_ascii_lowercase()))
+    };
     items.sort_by(|a, b| {
         let primary = match sort {
             CleaningSheetSort::SizeDesc => bbox_vol(b.size_mm)
                 .total_cmp(&bbox_vol(a.size_mm))
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
-            CleaningSheetSort::NameAsc => a
-                .name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase()),
-            CleaningSheetSort::QtyDesc => b
-                .qty
-                .cmp(&a.qty)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                .then_with(|| cmp_ci(&a.name, &b.name)),
+            CleaningSheetSort::NameAsc => cmp_ci(&a.name, &b.name),
+            CleaningSheetSort::QtyDesc => b.qty.cmp(&a.qty).then_with(|| cmp_ci(&a.name, &b.name)),
             CleaningSheetSort::GroupThenName => {
                 let ga = a.group_name.as_deref().unwrap_or("~");
                 let gb = b.group_name.as_deref().unwrap_or("~");
-                ga.to_ascii_lowercase()
-                    .cmp(&gb.to_ascii_lowercase())
-                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                cmp_ci(ga, gb).then_with(|| cmp_ci(&a.name, &b.name))
             }
         };
         primary

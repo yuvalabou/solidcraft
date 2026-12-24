@@ -117,7 +117,12 @@ fn opt_vec3(args: &Value, key: &str) -> Result<Option<[f32; 3]>, String> {
     Ok(Some(out))
 }
 
-fn opt_instance_ids(args: &Value, key: &str) -> Result<Option<HashSet<InstanceId>>, String> {
+fn opt_ids<T, C: FromIterator<T>>(
+    args: &Value,
+    key: &str,
+    kind: &str,
+    wrap: fn(u32) -> T,
+) -> Result<Option<C>, String> {
     let Some(v) = args.get(key) else {
         return Ok(None);
     };
@@ -125,38 +130,27 @@ fn opt_instance_ids(args: &Value, key: &str) -> Result<Option<HashSet<InstanceId
         return Ok(None);
     }
     let Some(arr) = v.as_array() else {
-        return Err(format!("`{key}` must be an array of integer instance IDs"));
+        return Err(format!("`{key}` must be an array of integer {kind} IDs"));
     };
-    let mut set = HashSet::with_capacity(arr.len());
-    for item in arr {
-        let Some(n) = item.as_u64() else {
-            return Err(format!("`{key}` must contain non-negative integer IDs"));
-        };
-        let id = u32::try_from(n).map_err(|_| format!("`{key}` contains out-of-range ID"))?;
-        set.insert(InstanceId(id));
-    }
-    Ok(Some(set))
+    arr.iter()
+        .map(|item| {
+            let Some(n) = item.as_u64() else {
+                return Err(format!("`{key}` must contain non-negative integer IDs"));
+            };
+            u32::try_from(n)
+                .map(wrap)
+                .map_err(|_| format!("`{key}` contains out-of-range ID"))
+        })
+        .collect::<Result<C, _>>()
+        .map(Some)
+}
+
+fn opt_instance_ids(args: &Value, key: &str) -> Result<Option<HashSet<InstanceId>>, String> {
+    opt_ids(args, key, "instance", InstanceId)
 }
 
 fn opt_part_ids(args: &Value, key: &str) -> Result<Option<Vec<PartId>>, String> {
-    let Some(v) = args.get(key) else {
-        return Ok(None);
-    };
-    if v.is_null() {
-        return Ok(None);
-    }
-    let Some(arr) = v.as_array() else {
-        return Err(format!("`{key}` must be an array of integer part IDs"));
-    };
-    let mut ids = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(n) = item.as_u64() else {
-            return Err(format!("`{key}` must contain non-negative integer IDs"));
-        };
-        let id = u32::try_from(n).map_err(|_| format!("`{key}` contains out-of-range ID"))?;
-        ids.push(PartId(id));
-    }
-    Ok(Some(ids))
+    opt_ids(args, key, "part", PartId)
 }
 
 fn parse_machine(args: &Value) -> Result<Option<MachineProfile>, String> {

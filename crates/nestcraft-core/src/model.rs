@@ -2027,13 +2027,6 @@ impl BuildJob {
         true
     }
 
-    /// Rotate `inst_id` to `euler_deg` while keeping its local bounding-box center fixed in world space.
-    pub fn set_instance_euler_around_center(&mut self, inst_id: InstanceId, euler_deg: [f32; 3]) -> bool {
-        self.rotate_instance_around_center(inst_id, |inst| {
-            Some(transform_from_translation_euler_deg(inst.translation(), euler_deg))
-        })
-    }
-
     /// Rotate `inst_id` so the face with `local_normal` points along `-Z` (`[0, 0, -1]`),
     /// keeping the instance's local bounding-box center fixed in world space.
     pub fn align_instance_face_to_neg_z(&mut self, inst_id: InstanceId, local_normal: [f32; 3]) -> bool {

@@ -68,6 +68,25 @@ impl Default for QuotingDbUiState {
     }
 }
 
+fn remove_row_button(ui: &mut egui::Ui, can_remove: bool, idx: usize, remove_idx: &mut Option<usize>) {
+    if can_remove && button(ui, "×", Button::Small).clicked() {
+        *remove_idx = Some(idx);
+    } else if !can_remove {
+        ui.label("");
+    }
+}
+
+fn remove_if_set<T>(items: &mut Vec<T>, remove_idx: Option<usize>) -> bool {
+    if let Some(idx) = remove_idx
+        && idx < items.len()
+    {
+        items.remove(idx);
+        true
+    } else {
+        false
+    }
+}
+
 impl NestCraftApp {
     pub(crate) fn open_quoting_db_dialog(&mut self) {
         // Sync sample preview to currently selected part if available.
@@ -527,21 +546,12 @@ impl NestCraftApp {
                     if ui.checkbox(&mut item.qty_decay_enabled, "").changed() {
                         changed = true;
                     }
-                    if can_remove && button(ui, "×", Button::Small).clicked() {
-                        remove_idx = Some(idx);
-                    } else if !can_remove {
-                        ui.label("");
-                    }
+                    remove_row_button(ui, can_remove, idx, &mut remove_idx);
                     ui.end_row();
                 }
             });
 
-        if let Some(idx) = remove_idx
-            && idx < self.quoting_config.inserts.len()
-        {
-            self.quoting_config.inserts.remove(idx);
-            changed = true;
-        }
+        changed |= remove_if_set(&mut self.quoting_config.inserts, remove_idx);
         changed
     }
 
@@ -652,21 +662,12 @@ impl NestCraftApp {
                     {
                         changed = true;
                     }
-                    if can_remove && button(ui, "×", Button::Small).clicked() {
-                        remove_idx = Some(idx);
-                    } else if !can_remove {
-                        ui.label("");
-                    }
+                    remove_row_button(ui, can_remove, idx, &mut remove_idx);
                     ui.end_row();
                 }
             });
 
-        if let Some(idx) = remove_idx
-            && idx < self.quoting_config.materials.len()
-        {
-            self.quoting_config.materials.remove(idx);
-            changed = true;
-        }
+        changed |= remove_if_set(&mut self.quoting_config.materials, remove_idx);
         changed
     }
 
@@ -766,11 +767,7 @@ impl NestCraftApp {
                     if button(ui, "Apply", Button::Small).clicked() {
                         apply_idx = Some(idx);
                     }
-                    if can_remove && button(ui, "×", Button::Small).clicked() {
-                        remove_idx = Some(idx);
-                    } else if !can_remove {
-                        ui.label("");
-                    }
+                    remove_row_button(ui, can_remove, idx, &mut remove_idx);
                     ui.end_row();
                 }
             });
@@ -787,12 +784,7 @@ impl NestCraftApp {
             self.quoting_config.part_min_price = m.part_min_price;
             changed = true;
         }
-        if let Some(idx) = remove_idx
-            && idx < self.quoting_config.machines.len()
-        {
-            self.quoting_config.machines.remove(idx);
-            changed = true;
-        }
+        changed |= remove_if_set(&mut self.quoting_config.machines, remove_idx);
 
         ui.add_space(8.0);
         ui.separator();

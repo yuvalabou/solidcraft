@@ -9,7 +9,6 @@ publish = false
 default-run = "nestcraft"
 
 [dependencies]
-cad-values = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "links", "clipboard"] }
 egui = { workspace = true }
 egui-wgpu = { workspace = true }
@@ -32,6 +31,9 @@ solidcraft-viewport-gpu = { workspace = true }
 sysinfo = { workspace = true }
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"] }
 zip = { workspace = true }
+
+[dev-dependencies]
+cad-values = { workspace = true }
 
 [lints]
 workspace = true

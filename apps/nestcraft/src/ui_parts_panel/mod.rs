@@ -285,6 +285,18 @@ pub(crate) fn draw_shared_instance_context_menu(
 }
 
 impl NestCraftApp {
+    fn remove_empty_groups(&mut self) {
+        self.push_undo();
+        let removed = self.job.remove_empty_groups();
+        if removed > 0 {
+            self.mark_dirty();
+            self.status = format!("Removed {removed} empty group(s)");
+        } else {
+            self.undo_stack.pop();
+            self.status = "No empty groups to remove".to_owned();
+        }
+    }
+
     pub(crate) fn ensure_part_thumbnails(&mut self, ctx: &egui::Context) {
         let mut generated = 0usize;
         for proto in &self.job.parts {
@@ -375,15 +387,7 @@ impl NestCraftApp {
                             .backing_on_hover_text("Remove all empty project groups")
                             .clicked()
                     {
-                        self.push_undo();
-                        let removed = self.job.remove_empty_groups();
-                        if removed > 0 {
-                            self.mark_dirty();
-                            self.status = format!("Removed {removed} empty group(s)");
-                        } else {
-                            self.undo_stack.pop();
-                            self.status = "No empty groups to remove".to_owned();
-                        }
+                        self.remove_empty_groups();
                     }
                 });
                 ui.add_space(t.space_4);
@@ -587,15 +591,7 @@ impl NestCraftApp {
                 self.mark_dirty();
             }
             InstanceContextAction::RemoveEmptyGroups => {
-                self.push_undo();
-                let removed = self.job.remove_empty_groups();
-                if removed > 0 {
-                    self.mark_dirty();
-                    self.status = format!("Removed {removed} empty group(s)");
-                } else {
-                    self.undo_stack.pop();
-                    self.status = "No empty groups to remove".to_owned();
-                }
+                self.remove_empty_groups();
             }
             InstanceContextAction::AlignFace(id) => {
                 self.select_instance(Some(id));
@@ -721,15 +717,7 @@ impl NestCraftApp {
                     }
                 }
                 TreeAction::RemoveEmptyGroups => {
-                    self.push_undo();
-                    let removed = self.job.remove_empty_groups();
-                    if removed > 0 {
-                        self.mark_dirty();
-                        self.status = format!("Removed {removed} empty group(s)");
-                    } else {
-                        self.undo_stack.pop();
-                        self.status = "No empty groups to remove".to_owned();
-                    }
+                    self.remove_empty_groups();
                 }
                 TreeAction::SplitShells(pid) => {
                     self.push_undo();

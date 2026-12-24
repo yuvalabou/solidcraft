@@ -397,7 +397,7 @@ pub fn preview_cut_castellated(
     for i in 0..tooth_count {
         let a = bounds[i];
         let b = bounds[i + 1];
-        let is_high = (i % 2 == 0) != clean.flip_phase;
+        let is_high = i.is_multiple_of(2) != clean.flip_phase;
         let h = if is_high { half_h } else { -half_h };
         wave_points.push(norm_plane.lift_3d([a, v_mid], h, u, v, n));
         wave_points.push(norm_plane.lift_3d([b, v_mid], h, u, v, n));
@@ -1757,39 +1757,11 @@ fn build_castellated_half(
     // and only open along its left/right vertical flank planes!
     let mut slab_closed = weld_raw_mesh(&slab_raw.positions, &slab_raw.indices);
     let top_loops = extract_cut_loops(&slab_closed.positions, &slab_closed.indices, &top_plane, u, v);
-    if !top_loops.is_empty() {
-        let mut exact_xyz: HashMap<(u32, u32), [f32; 3]> = HashMap::new();
-        let uvs: Vec<Vec<[f32; 2]>> = top_loops
-            .iter()
-            .map(|cl| {
-                for (&uv, &xyz) in cl.uv.iter().zip(&cl.xyz) {
-                    exact_xyz.insert((uv[0].to_bits(), uv[1].to_bits()), xyz);
-                }
-                cl.uv.clone()
-            })
-            .collect();
-        if let Some(poly) = triangulate_loops(&uvs) {
-            // Top of tooth faces `+n` (CCW in `(u, v)` -> face_neg_n = false).
-            append_cap_poly(&mut slab_closed, &poly, &exact_xyz, &top_plane, u, v, n, 0.0, false);
-        }
-    }
+    // Top of tooth faces `+n` (CCW in `(u, v)` -> face_neg_n = false).
+    cap_cut_loops(&mut slab_closed, &top_loops, &top_plane, u, v, n, false);
     let base_loops = extract_cut_loops(&slab_closed.positions, &slab_closed.indices, &base_plane, u, v);
-    if !base_loops.is_empty() {
-        let mut exact_xyz: HashMap<(u32, u32), [f32; 3]> = HashMap::new();
-        let uvs: Vec<Vec<[f32; 2]>> = base_loops
-            .iter()
-            .map(|cl| {
-                for (&uv, &xyz) in cl.uv.iter().zip(&cl.xyz) {
-                    exact_xyz.insert((uv[0].to_bits(), uv[1].to_bits()), xyz);
-                }
-                cl.uv.clone()
-            })
-            .collect();
-        if let Some(poly) = triangulate_loops(&uvs) {
-            // Bottom of slab faces `-n` (`face_neg_n = true`).
-            append_cap_poly(&mut slab_closed, &poly, &exact_xyz, &base_plane, u, v, n, 0.0, true);
-        }
-    }
+    // Bottom of slab faces `-n` (`face_neg_n = true`).
+    cap_cut_loops(&mut slab_closed, &base_loops, &base_plane, u, v, n, true);
     let mut current = weld_raw_mesh(&slab_closed.positions, &slab_closed.indices);
     let mut combined = body;
 
@@ -1890,22 +1862,8 @@ fn build_castellated_half(
     // the exact valley loops open on `base_plane`!
     let mut merged = weld_raw_mesh(&combined.positions, &combined.indices);
     let valley_loops = extract_cut_loops(&merged.positions, &merged.indices, &base_plane, u, v);
-    if !valley_loops.is_empty() {
-        let mut exact_xyz: HashMap<(u32, u32), [f32; 3]> = HashMap::new();
-        let uvs: Vec<Vec<[f32; 2]>> = valley_loops
-            .iter()
-            .map(|cl| {
-                for (&uv, &xyz) in cl.uv.iter().zip(&cl.xyz) {
-                    exact_xyz.insert((uv[0].to_bits(), uv[1].to_bits()), xyz);
-                }
-                cl.uv.clone()
-            })
-            .collect();
-        if let Some(poly) = triangulate_loops(&uvs) {
-            // Valley cap faces `+n` (`face_neg_n = false`).
-            append_cap_poly(&mut merged, &poly, &exact_xyz, &base_plane, u, v, n, 0.0, false);
-        }
-    }
+    // Valley cap faces `+n` (`face_neg_n = false`).
+    cap_cut_loops(&mut merged, &valley_loops, &base_plane, u, v, n, false);
 
     let mut final_w = weld_raw_mesh(&merged.positions, &merged.indices);
     close_three_edge_sliver_holes(&mut final_w);
@@ -2067,6 +2025,19 @@ fn append_strip_flank(
     face_neg_normal: bool,
 ) {
     let loops = extract_cut_loops(&src_closed.positions, &src_closed.indices, flank_plane, fu, fv);
+    // Note: `(fu, fv, fn_dir) = (v, n, u)` is right-handed because `(u, v, n)` is right-handed!
+    cap_cut_loops(dst, &loops, flank_plane, fu, fv, fn_dir, face_neg_normal);
+}
+
+fn cap_cut_loops(
+    dst: &mut RawMesh,
+    loops: &[CutLoop],
+    plane: &CutPlane,
+    u: [f32; 3],
+    v: [f32; 3],
+    n: [f32; 3],
+    face_neg_normal: bool,
+) {
     if loops.is_empty() {
         return;
     }
@@ -2081,8 +2052,7 @@ fn append_strip_flank(
         })
         .collect();
     if let Some(poly) = triangulate_loops(&uvs) {
-        // Note: `(fu, fv, fn_dir) = (v, n, u)` is right-handed because `(u, v, n)` is right-handed!
-        append_cap_poly(dst, &poly, &exact_xyz, flank_plane, fu, fv, fn_dir, 0.0, face_neg_normal);
+        append_cap_poly(dst, &poly, &exact_xyz, plane, u, v, n, 0.0, face_neg_normal);
     }
 }
 
@@ -2273,7 +2243,7 @@ fn build_tooth_intervals(
     let count = bounds.len().saturating_sub(1);
     let mut out = Vec::new();
     for i in 0..count {
-        let is_tooth = (i % 2 == 0) != flip_phase;
+        let is_tooth = i.is_multiple_of(2) != flip_phase;
         if !is_tooth {
             continue;
         }
@@ -2522,49 +2492,110 @@ fn check_loops_depth_ok(
     true
 }
 
-/// Extract outer-only inward offset contours `d_outer(p) >= offset` for each component.
-fn extract_step_outer_offsets(comps: &[CsComponent], offset_mm: f32) -> Vec<Vec<[f32; 2]>> {
+fn extract_component_contours(
+    comps: &[CsComponent],
+    mut fill: impl FnMut(&CsComponent, [f32; 2], f32, usize, usize, &mut [f32]) -> bool,
+) -> Vec<Vec<[f32; 2]>> {
     let mut out = Vec::new();
     for c in comps {
         let Some((mn, _mx, cell, nx, ny)) = build_grid_for_loops(std::slice::from_ref(&c.outer)) else {
             continue;
         };
         let mut field = vec![-1.0_f32; nx * ny];
-        for iy in 0..ny {
-            let py = mn[1] + iy as f32 * cell;
-            for ix in 0..nx {
-                let px = mn[0] + ix as f32 * cell;
-                let p = [px, py];
-                let d = signed_dist_to_ring(p, &c.outer);
-                field[iy * nx + ix] = d - offset_mm;
-            }
+        if fill(c, mn, cell, nx, ny, &mut field) {
+            out.extend(marching_squares_contours(&field, nx, ny, mn, cell));
         }
-        out.extend(marching_squares_contours(&field, nx, ny, mn, cell));
     }
     out
 }
 
+fn fill_grid(
+    mn: [f32; 2],
+    cell: f32,
+    nx: usize,
+    ny: usize,
+    field: &mut [f32],
+    mut f: impl FnMut([f32; 2]) -> f32,
+) {
+    for iy in 0..ny {
+        let py = mn[1] + iy as f32 * cell;
+        for ix in 0..nx {
+            field[iy * nx + ix] = f([mn[0] + ix as f32 * cell, py]);
+        }
+    }
+}
+
+fn sample_solid_outer_grid(
+    outer: &[[f32; 2]],
+    mn: [f32; 2],
+    cell: f32,
+    nx: usize,
+    ny: usize,
+) -> (Vec<f32>, f32) {
+    let mut d_out_grid = vec![-1.0_f32; nx * ny];
+    let mut d_max = 0.0_f32;
+    fill_grid(mn, cell, nx, ny, &mut d_out_grid, |p| {
+        let d = signed_dist_to_ring(p, outer);
+        if d > d_max {
+            d_max = d;
+        }
+        d
+    });
+    (d_out_grid, d_max)
+}
+
+fn extract_step_variable_common(
+    comps: &[CsComponent],
+    tol_mm: f32,
+    min_wall_mm: f32,
+    hole_pad: Option<f32>,
+) -> Vec<Vec<[f32; 2]>> {
+    extract_component_contours(comps, |c, mn, cell, nx, ny, field| {
+        if c.holes.is_empty() {
+            let (d_out_grid, d_max) = sample_solid_outer_grid(&c.outer, mn, cell, nx, ny);
+            if d_max <= 0.2 || (min_wall_mm > 0.0 && 2.0 * d_max < min_wall_mm) {
+                return false;
+            }
+            let offset = 0.5 * d_max + tol_mm;
+            for (dst, d) in field.iter_mut().zip(d_out_grid) {
+                *dst = d - offset;
+            }
+        } else {
+            let twice_tol = 2.0 * tol_mm;
+            fill_grid(mn, cell, nx, ny, field, |p| {
+                let d_out = signed_dist_to_ring(p, &c.outer);
+                let d_h = min_dist_outside_holes(p, &c.holes);
+                let mut f = d_out - d_h - twice_tol;
+                if let Some(pad) = hole_pad {
+                    f = f.min(d_h + pad);
+                }
+                if min_wall_mm > 0.0 {
+                    f = f.min((d_out + d_h) - min_wall_mm);
+                }
+                f
+            });
+        }
+        true
+    })
+}
+
+/// Extract outer-only inward offset contours `d_outer(p) >= offset` for each component.
+fn extract_step_outer_offsets(comps: &[CsComponent], offset_mm: f32) -> Vec<Vec<[f32; 2]>> {
+    extract_component_contours(comps, |c, mn, cell, nx, ny, field| {
+        fill_grid(mn, cell, nx, ny, field, |p| signed_dist_to_ring(p, &c.outer) - offset_mm);
+        true
+    })
+}
+
 /// Extract the full 2D Step/Rabbet lip region `{ p ∈ CS : d_outer(p) >= offset }`.
 fn extract_step_preview_loops(comps: &[CsComponent], offset_mm: f32) -> Vec<Vec<[f32; 2]>> {
-    let mut out = Vec::new();
-    for c in comps {
-        let Some((mn, _mx, cell, nx, ny)) = build_grid_for_loops(std::slice::from_ref(&c.outer)) else {
-            continue;
-        };
-        let mut field = vec![-1.0_f32; nx * ny];
-        for iy in 0..ny {
-            let py = mn[1] + iy as f32 * cell;
-            for ix in 0..nx {
-                let px = mn[0] + ix as f32 * cell;
-                let p = [px, py];
-                let d_out = signed_dist_to_ring(p, &c.outer) - offset_mm;
-                let d_h = min_dist_outside_holes(p, &c.holes);
-                field[iy * nx + ix] = d_out.min(d_h);
-            }
-        }
-        out.extend(marching_squares_contours(&field, nx, ny, mn, cell));
-    }
-    out
+    extract_component_contours(comps, |c, mn, cell, nx, ny, field| {
+        fill_grid(mn, cell, nx, ny, field, |p| {
+            let d_out = signed_dist_to_ring(p, &c.outer) - offset_mm;
+            d_out.min(min_dist_outside_holes(p, &c.holes))
+        });
+        true
+    })
 }
 
 /// Extract outer-only variable half-thickness Step/Rabbet contours (for conformal stitching
@@ -2574,53 +2605,7 @@ fn extract_step_variable_outer_offsets(
     tol_mm: f32,
     min_wall_mm: f32,
 ) -> Vec<Vec<[f32; 2]>> {
-    let mut out = Vec::new();
-    for c in comps {
-        let Some((mn, _mx, cell, nx, ny)) = build_grid_for_loops(std::slice::from_ref(&c.outer)) else {
-            continue;
-        };
-        let mut field = vec![-1.0_f32; nx * ny];
-        if c.holes.is_empty() {
-            let mut d_out_grid = vec![-1.0_f32; nx * ny];
-            let mut d_max = 0.0_f32;
-            for iy in 0..ny {
-                let py = mn[1] + iy as f32 * cell;
-                for ix in 0..nx {
-                    let px = mn[0] + ix as f32 * cell;
-                    let d = signed_dist_to_ring([px, py], &c.outer);
-                    d_out_grid[iy * nx + ix] = d;
-                    if d > d_max {
-                        d_max = d;
-                    }
-                }
-            }
-            if d_max <= 0.2 || (min_wall_mm > 0.0 && 2.0 * d_max < min_wall_mm) {
-                continue;
-            }
-            let offset = 0.5 * d_max + tol_mm;
-            for i in 0..field.len() {
-                field[i] = d_out_grid[i] - offset;
-            }
-        } else {
-            let twice_tol = 2.0 * tol_mm;
-            for iy in 0..ny {
-                let py = mn[1] + iy as f32 * cell;
-                for ix in 0..nx {
-                    let px = mn[0] + ix as f32 * cell;
-                    let p = [px, py];
-                    let d_out = signed_dist_to_ring(p, &c.outer);
-                    let d_h = min_dist_outside_holes(p, &c.holes);
-                    let mut f = d_out - d_h - twice_tol;
-                    if min_wall_mm > 0.0 {
-                        f = f.min((d_out + d_h) - min_wall_mm);
-                    }
-                    field[iy * nx + ix] = f;
-                }
-            }
-        }
-        out.extend(marching_squares_contours(&field, nx, ny, mn, cell));
-    }
-    out
+    extract_step_variable_common(comps, tol_mm, min_wall_mm, None)
 }
 
 /// Extract a variable half-thickness Step/Rabbet lip region per component:
@@ -2637,53 +2622,7 @@ fn extract_step_variable_loops(
     overshoot_holes: bool,
 ) -> Vec<Vec<[f32; 2]>> {
     let hole_pad = if overshoot_holes { 0.25 } else { 0.0 };
-    let mut out = Vec::new();
-    for c in comps {
-        let Some((mn, _mx, cell, nx, ny)) = build_grid_for_loops(std::slice::from_ref(&c.outer)) else {
-            continue;
-        };
-        let mut field = vec![-1.0_f32; nx * ny];
-        if c.holes.is_empty() {
-            let mut d_out_grid = vec![-1.0_f32; nx * ny];
-            let mut d_max = 0.0_f32;
-            for iy in 0..ny {
-                let py = mn[1] + iy as f32 * cell;
-                for ix in 0..nx {
-                    let px = mn[0] + ix as f32 * cell;
-                    let d = signed_dist_to_ring([px, py], &c.outer);
-                    d_out_grid[iy * nx + ix] = d;
-                    if d > d_max {
-                        d_max = d;
-                    }
-                }
-            }
-            if d_max <= 0.2 || (min_wall_mm > 0.0 && 2.0 * d_max < min_wall_mm) {
-                continue;
-            }
-            let offset = 0.5 * d_max + tol_mm;
-            for i in 0..field.len() {
-                field[i] = d_out_grid[i] - offset;
-            }
-        } else {
-            let twice_tol = 2.0 * tol_mm;
-            for iy in 0..ny {
-                let py = mn[1] + iy as f32 * cell;
-                for ix in 0..nx {
-                    let px = mn[0] + ix as f32 * cell;
-                    let p = [px, py];
-                    let d_out = signed_dist_to_ring(p, &c.outer);
-                    let d_h = min_dist_outside_holes(p, &c.holes);
-                    let mut f = (d_out - d_h - twice_tol).min(d_h + hole_pad);
-                    if min_wall_mm > 0.0 {
-                        f = f.min((d_out + d_h) - min_wall_mm);
-                    }
-                    field[iy * nx + ix] = f;
-                }
-            }
-        }
-        out.extend(marching_squares_contours(&field, nx, ny, mn, cell));
-    }
-    out
+    extract_step_variable_common(comps, tol_mm, min_wall_mm, Some(hole_pad))
 }
 
 /// Extract a variable half-thickness centered Tongue & Groove band per component:
@@ -2696,61 +2635,35 @@ fn extract_tongue_variable_loops(
     tol_mm: f32,
     min_wall_mm: f32,
 ) -> Vec<Vec<[f32; 2]>> {
-    let mut out = Vec::new();
-    for c in comps {
-        let Some((mn, _mx, cell, nx, ny)) = build_grid_for_loops(std::slice::from_ref(&c.outer)) else {
-            continue;
-        };
-        let mut field = vec![-1.0_f32; nx * ny];
+    extract_component_contours(comps, |c, mn, cell, nx, ny, field| {
         if c.holes.is_empty() {
-            let mut d_out_grid = vec![-1.0_f32; nx * ny];
-            let mut d_max = 0.0_f32;
-            for iy in 0..ny {
-                let py = mn[1] + iy as f32 * cell;
-                for ix in 0..nx {
-                    let px = mn[0] + ix as f32 * cell;
-                    let d = signed_dist_to_ring([px, py], &c.outer);
-                    d_out_grid[iy * nx + ix] = d;
-                    if d > d_max {
-                        d_max = d;
-                    }
-                }
-            }
+            let (d_out_grid, d_max) = sample_solid_outer_grid(&c.outer, mn, cell, nx, ny);
             if min_wall_mm > 0.0 && 2.0 * d_max < min_wall_mm {
-                continue;
+                return false;
             }
             let margin = 0.25 * d_max + tol_mm;
             let width = 0.50 * d_max - 2.0 * tol_mm;
             if width <= 0.15 {
-                continue;
+                return false;
             }
             let inner_limit = margin + width;
-            for i in 0..field.len() {
-                let d_out = d_out_grid[i];
-                field[i] = (d_out - margin).min(inner_limit - d_out);
+            for (dst, d_out) in field.iter_mut().zip(d_out_grid) {
+                *dst = (d_out - margin).min(inner_limit - d_out);
             }
         } else {
             let four_tol = 4.0 * tol_mm;
-            for iy in 0..ny {
-                let py = mn[1] + iy as f32 * cell;
-                for ix in 0..nx {
-                    let px = mn[0] + ix as f32 * cell;
-                    let p = [px, py];
-                    let d_out = signed_dist_to_ring(p, &c.outer);
-                    let d_h = min_dist_outside_holes(p, &c.holes);
-                    let d_min = d_out.min(d_h);
-                    let d_max = d_out.max(d_h);
-                    let mut f = 3.0 * d_min - d_max - four_tol;
-                    if min_wall_mm > 0.0 {
-                        f = f.min((d_out + d_h) - min_wall_mm);
-                    }
-                    field[iy * nx + ix] = f;
+            fill_grid(mn, cell, nx, ny, field, |p| {
+                let d_out = signed_dist_to_ring(p, &c.outer);
+                let d_h = min_dist_outside_holes(p, &c.holes);
+                let mut f = 3.0 * d_out.min(d_h) - d_out.max(d_h) - four_tol;
+                if min_wall_mm > 0.0 {
+                    f = f.min((d_out + d_h) - min_wall_mm);
                 }
-            }
+                f
+            });
         }
-        out.extend(marching_squares_contours(&field, nx, ny, mn, cell));
-    }
-    out
+        true
+    })
 }
 
 /// Extract the centered Tongue & Groove band loops `{ p ∈ CS : margin <= d_cs(p) <= margin + width }`.
@@ -2760,27 +2673,13 @@ fn extract_tongue_loops(
     width_mm: f32,
 ) -> Vec<Vec<[f32; 2]>> {
     let inner_limit = outer_margin_mm + width_mm;
-    let mut out = Vec::new();
-    for c in comps {
-        let Some((mn, _mx, cell, nx, ny)) = build_grid_for_loops(std::slice::from_ref(&c.outer)) else {
-            continue;
-        };
-        let mut field = vec![-1.0_f32; nx * ny];
-        for iy in 0..ny {
-            let py = mn[1] + iy as f32 * cell;
-            for ix in 0..nx {
-                let px = mn[0] + ix as f32 * cell;
-                let p = [px, py];
-                let d_out = signed_dist_to_ring(p, &c.outer);
-                let d_h = min_dist_outside_holes(p, &c.holes);
-                let d_cs = d_out.min(d_h);
-                let f = (d_cs - outer_margin_mm).min(inner_limit - d_cs);
-                field[iy * nx + ix] = f;
-            }
-        }
-        out.extend(marching_squares_contours(&field, nx, ny, mn, cell));
-    }
-    out
+    extract_component_contours(comps, |c, mn, cell, nx, ny, field| {
+        fill_grid(mn, cell, nx, ny, field, |p| {
+            let d_cs = signed_dist_to_ring(p, &c.outer).min(min_dist_outside_holes(p, &c.holes));
+            (d_cs - outer_margin_mm).min(inner_limit - d_cs)
+        });
+        true
+    })
 }
 
 fn build_grid_for_loops(loops: &[Vec<[f32; 2]>]) -> Option<([f32; 2], [f32; 2], f32, usize, usize)> {

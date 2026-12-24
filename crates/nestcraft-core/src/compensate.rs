@@ -291,7 +291,7 @@ pub fn apply_z_compensation(
             if shifts[vi] <= 0.0 {
                 continue;
             }
-            if vi % 4096 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if vi.is_multiple_of(4096) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(invalid("Z-compensation cancelled"));
             }
             let p = part.positions[vi];

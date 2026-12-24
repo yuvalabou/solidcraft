@@ -198,6 +198,15 @@ pub struct BitGrid3D {
     pub words: Vec<u64>,
 }
 
+/// Initial offset basis for 64-bit FNV-1a hashing.
+pub(crate) const FNV1A_OFFSET: u64 = 0xcbf29ce484222325;
+
+/// Mix one 64-bit word into an FNV-1a hash state.
+#[inline]
+pub(crate) fn fnv1a_u64(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(0x100000001b3)
+}
+
 impl BitGrid3D {
     /// Allocate an empty `BitGrid3D` with optional memory-budget check.
     pub fn new(nx: usize, ny: usize, nz: usize, max_bytes: Option<usize>) -> Result<Self> {
@@ -260,14 +269,11 @@ impl BitGrid3D {
 
     /// Fast 64-bit FNV-1a hash of dimensions and packed bits (for symmetry pruning).
     pub fn hash64(&self) -> u64 {
-        let mut h = 0xcbf29ce484222325_u64;
-        for v in [self.nx as u64, self.ny as u64, self.nz as u64] {
-            h ^= v;
-            h = h.wrapping_mul(0x100000001b3);
-        }
+        let mut h = [self.nx as u64, self.ny as u64, self.nz as u64]
+            .into_iter()
+            .fold(FNV1A_OFFSET, fnv1a_u64);
         for &w in &self.words {
-            h ^= w;
-            h = h.wrapping_mul(0x100000001b3);
+            h = fnv1a_u64(h, w);
         }
         h
     }
@@ -1284,24 +1290,20 @@ pub enum XyRotationStep {
 }
 
 impl XyRotationStep {
+    const ALL: &[Self] = &[
+        Self::Locked0,
+        Self::Deg180,
+        Self::Deg90,
+        Self::Deg45,
+        Self::Deg30,
+    ];
+
     pub fn slider_index(self) -> usize {
-        match self {
-            Self::Locked0 => 0,
-            Self::Deg180 => 1,
-            Self::Deg90 => 2,
-            Self::Deg45 => 3,
-            Self::Deg30 => 4,
-        }
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
     }
 
     pub fn from_slider_index(idx: usize) -> Self {
-        match idx {
-            0 => Self::Locked0,
-            1 => Self::Deg180,
-            2 => Self::Deg90,
-            3 => Self::Deg45,
-            _ => Self::Deg30,
-        }
+        Self::ALL.get(idx).copied().unwrap_or(Self::Deg30)
     }
 
     pub fn label(self) -> &'static str {
@@ -1334,26 +1336,21 @@ pub enum ZRotationStep {
 }
 
 impl ZRotationStep {
+    const ALL: &[Self] = &[
+        Self::Locked0,
+        Self::Deg180,
+        Self::Deg90,
+        Self::Deg45,
+        Self::Deg30,
+        Self::Deg15,
+    ];
+
     pub fn slider_index(self) -> usize {
-        match self {
-            Self::Locked0 => 0,
-            Self::Deg180 => 1,
-            Self::Deg90 => 2,
-            Self::Deg45 => 3,
-            Self::Deg30 => 4,
-            Self::Deg15 => 5,
-        }
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
     }
 
     pub fn from_slider_index(idx: usize) -> Self {
-        match idx {
-            0 => Self::Locked0,
-            1 => Self::Deg180,
-            2 => Self::Deg90,
-            3 => Self::Deg45,
-            4 => Self::Deg30,
-            _ => Self::Deg15,
-        }
+        Self::ALL.get(idx).copied().unwrap_or(Self::Deg15)
     }
 
     pub fn label(self) -> &'static str {
@@ -2534,6 +2531,35 @@ impl<'a> BvhCursor<'a> {
     }
 }
 
+/// Visit every transformed triangle pair `(ta, ba, tb, bb)` across two BVH leaves.
+/// Returns `true` if `on_pair` broke early via `ControlFlow::Break(())`.
+fn visit_leaf_pairs(
+    a: BvhCursor<'_>,
+    na: &BvhNode,
+    b: BvhCursor<'_>,
+    nb: &BvhNode,
+    mut on_pair: impl FnMut([[f32; 3]; 3], Aabb, [[f32; 3]; 3], Aabb) -> std::ops::ControlFlow<()>,
+) -> bool {
+    let a_start = na.left_or_first as usize;
+    let a_end = a_start + na.count_or_right as usize;
+    // Transform b's leaf triangles & AABBs once instead of once per a-triangle.
+    let (tb_cache, nb_tris) = load_leaf_tris(b.mesh, b.bvh, nb, Some(b.tf));
+    for &ta_idx in &a.bvh.tri_order[a_start..a_end] {
+        let ia = a.mesh.indices[ta_idx as usize];
+        let p0 = transform_point(a.tf, a.mesh.positions[ia[0] as usize]);
+        let p1 = transform_point(a.tf, a.mesh.positions[ia[1] as usize]);
+        let p2 = transform_point(a.tf, a.mesh.positions[ia[2] as usize]);
+        let ta = [p0, p1, p2];
+        let ba = tri_aabb(p0, p1, p2);
+        for &(tb, bb) in &tb_cache[..nb_tris] {
+            if on_pair(ta, ba, tb, bb).is_break() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn bvh_pair_query(
     a: BvhCursor<'_>,
     b: BvhCursor<'_>,
@@ -2547,31 +2573,19 @@ fn bvh_pair_query(
     let nb = b.node();
 
     if na.is_leaf && nb.is_leaf {
-        let a_start = na.left_or_first as usize;
-        let a_end = a_start + na.count_or_right as usize;
-        // Transform b's leaf triangles & AABBs once instead of once per a-triangle.
-        let (tb_cache, nb_tris) = load_leaf_tris(b.mesh, b.bvh, nb, Some(b.tf));
-        for &ta_idx in &a.bvh.tri_order[a_start..a_end] {
-            let ia = a.mesh.indices[ta_idx as usize];
-            let p0 = transform_point(a.tf, a.mesh.positions[ia[0] as usize]);
-            let p1 = transform_point(a.tf, a.mesh.positions[ia[1] as usize]);
-            let p2 = transform_point(a.tf, a.mesh.positions[ia[2] as usize]);
-            let ta = [p0, p1, p2];
-            let ba = tri_aabb(p0, p1, p2);
-            for &(tb, bb) in &tb_cache[..nb_tris] {
-                if aabb_min_dist_sq(ba, bb) >= *best_d2 {
-                    continue;
-                }
+        visit_leaf_pairs(a, na, b, nb, |ta, ba, tb, bb| {
+            if aabb_min_dist_sq(ba, bb) < *best_d2 {
                 let (pa, pb, d2) = tri_tri_closest_points(ta, tb);
                 if d2 < *best_d2 {
                     *best_d2 = d2;
                     *best_pts = Some((pa, pb));
                     if d2 <= 1e-10 {
-                        return;
+                        return std::ops::ControlFlow::Break(());
                     }
                 }
             }
-        }
+            std::ops::ControlFlow::Continue(())
+        });
         return;
     }
 
@@ -2756,48 +2770,32 @@ fn bvh_clearance_violation_rec(
     let nb = b.node();
 
     if na.is_leaf && nb.is_leaf {
-        let a_start = na.left_or_first as usize;
-        let a_end = a_start + na.count_or_right as usize;
-        let (tb_cache, nb_tris) = load_leaf_tris(b.mesh, b.bvh, nb, Some(b.tf));
-        for &ta_idx in &a.bvh.tri_order[a_start..a_end] {
-            let ia = a.mesh.indices[ta_idx as usize];
-            let p0 = transform_point(a.tf, a.mesh.positions[ia[0] as usize]);
-            let p1 = transform_point(a.tf, a.mesh.positions[ia[1] as usize]);
-            let p2 = transform_point(a.tf, a.mesh.positions[ia[2] as usize]);
-            let ta = [p0, p1, p2];
-            let ba = tri_aabb(p0, p1, p2);
-            for &(tb, bb) in &tb_cache[..nb_tris] {
-                if aabb_min_dist_sq(ba, bb) > prune_d2 {
-                    continue;
+        return visit_leaf_pairs(a, na, b, nb, |ta, ba, tb, bb| {
+            if aabb_min_dist_sq(ba, bb) > prune_d2 {
+                return std::ops::ControlFlow::Continue(());
+            }
+            let (pa, pb, d2) = tri_tri_closest_points(ta, tb);
+            if d2 <= 1e-8 || (isotropic && d2 <= iso_thresh_d2) {
+                return std::ops::ControlFlow::Break(());
+            }
+            if !isotropic {
+                let adx = (pa[0] - pb[0]).abs();
+                let ady = (pa[1] - pb[1]).abs();
+                let adz = (pa[2] - pb[2]).abs();
+                if (req_xy <= 1e-4 && (adx > 1e-3 || ady > 1e-3))
+                    || (req_z <= 1e-4 && adz > 1e-3)
+                {
+                    return std::ops::ControlFlow::Continue(());
                 }
-                let (pa, pb, d2) = tri_tri_closest_points(ta, tb);
-                if d2 <= 1e-8 {
-                    return true;
-                }
-                if isotropic {
-                    if d2 <= iso_thresh_d2 {
-                        return true;
-                    }
-                } else {
-                    let adx = (pa[0] - pb[0]).abs();
-                    let ady = (pa[1] - pb[1]).abs();
-                    let adz = (pa[2] - pb[2]).abs();
-                    if req_xy <= 1e-4 && (adx > 1e-3 || ady > 1e-3) {
-                        continue;
-                    }
-                    if req_z <= 1e-4 && adz > 1e-3 {
-                        continue;
-                    }
-                    let dx = if req_xy > 1e-4 { adx / req_xy } else { 0.0 };
-                    let dy = if req_xy > 1e-4 { ady / req_xy } else { 0.0 };
-                    let dz = if req_z > 1e-4 { adz / req_z } else { 0.0 };
-                    if (dx * dx + dy * dy + dz * dz) <= 1.0 + 1e-3 {
-                        return true;
-                    }
+                let dx = if req_xy > 1e-4 { adx / req_xy } else { 0.0 };
+                let dy = if req_xy > 1e-4 { ady / req_xy } else { 0.0 };
+                let dz = if req_z > 1e-4 { adz / req_z } else { 0.0 };
+                if (dx * dx + dy * dy + dz * dz) <= 1.0 + 1e-3 {
+                    return std::ops::ControlFlow::Break(());
                 }
             }
-        }
-        return false;
+            std::ops::ControlFlow::Continue(())
+        });
     }
 
     if a.split_b(b) {
@@ -2889,28 +2887,17 @@ fn bvh_intersect_rec(
     let nb = b.node();
 
     if na.is_leaf && nb.is_leaf {
-        let a_start = na.left_or_first as usize;
-        let a_end = a_start + na.count_or_right as usize;
-        let (tb_cache, nb_tris) = load_leaf_tris(b.mesh, b.bvh, nb, Some(b.tf));
-        for &ta_idx in &a.bvh.tri_order[a_start..a_end] {
-            let ia = a.mesh.indices[ta_idx as usize];
-            let p0 = transform_point(a.tf, a.mesh.positions[ia[0] as usize]);
-            let p1 = transform_point(a.tf, a.mesh.positions[ia[1] as usize]);
-            let p2 = transform_point(a.tf, a.mesh.positions[ia[2] as usize]);
-            let ta = [p0, p1, p2];
-            let ba = tri_aabb(p0, p1, p2);
-            for &(tb, bb) in &tb_cache[..nb_tris] {
-                if !aabbs_overlap(ba, bb) {
-                    continue;
-                }
-                if let Some(seg) = tri_tri_intersect_segment(ta, tb) {
-                    out.push(seg);
-                    if out.len() >= max_segments {
-                        return;
-                    }
+        visit_leaf_pairs(a, na, b, nb, |ta, ba, tb, bb| {
+            if aabbs_overlap(ba, bb)
+                && let Some(seg) = tri_tri_intersect_segment(ta, tb)
+            {
+                out.push(seg);
+                if out.len() >= max_segments {
+                    return std::ops::ControlFlow::Break(());
                 }
             }
-        }
+            std::ops::ControlFlow::Continue(())
+        });
         return;
     }
 

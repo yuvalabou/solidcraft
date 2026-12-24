@@ -981,10 +981,6 @@ pub(crate) fn nbz_violated(
     false
 }
 
-fn aabb_of_rotated_mesh(mesh: &TriMesh, tf: &Transform3x4) -> Aabb {
-    mesh.world_bounds(tf)
-}
-
 fn place_overflow_strip(
     indices: &[usize],
     transforms_out: &mut HashMap<usize, Transform3x4>,
@@ -1025,7 +1021,7 @@ fn place_overflow_strip(
             [rot[1][0], rot[1][1], rot[1][2], 0.0],
             [rot[2][0], rot[2][1], rot[2][2], 0.0],
         ];
-        let wb0 = aabb_of_rotated_mesh(&proto.mesh, &zero_tf);
+        let wb0 = proto.mesh.world_bounds(&zero_tf);
         let dx = (wb0[1][0] - wb0[0][0]).max(0.1);
         let dy = (wb0[1][1] - wb0[0][1]).max(0.1);
 
@@ -1502,13 +1498,20 @@ fn place_single_item(
             let nx_steps = (((env.tray_max[0] - part_dx - env.tray_min[0]).max(0.0)) / step).floor() as usize;
             let ny_steps = (((env.tray_max[1] - part_dy - env.tray_min[1]).max(0.0)) / step).floor() as usize;
 
-            for oz in oz_min..=oz_max {
+            let mut check_abort = || {
                 if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
                     stopped = true;
-                    break 'fallback_orient;
+                    return true;
                 }
                 if deadline_hit(item_deadline) {
                     timed_out = true;
+                    return true;
+                }
+                false
+            };
+
+            for oz in oz_min..=oz_max {
+                if check_abort() {
                     break 'fallback_orient;
                 }
                 let mut tz = env.tray_world_origin[2] + (oz as f32) * env.pitch - entry.grid_origin_mm[2];
@@ -1520,12 +1523,7 @@ fn place_single_item(
                     break;
                 }
                 for iy in 0..=ny_steps {
-                    if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
-                        stopped = true;
-                        break 'fallback_orient;
-                    }
-                    if deadline_hit(item_deadline) {
-                        timed_out = true;
+                    if check_abort() {
                         break 'fallback_orient;
                     }
                     let wy0 = env.tray_min[1] + (iy as f32) * step;
@@ -1534,15 +1532,8 @@ fn place_single_item(
                         continue;
                     }
                     for ix in 0..=nx_steps {
-                        if ix & 15 == 0 {
-                            if should_stop(cancel, stop_and_apply) || deadline_hit(env.stage1_deadline) {
-                                stopped = true;
-                                break 'fallback_orient;
-                            }
-                            if deadline_hit(item_deadline) {
-                                timed_out = true;
-                                break 'fallback_orient;
-                            }
+                        if ix & 15 == 0 && check_abort() {
+                            break 'fallback_orient;
                         }
                         let wx0 = env.tray_min[0] + (ix as f32) * step;
                         let tx = wx0 - local_rot_wb[0][0];
@@ -1969,7 +1960,7 @@ pub fn nest_3d_with_callbacks(
                     [r[1][0], r[1][1], r[1][2], 0.0],
                     [r[2][0], r[2][1], r[2][2], 0.0],
                 ];
-                let local_rot_wb = aabb_of_rotated_mesh(mesh, &zero_tf);
+                let local_rot_wb = mesh.world_bounds(&zero_tf);
                 let sparse_clearance = SparseBitMask::from_grid(&orient.clearance_mask);
                 let coarse_footprint =
                     build_coarse_footprint(&orient.clearance_mask, cfg.max_memory_bytes).ok()?;

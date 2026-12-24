@@ -1160,6 +1160,34 @@ pub fn append_deviation_heatmap(
     );
 }
 
+fn emit_highlight_tri(
+    scene: &mut GpuScene,
+    m: &Transform3x4,
+    mesh: &TriMesh,
+    ti: usize,
+    col: PaletteIndex,
+) {
+    let Some(&[i0, i1, i2]) = mesh.indices.get(ti) else {
+        return;
+    };
+    let (Some(&a), Some(&b), Some(&c)) = (
+        mesh.positions.get(i0 as usize),
+        mesh.positions.get(i1 as usize),
+        mesh.positions.get(i2 as usize),
+    ) else {
+        return;
+    };
+    let ln = mesh.tri_normals.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
+    let wn = [
+        m[0][0] * ln[0] + m[0][1] * ln[1] + m[0][2] * ln[2],
+        m[1][0] * ln[0] + m[1][1] * ln[1] + m[1][2] * ln[2],
+        m[2][0] * ln[0] + m[2][1] * ln[1] + m[2][2] * ln[2],
+    ];
+    scene.hover_face_tri(transform_point(m, a), wn, col);
+    scene.hover_face_tri(transform_point(m, b), wn, col);
+    scene.hover_face_tri(transform_point(m, c), wn, col);
+}
+
 fn emit_tri_subset_highlight(
     scene: &mut GpuScene,
     transform: &Transform3x4,
@@ -1167,27 +1195,8 @@ fn emit_tri_subset_highlight(
     tris: &[usize],
     col: PaletteIndex,
 ) {
-    let m = transform;
     for &ti in tris {
-        let Some(&[i0, i1, i2]) = mesh.indices.get(ti) else {
-            continue;
-        };
-        let (Some(&a), Some(&b), Some(&c)) = (
-            mesh.positions.get(i0 as usize),
-            mesh.positions.get(i1 as usize),
-            mesh.positions.get(i2 as usize),
-        ) else {
-            continue;
-        };
-        let ln = mesh.tri_normals.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
-        let wn = [
-            m[0][0] * ln[0] + m[0][1] * ln[1] + m[0][2] * ln[2],
-            m[1][0] * ln[0] + m[1][1] * ln[1] + m[1][2] * ln[2],
-            m[2][0] * ln[0] + m[2][1] * ln[1] + m[2][2] * ln[2],
-        ];
-        scene.hover_face_tri(transform_point(m, a), wn, col);
-        scene.hover_face_tri(transform_point(m, b), wn, col);
-        scene.hover_face_tri(transform_point(m, c), wn, col);
+        emit_highlight_tri(scene, transform, mesh, ti, col);
     }
 }
 
@@ -2488,37 +2497,14 @@ pub fn build_edit_mesh_highlight_scene(
     let mut scene = GpuScene::with_palette(Palette::default());
     let sel_col = scene.color([238, 72, 72, 190]);
     let hov_col = scene.color([tokens.accent.r(), tokens.accent.g(), tokens.accent.b(), 150]);
-    let m = transform;
-
-    let mut emit_tri = |ti: usize, col: PaletteIndex| {
-        let Some(&[i0, i1, i2]) = mesh.indices.get(ti) else {
-            return;
-        };
-        let (Some(&a), Some(&b), Some(&c)) = (
-            mesh.positions.get(i0 as usize),
-            mesh.positions.get(i1 as usize),
-            mesh.positions.get(i2 as usize),
-        ) else {
-            return;
-        };
-        let ln = mesh.tri_normals.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
-        let wn = [
-            m[0][0] * ln[0] + m[0][1] * ln[1] + m[0][2] * ln[2],
-            m[1][0] * ln[0] + m[1][1] * ln[1] + m[1][2] * ln[2],
-            m[2][0] * ln[0] + m[2][1] * ln[1] + m[2][2] * ln[2],
-        ];
-        scene.hover_face_tri(transform_point(m, a), wn, col);
-        scene.hover_face_tri(transform_point(m, b), wn, col);
-        scene.hover_face_tri(transform_point(m, c), wn, col);
-    };
 
     for &ti in selected {
-        emit_tri(ti, sel_col);
+        emit_highlight_tri(&mut scene, transform, mesh, ti, sel_col);
     }
     if let Some(hti) = hovered
         && !selected.contains(&hti)
     {
-        emit_tri(hti, hov_col);
+        emit_highlight_tri(&mut scene, transform, mesh, hti, hov_col);
     }
     scene
 }
@@ -2534,36 +2520,13 @@ pub fn build_move_face_highlight_scene(
     let mut scene = GpuScene::with_palette(Palette::default());
     let sel_col = scene.color([52, 199, 120, 185]);
     let hov_col = scene.color([tokens.accent.r(), tokens.accent.g(), tokens.accent.b(), 140]);
-    let m = transform;
-
-    let mut emit_tri = |ti: usize, col: PaletteIndex| {
-        let Some(&[i0, i1, i2]) = mesh.indices.get(ti) else {
-            return;
-        };
-        let (Some(&a), Some(&b), Some(&c)) = (
-            mesh.positions.get(i0 as usize),
-            mesh.positions.get(i1 as usize),
-            mesh.positions.get(i2 as usize),
-        ) else {
-            return;
-        };
-        let ln = mesh.tri_normals.get(ti).copied().unwrap_or([0.0, 0.0, 1.0]);
-        let wn = [
-            m[0][0] * ln[0] + m[0][1] * ln[1] + m[0][2] * ln[2],
-            m[1][0] * ln[0] + m[1][1] * ln[1] + m[1][2] * ln[2],
-            m[2][0] * ln[0] + m[2][1] * ln[1] + m[2][2] * ln[2],
-        ];
-        scene.hover_face_tri(transform_point(m, a), wn, col);
-        scene.hover_face_tri(transform_point(m, b), wn, col);
-        scene.hover_face_tri(transform_point(m, c), wn, col);
-    };
 
     for &ti in selected {
-        emit_tri(ti, sel_col);
+        emit_highlight_tri(&mut scene, transform, mesh, ti, sel_col);
     }
     for &ti in hovered {
         if !selected.contains(&ti) {
-            emit_tri(ti, hov_col);
+            emit_highlight_tri(&mut scene, transform, mesh, ti, hov_col);
         }
     }
     scene
@@ -2831,7 +2794,7 @@ pub fn append_split_preview(scene: &mut GpuScene, preview: &SplitOverlayPreview)
                     scene.line(pb, b_pt, pin_col, 2.2, true);
                     scene.line(pt, t_pt, pin_col, 2.0, true);
                 }
-                if k % 4 == 0 && k < segs {
+                if k.is_multiple_of(4) && k < segs {
                     scene.line(b_pt, t_pt, pin_col, 1.8, true);
                 }
                 prev_base = Some(b_pt);

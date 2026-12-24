@@ -3,6 +3,27 @@
 #[allow(unused_imports)]
 use super::*;
 
+fn manifold_quality_label(watertight: bool, repaired: bool) -> &'static str {
+    if watertight {
+        if repaired {
+            "watertight, auto-repaired"
+        } else {
+            "watertight"
+        }
+    } else {
+        "non-manifold — run Repair Mesh if needed"
+    }
+}
+
+impl NestCraftApp {
+    fn cleanup_replaced_sources(&mut self, source_ids: &[InstanceId]) {
+        for id in source_ids {
+            self.euler_edit.remove(id);
+        }
+        self.purge_unused_part_caches();
+    }
+}
+
 /// Load all mesh/solid items from an external `.stl`, `.3mf`, or `.step`/`.stp` file as `(name, Arc<TriMesh>)` pairs.
 pub(crate) fn load_external_mesh_items(path: &Path) -> Result<Vec<(String, Arc<TriMesh>)>, String> {
     let file_stem = path
@@ -1040,25 +1061,15 @@ impl NestCraftApp {
                         ) {
                             Ok(new_id) => {
                                 if !keep_originals {
-                                    for id in &source_ids {
-                                        self.euler_edit.remove(id);
-                                    }
-                                    self.purge_unused_part_caches();
+                                    self.cleanup_replaced_sources(&source_ids);
                                 }
                                 self.boolean_ui.open = false;
                                 self.boolean_ui.last_error = None;
                                 self.sync_boolean_role_colors();
                                 self.select_instance(Some(new_id));
                                 self.mark_dirty();
-                                let quality = if report.is_watertight_manifold() {
-                                    if repaired {
-                                        "watertight, auto-repaired"
-                                    } else {
-                                        "watertight"
-                                    }
-                                } else {
-                                    "non-manifold — run Repair Mesh if needed"
-                                };
+                                let quality =
+                                    manifold_quality_label(report.is_watertight_manifold(), repaired);
                                 self.status = format!(
                                     "Boolean {} complete: #{} ({tri_count} tris, {vol_cm3:.2} cm³, {quality})",
                                     op.display_name(),
@@ -1204,22 +1215,11 @@ impl NestCraftApp {
                         match self.job.apply_split_results(entries, keep_originals) {
                             Ok(created_ids) if !created_ids.is_empty() => {
                                 if !keep_originals {
-                                    for id in &source_ids {
-                                        self.euler_edit.remove(id);
-                                    }
-                                    self.purge_unused_part_caches();
+                                    self.cleanup_replaced_sources(&source_ids);
                                 }
                                 self.close_split_dialog();
                                 self.select_instances(&created_ids);
-                                let quality = if all_watertight {
-                                    if repaired_any {
-                                        "watertight, auto-repaired"
-                                    } else {
-                                        "watertight"
-                                    }
-                                } else {
-                                    "non-manifold — run Repair Mesh if needed"
-                                };
+                                let quality = manifold_quality_label(all_watertight, repaired_any);
                                 let pin_str = if let Some(summary) = first_joint_summary {
                                     format!(", {summary}")
                                 } else if total_pins > 0 {
@@ -1744,40 +1744,46 @@ impl NestCraftApp {
                                 task.pushed_undo = true;
                             }
                             task.imported_files += 1;
+                            let staging_max_x = self.staging_max_x();
+                            let mut register_item = |part_name: String,
+                                                     mesh: Arc<TriMesh>,
+                                                     shared_tris,
+                                                     tf,
+                                                     staging_x: Option<f32>| {
+                                let mesh_for_check = Arc::clone(&mesh);
+                                let (pid, created) = self.job.add_or_reuse_part(part_name.clone(), mesh);
+                                if created || !self.scene_cache.parts.contains_key(&pid) {
+                                    self.scene_cache.parts.insert(pid, shared_tris);
+                                }
+                                let part_color = viewport::next_import_color(&self.job, pid);
+                                if let Ok(iid) = self.job.add_instance(pid, tf) {
+                                    self.job.set_instance_color(iid, Some(part_color));
+                                    if let Some(max_x) = staging_x {
+                                        self.place_in_staging(iid, max_x);
+                                    }
+                                    if let Some(min_z) = self.job.instance_min_z(iid)
+                                        && min_z < -1e-4
+                                    {
+                                        task.below_zero_instances.push((iid, min_z));
+                                    }
+                                    task.imported_for_check.push((
+                                        iid,
+                                        pid,
+                                        part_name,
+                                        mesh_for_check,
+                                        tf,
+                                    ));
+                                    last_imported_id = Some(iid);
+                                    task.imported_items += 1;
+                                    any_imported = true;
+                                }
+                            };
                             match kind {
                                 ImportedKind::Stl(mesh, shared_tris) => {
-                                    let part_name = name.clone();
-                                    let mesh_for_check = Arc::clone(&mesh);
-                                    let (pid, created) = self.job.add_or_reuse_part(name, mesh);
-                                    if created || !self.scene_cache.parts.contains_key(&pid) {
-                                        self.scene_cache.parts.insert(pid, shared_tris);
-                                    }
-                                    let part_color = viewport::next_import_color(&self.job, pid);
-                                    let staging_x = self.staging_max_x();
-                                    if let Ok(iid) = self.job.add_instance(pid, IDENTITY_TRANSFORM) {
-                                        self.job.set_instance_color(iid, Some(part_color));
-                                        if let Some(max_x) = staging_x {
-                                            self.place_in_staging(iid, max_x);
-                                        }
-                                        if let Some(min_z) = self.job.instance_min_z(iid)
-                                            && min_z < -1e-4
-                                        {
-                                            task.below_zero_instances.push((iid, min_z));
-                                        }
-                                        task.imported_for_check.push((
-                                            iid,
-                                            pid,
-                                            part_name,
-                                            mesh_for_check,
-                                            IDENTITY_TRANSFORM,
-                                        ));
-                                        last_imported_id = Some(iid);
-                                        task.imported_items += 1;
-                                        any_imported = true;
-                                    }
+                                    register_item(name, mesh, shared_tris, IDENTITY_TRANSFORM, staging_max_x);
                                 }
                                 ImportedKind::ThreeMf(items) => {
-                                    let staging_dx = self.staging_max_x().and_then(|max_x| {
+                                    let staging_dx = staging_max_x.and_then(|max_x| {
                                         let batch_min_x = items
                                             .iter()
                                             .map(|(item, _)| {
@@ -1787,35 +1793,11 @@ impl NestCraftApp {
                                         Some(max_x + 20.0 - batch_min_x)
                                     });
                                     for (item, shared_tris) in items {
-                                        let part_name = item.name.clone();
-                                        let mesh_for_check = Arc::clone(&item.mesh);
-                                        let (pid, created) = self.job.add_or_reuse_part(item.name, item.mesh);
-                                        if created || !self.scene_cache.parts.contains_key(&pid) {
-                                            self.scene_cache.parts.insert(pid, shared_tris);
-                                        }
-                                        let part_color = viewport::next_import_color(&self.job, pid);
                                         let mut tf = item.transform;
                                         if let Some(dx) = staging_dx {
                                             tf[0][3] += dx;
                                         }
-                                        if let Ok(iid) = self.job.add_instance(pid, tf) {
-                                            self.job.set_instance_color(iid, Some(part_color));
-                                            if let Some(min_z) = self.job.instance_min_z(iid)
-                                                && min_z < -1e-4
-                                            {
-                                                task.below_zero_instances.push((iid, min_z));
-                                            }
-                                            task.imported_for_check.push((
-                                                iid,
-                                                pid,
-                                                part_name,
-                                                mesh_for_check,
-                                                tf,
-                                            ));
-                                            last_imported_id = Some(iid);
-                                            task.imported_items += 1;
-                                            any_imported = true;
-                                        }
+                                        register_item(item.name, item.mesh, shared_tris, tf, None);
                                     }
                                 }
                             }

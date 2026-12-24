@@ -1216,7 +1216,7 @@ pub(crate) fn gravity_settle_with_orientation_freedom(
         }
 
         if let Some(cb) = progress
-            && (step == 1 || step % 15 == 0 || sleeping_count == dynamic_parts.len())
+            && (step == 1 || step.is_multiple_of(15) || sleeping_count == dynamic_parts.len())
         {
             let preview = dynamic_parts
                 .iter()

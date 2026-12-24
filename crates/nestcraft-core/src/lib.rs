@@ -42,15 +42,22 @@ pub mod text_mesh;
 pub mod thermal;
 pub mod voxel;
 
-use thiserror::Error;
-
 /// Top-level error type for `nestcraft-core`.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum NestCraftError {
     /// Input mesh or job data is invalid or malformed.
-    #[error("invalid NestCraft input: {0}")]
     InvalidInput(String),
 }
+
+impl std::fmt::Display for NestCraftError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid NestCraft input: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for NestCraftError {}
 
 /// Convenience result alias for `nestcraft-core`.
 pub type Result<T> = std::result::Result<T, NestCraftError>;
