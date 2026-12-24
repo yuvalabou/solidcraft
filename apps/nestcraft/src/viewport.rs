@@ -2819,11 +2819,11 @@ pub fn append_split_preview(scene: &mut GpuScene, preview: &SplitOverlayPreview)
                     b_pt[2] + pin_dir[2] * pin.height_mm,
                 ];
                 if let (Some(pb), Some(pt)) = (prev_base, prev_top) {
-                    scene.lifted_line(pb, b_pt, pin_col, 2.2, [[0.0; 3]; 2]);
-                    scene.lifted_line(pt, t_pt, pin_col, 2.0, [[0.0; 3]; 2]);
+                    scene.line(pb, b_pt, pin_col, 2.2, true);
+                    scene.line(pt, t_pt, pin_col, 2.0, true);
                 }
                 if k % 4 == 0 && k < segs {
-                    scene.lifted_line(b_pt, t_pt, pin_col, 1.8, [[0.0; 3]; 2]);
+                    scene.line(b_pt, t_pt, pin_col, 1.8, true);
                 }
                 prev_base = Some(b_pt);
                 prev_top = Some(t_pt);
@@ -2864,10 +2864,10 @@ pub fn append_split_preview(scene: &mut GpuScene, preview: &SplitOverlayPreview)
                             b[1] + dir[1] * *height_mm,
                             b[2] + dir[2] * *height_mm,
                         ];
-                        scene.lifted_line(a, b, faint_col, 1.8, [[0.0; 3]; 2]);
-                        scene.lifted_line(a_top, b_top, joint_col, 2.2, [[0.0; 3]; 2]);
+                        scene.line(a, b, faint_col, 1.8, true);
+                        scene.line(a_top, b_top, joint_col, 2.2, true);
                         if i % tick_step == 0 {
-                            scene.lifted_line(a, a_top, faint_col, 1.4, [[0.0; 3]; 2]);
+                            scene.line(a, a_top, faint_col, 1.4, true);
                         }
                     }
                 }
@@ -2878,10 +2878,10 @@ pub fn append_split_preview(scene: &mut GpuScene, preview: &SplitOverlayPreview)
                 ..
             } => {
                 for &(a, b) in flank_segments {
-                    scene.lifted_line(a, b, faint_col, 1.6, [[0.0; 3]; 2]);
+                    scene.line(a, b, faint_col, 1.6, true);
                 }
                 for pair in wave_points.windows(2) {
-                    scene.lifted_line(pair[0], pair[1], joint_col, 2.6, [[0.0; 3]; 2]);
+                    scene.line(pair[0], pair[1], joint_col, 2.6, true);
                 }
             }
         }
