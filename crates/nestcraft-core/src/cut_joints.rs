@@ -76,6 +76,13 @@ pub struct LipGrooveOptions {
     pub tolerance_mm: f32,
     /// Which half receives the protruding male lip (the opposite half gets the recessed groove).
     pub lip_side: PinSide,
+    /// When `true`, automatically sizes the lip/tongue to 50% of the local wall thickness
+    /// (for hollow sections) or 50% of the component's inscribed thickness (for solid sections),
+    /// ignoring `lip_width_mm` and `outer_margin_mm`.
+    pub variable_thickness: bool,
+    /// When `variable_thickness` is `true`, areas thinner than this wall thickness (mm)
+    /// are left flat (no lip/groove cut there). Set `0.0` to disable.
+    pub min_wall_mm: f32,
 }
 
 impl Default for LipGrooveOptions {
@@ -87,6 +94,8 @@ impl Default for LipGrooveOptions {
             height_mm: 2.5,
             tolerance_mm: 0.20,
             lip_side: PinSide::Negative,
+            variable_thickness: false,
+            min_wall_mm: 1.6,
         }
     }
 }
@@ -103,6 +112,8 @@ impl LipGrooveOptions {
             height_mm: clamp_finite(self.height_mm, 2.5, 0.5, 20.0),
             tolerance_mm,
             lip_side: self.lip_side,
+            variable_thickness: self.variable_thickness,
+            min_wall_mm: clamp_finite(self.min_wall_mm, 1.6, 0.0, 20.0),
         }
     }
 }
@@ -231,8 +242,14 @@ pub fn preview_cut_lip_groove(
     }
 
     let lip_loops_2d = match clean.style {
+        LipGrooveStyle::Step if clean.variable_thickness => {
+            extract_step_variable_loops(&comps, clean.tolerance_mm, clean.min_wall_mm, false)
+        }
         LipGrooveStyle::Step => {
             extract_step_preview_loops(&comps, clean.lip_width_mm + clean.tolerance_mm)
+        }
+        LipGrooveStyle::Tongue if clean.variable_thickness => {
+            extract_tongue_variable_loops(&comps, clean.tolerance_mm, clean.min_wall_mm)
         }
         LipGrooveStyle::Tongue => extract_tongue_loops(
             &comps,
@@ -243,9 +260,17 @@ pub fn preview_cut_lip_groove(
 
     if lip_loops_2d.is_empty() {
         let msg = match clean.style {
+            LipGrooveStyle::Step if clean.variable_thickness => format!(
+                "Cross-section is too thin for 50% variable step + {:.2} mm tolerance (try Castellated)",
+                clean.tolerance_mm
+            ),
             LipGrooveStyle::Step => format!(
                 "Cross-section is too thin for {:.2} mm rim + {:.2} mm tolerance (try Castellated)",
                 clean.lip_width_mm, clean.tolerance_mm
+            ),
+            LipGrooveStyle::Tongue if clean.variable_thickness => format!(
+                "Wall is too thin for 50% variable tongue + {:.2} mm tolerance — try Step or Castellated",
+                clean.tolerance_mm
             ),
             LipGrooveStyle::Tongue => format!(
                 "Wall is too thin for tongue ({:.2} mm margins + {:.2} mm ridge) — try Step or Castellated",
@@ -263,8 +288,14 @@ pub fn preview_cut_lip_groove(
         PinSide::Negative => &pos_w,
         PinSide::Positive => &neg_w,
     };
+    let depth_loops: Vec<Vec<[f32; 2]>> =
+        if clean.style == LipGrooveStyle::Step && comps_have_holes(&comps) {
+            filter_depth_sample_loops(&lip_loops_2d, &comps)
+        } else {
+            lip_loops_2d.clone()
+        };
     let depth_ok = check_loops_depth_ok(
-        &lip_loops_2d,
+        &depth_loops,
         socket_mesh,
         &norm_plane,
         u,
@@ -449,14 +480,22 @@ pub(super) fn split_lip_and_groove(
     // Extract male/female 2D band loops.
     let (male_loops, female_loops, use_step_conformal, note) = match clean.style {
         LipGrooveStyle::Tongue => {
-            let male_margin = clean.outer_margin_mm + clean.tolerance_mm;
-            let male_width = (clean.lip_width_mm - 2.0 * clean.tolerance_mm).max(0.0);
-            let m = if male_width > 0.15 {
-                extract_tongue_loops(&comps, male_margin, male_width)
+            let (m, f) = if clean.variable_thickness {
+                (
+                    extract_tongue_variable_loops(&comps, clean.tolerance_mm, clean.min_wall_mm),
+                    extract_tongue_variable_loops(&comps, 0.0, clean.min_wall_mm),
+                )
             } else {
-                Vec::new()
+                let male_margin = clean.outer_margin_mm + clean.tolerance_mm;
+                let male_width = (clean.lip_width_mm - 2.0 * clean.tolerance_mm).max(0.0);
+                let m = if male_width > 0.15 {
+                    extract_tongue_loops(&comps, male_margin, male_width)
+                } else {
+                    Vec::new()
+                };
+                let f = extract_tongue_loops(&comps, clean.outer_margin_mm, clean.lip_width_mm);
+                (m, f)
             };
-            let f = extract_tongue_loops(&comps, clean.outer_margin_mm, clean.lip_width_mm);
             if m.is_empty() || f.is_empty() {
                 (
                     Vec::new(),
@@ -489,6 +528,60 @@ pub(super) fn split_lip_and_groove(
                 (m, f, false, None)
             }
         }
+        LipGrooveStyle::Step if clean.variable_thickness => {
+            let m_outer_only =
+                extract_step_variable_outer_offsets(&comps, clean.tolerance_mm, clean.min_wall_mm);
+            let f_outer_only =
+                extract_step_variable_outer_offsets(&comps, 0.0, clean.min_wall_mm);
+            let m_region =
+                extract_step_variable_loops(&comps, clean.tolerance_mm, clean.min_wall_mm, true);
+            let f_region = extract_step_variable_loops(&comps, 0.0, clean.min_wall_mm, true);
+            if m_region.is_empty() || f_region.is_empty() {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    Some(
+                        "Cross-section is too thin for 50% variable step + tolerance — try Castellated"
+                            .to_owned(),
+                    ),
+                )
+            } else {
+                let male_clear = step_loops_strictly_inside_components(&m_outer_only, &comps);
+                let female_clear = step_loops_strictly_inside_components(&f_outer_only, &comps);
+                let holes_vertical = !comps_have_holes(&comps)
+                    || inner_holes_are_vertical(socket_mesh, plane, u, v, lip_dir, &comps);
+                let depth_loops: Vec<Vec<[f32; 2]>> = if comps_have_holes(&comps) {
+                    filter_depth_sample_loops(&f_outer_only, &comps)
+                } else {
+                    f_region.clone()
+                };
+                if !check_loops_depth_ok(
+                    &depth_loops,
+                    socket_mesh,
+                    plane,
+                    u,
+                    v,
+                    lip_dir,
+                    clean.height_mm + clean.tolerance_mm + SOCKET_BACK_WALL_MM,
+                ) {
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        false,
+                        Some(format!(
+                            "Part is too thin along cut normal for {:.1} mm groove depth",
+                            clean.height_mm + clean.tolerance_mm
+                        )),
+                    )
+                } else if male_clear && female_clear && holes_vertical {
+                    (m_outer_only, f_outer_only, true, None)
+                } else {
+                    // Boolean fallback for curved/tapered hollow walls; inner loop overshoots into hole.
+                    (m_region, f_region, false, None)
+                }
+            }
+        }
         LipGrooveStyle::Step => {
             let m_off = clean.lip_width_mm + clean.tolerance_mm;
             let f_off = clean.lip_width_mm;
@@ -512,13 +605,13 @@ pub(super) fn split_lip_and_groove(
                 let female_clear = step_loops_strictly_inside_components(&f_outer_only, &comps);
                 let holes_vertical = !comps_have_holes(&comps)
                     || inner_holes_are_vertical(socket_mesh, plane, u, v, lip_dir, &comps);
-                let depth_loops = if comps_have_holes(&comps) {
-                    &f_outer_only
+                let depth_loops: Vec<Vec<[f32; 2]>> = if comps_have_holes(&comps) {
+                    filter_depth_sample_loops(&f_outer_only, &comps)
                 } else {
-                    &f_region
+                    f_region.clone()
                 };
                 let depth_ok = check_loops_depth_ok(
-                    depth_loops,
+                    &depth_loops,
                     socket_mesh,
                     plane,
                     u,
@@ -654,9 +747,11 @@ pub(super) fn split_lip_and_groove(
     };
 
     let summary = if has_feature {
-        let style_name = match clean.style {
-            LipGrooveStyle::Step => "step lip & groove",
-            LipGrooveStyle::Tongue => "tongue & groove",
+        let style_name = match (clean.style, clean.variable_thickness) {
+            (LipGrooveStyle::Step, false) => "step lip & groove",
+            (LipGrooveStyle::Step, true) => "step lip & groove (50% variable)",
+            (LipGrooveStyle::Tongue, false) => "tongue & groove",
+            (LipGrooveStyle::Tongue, true) => "tongue & groove (50% variable)",
         };
         if is_boolean_step {
             Some(format!("{style_name} (boolean)"))
@@ -2119,6 +2214,26 @@ fn inner_holes_are_vertical(
     true
 }
 
+fn filter_depth_sample_loops(
+    loops: &[Vec<[f32; 2]>],
+    comps: &[CsComponent],
+) -> Vec<Vec<[f32; 2]>> {
+    loops
+        .iter()
+        .map(|ring| {
+            ring.iter()
+                .copied()
+                .filter(|&p| {
+                    comps.iter().any(|c| {
+                        point_in_ring(p, &c.outer) && min_dist_outside_holes(p, &c.holes) > 0.15
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|r| !r.is_empty())
+        .collect()
+}
+
 fn check_loops_depth_ok(
     loops: &[Vec<[f32; 2]>],
     socket_mesh: &RawMesh,
@@ -2194,6 +2309,192 @@ fn extract_step_preview_loops(comps: &[CsComponent], offset_mm: f32) -> Vec<Vec<
                 let d_out = signed_dist_to_ring(p, &c.outer) - offset_mm;
                 let d_h = min_dist_outside_holes(p, &c.holes);
                 field[iy * nx + ix] = d_out.min(d_h);
+            }
+        }
+        out.extend(marching_squares_contours(&field, nx, ny, mn, cell));
+    }
+    out
+}
+
+/// Extract outer-only variable half-thickness Step/Rabbet contours (for conformal stitching
+/// and raycast depth checks without inner hole loops).
+fn extract_step_variable_outer_offsets(
+    comps: &[CsComponent],
+    tol_mm: f32,
+    min_wall_mm: f32,
+) -> Vec<Vec<[f32; 2]>> {
+    let mut out = Vec::new();
+    for c in comps {
+        let Some((mn, _mx, cell, nx, ny)) = build_grid_for_loops(std::slice::from_ref(&c.outer)) else {
+            continue;
+        };
+        let mut field = vec![-1.0_f32; nx * ny];
+        if c.holes.is_empty() {
+            let mut d_out_grid = vec![-1.0_f32; nx * ny];
+            let mut d_max = 0.0_f32;
+            for iy in 0..ny {
+                let py = mn[1] + iy as f32 * cell;
+                for ix in 0..nx {
+                    let px = mn[0] + ix as f32 * cell;
+                    let d = signed_dist_to_ring([px, py], &c.outer);
+                    d_out_grid[iy * nx + ix] = d;
+                    if d > d_max {
+                        d_max = d;
+                    }
+                }
+            }
+            if d_max <= 0.2 || (min_wall_mm > 0.0 && 2.0 * d_max < min_wall_mm) {
+                continue;
+            }
+            let offset = 0.5 * d_max + tol_mm;
+            for i in 0..field.len() {
+                field[i] = d_out_grid[i] - offset;
+            }
+        } else {
+            let twice_tol = 2.0 * tol_mm;
+            for iy in 0..ny {
+                let py = mn[1] + iy as f32 * cell;
+                for ix in 0..nx {
+                    let px = mn[0] + ix as f32 * cell;
+                    let p = [px, py];
+                    let d_out = signed_dist_to_ring(p, &c.outer);
+                    let d_h = min_dist_outside_holes(p, &c.holes);
+                    let mut f = d_out - d_h - twice_tol;
+                    if min_wall_mm > 0.0 {
+                        f = f.min((d_out + d_h) - min_wall_mm);
+                    }
+                    field[iy * nx + ix] = f;
+                }
+            }
+        }
+        out.extend(marching_squares_contours(&field, nx, ny, mn, cell));
+    }
+    out
+}
+
+/// Extract a variable half-thickness Step/Rabbet lip region per component:
+/// - **Hollow walls** (`!c.holes.is_empty()`): splits local wall thickness `T = d_out + d_h`
+///   50/50 (`d_out >= d_h + 2 * tol_mm` so mating vertical walls have exact radial gap `tol_mm`).
+///   Regions with `T < min_wall_mm` are omitted (left flat).
+///   When `overshoot_holes` is true, pushes the inner loop slightly into the empty hole to avoid
+///   coplanar grazing in boolean fallback mode.
+/// - **Solid sections**: leaves a `0.5 * d_max` rim (50% of the component's inscribed thickness).
+fn extract_step_variable_loops(
+    comps: &[CsComponent],
+    tol_mm: f32,
+    min_wall_mm: f32,
+    overshoot_holes: bool,
+) -> Vec<Vec<[f32; 2]>> {
+    let hole_pad = if overshoot_holes { 0.25 } else { 0.0 };
+    let mut out = Vec::new();
+    for c in comps {
+        let Some((mn, _mx, cell, nx, ny)) = build_grid_for_loops(std::slice::from_ref(&c.outer)) else {
+            continue;
+        };
+        let mut field = vec![-1.0_f32; nx * ny];
+        if c.holes.is_empty() {
+            let mut d_out_grid = vec![-1.0_f32; nx * ny];
+            let mut d_max = 0.0_f32;
+            for iy in 0..ny {
+                let py = mn[1] + iy as f32 * cell;
+                for ix in 0..nx {
+                    let px = mn[0] + ix as f32 * cell;
+                    let d = signed_dist_to_ring([px, py], &c.outer);
+                    d_out_grid[iy * nx + ix] = d;
+                    if d > d_max {
+                        d_max = d;
+                    }
+                }
+            }
+            if d_max <= 0.2 || (min_wall_mm > 0.0 && 2.0 * d_max < min_wall_mm) {
+                continue;
+            }
+            let offset = 0.5 * d_max + tol_mm;
+            for i in 0..field.len() {
+                field[i] = d_out_grid[i] - offset;
+            }
+        } else {
+            let twice_tol = 2.0 * tol_mm;
+            for iy in 0..ny {
+                let py = mn[1] + iy as f32 * cell;
+                for ix in 0..nx {
+                    let px = mn[0] + ix as f32 * cell;
+                    let p = [px, py];
+                    let d_out = signed_dist_to_ring(p, &c.outer);
+                    let d_h = min_dist_outside_holes(p, &c.holes);
+                    let mut f = (d_out - d_h - twice_tol).min(d_h + hole_pad);
+                    if min_wall_mm > 0.0 {
+                        f = f.min((d_out + d_h) - min_wall_mm);
+                    }
+                    field[iy * nx + ix] = f;
+                }
+            }
+        }
+        out.extend(marching_squares_contours(&field, nx, ny, mn, cell));
+    }
+    out
+}
+
+/// Extract a variable half-thickness centered Tongue & Groove band per component:
+/// - **Hollow walls** (`!c.holes.is_empty()`): 25% outer margin, 50% tongue, 25% inner margin
+///   (`3 * d_min - d_max >= 4 * tol_mm`, giving exact radial gap `tol_mm` on both flanks).
+///   Regions with `T < min_wall_mm` are omitted (left flat).
+/// - **Solid sections**: perimeter band `d_out ∈ [0.25 * d_max + tol, 0.75 * d_max - tol]`.
+fn extract_tongue_variable_loops(
+    comps: &[CsComponent],
+    tol_mm: f32,
+    min_wall_mm: f32,
+) -> Vec<Vec<[f32; 2]>> {
+    let mut out = Vec::new();
+    for c in comps {
+        let Some((mn, _mx, cell, nx, ny)) = build_grid_for_loops(std::slice::from_ref(&c.outer)) else {
+            continue;
+        };
+        let mut field = vec![-1.0_f32; nx * ny];
+        if c.holes.is_empty() {
+            let mut d_out_grid = vec![-1.0_f32; nx * ny];
+            let mut d_max = 0.0_f32;
+            for iy in 0..ny {
+                let py = mn[1] + iy as f32 * cell;
+                for ix in 0..nx {
+                    let px = mn[0] + ix as f32 * cell;
+                    let d = signed_dist_to_ring([px, py], &c.outer);
+                    d_out_grid[iy * nx + ix] = d;
+                    if d > d_max {
+                        d_max = d;
+                    }
+                }
+            }
+            if min_wall_mm > 0.0 && 2.0 * d_max < min_wall_mm {
+                continue;
+            }
+            let margin = 0.25 * d_max + tol_mm;
+            let width = 0.50 * d_max - 2.0 * tol_mm;
+            if width <= 0.15 {
+                continue;
+            }
+            let inner_limit = margin + width;
+            for i in 0..field.len() {
+                let d_out = d_out_grid[i];
+                field[i] = (d_out - margin).min(inner_limit - d_out);
+            }
+        } else {
+            let four_tol = 4.0 * tol_mm;
+            for iy in 0..ny {
+                let py = mn[1] + iy as f32 * cell;
+                for ix in 0..nx {
+                    let px = mn[0] + ix as f32 * cell;
+                    let p = [px, py];
+                    let d_out = signed_dist_to_ring(p, &c.outer);
+                    let d_h = min_dist_outside_holes(p, &c.holes);
+                    let d_min = d_out.min(d_h);
+                    let d_max = d_out.max(d_h);
+                    let mut f = 3.0 * d_min - d_max - four_tol;
+                    if min_wall_mm > 0.0 {
+                        f = f.min((d_out + d_h) - min_wall_mm);
+                    }
+                    field[iy * nx + ix] = f;
+                }
             }
         }
         out.extend(marching_squares_contours(&field, nx, ny, mn, cell));

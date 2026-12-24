@@ -197,6 +197,8 @@ fn split_lip_groove_step_solid_box_watertight_and_volume() {
             height_mm: 3.0,
             tolerance_mm: 0.2,
             lip_side: PinSide::Negative,
+            variable_thickness: false,
+            min_wall_mm: 1.6,
         },
         auto_repair: false,
         ..CutOptions::default()
@@ -262,6 +264,8 @@ fn split_lip_groove_step_thin_hollow_tube_watertight() {
             height_mm: 2.5,
             tolerance_mm: 0.2,
             lip_side: PinSide::Negative,
+            variable_thickness: false,
+            min_wall_mm: 1.6,
         },
         auto_repair: false,
         ..CutOptions::default()
@@ -292,6 +296,8 @@ fn split_lip_groove_tongue_hollow_tube_and_pinch_guard() {
             height_mm: 2.5,
             tolerance_mm: 0.2,
             lip_side: PinSide::Negative,
+            variable_thickness: false,
+            min_wall_mm: 1.6,
         },
         auto_repair: false,
         ..CutOptions::default()
@@ -329,6 +335,8 @@ fn split_lip_groove_step_diagonal_plane_and_positive_side() {
             height_mm: 1.0,
             tolerance_mm: 0.2,
             lip_side: PinSide::Positive,
+            variable_thickness: false,
+            min_wall_mm: 1.6,
         },
         auto_repair: false,
         ..CutOptions::default()
@@ -448,6 +456,8 @@ fn split_joint_hostile_params_never_panic() {
             height_mm: f32::INFINITY,
             tolerance_mm: -1.0,
             lip_side: PinSide::Negative,
+            variable_thickness: false,
+            min_wall_mm: -1.0,
         },
         ..CutOptions::default()
     };
@@ -466,6 +476,188 @@ fn split_joint_hostile_params_never_panic() {
         ..CutOptions::default()
     };
     let _ = split_mesh_by_plane(&b, &plane, &cas_opts);
+}
+
+#[test]
+fn split_lip_groove_variable_thickness_hollow_tube_and_solid_box() {
+    // 6 mm wall hollow tube (OD 32, ID 20) -> variable 50% step splits at 3.0 mm rim / 3.0 mm lip.
+    let tube = tube_mesh(32.0, 20.0, 24.0, 36).expect("6mm wall tube");
+    let plane = CutPlane::from_world_axis(CutAxis::Z, 12.0);
+    let step_opts = CutOptions {
+        keep: CutKeep::Both,
+        joint_mode: CutJointMode::LipAndGroove,
+        lip_groove: LipGrooveOptions {
+            style: LipGrooveStyle::Step,
+            height_mm: 2.5,
+            tolerance_mm: 0.2,
+            lip_side: PinSide::Negative,
+            variable_thickness: true,
+            ..LipGrooveOptions::default()
+        },
+        auto_repair: false,
+        ..CutOptions::default()
+    };
+    let (prev, prev_note) = preview_cut_lip_groove(&tube, &plane, &step_opts.lip_groove);
+    assert!(prev.is_some(), "variable step preview should succeed: {prev_note:?}");
+    let res_step = split_mesh_by_plane(&tube, &plane, &step_opts).expect("variable step tube");
+    let pos_s = res_step.positive.expect("female");
+    let neg_s = res_step.negative.expect("male");
+    assert!(pos_s.report.is_watertight_manifold(), "pos step: {:?}", pos_s.report);
+    assert!(neg_s.report.is_watertight_manifold(), "neg step: {:?}", neg_s.report);
+    assert!(
+        res_step
+            .joint_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("50% variable"))
+    );
+    let half_tube = tube.volume_mm3 * 0.5;
+    // Female recess area = pi * (13^2 - 10^2) ~= 216.8 mm^2, depth = 2.7 -> ~585 mm^3 removed.
+    assert!(pos_s.mesh.volume_mm3 < half_tube - 300.0);
+    assert!(neg_s.mesh.volume_mm3 > half_tube + 300.0);
+
+    // Variable 50% Tongue on the same 6 mm wall tube -> 1.5 mm margin / 3.0 mm tongue / 1.5 mm margin.
+    let tongue_opts = CutOptions {
+        lip_groove: LipGrooveOptions {
+            style: LipGrooveStyle::Tongue,
+            height_mm: 2.5,
+            tolerance_mm: 0.2,
+            lip_side: PinSide::Negative,
+            variable_thickness: true,
+            ..LipGrooveOptions::default()
+        },
+        ..step_opts
+    };
+    let res_tongue =
+        split_mesh_by_plane(&tube, &plane, &tongue_opts).expect("variable tongue tube");
+    let pos_t = res_tongue.positive.expect("female tongue");
+    let neg_t = res_tongue.negative.expect("male tongue");
+    assert!(pos_t.report.is_watertight_manifold(), "pos tongue: {:?}", pos_t.report);
+    assert!(neg_t.report.is_watertight_manifold(), "neg tongue: {:?}", neg_t.report);
+    assert!(pos_t.mesh.volume_mm3 < half_tube - 300.0);
+    assert!(neg_t.mesh.volume_mm3 > half_tube + 300.0);
+
+    // Solid 30x30x20 box -> d_max ~= 15 mm, variable step rim ~= 7.5 mm (15x15 lip = 50% width).
+    let b = box_mesh(30.0, 30.0, 20.0).expect("solid box");
+    let res_solid = split_mesh_by_plane(&b, &CutPlane::from_world_axis(CutAxis::Z, 10.0), &step_opts)
+        .expect("variable step solid");
+    let pos_b = res_solid.positive.expect("female solid");
+    let neg_b = res_solid.negative.expect("male solid");
+    assert!(pos_b.report.is_watertight_manifold(), "pos solid: {:?}", pos_b.report);
+    assert!(neg_b.report.is_watertight_manifold(), "neg solid: {:?}", neg_b.report);
+    let half_box = b.volume_mm3 * 0.5;
+    // Female recess ~= 15 * 15 * 2.7 = 607.5 mm^3; male lip ~= 14.6 * 14.6 * 2.5 = 532.9 mm^3.
+    let expected_female = half_box - 15.0 * 15.0 * 2.7;
+    let expected_male = half_box + 14.6 * 14.6 * 2.5;
+    assert!(
+        (pos_b.mesh.volume_mm3 - expected_female).abs() < 120.0,
+        "solid female {} vs expected {}",
+        pos_b.mesh.volume_mm3,
+        expected_female
+    );
+    assert!(
+        (neg_b.mesh.volume_mm3 - expected_male).abs() < 120.0,
+        "solid male {} vs expected {}",
+        neg_b.mesh.volume_mm3,
+        expected_male
+    );
+}
+
+#[test]
+fn split_lip_groove_variable_thickness_skips_thin_regions_under_min_wall() {
+    // 1.3 mm uniform wall tube (< 1.6 mm default min_wall_mm) -> skipped cleanly, flat cut.
+    let thin_tube = tube_mesh(30.0, 27.4, 24.0, 36).expect("1.3mm wall tube");
+    let plane = CutPlane::from_world_axis(CutAxis::Z, 12.0);
+    let opts = CutOptions {
+        keep: CutKeep::Both,
+        joint_mode: CutJointMode::LipAndGroove,
+        lip_groove: LipGrooveOptions {
+            style: LipGrooveStyle::Step,
+            height_mm: 2.5,
+            tolerance_mm: 0.2,
+            lip_side: PinSide::Negative,
+            variable_thickness: true,
+            min_wall_mm: 1.6,
+            ..LipGrooveOptions::default()
+        },
+        auto_repair: false,
+        ..CutOptions::default()
+    };
+    let (prev, _) = preview_cut_lip_groove(&thin_tube, &plane, &opts.lip_groove);
+    assert!(prev.is_none(), "1.3mm wall should skip lip/groove when min_wall_mm = 1.6");
+    let res = split_mesh_by_plane(&thin_tube, &plane, &opts).expect("thin skip");
+    assert!(res.joint_summary.is_none());
+    assert!(res.positive.expect("pos").report.is_watertight_manifold());
+    assert!(res.negative.expect("neg").report.is_watertight_manifold());
+
+    // Eccentric tube: OD 32 at (0,0), ID 22 shifted +3.8 mm in X -> thick side = 8.8 mm, thin side = 1.2 mm.
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    let segs = 48usize;
+    let r_out = 16.0_f32;
+    let r_in = 11.0_f32;
+    let cx_in = 3.8_f32;
+    let h = 24.0_f32;
+    for i in 0..segs {
+        let a = std::f32::consts::TAU * (i as f32) / (segs as f32);
+        let (s, c) = a.sin_cos();
+        positions.push([r_out * c, r_out * s, 0.0]);
+        positions.push([r_out * c, r_out * s, h]);
+        positions.push([cx_in + r_in * c, r_in * s, 0.0]);
+        positions.push([cx_in + r_in * c, r_in * s, h]);
+    }
+    for i in 0..segs {
+        let j = (i + 1) % segs;
+        let ob0 = (i * 4) as u32;
+        let ot0 = ob0 + 1;
+        let ib0 = ob0 + 2;
+        let it0 = ob0 + 3;
+        let ob1 = (j * 4) as u32;
+        let ot1 = ob1 + 1;
+        let ib1 = ob1 + 2;
+        let it1 = ob1 + 3;
+        indices.push([ob0, ob1, ot1]);
+        indices.push([ob0, ot1, ot0]);
+        indices.push([ib0, it1, ib1]);
+        indices.push([ib0, it0, it1]);
+        indices.push([ot0, ot1, it1]);
+        indices.push([ot0, it1, it0]);
+        indices.push([ob0, ib1, ob1]);
+        indices.push([ob0, ib0, ib1]);
+    }
+    let eccentric = TriMesh::from_indexed(positions, indices).expect("eccentric tube");
+    let (prev_ecc, _) = preview_cut_lip_groove(&eccentric, &plane, &opts.lip_groove);
+    let Some(JointPreview::LipAndGroove { loops, .. }) = prev_ecc else {
+        panic!("eccentric tube should still preview lip on its thick side");
+    };
+    assert!(!loops.is_empty());
+    // Every preview point must lie where local wall thickness T = d_out + d_h >= ~1.6 mm
+    // (staying completely clear of the 1.2 mm thin +X side).
+    let min_wall = loops
+        .iter()
+        .flatten()
+        .map(|p| {
+            let d_out = r_out - (p[0] * p[0] + p[1] * p[1]).sqrt();
+            let d_in = ((p[0] - cx_in) * (p[0] - cx_in) + p[1] * p[1]).sqrt() - r_in;
+            d_out + d_in
+        })
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        min_wall >= 1.45,
+        "lip preview entered thin region under 1.6 mm (min local wall={min_wall:.3} mm)"
+    );
+    let max_x = loops
+        .iter()
+        .flatten()
+        .map(|p| p[0])
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_x < 14.5,
+        "lip preview should stay clear of the 1.2 mm thin (+X) side, got max_x={max_x}"
+    );
+    let res_ecc = split_mesh_by_plane(&eccentric, &plane, &opts).expect("eccentric split");
+    assert!(res_ecc.joint_summary.is_some());
+    assert!(res_ecc.positive.is_some());
+    assert!(res_ecc.negative.is_some());
 }
 
 #[test]
