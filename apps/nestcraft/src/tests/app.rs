@@ -3409,7 +3409,53 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
             .expect("Firewall group created");
         let fw_inst = &app.job.instances[1];
         assert_eq!(fw_inst.group_id, Some(fw_group.id));
+        assert!(fw_inst.transparent, "firewall should be created 50% transparent");
         assert_eq!(app.job.part(fw_inst.part_id).unwrap().name, "firewall");
+    }
+
+    #[test]
+    fn firewall_voxel_brush_erase_add_and_undo() {
+        let mut app = NestCraftApp::new();
+        app.job = nestcraft_core::model::BuildJob::new(nestcraft_core::model::MachineProfile::FarsoonHT403P);
+        let mesh = Arc::new(nestcraft_core::primitives::box_mesh(20.0, 20.0, 20.0).unwrap());
+        let pid = app.job.add_part("edge_part", mesh);
+        app.job
+            .add_instance(
+                pid,
+                [
+                    [1.0, 0.0, 0.0, -185.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 10.0],
+                ],
+            )
+            .unwrap();
+
+        app.open_firewall_dialog();
+        assert_eq!(app.firewall_ui.candidates.len(), 1);
+        let initial_voxels = app.firewall_ui.total_voxel_count();
+        let victim = app.firewall_ui.candidates[0].cells[0];
+        let wall = app.firewall_ui.candidates[0].wall;
+
+        // Erase one voxel as a stroke and verify count decreased.
+        assert!(app.apply_firewall_voxel_brush(&[(wall, victim.0, victim.1)], false));
+        app.commit_firewall_brush_stroke();
+        assert_eq!(app.firewall_ui.total_voxel_count(), initial_voxels - 1);
+
+        // Undo restores the erased voxel.
+        assert!(app.undo_firewall_edit());
+        assert_eq!(app.firewall_ui.total_voxel_count(), initial_voxels);
+
+        // Add voxels on an initially empty opposite wall.
+        let right = nestcraft_core::firewall::FirewallWall::RightPosX;
+        assert!(app.apply_firewall_voxel_brush(&[(right, 4, 4), (right, 4, 5)], true));
+        app.commit_firewall_brush_stroke();
+        assert_eq!(app.firewall_ui.total_voxel_count(), initial_voxels + 2);
+        assert_eq!(app.firewall_ui.candidates.len(), 2);
+
+        // Apply commits both walls into the Firewall group.
+        app.apply_firewall();
+        assert!(!app.firewall_ui.open);
+        assert_eq!(app.job.instances.len(), 3);
     }
 
     #[test]

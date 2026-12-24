@@ -1131,7 +1131,10 @@ impl NestCraftApp {
             return;
         }
         self.firewall_ui.open = true;
+        self.firewall_ui.edit_mode = crate::ui_modals::firewall::FirewallEditMode::DeleteWall;
         self.firewall_ui.hovered_candidate_id = None;
+        self.firewall_ui.hovered_voxels.clear();
+        self.firewall_ui.active_add_stroke_wall = None;
         let max_dist = (self.job.wall_margin_mm - 1.0).max(0.0);
         self.firewall_ui.wall_distances_mm = [max_dist; 4];
         self.rebuild_firewall_preview();
@@ -1145,18 +1148,34 @@ impl NestCraftApp {
             group_name: self.firewall_ui.group_name.clone(),
             ..Default::default()
         };
+        self.firewall_ui.brush_undo.clear();
+        self.firewall_ui.brush_stroke_snapshot = None;
+        self.firewall_ui.hovered_voxels.clear();
+        self.firewall_ui.active_add_stroke_wall = None;
         match nestcraft_core::firewall::generate_firewall_preview(&self.job, &cfg) {
             Ok(preview) => {
+                let next_id = preview
+                    .candidates
+                    .iter()
+                    .map(|c| c.id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
                 self.firewall_ui.candidates = preview.candidates;
+                self.firewall_ui.wall_grids = preview.wall_grids;
+                self.firewall_ui.next_candidate_id = next_id;
                 self.firewall_ui.hovered_candidate_id = None;
                 self.firewall_ui.error = None;
                 self.status = format!(
-                    "Firewall preview: {} wall(s) generated (click any preview wall to delete)",
-                    self.firewall_ui.candidates.len()
+                    "Firewall preview: {} wall(s) generated ({} voxels)",
+                    self.firewall_ui.candidates.len(),
+                    self.firewall_ui.total_voxel_count()
                 );
             }
             Err(e) => {
                 self.firewall_ui.candidates.clear();
+                self.firewall_ui.wall_grids = [None, None, None, None];
+                self.firewall_ui.next_candidate_id = 1;
                 self.firewall_ui.hovered_candidate_id = None;
                 self.firewall_ui.error = Some(e.to_string());
                 self.status = format!("Firewall preview failed: {e}");
@@ -1165,19 +1184,149 @@ impl NestCraftApp {
         self.rebuild_analysis_overlay();
     }
 
-    pub(crate) fn delete_firewall_candidate(&mut self, id: usize) {
-        let before = self.firewall_ui.candidates.len();
-        self.firewall_ui.candidates.retain(|c| c.id != id);
-        if self.firewall_ui.hovered_candidate_id == Some(id) {
-            self.firewall_ui.hovered_candidate_id = None;
+    fn push_firewall_undo_snapshot(&mut self, snap: [Option<nestcraft_core::firewall::FirewallWallGrid>; 4]) {
+        const MAX_FW_UNDO: usize = 30;
+        self.firewall_ui.brush_undo.push(snap);
+        if self.firewall_ui.brush_undo.len() > MAX_FW_UNDO {
+            let excess = self.firewall_ui.brush_undo.len() - MAX_FW_UNDO;
+            self.firewall_ui.brush_undo.drain(..excess);
         }
-        if self.firewall_ui.candidates.len() < before {
+    }
+
+    fn rebuild_single_firewall_wall(&mut self, wall: nestcraft_core::firewall::FirewallWall) {
+        let Some(grid) = self.firewall_ui.wall_grids[wall.index()].as_ref() else {
+            return;
+        };
+        let mut next_id = self.firewall_ui.next_candidate_id;
+        match nestcraft_core::firewall::rebuild_wall_candidates(grid, &mut next_id) {
+            Ok(new_cands) => {
+                self.firewall_ui.next_candidate_id = next_id;
+                self.firewall_ui.candidates.retain(|c| c.wall != wall);
+                self.firewall_ui.candidates.extend(new_cands);
+                self.firewall_ui.candidates.sort_by_key(|c| (c.wall.index(), c.id));
+                self.firewall_ui.error = None;
+            }
+            Err(e) => {
+                self.firewall_ui.error = Some(e.to_string());
+                self.status = format!("Firewall rebuild failed: {e}");
+            }
+        }
+    }
+
+    pub(crate) fn apply_firewall_voxel_brush(
+        &mut self,
+        voxels: &[(nestcraft_core::firewall::FirewallWall, usize, usize)],
+        add: bool,
+    ) -> bool {
+        if voxels.is_empty() {
+            return false;
+        }
+        let mut dirty_walls = [false; 4];
+        let mut snapshot: Option<[Option<nestcraft_core::firewall::FirewallWallGrid>; 4]> = None;
+
+        for &(wall, iu, iz) in voxels {
+            let widx = wall.index();
+            let would_change = self.firewall_ui.wall_grids[widx]
+                .as_ref()
+                .is_some_and(|g| {
+                    if add {
+                        !g.is_occupied(iu, iz) && !g.is_blocked(iu, iz)
+                    } else {
+                        g.is_occupied(iu, iz)
+                    }
+                });
+            if !would_change {
+                continue;
+            }
+            if self.firewall_ui.brush_stroke_snapshot.is_none() && snapshot.is_none() {
+                snapshot = Some(self.firewall_ui.wall_grids.clone());
+            }
+            if let Some(grid) = self.firewall_ui.wall_grids[widx].as_mut()
+                && grid.set_occupied(iu, iz, add)
+            {
+                dirty_walls[widx] = true;
+            }
+        }
+
+        if let Some(snap) = snapshot {
+            self.firewall_ui.brush_stroke_snapshot = Some(snap);
+        }
+
+        let mut changed_any = false;
+        for wall in nestcraft_core::firewall::FirewallWall::ALL {
+            if dirty_walls[wall.index()] {
+                self.rebuild_single_firewall_wall(wall);
+                changed_any = true;
+            }
+        }
+        if changed_any {
+            let action = if add { "Added" } else { "Erased" };
             self.status = format!(
-                "Removed firewall preview #{id} ({} remaining)",
-                self.firewall_ui.candidates.len()
+                "{action} firewall voxel(s) — {} instance(s), {} voxels total",
+                self.firewall_ui.candidates.len(),
+                self.firewall_ui.total_voxel_count()
             );
             self.rebuild_analysis_overlay();
         }
+        changed_any
+    }
+
+    pub(crate) fn commit_firewall_brush_stroke(&mut self) {
+        if let Some(snap) = self.firewall_ui.brush_stroke_snapshot.take() {
+            self.push_firewall_undo_snapshot(snap);
+        }
+    }
+
+    pub(crate) fn undo_firewall_edit(&mut self) -> bool {
+        let Some(prev) = self.firewall_ui.brush_undo.pop() else {
+            return false;
+        };
+        self.firewall_ui.brush_stroke_snapshot = None;
+        self.firewall_ui.wall_grids = prev;
+        self.firewall_ui.hovered_candidate_id = None;
+        self.firewall_ui.hovered_voxels.clear();
+        let mut next_id = 1usize;
+        let mut all_cands = Vec::new();
+        for grid in self.firewall_ui.wall_grids.iter().flatten() {
+            match nestcraft_core::firewall::rebuild_wall_candidates(grid, &mut next_id) {
+                Ok(cands) => all_cands.extend(cands),
+                Err(e) => {
+                    self.firewall_ui.error = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        self.firewall_ui.candidates = all_cands;
+        self.firewall_ui.next_candidate_id = next_id;
+        self.status = format!(
+            "Undid firewall edit ({} instance(s), {} voxels)",
+            self.firewall_ui.candidates.len(),
+            self.firewall_ui.total_voxel_count()
+        );
+        self.rebuild_analysis_overlay();
+        true
+    }
+
+    pub(crate) fn delete_firewall_candidate(&mut self, id: usize) {
+        let Some(pos) = self.firewall_ui.candidates.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let snap = self.firewall_ui.wall_grids.clone();
+        self.push_firewall_undo_snapshot(snap);
+        let removed = self.firewall_ui.candidates.remove(pos);
+        if let Some(grid) = self.firewall_ui.wall_grids[removed.wall.index()].as_mut() {
+            for (iu, iz) in removed.cells {
+                grid.set_occupied(iu, iz, false);
+            }
+        }
+        if self.firewall_ui.hovered_candidate_id == Some(id) {
+            self.firewall_ui.hovered_candidate_id = None;
+        }
+        self.status = format!(
+            "Removed firewall preview #{id} ({} remaining)",
+            self.firewall_ui.candidates.len()
+        );
+        self.rebuild_analysis_overlay();
     }
 
     pub(crate) fn apply_firewall(&mut self) {
@@ -1214,7 +1363,13 @@ impl NestCraftApp {
     pub(crate) fn close_firewall_dialog(&mut self) {
         self.firewall_ui.open = false;
         self.firewall_ui.candidates.clear();
+        self.firewall_ui.wall_grids = [None, None, None, None];
+        self.firewall_ui.next_candidate_id = 1;
         self.firewall_ui.hovered_candidate_id = None;
+        self.firewall_ui.hovered_voxels.clear();
+        self.firewall_ui.active_add_stroke_wall = None;
+        self.firewall_ui.brush_undo.clear();
+        self.firewall_ui.brush_stroke_snapshot = None;
         self.firewall_ui.error = None;
         self.rebuild_analysis_overlay();
     }

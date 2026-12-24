@@ -408,3 +408,109 @@ fn next_import_color_assigns_distinct_colors_and_reuses_same_part() {
     let reused = next_import_color(&job, first_pid.expect("first pid"));
     assert_eq!(Some(reused), first_color, "existing part_id should reuse its color");
 }
+
+#[test]
+fn firewall_add_brush_picks_inward_facing_wall_and_respects_target_override() {
+    use nestcraft_core::firewall::{FirewallConfig, FirewallWall, generate_firewall_preview};
+
+    let job = BuildJob::new(MachineProfile::FarsoonHT403P);
+    let preview = generate_firewall_preview(&job, &FirewallConfig::default()).expect("preview");
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+
+    // Place camera on +X side looking across the chamber toward the -X (Left) wall.
+    let mut cam = default_camera_with_origin(&job.machine, job.bed_origin);
+    cam.target = [0.0, 0.0, 100.0].into();
+    cam.distance = 600.0;
+    cam.yaw = 0.0;
+    cam.pitch = 0.15;
+
+    let eye = cam.eye().to_f32();
+    let center = egui::pos2(400.0, 300.0);
+    // Find whichever wall is actually behind the center ray (inward-facing).
+    let auto_hits = pick_firewall_add_voxels_in_brush(
+        &job,
+        &preview.wall_grids,
+        &cam,
+        rect,
+        center,
+        36.0,
+        None,
+    );
+    assert!(!auto_hits.is_empty(), "auto add brush should hit an inward-facing wall");
+    let chosen_wall = auto_hits[0].0;
+    let chosen_grid = preview.wall_grids[chosen_wall.index()].as_ref().expect("grid");
+    let axis = usize::from(!chosen_grid.axis_is_x);
+    assert!(
+        (eye[axis] - chosen_grid.plane_t()) * chosen_grid.inward_normal()[axis] > 0.0,
+        "auto add brush must pick a wall whose inner face points toward the camera"
+    );
+
+    // Explicit target_wall override restricts picking to the requested wall.
+    let forced_hits = pick_firewall_add_voxels_in_brush(
+        &job,
+        &preview.wall_grids,
+        &cam,
+        rect,
+        center,
+        36.0,
+        Some(FirewallWall::LeftNegX),
+    );
+    assert!(
+        forced_hits.iter().all(|&(w, _, _)| w == FirewallWall::LeftNegX),
+        "target_wall override must only return cells on the chosen wall"
+    );
+}
+
+#[test]
+fn firewall_erase_brush_ignores_occluded_opposite_wall() {
+    use nestcraft_core::firewall::{FirewallConfig, FirewallWall, generate_firewall_preview};
+
+    let mut job = BuildJob::new(MachineProfile::FarsoonHT403P);
+    let mesh = Arc::new(nestcraft_core::primitives::box_mesh(20.0, 40.0, 40.0).expect("box"));
+    let pid = job.add_part("p", mesh);
+    // Put identical parts near Left (-X) and Right (+X) walls at Y=0, Z=100.
+    job.add_instance(
+        pid,
+        [[1.0, 0.0, 0.0, -185.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 100.0]],
+    )
+    .expect("left");
+    job.add_instance(
+        pid,
+        [[1.0, 0.0, 0.0, 185.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 100.0]],
+    )
+    .expect("right");
+
+    let preview = generate_firewall_preview(&job, &FirewallConfig::default()).expect("preview");
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let mut cam = default_camera_with_origin(&job.machine, job.bed_origin);
+    cam.target = [0.0, 0.0, 100.0].into();
+    cam.distance = 600.0;
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+
+    let eye = cam.eye().to_f32();
+    let left_grid = preview.wall_grids[FirewallWall::LeftNegX.index()].as_ref().expect("left");
+    let right_grid = preview.wall_grids[FirewallWall::RightPosX.index()].as_ref().expect("right");
+    let (near_wall, far_wall) = if (eye[0] - left_grid.plane_t()).abs() < (eye[0] - right_grid.plane_t()).abs() {
+        (FirewallWall::LeftNegX, FirewallWall::RightPosX)
+    } else {
+        (FirewallWall::RightPosX, FirewallWall::LeftNegX)
+    };
+    let near_grid = preview.wall_grids[near_wall.index()].as_ref().expect("near");
+    let sample_cell = (0..near_grid.nz)
+        .flat_map(|iz| (0..near_grid.nu).map(move |iu| (iu, iz)))
+        .find(|&(iu, iz)| near_grid.is_occupied(iu, iz))
+        .expect("occupied cell on near wall");
+    let screen_pt = project_world_to_screen(&job, &cam, rect, near_grid.cell_center(sample_cell.0, sample_cell.1))
+        .expect("projected");
+
+    let hits = pick_firewall_voxels_in_brush(&job, &preview.wall_grids, &cam, rect, screen_pt, 20.0);
+    assert!(
+        hits.iter().any(|&(w, _, _)| w == near_wall),
+        "expected near wall hit, got {hits:?}"
+    );
+    assert!(
+        hits.iter().all(|&(w, _, _)| w != far_wall),
+        "far wall behind near wall must be occluded, got {hits:?}"
+    );
+}

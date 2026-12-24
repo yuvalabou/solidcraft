@@ -168,10 +168,16 @@ impl NestCraftApp {
             .then_some(self.stair.report.as_ref())
             .flatten();
         let split_preview = self.current_split_overlay_preview();
-        let firewall_preview = self.firewall_ui.open.then_some((
-            self.firewall_ui.candidates.as_slice(),
-            self.firewall_ui.hovered_candidate_id,
-        ));
+        let fw_voxel_brush = self.firewall_ui.open
+            && self.firewall_ui.edit_mode != crate::ui_modals::firewall::FirewallEditMode::DeleteWall;
+        let firewall_preview = self.firewall_ui.open.then_some(viewport::FirewallOverlay {
+            candidates: self.firewall_ui.candidates.as_slice(),
+            hovered_candidate_id: self.firewall_ui.hovered_candidate_id,
+            wall_grids: &self.firewall_ui.wall_grids,
+            voxel_brush_mode: fw_voxel_brush,
+            add_mode: self.firewall_ui.hovered_add_mode,
+            hovered_voxels: &self.firewall_ui.hovered_voxels,
+        });
         let col_empty = col.is_none_or(|rep| {
             rep.colliding_ids.is_empty()
                 && rep.overlap_voxels.is_empty()
@@ -181,7 +187,9 @@ impl NestCraftApp {
         });
         let il_empty = il.is_none_or(|rep| rep.trapped_ids.is_empty());
         let st_empty = st.is_none_or(|rep| rep.faces.is_empty());
-        let fw_empty = firewall_preview.is_none_or(|(cands, _)| cands.is_empty());
+        let fw_empty = firewall_preview
+            .as_ref()
+            .is_none_or(|ov| ov.candidates.is_empty() && (!ov.voxel_brush_mode || ov.hovered_voxels.is_empty()));
         let is_empty = col_empty && il_empty && st_empty && split_preview.is_none() && fw_empty;
         if is_empty && !self.collision_overlay_nonempty {
             return;

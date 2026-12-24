@@ -1563,17 +1563,14 @@ pub fn build_measure_studio_scene(
     scene
 }
 
-/// Project a single 3D world-space point into egui viewport coordinates.
-pub fn project_world_to_screen(
-    job: &BuildJob,
+fn project_pt_to_screen(
     cam: &Camera,
     rect: egui::Rect,
+    radius: f64,
     pt: [f32; 3],
 ) -> Option<egui::Pos2> {
     let w = f64::from(rect.width().max(1.0));
     let h = f64::from(rect.height().max(1.0));
-    let [mw, md, mh] = job.machine.size_mm();
-    let radius = f64::from((mw * mw + md * md + mh * mh).sqrt()) * 2.0;
     let (px, py, _) = cam.to_screen(
         [f64::from(pt[0]), f64::from(pt[1]), f64::from(pt[2])].into(),
         w,
@@ -1581,6 +1578,18 @@ pub fn project_world_to_screen(
         radius,
     )?;
     Some(egui::pos2(rect.left() + px as f32, rect.top() + py as f32))
+}
+
+/// Project a single 3D world-space point into egui viewport coordinates.
+pub fn project_world_to_screen(
+    job: &BuildJob,
+    cam: &Camera,
+    rect: egui::Rect,
+    pt: [f32; 3],
+) -> Option<egui::Pos2> {
+    let [mw, md, mh] = job.machine.size_mm();
+    let radius = f64::from((mw * mw + md * md + mh * mh).sqrt()) * 2.0;
+    project_pt_to_screen(cam, rect, radius, pt)
 }
 
 /// Pick the best snapped point on the isolated Measure Studio target instances under `pointer`.
@@ -2888,14 +2897,51 @@ pub fn append_split_preview(scene: &mut GpuScene, preview: &SplitOverlayPreview)
     }
 }
 
-/// Render live 3D preview meshes for candidate Farsoon firewall walls.
-pub fn append_firewall_preview(
+/// Borrowed overlay state for rendering the live Farsoon firewall preview and voxel brush.
+pub struct FirewallOverlay<'a> {
+    /// Current surviving wall candidates.
+    pub candidates: &'a [nestcraft_core::firewall::FirewallCandidate],
+    /// Hovered candidate ID in Delete Wall mode.
+    pub hovered_candidate_id: Option<usize>,
+    /// Retained per-wall voxel grids.
+    pub wall_grids: &'a [Option<nestcraft_core::firewall::FirewallWallGrid>; 4],
+    /// `true` when Erase Voxels or Add Voxels brush mode is active.
+    pub voxel_brush_mode: bool,
+    /// `true` when the active brush action creates voxels (vs erases).
+    pub add_mode: bool,
+    /// Voxels currently under the square brush cursor.
+    pub hovered_voxels: &'a HashSet<(nestcraft_core::firewall::FirewallWall, usize, usize)>,
+}
+
+fn push_voxel_quad(
     scene: &mut GpuScene,
-    candidates: &[nestcraft_core::firewall::FirewallCandidate],
-    hovered_id: Option<usize>,
+    corners: [[f32; 3]; 4],
+    normal: [f32; 3],
+    color: PaletteIndex,
 ) {
-    for cand in candidates {
-        let hovered = hovered_id == Some(cand.id);
+    scene.trans_tri(corners[0], normal, color);
+    scene.trans_tri(corners[1], normal, color);
+    scene.trans_tri(corners[2], normal, color);
+    scene.trans_tri(corners[0], normal, color);
+    scene.trans_tri(corners[2], normal, color);
+    scene.trans_tri(corners[3], normal, color);
+}
+
+fn draw_cell_outline(
+    scene: &mut GpuScene,
+    corners: [[f32; 3]; 4],
+    color: PaletteIndex,
+    width: f32,
+) {
+    for k in 0..4 {
+        scene.lifted_line(corners[k], corners[(k + 1) % 4], color, width, [[0.0; 3]; 2]);
+    }
+}
+
+/// Render live 3D preview meshes for candidate Farsoon firewall walls and optional voxel brush overlay.
+pub fn append_firewall_preview(scene: &mut GpuScene, overlay: &FirewallOverlay<'_>) {
+    for cand in overlay.candidates {
+        let hovered = !overlay.voxel_brush_mode && overlay.hovered_candidate_id == Some(cand.id);
         let fill_col = if hovered {
             scene.color([239, 68, 68, 165])
         } else {
@@ -2943,6 +2989,296 @@ pub fn append_firewall_preview(
             scene.lifted_line(corners[a], corners[b], edge_col, 1.6, [[0.0; 3]; 2]);
         }
     }
+
+    if !overlay.voxel_brush_mode {
+        return;
+    }
+
+    let grid_col = scene.color([255, 255, 255, 115]);
+    for grid in overlay.wall_grids.iter().flatten() {
+        let pt = |t: f32, u: f32, z: f32| -> [f32; 3] {
+            if grid.axis_is_x { [t, u, z] } else { [u, t, z] }
+        };
+        for iz in 0..grid.nz {
+            let z0 = grid.z_min + iz as f32 * grid.dz;
+            let z1 = z0 + grid.dz;
+            for iu in 0..grid.nu {
+                if !grid.is_occupied(iu, iz) {
+                    continue;
+                }
+                let u0 = grid.u_min + iu as f32 * grid.du;
+                let u1 = u0 + grid.du;
+                // Draw each internal voxel boundary once per face (0 = t0, 1 = t1).
+                if iu + 1 < grid.nu && grid.is_occupied(iu + 1, iz) {
+                    for t in [grid.t0, grid.t1] {
+                        scene.lifted_line(pt(t, u1, z0), pt(t, u1, z1), grid_col, 1.0, [[0.0; 3]; 2]);
+                    }
+                }
+                if iz + 1 < grid.nz && grid.is_occupied(iu, iz + 1) {
+                    for t in [grid.t0, grid.t1] {
+                        scene.lifted_line(pt(t, u0, z1), pt(t, u1, z1), grid_col, 1.0, [[0.0; 3]; 2]);
+                    }
+                }
+            }
+        }
+    }
+
+    let (hov_fill, hov_edge) = if overlay.add_mode {
+        (
+            scene.color([34, 197, 94, 150]),
+            scene.color([187, 247, 208, 255]),
+        )
+    } else {
+        (
+            scene.color([239, 68, 68, 190]),
+            scene.color([254, 202, 202, 255]),
+        )
+    };
+    let local_grid_col = scene.color([134, 239, 172, 90]);
+    let blocked_col = scene.color([239, 68, 68, 70]);
+
+    // In Add mode, show a subtle 5x5 local grid patch around hovered cells.
+    if overlay.add_mode && !overlay.hovered_voxels.is_empty() {
+        let mut drawn: HashSet<(nestcraft_core::firewall::FirewallWall, usize, usize)> = HashSet::new();
+        for &(wall, hu, hz) in overlay.hovered_voxels {
+            let Some(grid) = overlay.wall_grids[wall.index()].as_ref() else {
+                continue;
+            };
+            let u_lo = hu.saturating_sub(2);
+            let u_hi = (hu + 2).min(grid.nu.saturating_sub(1));
+            let z_lo = hz.saturating_sub(2);
+            let z_hi = (hz + 2).min(grid.nz.saturating_sub(1));
+            let layer = match wall {
+                nestcraft_core::firewall::FirewallWall::LeftNegX
+                | nestcraft_core::firewall::FirewallWall::FrontNegY => 1,
+                nestcraft_core::firewall::FirewallWall::RightPosX
+                | nestcraft_core::firewall::FirewallWall::BackPosY => 0,
+            };
+            for iz in z_lo..=z_hi {
+                for iu in u_lo..=u_hi {
+                    if !drawn.insert((wall, iu, iz)) {
+                        continue;
+                    }
+                    let corners = grid.cell_face_corners(iu, iz, layer);
+                    let col = if grid.is_blocked(iu, iz) {
+                        blocked_col
+                    } else {
+                        local_grid_col
+                    };
+                    draw_cell_outline(scene, corners, col, 1.0);
+                }
+            }
+        }
+    }
+
+    for &(wall, iu, iz) in overlay.hovered_voxels {
+        let Some(grid) = overlay.wall_grids[wall.index()].as_ref() else {
+            continue;
+        };
+        let n_neg = if grid.axis_is_x { [-1.0, 0.0, 0.0] } else { [0.0, -1.0, 0.0] };
+        let n_pos = if grid.axis_is_x { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let c0 = grid.cell_face_corners(iu, iz, 0);
+        let c1 = grid.cell_face_corners(iu, iz, 1);
+        push_voxel_quad(scene, c0, n_neg, hov_fill);
+        push_voxel_quad(scene, c1, n_pos, hov_fill);
+        draw_cell_outline(scene, c0, hov_edge, 1.6);
+        draw_cell_outline(scene, c1, hov_edge, 1.6);
+    }
+}
+
+fn cell_screen_rect(
+    grid: &nestcraft_core::firewall::FirewallWallGrid,
+    iu: usize,
+    iz: usize,
+    cam: &Camera,
+    rect: egui::Rect,
+    radius: f64,
+) -> Option<egui::Rect> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for layer in 0..2u8 {
+        for corner in grid.cell_face_corners(iu, iz, layer) {
+            let p = project_pt_to_screen(cam, rect, radius, corner)?;
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+    }
+    Some(egui::Rect::from_min_max(
+        egui::pos2(min_x, min_y),
+        egui::pos2(max_x, max_y),
+    ))
+}
+
+fn is_occluded_by_other_wall(
+    wall_grids: &[Option<nestcraft_core::firewall::FirewallWallGrid>; 4],
+    skip_wall: nestcraft_core::firewall::FirewallWall,
+    eye: [f32; 3],
+    target: [f32; 3],
+    tol_mm: f32,
+) -> bool {
+    let d = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
+    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if dist < 1e-4 {
+        return false;
+    }
+    let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
+    let max_t = (dist - tol_mm).max(0.0);
+    for grid in wall_grids.iter().flatten() {
+        if grid.wall == skip_wall {
+            continue;
+        }
+        // Quick skip if wall has no occupied cells.
+        if !grid.occupied.iter().any(|&v| v) {
+            continue;
+        }
+        for iz in 0..grid.nz {
+            for iu in 0..grid.nu {
+                if !grid.is_occupied(iu, iz) {
+                    continue;
+                }
+                if let Some(t) = ray_aabb_intersect(eye, dir, grid.cell_bounds(iu, iz))
+                    && t < max_t
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Pick occupied firewall voxels whose projected screen bounds intersect the square brush cursor,
+/// rejecting voxels occluded by occupied cells on a closer wall.
+pub fn pick_firewall_voxels_in_brush(
+    job: &BuildJob,
+    wall_grids: &[Option<nestcraft_core::firewall::FirewallWallGrid>; 4],
+    cam: &Camera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    brush_size_px: f32,
+) -> Vec<(nestcraft_core::firewall::FirewallWall, usize, usize)> {
+    let [mw, md, mh] = job.machine.size_mm();
+    let radius = f64::from((mw * mw + md * md + mh * mh).sqrt()) * 2.0;
+    let brush_rect = egui::Rect::from_center_size(pointer, egui::vec2(brush_size_px, brush_size_px));
+    let eye = cam.eye().to_f32();
+    let mut hits = Vec::new();
+    for grid in wall_grids.iter().flatten() {
+        if !grid.occupied.iter().any(|&v| v) {
+            continue;
+        }
+        for iz in 0..grid.nz {
+            for iu in 0..grid.nu {
+                if !grid.is_occupied(iu, iz) {
+                    continue;
+                }
+                let Some(cell_rect) = cell_screen_rect(grid, iu, iz, cam, rect, radius) else {
+                    continue;
+                };
+                if !cell_rect.intersects(brush_rect) && !cell_rect.contains(pointer) {
+                    continue;
+                }
+                let center = grid.cell_center(iu, iz);
+                if is_occluded_by_other_wall(wall_grids, grid.wall, eye, center, 2.0) {
+                    continue;
+                }
+                hits.push((grid.wall, iu, iz));
+            }
+        }
+    }
+    hits
+}
+
+/// Pick unoccupied, non-blocked firewall voxels to create with the square brush cursor.
+///
+/// When `target_wall` is `None` (Auto mode), only inward-facing walls (whose inner face points
+/// toward the camera) are considered so invisible near walls never capture the brush.
+pub fn pick_firewall_add_voxels_in_brush(
+    job: &BuildJob,
+    wall_grids: &[Option<nestcraft_core::firewall::FirewallWallGrid>; 4],
+    cam: &Camera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    brush_size_px: f32,
+    target_wall: Option<nestcraft_core::firewall::FirewallWall>,
+) -> Vec<(nestcraft_core::firewall::FirewallWall, usize, usize)> {
+    let Some((ray_origin, ray_dir)) = screen_ray(cam, rect, pointer) else {
+        return Vec::new();
+    };
+    let [mw, md, mh] = job.machine.size_mm();
+    let radius = f64::from((mw * mw + md * md + mh * mh).sqrt()) * 2.0;
+    let brush_rect = egui::Rect::from_center_size(pointer, egui::vec2(brush_size_px, brush_size_px));
+
+    let mut best_wall: Option<(f32, nestcraft_core::firewall::FirewallWall, (usize, usize))> = None;
+    for grid in wall_grids.iter().flatten() {
+        if let Some(forced) = target_wall
+            && grid.wall != forced
+        {
+            continue;
+        }
+        let plane_t = grid.plane_t();
+        let axis = usize::from(!grid.axis_is_x);
+        if target_wall.is_none() {
+            let inward = grid.inward_normal();
+            // Require camera to be on the inside side of the wall plane (looking at its inner face).
+            if (ray_origin[axis] - plane_t) * inward[axis] <= 0.0 {
+                continue;
+            }
+        }
+        let denom = ray_dir[axis];
+        if denom.abs() < 1e-6 {
+            continue;
+        }
+        let t = (plane_t - ray_origin[axis]) / denom;
+        if t <= 0.0 || !t.is_finite() {
+            continue;
+        }
+        let hit_pt = [
+            ray_origin[0] + ray_dir[0] * t,
+            ray_origin[1] + ray_dir[1] * t,
+            ray_origin[2] + ray_dir[2] * t,
+        ];
+        let Some(cell) = grid.point_to_cell(hit_pt) else {
+            continue;
+        };
+        if target_wall.is_none()
+            && is_occluded_by_other_wall(wall_grids, grid.wall, ray_origin, hit_pt, 2.0)
+        {
+            continue;
+        }
+        if best_wall.is_none_or(|(bt, _, _)| t < bt) {
+            best_wall = Some((t, grid.wall, cell));
+        }
+    }
+
+    let Some((_, chosen_wall, hit_cell)) = best_wall else {
+        return Vec::new();
+    };
+    let Some(grid) = wall_grids[chosen_wall.index()].as_ref() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for iz in 0..grid.nz {
+        for iu in 0..grid.nu {
+            if grid.is_occupied(iu, iz) || grid.is_blocked(iu, iz) {
+                continue;
+            }
+            let Some(cell_rect) = cell_screen_rect(grid, iu, iz, cam, rect, radius) else {
+                continue;
+            };
+            if cell_rect.intersects(brush_rect) || cell_rect.contains(pointer) {
+                out.push((chosen_wall, iu, iz));
+            }
+        }
+    }
+    if out.is_empty() && !grid.is_occupied(hit_cell.0, hit_cell.1) && !grid.is_blocked(hit_cell.0, hit_cell.1) {
+        out.push((chosen_wall, hit_cell.0, hit_cell.1));
+    }
+    out
 }
 
 /// Pick the closest firewall preview candidate hit by a screen-space pointer ray.
@@ -2977,7 +3313,7 @@ pub fn build_analysis_highlight_scene(
     interlock_rep: Option<&nestcraft_core::interlock::InterlockReport>,
     stair_rep: Option<&nestcraft_core::stair::StairReport>,
     split_preview: Option<&SplitOverlayPreview>,
-    firewall_preview: Option<(&[nestcraft_core::firewall::FirewallCandidate], Option<usize>)>,
+    firewall_preview: Option<FirewallOverlay<'_>>,
 ) -> GpuScene {
     let mut scene = GpuScene::with_palette(Palette::default());
     if let Some(rep) = stair_rep {
@@ -2992,8 +3328,8 @@ pub fn build_analysis_highlight_scene(
     if let Some(preview) = split_preview {
         append_split_preview(&mut scene, preview);
     }
-    if let Some((candidates, hovered_id)) = firewall_preview {
-        append_firewall_preview(&mut scene, candidates, hovered_id);
+    if let Some(overlay) = firewall_preview {
+        append_firewall_preview(&mut scene, &overlay);
     }
     scene
 }

@@ -127,6 +127,7 @@ fn apply_firewall_candidates_names_parts_and_groups_in_tree() {
     for iid in &res.instance_ids {
         let inst = job.instance(*iid).unwrap();
         assert_eq!(inst.group_id, Some(res.group_id));
+        assert!(inst.transparent, "firewall instances should default to 50% transparency");
         let proto = job.part(inst.part_id).unwrap();
         assert_eq!(proto.name, "firewall");
     }
@@ -146,4 +147,86 @@ fn firewall_wall_mesh_is_watertight_and_merged() {
     assert_eq!(report.shell_count, 1);
     // One merged rectangle per planar face: far fewer triangles than per-cell quads.
     assert!(cand.mesh.indices.len() < 2000);
+}
+
+
+#[test]
+fn erasing_middle_column_splits_wall_without_reexpanding() {
+    let mut job = BuildJob::new(MachineProfile::FarsoonHT403P);
+    let mesh = Arc::new(box_mesh(20.0, 20.0, 20.0).unwrap());
+    let pid = job.add_part("edge_part", mesh);
+    job.add_instance(pid, tf_xyz(-185.0, 0.0, 10.0)).unwrap();
+
+    let mut preview = generate_firewall_preview(&job, &FirewallConfig::default()).unwrap();
+    let grid = preview.wall_grids[FirewallWall::LeftNegX.index()]
+        .as_mut()
+        .expect("left wall grid populated");
+    let orig_count = grid.occupied_count();
+    assert!(orig_count > 0);
+
+    let occ_u: Vec<usize> = {
+        let mut us: Vec<usize> = (0..grid.nu)
+            .filter(|&iu| (0..grid.nz).any(|iz| grid.is_occupied(iu, iz)))
+            .collect();
+        us.sort_unstable();
+        us
+    };
+    assert!(occ_u.len() >= 3);
+    let mid_u = occ_u[occ_u.len() / 2];
+
+    let mut erased = 0usize;
+    for iz in 0..grid.nz {
+        if grid.set_occupied(mid_u, iz, false) {
+            erased += 1;
+        }
+    }
+    assert!(erased > 0);
+
+    let mut next_id = 1usize;
+    let split = rebuild_wall_candidates(grid, &mut next_id).unwrap();
+    assert_eq!(split.len(), 2, "erasing middle column should split into 2 segments");
+    let total_cells: usize = split.iter().map(|c| c.cells.len()).sum();
+    assert_eq!(total_cells, orig_count - erased);
+    for cand in &split {
+        let rep = crate::manifold::analyze_mesh(&cand.mesh);
+        assert!(rep.is_watertight_manifold(), "{rep:?}");
+        assert_eq!(rep.shell_count, 1);
+        // Must NOT have re-expanded to >= 50 mm wide.
+        let dy = cand.bounds[1][1] - cand.bounds[0][1];
+        assert!(dy < 49.9, "split piece should not re-expand, got width {dy}");
+    }
+}
+
+#[test]
+fn adding_voxels_works_on_empty_wall_and_respects_no_build_zone() {
+    let mut job = BuildJob::new(MachineProfile::FarsoonHT403P);
+    // Block the Left (-X) wall with a NoBuildZone; leave Right (+X) open.
+    let nbz_mesh = Arc::new(box_mesh(40.0, 420.0, 460.0).unwrap());
+    let mut nbz = NoBuildZone::new("left_keepout", nbz_mesh);
+    nbz.position = [-195.0, 0.0, 0.0];
+    job.no_build_zone = Some(nbz);
+
+    let mut preview = generate_firewall_preview(&job, &FirewallConfig::default()).unwrap();
+    assert!(preview.candidates.is_empty());
+
+    let left = preview.wall_grids[FirewallWall::LeftNegX.index()]
+        .as_mut()
+        .expect("left grid initialized even when empty");
+    assert!(left.is_blocked(0, 0));
+    assert!(!left.set_occupied(0, 0, true), "blocked cell must refuse creation");
+    assert!(!left.is_occupied(0, 0));
+
+    let right = preview.wall_grids[FirewallWall::RightPosX.index()]
+        .as_mut()
+        .expect("right grid initialized even when empty");
+    assert!(right.set_occupied(5, 5, true));
+    assert!(right.set_occupied(5, 6, true));
+
+    let mut next_id = 1usize;
+    let built = rebuild_wall_candidates(right, &mut next_id).unwrap();
+    assert_eq!(built.len(), 1);
+    assert_eq!(built[0].cells.len(), 2);
+    let rep = crate::manifold::analyze_mesh(&built[0].mesh);
+    assert!(rep.is_watertight_manifold(), "{rep:?}");
+    assert_eq!(rep.shell_count, 1);
 }

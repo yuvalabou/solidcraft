@@ -99,6 +99,160 @@ impl Default for FirewallConfig {
     }
 }
 
+/// Per-wall 2D `(U, Z)` voxel grid retained for interactive voxel-level preview editing.
+#[derive(Debug, Clone)]
+pub struct FirewallWallGrid {
+    /// Which chamber edge this grid belongs to.
+    pub wall: FirewallWall,
+    /// Number of cells along the wall edge (`U`).
+    pub nu: usize,
+    /// Number of cells along vertical axis (`Z`).
+    pub nz: usize,
+    /// Lower coordinate along `U` (mm).
+    pub u_min: f32,
+    /// Cell width along `U` (mm).
+    pub du: f32,
+    /// Lower coordinate along `Z` (mm).
+    pub z_min: f32,
+    /// Cell height along `Z` (mm).
+    pub dz: f32,
+    /// Lower wall-thickness coordinate (mm).
+    pub t0: f32,
+    /// Upper wall-thickness coordinate (mm).
+    pub t1: f32,
+    /// `true` for `-X`/`+X` walls (thickness along X, edge along Y); `false` for `-Y`/`+Y` walls.
+    pub axis_is_x: bool,
+    /// Currently occupied voxels (`len == nu * nz`, indexed `iz * nu + iu`).
+    pub occupied: Vec<bool>,
+    /// Cells excluded by an active [`NoBuildZone`](crate::model::NoBuildZone) (`len == nu * nz`).
+    pub blocked: Vec<bool>,
+}
+
+impl FirewallWallGrid {
+    #[inline]
+    fn idx(&self, iu: usize, iz: usize) -> Option<usize> {
+        if iu < self.nu && iz < self.nz {
+            Some(iz * self.nu + iu)
+        } else {
+            None
+        }
+    }
+
+    /// Return `true` if cell `(iu, iz)` is currently occupied.
+    pub fn is_occupied(&self, iu: usize, iz: usize) -> bool {
+        self.idx(iu, iz)
+            .and_then(|i| self.occupied.get(i).copied())
+            .unwrap_or(false)
+    }
+
+    /// Return `true` if cell `(iu, iz)` is excluded by a `NoBuildZone`.
+    pub fn is_blocked(&self, iu: usize, iz: usize) -> bool {
+        self.idx(iu, iz)
+            .and_then(|i| self.blocked.get(i).copied())
+            .unwrap_or(false)
+    }
+
+    /// Set occupancy of cell `(iu, iz)`. Setting `true` on a `blocked` cell is refused.
+    /// Returns `true` only when the cell's occupancy actually changed.
+    pub fn set_occupied(&mut self, iu: usize, iz: usize, occ: bool) -> bool {
+        let Some(i) = self.idx(iu, iz) else {
+            return false;
+        };
+        if occ && self.blocked.get(i).copied().unwrap_or(false) {
+            return false;
+        }
+        let Some(slot) = self.occupied.get_mut(i) else {
+            return false;
+        };
+        if *slot == occ {
+            return false;
+        }
+        *slot = occ;
+        true
+    }
+
+    /// Total number of currently occupied voxel cells on this wall.
+    pub fn occupied_count(&self) -> usize {
+        self.occupied.iter().filter(|&&v| v).count()
+    }
+
+    /// Upper coordinate along `U` (mm).
+    pub fn u_max(&self) -> f32 {
+        self.u_min + self.nu as f32 * self.du
+    }
+
+    /// Upper coordinate along `Z` (mm).
+    pub fn z_max(&self) -> f32 {
+        self.z_min + self.nz as f32 * self.dz
+    }
+
+    /// Mid-plane coordinate along the wall's thickness axis (mm).
+    pub fn plane_t(&self) -> f32 {
+        0.5 * (self.t0 + self.t1)
+    }
+
+    /// Unit normal pointing inward toward the center of the build chamber.
+    pub fn inward_normal(&self) -> [f32; 3] {
+        match self.wall {
+            FirewallWall::LeftNegX => [1.0, 0.0, 0.0],
+            FirewallWall::RightPosX => [-1.0, 0.0, 0.0],
+            FirewallWall::FrontNegY => [0.0, 1.0, 0.0],
+            FirewallWall::BackPosY => [0.0, -1.0, 0.0],
+        }
+    }
+
+    /// World-space bounding box of voxel `(iu, iz)`.
+    pub fn cell_bounds(&self, iu: usize, iz: usize) -> Aabb {
+        let u0 = self.u_min + iu as f32 * self.du;
+        let u1 = u0 + self.du;
+        let z0 = self.z_min + iz as f32 * self.dz;
+        let z1 = z0 + self.dz;
+        if self.axis_is_x {
+            [[self.t0, u0, z0], [self.t1, u1, z1]]
+        } else {
+            [[u0, self.t0, z0], [u1, self.t1, z1]]
+        }
+    }
+
+    /// World-space center point of voxel `(iu, iz)`.
+    pub fn cell_center(&self, iu: usize, iz: usize) -> [f32; 3] {
+        let [bmin, bmax] = self.cell_bounds(iu, iz);
+        [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ]
+    }
+
+    /// World-space corners (CCW in `(u, z)`) of voxel `(iu, iz)` on face `layer` (`0 = t0`, `1 = t1`).
+    pub fn cell_face_corners(&self, iu: usize, iz: usize, layer: u8) -> [[f32; 3]; 4] {
+        let t = if layer == 0 { self.t0 } else { self.t1 };
+        let u0 = self.u_min + iu as f32 * self.du;
+        let u1 = u0 + self.du;
+        let z0 = self.z_min + iz as f32 * self.dz;
+        let z1 = z0 + self.dz;
+        if self.axis_is_x {
+            [[t, u0, z0], [t, u1, z0], [t, u1, z1], [t, u0, z1]]
+        } else {
+            [[u0, t, z0], [u1, t, z0], [u1, t, z1], [u0, t, z1]]
+        }
+    }
+
+    /// Convert a world-space point on this wall plane to `(iu, iz)` if within wall bounds.
+    pub fn point_to_cell(&self, pt: [f32; 3]) -> Option<(usize, usize)> {
+        let u = if self.axis_is_x { pt[1] } else { pt[0] };
+        let z = pt[2];
+        let u_max = self.u_max();
+        let z_max = self.z_max();
+        if self.nu == 0 || self.nz == 0 || u < self.u_min || u > u_max || z < self.z_min || z > z_max {
+            return None;
+        }
+        let iu = (((u - self.u_min) / self.du).floor() as isize).clamp(0, self.nu as isize - 1) as usize;
+        let iz = (((z - self.z_min) / self.dz).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
+        Some((iu, iz))
+    }
+}
+
 /// A single generated firewall wall candidate for live 3D preview and optional deletion.
 #[derive(Debug, Clone)]
 pub struct FirewallCandidate {
@@ -114,6 +268,8 @@ pub struct FirewallCandidate {
     pub bounds: Aabb,
     /// Wall face area (`width × height`) in `mm²` (from occupied voxel cells).
     pub area_mm2: f64,
+    /// Occupied `(iu, iz)` voxel coordinates belonging to this connected segment.
+    pub cells: Vec<(usize, usize)>,
 }
 
 /// Result of generating firewall preview candidates for a build job.
@@ -121,6 +277,8 @@ pub struct FirewallCandidate {
 pub struct FirewallPreview {
     /// Generated firewall wall candidates across all four chamber edges.
     pub candidates: Vec<FirewallCandidate>,
+    /// Retained per-wall voxel grids (indexed by [`FirewallWall::index`]) for brush editing.
+    pub wall_grids: [Option<FirewallWallGrid>; 4],
 }
 
 /// Result of committing surviving firewall candidates into a [`BuildJob`].
@@ -175,10 +333,6 @@ pub fn generate_firewall_preview(job: &BuildJob, cfg: &FirewallConfig) -> Result
         visible_parts.push((inst, proto, wb));
     }
 
-    if visible_parts.is_empty() {
-        return Ok(FirewallPreview::default());
-    }
-
     // Precompute active NoBuildZone world triangles and local BVH for exclusion.
     let nbz_data = job.no_build_zone.as_ref().filter(|z| z.enabled).map(|zone| {
         let tf = zone.transform();
@@ -205,6 +359,7 @@ pub fn generate_firewall_preview(job: &BuildJob, cfg: &FirewallConfig) -> Result
     });
 
     let mut candidates = Vec::new();
+    let mut wall_grids: [Option<FirewallWallGrid>; 4] = [None, None, None, None];
     let mut next_id = 1usize;
 
     let max_out_dist = (margin - thickness).max(0.0);
@@ -360,74 +515,106 @@ pub fn generate_firewall_preview(job: &BuildJob, cfg: &FirewallConfig) -> Result
             }
         }
 
-        if !grid.iter().any(|&v| v) {
-            continue;
-        }
+        let mut occupied = vec![false; nu * nz];
 
-        // Enforce minimum width (along U) and minimum height (along Z) per connected component.
-        let min_cells_u = ((min_width / du).ceil() as usize).clamp(1, nu);
-        let min_cells_z = ((min_height / dz).ceil() as usize).clamp(1, nz);
+        if grid.iter().any(|&v| v) {
+            // Enforce minimum width (along U) and minimum height (along Z) per connected component.
+            let min_cells_u = ((min_width / du).ceil() as usize).clamp(1, nu);
+            let min_cells_z = ((min_height / dz).ceil() as usize).clamp(1, nz);
 
-        let components = connected_components(&grid, nu, nz);
-        let mut expanded_grid = vec![false; nu * nz];
-        for comp in components {
-            let (mut iu0, mut iu1, mut iz0, mut iz1) = (nu, 0usize, nz, 0usize);
-            for &(iu, iz) in &comp {
-                expanded_grid[iz * nu + iu] = true;
-                iu0 = iu0.min(iu);
-                iu1 = iu1.max(iu);
-                iz0 = iz0.min(iz);
-                iz1 = iz1.max(iz);
-            }
+            let components = connected_components(&grid, nu, nz);
+            for comp in components {
+                let (mut iu0, mut iu1, mut iz0, mut iz1) = (nu, 0usize, nz, 0usize);
+                for &(iu, iz) in &comp {
+                    occupied[iz * nu + iu] = true;
+                    iu0 = iu0.min(iu);
+                    iu1 = iu1.max(iu);
+                    iz0 = iz0.min(iz);
+                    iz1 = iz1.max(iz);
+                }
 
-            (iu0, iu1) = expand_cell_range(iu0, iu1, min_cells_u, nu);
-            (iz0, iz1) = expand_cell_range(iz0, iz1, min_cells_z, nz);
+                (iu0, iu1) = expand_cell_range(iu0, iu1, min_cells_u, nu);
+                (iz0, iz1) = expand_cell_range(iz0, iz1, min_cells_z, nz);
 
-            // Fill any new cells needed to guarantee the bounding rectangle reaches min_width × min_height
-            // while preserving the stepped silhouette where parts are taller/wider and respecting NoBuildZone.
-            for iz in iz0..=iz1 {
-                for iu in iu0..=iu1 {
-                    if !blocked[iz * nu + iu] {
-                        expanded_grid[iz * nu + iu] = true;
+                // Fill any new cells needed to guarantee the bounding rectangle reaches min_width × min_height
+                // while preserving the stepped silhouette where parts are taller/wider and respecting NoBuildZone.
+                for iz in iz0..=iz1 {
+                    for iu in iu0..=iu1 {
+                        if !blocked[iz * nu + iu] {
+                            occupied[iz * nu + iu] = true;
+                        }
                     }
                 }
             }
         }
 
-        // Re-extract connected components after expansion so touching walls merge cleanly.
-        let merged_components = connected_components(&expanded_grid, nu, nz);
-        for comp in merged_components {
-            let mut local_grid = vec![false; nu * nz];
-            for &(iu, iz) in &comp {
-                local_grid[iz * nu + iu] = true;
-            }
-            let mesh = build_wall_mesh_from_grid(
-                &local_grid,
-                nu,
-                nz,
-                u_min,
-                du,
-                bed_min_z,
-                dz,
-                t0,
-                t1,
-                axis_is_x,
-            )?;
-            let bounds = mesh.bounds;
-            let area_mm2 = comp.len() as f64 * f64::from(du) * f64::from(dz);
-            candidates.push(FirewallCandidate {
-                id: next_id,
-                wall,
-                name: "firewall".to_owned(),
-                mesh: Arc::new(mesh),
-                bounds,
-                area_mm2,
-            });
-            next_id += 1;
-        }
+        let wall_grid = FirewallWallGrid {
+            wall,
+            nu,
+            nz,
+            u_min,
+            du,
+            z_min: bed_min_z,
+            dz,
+            t0,
+            t1,
+            axis_is_x,
+            occupied,
+            blocked,
+        };
+        let wall_cands = rebuild_wall_candidates(&wall_grid, &mut next_id)?;
+        candidates.extend(wall_cands);
+        wall_grids[wall.index()] = Some(wall_grid);
     }
 
-    Ok(FirewallPreview { candidates })
+    Ok(FirewallPreview {
+        candidates,
+        wall_grids,
+    })
+}
+
+/// Rebuild watertight connected-component [`FirewallCandidate`]s from `grid`
+/// without re-expanding segments to the minimum wall size.
+pub fn rebuild_wall_candidates(
+    grid: &FirewallWallGrid,
+    next_id: &mut usize,
+) -> Result<Vec<FirewallCandidate>> {
+    let mut out = Vec::new();
+    if grid.nu == 0 || grid.nz == 0 || !grid.occupied.iter().any(|&v| v) {
+        return Ok(out);
+    }
+    let merged_components = connected_components(&grid.occupied, grid.nu, grid.nz);
+    for comp in merged_components {
+        let mut local_grid = vec![false; grid.nu * grid.nz];
+        for &(iu, iz) in &comp {
+            local_grid[iz * grid.nu + iu] = true;
+        }
+        let mesh = build_wall_mesh_from_grid(
+            &local_grid,
+            grid.nu,
+            grid.nz,
+            grid.u_min,
+            grid.du,
+            grid.z_min,
+            grid.dz,
+            grid.t0,
+            grid.t1,
+            grid.axis_is_x,
+        )?;
+        let bounds = mesh.bounds;
+        let area_mm2 = comp.len() as f64 * f64::from(grid.du) * f64::from(grid.dz);
+        out.push(FirewallCandidate {
+            id: *next_id,
+            wall: grid.wall,
+            name: "firewall".to_owned(),
+            mesh: Arc::new(mesh),
+            bounds,
+            area_mm2,
+            cells: comp,
+        });
+        *next_id += 1;
+    }
+    Ok(out)
 }
 
 /// Commit surviving firewall `candidates` into `job`, named `"firewall"` and grouped under `group_name`.
@@ -462,6 +649,7 @@ pub fn apply_firewall_candidates(
         let pid = job.add_part(part_name, cand.mesh.clone());
         let iid = job.add_instance(pid, IDENTITY_TRANSFORM)?;
         job.set_instance_group(iid, Some(group_id));
+        job.set_instance_transparent(iid, true);
         part_ids.push(pid);
         instance_ids.push(iid);
     }

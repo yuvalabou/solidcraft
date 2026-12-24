@@ -182,8 +182,15 @@ impl NestCraftApp {
             }
 
             let editing_locked = self.is_nest3d_running();
+            let firewall_brush = self.firewall_ui.open
+                && self.firewall_ui.edit_mode != crate::ui_modals::firewall::FirewallEditMode::DeleteWall;
+            let firewall_flip = ui.input(|i| i.modifiers.command || i.modifiers.alt);
+            let firewall_add = firewall_brush
+                && ((self.firewall_ui.edit_mode == crate::ui_modals::firewall::FirewallEditMode::AddVoxels)
+                    ^ firewall_flip);
             if !editing_locked
                 && !isolated_view
+                && !firewall_brush
                 && !over_compass
                 && !over_view_bar
                 && self.compass_drag.at.is_none()
@@ -688,7 +695,117 @@ impl NestCraftApp {
                     self.collision_overlay_nonempty = true;
                     self.rebuild_analysis_overlay();
                 }
+            } else if firewall_brush
+                && !over_compass
+                && !over_view_bar
+                && self.compass_drag.at.is_none()
+            {
+                if resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
+                let mut picked_at_hover: Option<(egui::Pos2, Vec<_>)> = None;
+                if let Some(pos) = resp.hover_pos() {
+                    let brush_rect = egui::Rect::from_center_size(
+                        pos,
+                        egui::vec2(self.firewall_ui.brush_size_px, self.firewall_ui.brush_size_px),
+                    );
+                    let stroke_col = if firewall_add {
+                        egui::Color32::from_rgb(34, 197, 94)
+                    } else {
+                        egui::Color32::from_rgb(239, 68, 68)
+                    };
+                    ui.painter().rect_stroke(
+                        brush_rect,
+                        0.0,
+                        egui::Stroke::new(1.5, stroke_col),
+                        egui::StrokeKind::Inside,
+                    );
+                    let target_wall = self
+                        .firewall_ui
+                        .active_add_stroke_wall
+                        .or(self.firewall_ui.add_target_wall);
+                    let hits = if firewall_add {
+                        viewport::pick_firewall_add_voxels_in_brush(
+                            &self.job,
+                            &self.firewall_ui.wall_grids,
+                            &self.camera,
+                            rect,
+                            pos,
+                            self.firewall_ui.brush_size_px,
+                            target_wall,
+                        )
+                    } else {
+                        viewport::pick_firewall_voxels_in_brush(
+                            &self.job,
+                            &self.firewall_ui.wall_grids,
+                            &self.camera,
+                            rect,
+                            pos,
+                            self.firewall_ui.brush_size_px,
+                        )
+                    };
+                    let new_hovered: std::collections::HashSet<_> = hits.iter().copied().collect();
+                    if new_hovered != self.firewall_ui.hovered_voxels
+                        || self.firewall_ui.hovered_add_mode != firewall_add
+                    {
+                        self.firewall_ui.hovered_voxels = new_hovered;
+                        self.firewall_ui.hovered_add_mode = firewall_add;
+                        self.rebuild_analysis_overlay();
+                    }
+                    picked_at_hover = Some((pos, hits));
+                } else if !self.firewall_ui.hovered_voxels.is_empty() {
+                    self.firewall_ui.hovered_voxels.clear();
+                    self.rebuild_analysis_overlay();
+                }
+
+                let dragging = resp.dragged_by(egui::PointerButton::Primary);
+                let clicked = resp.clicked_by(egui::PointerButton::Primary);
+                if (dragging || clicked)
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    let hits = match picked_at_hover {
+                        Some((hp, h)) if hp == pos => h,
+                        _ => {
+                            let target_wall = self
+                                .firewall_ui
+                                .active_add_stroke_wall
+                                .or(self.firewall_ui.add_target_wall);
+                            if firewall_add {
+                                viewport::pick_firewall_add_voxels_in_brush(
+                                    &self.job,
+                                    &self.firewall_ui.wall_grids,
+                                    &self.camera,
+                                    rect,
+                                    pos,
+                                    self.firewall_ui.brush_size_px,
+                                    target_wall,
+                                )
+                            } else {
+                                viewport::pick_firewall_voxels_in_brush(
+                                    &self.job,
+                                    &self.firewall_ui.wall_grids,
+                                    &self.camera,
+                                    rect,
+                                    pos,
+                                    self.firewall_ui.brush_size_px,
+                                )
+                            }
+                        }
+                    };
+                    if firewall_add && self.firewall_ui.active_add_stroke_wall.is_none() {
+                        self.firewall_ui.active_add_stroke_wall = hits.first().map(|&(w, _, _)| w);
+                    }
+                    self.apply_firewall_voxel_brush(&hits, firewall_add);
+                }
+                if resp.drag_stopped_by(egui::PointerButton::Primary)
+                    || (clicked && !dragging)
+                    || ui.input(|i| i.pointer.primary_released())
+                {
+                    self.commit_firewall_brush_stroke();
+                    self.firewall_ui.active_add_stroke_wall = None;
+                }
             } else if self.firewall_ui.open
+                && !firewall_brush
                 && !self.firewall_ui.candidates.is_empty()
                 && let Some(pos) = resp.hover_pos()
                 && !over_compass
@@ -837,7 +954,7 @@ impl NestCraftApp {
                     ) {
                         self.on_move_face_click(tri_idx, wp, shift, ctrl);
                     }
-                } else if self.firewall_ui.open {
+                } else if self.firewall_ui.open && !firewall_brush {
                     if let Some(cand_id) = viewport::pick_firewall_candidate(
                         &self.firewall_ui.candidates,
                         &self.camera,
@@ -846,6 +963,8 @@ impl NestCraftApp {
                     ) {
                         self.delete_firewall_candidate(cand_id);
                     }
+                } else if firewall_brush {
+                    // Handled by the square voxel brush interaction block above.
                 } else if isolated_view {
                     // Isolated viewport (Part Repair / Label Studio): ignore build-chamber part selection clicks.
                 } else if let Some(target_id) = self.align_face_target {
