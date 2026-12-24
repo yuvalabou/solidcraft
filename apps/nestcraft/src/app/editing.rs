@@ -92,6 +92,42 @@ impl NestCraftApp {
         );
     }
 
+    pub(crate) fn open_rename_part_dialog(&mut self, part_id: PartId) {
+        let Some(proto) = self.job.part(part_id) else {
+            return;
+        };
+        self.rename_part_dlg.part_id = Some(part_id);
+        self.rename_part_dlg.name = proto.name.clone();
+        self.rename_part_dlg.request_focus = true;
+        self.rename_part_dlg.open = true;
+    }
+
+    pub(crate) fn apply_rename_part(&mut self, part_id: PartId, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            self.status = "Part name cannot be empty".to_owned();
+            return false;
+        }
+        let Some(old_name) = self.job.part(part_id).map(|p| p.name.clone()) else {
+            return false;
+        };
+        if old_name == trimmed {
+            return true;
+        }
+        self.push_undo();
+        if self.job.rename_part(part_id, trimmed) {
+            self.mark_dirty();
+            if self.report_dialog_open {
+                self.regenerate_report_preview();
+            }
+            self.status = format!("Renamed '{old_name}' to '{trimmed}'");
+            true
+        } else {
+            self.undo_stack.pop();
+            false
+        }
+    }
+
     pub(crate) fn split_part_shells(&mut self, part_id: PartId) {
         let Some(proto) = self.job.part(part_id).cloned() else {
             return;

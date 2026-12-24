@@ -60,6 +60,7 @@ pub(crate) enum InstanceContextAction {
     ToggleHidden(InstanceId, bool),
     ToggleTransparent(InstanceId, bool),
     ToggleLock(InstanceId, bool),
+    RenamePart(PartId),
     SetColor(InstanceId, Option<[u8; 3]>),
     PickColor(InstanceId),
     SelectAllInstances(PartId),
@@ -119,6 +120,9 @@ pub(crate) fn draw_shared_instance_context_menu(
         }
         if ui.button(if info.locked { "Unlock (L)" } else { "Lock (L)" }).clicked() {
             emit(ui, InstanceContextAction::ToggleLock(info.id, !info.locked));
+        }
+        if ui.button("Rename Part... (F2)").clicked() {
+            emit(ui, InstanceContextAction::RenamePart(info.part_id));
         }
 
         ui.separator();
@@ -312,7 +316,7 @@ impl NestCraftApp {
     }
 
     pub(crate) fn draw_parts_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
-        // Pre-populate manifold reports (budgeted) and tiny 20x20 thumbnails so the render pass reads them cleanly.
+        // Pre-populate manifold reports (budgeted) and part thumbnails so the render pass reads them cleanly.
         self.ensure_manifold_reports(ctx);
         self.ensure_part_thumbnails(ctx);
 
@@ -529,6 +533,9 @@ impl NestCraftApp {
                     }
                 }
             }
+            InstanceContextAction::RenamePart(pid) => {
+                self.open_rename_part_dialog(pid);
+            }
             InstanceContextAction::SetColor(id, color) => {
                 self.ensure_instance_selected(id);
                 self.set_selected_color(color);
@@ -728,6 +735,91 @@ impl NestCraftApp {
                 }
                 TreeAction::SelectGroup(gid) => {
                     self.select_group_instances(gid);
+                }
+                TreeAction::TogglePartHidden(pid, hidden) => {
+                    let ids: Vec<InstanceId> = self
+                        .job
+                        .instances
+                        .iter()
+                        .filter(|i| i.part_id == pid && i.group_id.is_none())
+                        .map(|i| i.id)
+                        .collect();
+                    if !ids.is_empty() {
+                        self.push_undo();
+                        let mut changed = 0usize;
+                        for id in ids {
+                            if self.job.set_instance_hidden(id, hidden) {
+                                changed += 1;
+                            }
+                        }
+                        if changed > 0 {
+                            self.mark_dirty();
+                            self.status = if hidden {
+                                format!("Hidden {changed} instance(s)")
+                            } else {
+                                format!("Shown {changed} instance(s)")
+                            };
+                        } else {
+                            self.undo_stack.pop();
+                        }
+                    }
+                }
+                TreeAction::TogglePartLocked(pid, locked) => {
+                    let mut changed = 0usize;
+                    let any_change = self
+                        .job
+                        .instances
+                        .iter()
+                        .any(|i| i.part_id == pid && i.group_id.is_none() && i.locked != locked);
+                    if any_change {
+                        self.push_undo();
+                        for inst in &mut self.job.instances {
+                            if inst.part_id == pid && inst.group_id.is_none() && inst.locked != locked
+                            {
+                                inst.locked = locked;
+                                changed += 1;
+                            }
+                        }
+                        self.mark_dirty();
+                        self.status = if locked {
+                            format!("Locked {changed} instance(s)")
+                        } else {
+                            format!("Unlocked {changed} instance(s)")
+                        };
+                    }
+                }
+                TreeAction::DeletePartInstances(pid) => {
+                    let ids: Vec<InstanceId> = self
+                        .job
+                        .instances
+                        .iter()
+                        .filter(|i| i.part_id == pid && i.group_id.is_none())
+                        .map(|i| i.id)
+                        .collect();
+                    if !ids.is_empty() {
+                        self.push_undo();
+                        let mut removed = 0usize;
+                        for id in ids {
+                            if self.job.remove_instance(id) {
+                                self.euler_edit.remove(&id);
+                                self.selected_set.remove(&id);
+                                if self.selected == Some(id) {
+                                    self.selected = None;
+                                }
+                                removed += 1;
+                            }
+                        }
+                        if self.selected.is_none() {
+                            self.selected = self.selected_set.iter().copied().next();
+                        }
+                        if removed > 0 {
+                            self.purge_unused_part_caches();
+                            self.mark_dirty();
+                            self.status = format!("Deleted {removed} instance(s)");
+                        } else {
+                            self.undo_stack.pop();
+                        }
+                    }
                 }
             }
         }

@@ -414,7 +414,7 @@ pub(crate) fn show_color_submenu(ui: &mut egui::Ui) -> Option<ColorMenuChoice> {
     choice
 }
 
-pub(crate) const THUMB_PX: usize = 20;
+pub(crate) const THUMB_PX: usize = 48;
 
 pub(crate) fn render_part_thumbnail(mesh: &TriMesh) -> egui::ColorImage {
     let mut rgba = vec![0_u8; THUMB_PX * THUMB_PX * 4];
@@ -441,7 +441,7 @@ pub(crate) fn render_part_thumbnail(mesh: &TriMesh) -> egui::ColorImage {
         max_v = max_v.max(v);
     }
     let span = (max_u - min_u).max(max_v - min_v).max(1e-4);
-    let pad = 1.5_f32;
+    let pad = (THUMB_PX as f32 * 0.06).max(1.5);
     let usable = THUMB_PX as f32 - 2.0 * pad;
     let scale = usable / span;
     let cx = (min_u + max_u) * 0.5;

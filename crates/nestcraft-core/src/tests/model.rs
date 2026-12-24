@@ -575,3 +575,14 @@ fn euler_deg_gimbal_lock_and_scale_preserves_quoting_and_grid_cap() {
     assert!(new_proto.quoting.amt_blast);
     assert_eq!(new_proto.default_constraint, RotationConstraint::ZOnly);
 }
+
+#[test]
+fn rename_part_trims_and_rejects_empty_or_unchanged() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Bracket", unit_cube());
+    assert!(!job.rename_part(pid, "   "));
+    assert!(!job.rename_part(pid, "Bracket"));
+    assert!(!job.rename_part(PartId(999), "Ghost"));
+    assert!(job.rename_part(pid, "  Housing Rev B  "));
+    assert_eq!(job.part(pid).unwrap().name, "Housing Rev B");
+}

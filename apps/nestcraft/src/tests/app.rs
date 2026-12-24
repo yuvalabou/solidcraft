@@ -1195,7 +1195,7 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     }
 
     #[test]
-    fn render_part_thumbnail_produces_shaded_20x20_image() {
+    fn render_part_thumbnail_produces_shaded_image() {
         let mesh = create_sample_bracket_mesh(0).expect("sample mesh");
         let img = render_part_thumbnail(&mesh);
         assert_eq!(img.resolution(), [THUMB_PX, THUMB_PX]);
@@ -2779,6 +2779,30 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert!(app.selected_set.contains(&app.job.instances[0].id));
         assert!(app.selected_set.contains(&app.job.instances[1].id));
         assert!(!app.selected_set.contains(&app.job.instances[2].id));
+    }
+
+    #[test]
+    fn rename_part_context_action_updates_name_and_supports_undo() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let pid = app.job.instances[0].part_id;
+        let orig = app.job.part(pid).expect("proto").name.clone();
+
+        app.apply_instance_context_action(
+            crate::ui_parts_panel::InstanceContextAction::RenamePart(pid),
+        );
+        assert!(app.rename_part_dlg.open);
+        assert_eq!(app.rename_part_dlg.part_id, Some(pid));
+        assert_eq!(app.rename_part_dlg.name, orig);
+        assert!(app.any_blocking_modal_open());
+
+        assert!(!app.apply_rename_part(pid, "   "));
+        assert_eq!(app.job.part(pid).expect("proto").name, orig);
+
+        assert!(app.apply_rename_part(pid, "  Renamed Bracket  "));
+        assert_eq!(app.job.part(pid).expect("proto").name, "Renamed Bracket");
+        assert!(app.undo());
+        assert_eq!(app.job.part(pid).expect("proto").name, orig);
     }
 
     #[test]

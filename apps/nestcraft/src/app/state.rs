@@ -457,6 +457,14 @@ impl Default for SinterboxDialogState {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RenamePartDialogState {
+    pub(crate) open: bool,
+    pub(crate) part_id: Option<PartId>,
+    pub(crate) name: String,
+    pub(crate) request_focus: bool,
+}
+
 pub(crate) struct ColorPickerState {
     pub(crate) open: bool,
     pub(crate) rgb: [u8; 3],

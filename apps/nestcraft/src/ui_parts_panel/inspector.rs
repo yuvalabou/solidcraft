@@ -138,6 +138,34 @@ impl NestCraftApp {
             let above_floor = metrics.above_floor;
             let in_nbz = metrics.in_nbz;
 
+            if let Some((part_id, part_name)) = self
+                .job
+                .instance(sel_id)
+                .and_then(|i| self.job.part(i.part_id).map(|p| (p.id, p.name.clone())))
+            {
+                let mut open_rename = false;
+                row(ui, "Name", |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if button(ui, "Rename", Button::Small)
+                            .backing_on_hover_text("Rename this part (F2)")
+                            .clicked()
+                        {
+                            open_rename = true;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&part_name).strong())
+                                    .truncate(),
+                            )
+                            .backing_on_hover_text(&part_name);
+                        });
+                    });
+                });
+                if open_rename {
+                    self.open_rename_part_dialog(part_id);
+                }
+            }
+
             if let Some(dims) = metrics.dims {
                 value_row(
                     ui,

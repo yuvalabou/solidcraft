@@ -68,6 +68,86 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn draw_rename_part_modal(&mut self, ctx: &egui::Context) {
+        if !self.rename_part_dlg.open {
+            return;
+        }
+        let Some(part_id) = self.rename_part_dlg.part_id else {
+            self.rename_part_dlg.open = false;
+            return;
+        };
+        if self.job.part(part_id).is_none() {
+            self.rename_part_dlg.open = false;
+            self.rename_part_dlg.part_id = None;
+            return;
+        }
+        let shared_count = self
+            .job
+            .instances
+            .iter()
+            .filter(|i| i.part_id == part_id)
+            .count();
+
+        let mut open = self.rename_part_dlg.open;
+        let mut apply = false;
+        let mut cancel = false;
+        let can_apply = !self.rename_part_dlg.name.trim().is_empty();
+
+        super::centered_modal_window(ctx, "Rename Part", &mut open).show(ctx, |ui| {
+            let resp = row(ui, "Part Name", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rename_part_dlg.name)
+                        .desired_width(240.0)
+                        .hint_text("Enter part name..."),
+                )
+            });
+            if self.rename_part_dlg.request_focus {
+                self.rename_part_dlg.request_focus = false;
+                resp.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ctx, resp.id) {
+                    let len = self.rename_part_dlg.name.chars().count();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(len),
+                    )));
+                    state.store(ctx, resp.id);
+                }
+            }
+            if can_apply && resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                apply = true;
+            }
+            if shared_count > 1 {
+                status_line(
+                    ui,
+                    &format!("Updates all {shared_count} instances of this part."),
+                    StatusTone::Dim,
+                );
+            }
+            if !can_apply {
+                status_line(ui, "Part name cannot be empty.", StatusTone::Error);
+            }
+
+            let (p, c) = super::modal_action_footer(ui, "Rename", can_apply, "Cancel");
+            apply |= p;
+            cancel |= c;
+        });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+
+        if apply {
+            let new_name = self.rename_part_dlg.name.clone();
+            if self.apply_rename_part(part_id, &new_name) {
+                self.rename_part_dlg.open = false;
+                self.rename_part_dlg.part_id = None;
+            }
+        } else if cancel || !open {
+            self.rename_part_dlg.open = false;
+            self.rename_part_dlg.part_id = None;
+        }
+    }
+
     pub(crate) fn draw_duplicate_modal(&mut self, ctx: &egui::Context) {
         let dup_open_id = egui::Id::unique("sls_dup_modal_was_open");
         let dup_buf_id = egui::Id::unique("sls_dup_total_buf");

@@ -1054,6 +1054,23 @@ impl BuildJob {
         }
     }
 
+    /// Rename part prototype `part_id`. Returns `false` if not found, empty after trimming, or unchanged.
+    pub fn rename_part(&mut self, part_id: PartId, name: impl Into<String>) -> bool {
+        let raw = name.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(proto) = self.part_mut(part_id) else {
+            return false;
+        };
+        if proto.name == trimmed {
+            return false;
+        }
+        proto.name = trimmed.to_owned();
+        true
+    }
+
     /// Reuse an existing prototype with matching `name` and bit-identical geometry, or
     /// create a new prototype sharing the existing `Arc<TriMesh>` if only geometry matches.
     ///

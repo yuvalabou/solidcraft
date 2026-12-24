@@ -68,6 +68,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) split_ui: crate::ui_modals::split::SplitUiState,
     pub(crate) firewall_ui: crate::ui_modals::firewall::FirewallDialogState,
     pub(crate) color_picker: ColorPickerState,
+    pub(crate) rename_part_dlg: RenamePartDialogState,
     pub(crate) pending_keep_delete: Option<KeepOrDeleteAction>,
     pub(crate) export_stl: ExportStlDialogState,
     /// When true the No-Build Zone mesh can be picked and dragged in the viewport.
@@ -235,6 +236,7 @@ impl NestCraftApp {
             split_ui: crate::ui_modals::split::SplitUiState::default(),
             firewall_ui: crate::ui_modals::firewall::FirewallDialogState::default(),
             color_picker: ColorPickerState::default(),
+            rename_part_dlg: RenamePartDialogState::default(),
             pending_keep_delete: None,
             export_stl: ExportStlDialogState::default(),
             nbz_editing: false,
@@ -771,6 +773,7 @@ impl NestCraftApp {
             || self.firewall_ui.open
             || self.library.open
             || self.color_picker.open
+            || self.rename_part_dlg.open
             || self.export_stl.open
             || self.report_dialog_open
             || self.quoting_db_dialog_open
@@ -866,6 +869,13 @@ impl NestCraftApp {
             }
             if !cmd && !alt && !shift && i.key_pressed(egui::Key::M) {
                 self.open_move_dialog();
+                return;
+            }
+            if !cmd && !alt && !shift && i.key_pressed(egui::Key::F2)
+                && let Some(sel) = self.selected
+                && let Some(inst) = self.job.instance(sel)
+            {
+                self.open_rename_part_dialog(inst.part_id);
                 return;
             }
             if !cmd && !alt && i.key_pressed(egui::Key::Escape) {

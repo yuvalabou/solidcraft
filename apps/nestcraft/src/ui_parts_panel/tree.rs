@@ -13,6 +13,8 @@ use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::container::{BackingTooltipExt as _, Container, Surface};
 use solidcraft_ui_kit::{StatusTone, status_line};
 
+const TREE_THUMB_SIZE: f32 = 28.0;
+
 pub(super) enum TreeAction {
     Select(InstanceId),
     ToggleSelect(InstanceId),
@@ -23,6 +25,9 @@ pub(super) enum TreeAction {
     DeleteGroup(GroupId),
     RemoveEmptyGroups,
     SplitShells(PartId),
+    TogglePartHidden(PartId, bool),
+    TogglePartLocked(PartId, bool),
+    DeletePartInstances(PartId),
     OpenSinterboxGroup(GroupId),
     CleaningSheetGroup(GroupId),
     SelectGroup(GroupId),
@@ -116,6 +121,8 @@ pub(super) enum TreeRow {
         name: String,
         count: usize,
         expanded: bool,
+        all_hidden: bool,
+        all_locked: bool,
         non_manifold: bool,
         multi_shell: bool,
         tooltip: String,
@@ -256,11 +263,15 @@ impl PartsPanelCache {
             }
 
             let expanded = expanded_parts.contains(&proto.id);
+            let all_hidden = instances.iter().all(|i| i.hidden);
+            let all_locked = instances.iter().all(|i| i.locked);
             self.rows.push(TreeRow::ProtoHeader {
                 part_id: proto.id,
                 name: proto.name.clone(),
                 count,
                 expanded,
+                all_hidden,
+                all_locked,
                 non_manifold,
                 multi_shell,
                 tooltip,
@@ -371,7 +382,7 @@ pub(super) fn draw_parts_tree(
         return;
     }
 
-    let row_height = ui.spacing().interact_size.y.max(20.0);
+    let row_height = ui.spacing().interact_size.y.max(TREE_THUMB_SIZE + 2.0);
     let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("sls_parts_tree_scroll")
         .max_height(scroll_h);
@@ -401,23 +412,28 @@ pub(super) fn draw_parts_tree(
                         count,
                         hidden,
                     } => {
-                        let header_resp = ui.horizontal(|ui| {
-                            let vis_label = if *hidden { "○" } else { "●" };
-                            if ui
-                                .small_button(vis_label)
-                                .backing_on_hover_text(if *hidden { "Show group" } else { "Hide group" })
-                                .clicked()
-                            {
-                                actions.push(TreeAction::ToggleGroupHidden(*group_id, !*hidden));
-                            }
-                            ui.label(
-                                egui::RichText::new(format!("{name} ({count})"))
-                                    .strong()
-                                    .color(if *hidden { rc.t.form_dim } else { rc.t.form_ink }),
-                            );
-                        });
+                        let label_resp = ui
+                            .horizontal(|ui| {
+                                let vis_label = if *hidden { "○" } else { "●" };
+                                if ui
+                                    .small_button(vis_label)
+                                    .backing_on_hover_text(if *hidden { "Show group" } else { "Hide group" })
+                                    .clicked()
+                                {
+                                    actions.push(TreeAction::ToggleGroupHidden(*group_id, !*hidden));
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("{name} ({count})"))
+                                            .strong()
+                                            .color(if *hidden { rc.t.form_dim } else { rc.t.form_ink }),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                            })
+                            .inner;
                         Container::new(rc.ctx, Surface::Popup)
-                            .context_menu(&header_resp.response)
+                            .context_menu(&label_resp)
                             .show(|ui| {
                                 if ui.button("Select Group").clicked() {
                                     actions.push(TreeAction::SelectGroup(*group_id));
@@ -500,18 +516,22 @@ pub(super) fn draw_parts_tree(
                                 {
                                     actions.push(TreeAction::ToggleInstanceHidden(inst.id, !inst.hidden));
                                 }
-                                if let Some(tex) = rc.part_thumbs.get(&inst.part_id) {
+                                let thumb_resp = rc.part_thumbs.get(&inst.part_id).map(|tex| {
                                     ui.add(
                                         egui::Image::new(tex)
-                                            .fit_to_exact_size(egui::vec2(18.0, 18.0))
-                                            .tint(thumb_tint),
-                                    );
-                                }
+                                            .fit_to_exact_size(egui::vec2(TREE_THUMB_SIZE, TREE_THUMB_SIZE))
+                                            .tint(thumb_tint)
+                                            .sense(egui::Sense::click()),
+                                    )
+                                });
                                 let lbl = ui.selectable_label(is_sel, rich);
                                 if inst.non_manifold {
                                     draw_manifold_buttons(ui, inst.part_id, Some(inst.id), actions);
                                 }
-                                lbl
+                                match thumb_resp {
+                                    Some(tr) => lbl.union(tr),
+                                    None => lbl,
+                                }
                             })
                             .inner;
                         if let Some(tip) = &inst.tooltip {
@@ -528,44 +548,114 @@ pub(super) fn draw_parts_tree(
                         name,
                         count,
                         expanded,
+                        all_hidden,
+                        all_locked,
                         non_manifold,
                         multi_shell,
                         tooltip,
                     } => {
-                        ui.horizontal(|ui| {
-                            let arrow = if *expanded { "▾" } else { "▸" };
-                            if ui.small_button(arrow).clicked() {
-                                *toggle_expand = Some(*part_id);
-                            }
-                            if let Some(tex) = rc.part_thumbs.get(part_id) {
-                                ui.add(
-                                    egui::Image::new(tex)
-                                        .fit_to_exact_size(egui::vec2(18.0, 18.0))
-                                        .tint(rc.t.form_ink),
-                                );
-                            }
-                            let title = format!("{name} (×{count})");
-                            let mut text = egui::RichText::new(title).strong().size(rc.t.font_small);
-                            if *non_manifold {
-                                text = text.color(rc.t.form_error);
-                            } else {
-                                text = text.color(rc.t.form_ink);
-                            }
-                            if ui.selectable_label(false, text).backing_on_hover_text(tooltip).clicked() {
-                                *toggle_expand = Some(*part_id);
-                            }
-                            if *multi_shell
-                                && ui
-                                    .small_button("Split")
-                                    .backing_on_hover_text("Split shells into parts")
+                        let header_resp = ui
+                            .horizontal(|ui| {
+                                let arrow = if *expanded { "▾" } else { "▸" };
+                                if ui.small_button(arrow).clicked() {
+                                    *toggle_expand = Some(*part_id);
+                                }
+                                let thumb_resp = rc.part_thumbs.get(part_id).map(|tex| {
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .fit_to_exact_size(egui::vec2(TREE_THUMB_SIZE, TREE_THUMB_SIZE))
+                                            .tint(rc.t.form_ink)
+                                            .sense(egui::Sense::click()),
+                                    )
+                                });
+                                let title = format!("{name} (×{count})");
+                                let mut text = egui::RichText::new(title).strong().size(rc.t.font_small);
+                                if *non_manifold {
+                                    text = text.color(rc.t.form_error);
+                                } else {
+                                    text = text.color(rc.t.form_ink);
+                                }
+                                let title_resp = ui.selectable_label(false, text).backing_on_hover_text(tooltip);
+                                let combined = match thumb_resp {
+                                    Some(tr) => title_resp.union(tr),
+                                    None => title_resp,
+                                };
+                                if combined.clicked() {
+                                    *toggle_expand = Some(*part_id);
+                                }
+                                if *multi_shell
+                                    && ui
+                                        .small_button("Split")
+                                        .backing_on_hover_text("Split shells into parts")
+                                        .clicked()
+                                {
+                                    actions.push(TreeAction::SplitShells(*part_id));
+                                }
+                                if *non_manifold {
+                                    draw_manifold_buttons(ui, *part_id, None, actions);
+                                }
+                                combined
+                            })
+                            .inner;
+                        Container::new(rc.ctx, Surface::Popup)
+                            .context_menu(&header_resp)
+                            .show(|ui| {
+                                if ui.button(if *expanded { "Collapse" } else { "Expand" }).clicked() {
+                                    *toggle_expand = Some(*part_id);
+                                    ui.close();
+                                }
+                                if ui.button("Select All Instances").clicked() {
+                                    actions.push(TreeAction::Instance(
+                                        InstanceContextAction::SelectAllInstances(*part_id),
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button("Rename Part...").clicked() {
+                                    actions.push(TreeAction::Instance(
+                                        InstanceContextAction::RenamePart(*part_id),
+                                    ));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(if *all_hidden { "Show All" } else { "Hide All" })
                                     .clicked()
-                            {
-                                actions.push(TreeAction::SplitShells(*part_id));
-                            }
-                            if *non_manifold {
-                                draw_manifold_buttons(ui, *part_id, None, actions);
-                            }
-                        });
+                                {
+                                    actions.push(TreeAction::TogglePartHidden(*part_id, !*all_hidden));
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if *all_locked { "Unlock All" } else { "Lock All" })
+                                    .clicked()
+                                {
+                                    actions.push(TreeAction::TogglePartLocked(*part_id, !*all_locked));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if *multi_shell
+                                    && ui.button("Split Shells into Parts").clicked()
+                                {
+                                    actions.push(TreeAction::SplitShells(*part_id));
+                                    ui.close();
+                                }
+                                if ui.button("Repair Mesh").clicked() {
+                                    actions.push(TreeAction::Instance(
+                                        InstanceContextAction::RepairMesh(*part_id),
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button("Show Mesh Errors").clicked() {
+                                    actions.push(TreeAction::Instance(
+                                        InstanceContextAction::InspectErrors(*part_id, None),
+                                    ));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button(format!("Delete All Instances (×{count})")).clicked() {
+                                    actions.push(TreeAction::DeletePartInstances(*part_id));
+                                    ui.close();
+                                }
+                            });
                     }
                     TreeRow::ProtoInstance(inst) => {
                         let is_sel = rc.selected_set.contains(&inst.id);
