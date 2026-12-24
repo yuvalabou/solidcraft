@@ -3741,3 +3741,156 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(app.machine_presets[CUSTOM_MACHINE_SLOT].name, "Sinterit Lisa");
         assert_eq!(app.machine_presets[CUSTOM_MACHINE_SLOT].size_mm, [150.0, 200.0, 150.0]);
     }
+
+    #[test]
+    fn apply_replace_part_invalidates_caches_updates_collision_cache_and_undoes() {
+        let mut app = NestCraftApp::new();
+        let mesh_a = Arc::new(
+            nestcraft_core::primitives::generate_primitive_mesh(
+                &nestcraft_core::primitives::ParametricShape::Box {
+                    width_mm: 10.0,
+                    depth_mm: 10.0,
+                    height_mm: 10.0,
+                },
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            nestcraft_core::primitives::generate_primitive_mesh(
+                &nestcraft_core::primitives::ParametricShape::Box {
+                    width_mm: 14.0,
+                    depth_mm: 14.0,
+                    height_mm: 14.0,
+                },
+            )
+            .unwrap(),
+        );
+        let pid = app.job.add_part("Housing_v1", Arc::clone(&mesh_a));
+        let iid = app.job.add_instance_centered_on_floor(pid).unwrap();
+        let orig_tf = app.job.instance(iid).unwrap().transform;
+
+        // Populate caches before replacement.
+        let _ = app.manifold_report(pid);
+        let _ = app.collision_cache.sync(&app.job, COLLISION_VOXEL_PITCH_MM);
+        assert!(app.manifold_cache.contains_key(&pid));
+        app.scene_cache.parts.insert(pid, crate::viewport::mesh_to_shared_tris(&mesh_a));
+
+        let res = app
+            .apply_replace_part(
+                pid,
+                Arc::clone(&mesh_b),
+                nestcraft_core::model::ReplacePartOptions {
+                    scope: nestcraft_core::model::ReplaceScope::AllInstances,
+                    alignment: nestcraft_core::model::ReplaceAlignment::OriginToOrigin,
+                    new_name: Some("Housing_v2".to_owned()),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(res.part_id, pid);
+        assert_eq!(app.job.part(pid).unwrap().name, "Housing_v2");
+        assert!(Arc::ptr_eq(&app.job.part(pid).unwrap().mesh, &mesh_b));
+        assert_eq!(app.job.instance(iid).unwrap().transform, orig_tf);
+        assert!(!app.manifold_cache.contains_key(&pid));
+        assert!(!app.scene_cache.parts.contains_key(&pid));
+        assert!(!app.part_thumbs.contains_key(&pid));
+        assert!(matches!(
+            app.collision_cache.diff(&app.job, COLLISION_VOXEL_PITCH_MM),
+            nestcraft_core::collision::CollisionDiff::Incremental { ref dirty_ids, .. } if dirty_ids.contains(&iid)
+        ));
+
+        app.undo();
+        assert_eq!(app.job.part(pid).unwrap().name, "Housing_v1");
+        assert!(Arc::ptr_eq(&app.job.part(pid).unwrap().mesh, &mesh_a));
+        app.redo();
+        assert_eq!(app.job.part(pid).unwrap().name, "Housing_v2");
+        assert!(Arc::ptr_eq(&app.job.part(pid).unwrap().mesh, &mesh_b));
+    }
+
+    #[test]
+    fn replace_part_from_bed_part_maps_world_baked_shell_and_removes_source() {
+        let mut app = NestCraftApp::new();
+        let orig_mesh = Arc::new(
+            nestcraft_core::primitives::generate_primitive_mesh(
+                &nestcraft_core::primitives::ParametricShape::Box {
+                    width_mm: 20.0,
+                    depth_mm: 10.0,
+                    height_mm: 10.0,
+                },
+            )
+            .unwrap(),
+        );
+        let pid_orig = app.job.add_part("Bracket", Arc::clone(&orig_mesh));
+        let tf1 = nestcraft_core::model::transform_from_translation_euler_deg(
+            [40.0, 60.0, 10.0],
+            [0.0, 0.0, 90.0],
+        );
+        let tf2 = nestcraft_core::model::transform_from_translation_euler_deg(
+            [110.0, 60.0, 10.0],
+            [0.0, 0.0, 0.0],
+        );
+        let i1 = app.job.add_instance(pid_orig, tf1).unwrap();
+        let i2 = app.job.add_instance(pid_orig, tf2).unwrap();
+
+        // Simulate Shell/Boolean/Z-Comp creating a world-baked copy at IDENTITY_TRANSFORM over i1.
+        let world_shell = orig_mesh.transformed(&tf1).unwrap();
+        let shell_id = app
+            .job
+            .apply_boolean_result(&[i1], i1, "Shell", world_shell, true)
+            .unwrap();
+
+        // Selecting both original + shell opens directly in Bed Part mode with BedPose alignment.
+        app.select_instances(&[i1, shell_id]);
+        app.open_replace_part_dialog(pid_orig, Some(i1));
+        assert_eq!(
+            app.replace_part_dlg.source_mode,
+            crate::ui_modals::replace_part::ReplaceSourceMode::BedPart
+        );
+        assert_eq!(app.replace_part_dlg.bed_source_instance_id, Some(shell_id));
+        assert_eq!(
+            app.replace_part_dlg.alignment,
+            crate::ui_modals::replace_part::ReplaceAlignMode::BedPose
+        );
+
+        let shell_proto = app
+            .job
+            .part(app.job.instance(shell_id).unwrap().part_id)
+            .unwrap();
+        let b_in_a = nestcraft_core::compare::aligned_bed_transform_b(
+            &nestcraft_core::model::IDENTITY_TRANSFORM,
+            &tf1,
+            &nestcraft_core::model::IDENTITY_TRANSFORM,
+        )
+        .unwrap();
+        let local_shell = Arc::new(shell_proto.mesh.transformed(&b_in_a).unwrap());
+        let expected_wb2 = app.job.instance(i2).unwrap().mesh_world_bounds(&orig_mesh);
+
+        app.apply_replace_part(
+            pid_orig,
+            local_shell,
+            nestcraft_core::model::ReplacePartOptions {
+                scope: nestcraft_core::model::ReplaceScope::AllInstances,
+                alignment: nestcraft_core::model::ReplaceAlignment::OriginToOrigin,
+                new_name: Some("Bracket (Shell)".to_owned()),
+            },
+            Some(shell_id),
+        )
+        .unwrap();
+
+        assert!(app.job.instance(shell_id).is_none(), "source bed part should be removed");
+        assert_eq!(app.job.part(pid_orig).unwrap().name, "Bracket (Shell)");
+        let actual_wb2 = app
+            .job
+            .instance(i2)
+            .unwrap()
+            .mesh_world_bounds(&app.job.part(pid_orig).unwrap().mesh);
+        for axis in 0..3 {
+            assert!((actual_wb2[0][axis] - expected_wb2[0][axis]).abs() < 1e-3);
+            assert!((actual_wb2[1][axis] - expected_wb2[1][axis]).abs() < 1e-3);
+        }
+
+        // Single undo restores both the original part AND the removed shell instance.
+        app.undo();
+        assert!(app.job.instance(shell_id).is_some());
+        assert_eq!(app.job.part(pid_orig).unwrap().name, "Bracket");
+    }

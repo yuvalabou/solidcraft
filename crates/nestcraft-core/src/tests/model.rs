@@ -586,3 +586,127 @@ fn rename_part_trims_and_rejects_empty_or_unchanged() {
     assert!(job.rename_part(pid, "  Housing Rev B  "));
     assert_eq!(job.part(pid).unwrap().name, "Housing Rev B");
 }
+
+fn shifted_scaled_cube(offset: [f32; 3], scale: [f32; 3]) -> Arc<TriMesh> {
+    let positions: Vec<[f32; 3]> = unit_cube()
+        .positions
+        .iter()
+        .map(|p| [p[0] * scale[0] + offset[0], p[1] * scale[1] + offset[1], p[2] * scale[2] + offset[2]])
+        .collect();
+    Arc::new(TriMesh::from_indexed(positions, unit_cube().indices.clone()).unwrap())
+}
+
+#[test]
+fn replace_part_geometry_preserves_transforms_metadata_and_handles_scope() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Bracket_v1", unit_cube());
+    if let Some(proto) = job.part_mut(pid) {
+        proto.default_constraint = RotationConstraint::ZOnly;
+        proto.quoting.amt_blast = true;
+    }
+    let gid = job.create_group("Batch A");
+    let tf1 = transform_from_translation_euler_deg([40.0, 50.0, 10.0], [0.0, 0.0, 45.0]);
+    let tf2 = transform_from_translation_euler_deg([90.0, 50.0, 10.0], [15.0, 30.0, 60.0]);
+    let i1 = job.add_instance(pid, tf1).unwrap();
+    let i2 = job.add_instance(pid, tf2).unwrap();
+    if let Some(inst) = job.instances.iter_mut().find(|i| i.id == i1) {
+        inst.locked = true;
+        inst.transparent = true;
+        inst.color = Some([12, 34, 56]);
+        inst.group_id = Some(gid);
+        inst.quoting = Some(PartQuotingParams {
+            dye_dipping: true,
+            dye_color: "Black".to_owned(),
+            ..Default::default()
+        });
+    }
+
+    // 1. Replace all instances in place with OriginToOrigin + new name.
+    let v2 = shifted_scaled_cube([0.0, 0.0, 0.0], [1.2, 1.0, 1.0]);
+    let res_all = job
+        .replace_part_geometry(
+            pid,
+            Arc::clone(&v2),
+            ReplacePartOptions {
+                scope: ReplaceScope::AllInstances,
+                alignment: ReplaceAlignment::OriginToOrigin,
+                new_name: Some("Bracket_v2".to_owned()),
+            },
+        )
+        .unwrap();
+    assert!(!res_all.forked_prototype);
+    assert_eq!(res_all.part_id, pid);
+    assert_eq!(res_all.replaced_instance_ids.len(), 2);
+    assert_eq!(job.part(pid).unwrap().name, "Bracket_v2");
+    assert!(Arc::ptr_eq(&job.part(pid).unwrap().mesh, &v2));
+    assert_eq!(job.part(pid).unwrap().default_constraint, RotationConstraint::ZOnly);
+    assert!(job.part(pid).unwrap().quoting.amt_blast);
+    let inst1 = job.instance(i1).unwrap();
+    assert_eq!(inst1.transform, tf1);
+    assert!(inst1.locked);
+    assert!(inst1.transparent);
+    assert_eq!(inst1.color, Some([12, 34, 56]));
+    assert_eq!(inst1.group_id, Some(gid));
+    assert!(inst1.quoting.as_ref().unwrap().dye_dipping);
+    assert_eq!(job.instance(i2).unwrap().transform, tf2);
+
+    // 2. Replace only one instance with BBoxCenter alignment: forks prototype, keeps world bbox center.
+    let old_wb2 = job.instance(i2).unwrap().mesh_world_bounds(&v2);
+    let old_center2 = [
+        0.5 * (old_wb2[0][0] + old_wb2[1][0]),
+        0.5 * (old_wb2[0][1] + old_wb2[1][1]),
+        0.5 * (old_wb2[0][2] + old_wb2[1][2]),
+    ];
+    let v3_shifted = shifted_scaled_cube([25.0, -10.0, 5.0], [1.0, 1.0, 1.0]);
+    let res_sub = job
+        .replace_part_geometry(
+            pid,
+            Arc::clone(&v3_shifted),
+            ReplacePartOptions {
+                scope: ReplaceScope::Instances(vec![i2]),
+                alignment: ReplaceAlignment::BBoxCenter,
+                new_name: Some("Bracket_v3".to_owned()),
+            },
+        )
+        .unwrap();
+    assert!(res_sub.forked_prototype);
+    assert_ne!(res_sub.part_id, pid);
+    assert_eq!(res_sub.replaced_instance_ids, vec![i2]);
+    assert_eq!(job.instance(i1).unwrap().part_id, pid);
+    assert_eq!(job.part(pid).unwrap().name, "Bracket_v2");
+    assert_eq!(job.part(res_sub.part_id).unwrap().name, "Bracket_v3");
+    assert!(job.part(res_sub.part_id).unwrap().quoting.amt_blast);
+    assert_eq!(job.part(res_sub.part_id).unwrap().default_constraint, RotationConstraint::ZOnly);
+    let new_wb2 = job.instance(i2).unwrap().mesh_world_bounds(&v3_shifted);
+    let new_center2 = [
+        0.5 * (new_wb2[0][0] + new_wb2[1][0]),
+        0.5 * (new_wb2[0][1] + new_wb2[1][1]),
+        0.5 * (new_wb2[0][2] + new_wb2[1][2]),
+    ];
+    for k in 0..3 {
+        assert!((new_center2[k] - old_center2[k]).abs() < 1e-3);
+    }
+
+    // 3. RelativeTransform composes accurately and flags below-floor / out-of-bounds.
+    let v4_huge = shifted_scaled_cube([0.0, 0.0, -20.0], [50.0, 50.0, 1.0]);
+    let rel = [
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    let res_rel = job
+        .replace_part_geometry(
+            res_sub.part_id,
+            v4_huge,
+            ReplacePartOptions {
+                scope: ReplaceScope::AllInstances,
+                alignment: ReplaceAlignment::RelativeTransform(rel),
+                new_name: None,
+            },
+        )
+        .unwrap();
+    assert!(!res_rel.forked_prototype);
+    assert_eq!(res_rel.out_of_bounds_ids, vec![i2]);
+    assert_eq!(res_rel.below_floor_ids, vec![i2]);
+    assert_eq!(job.part(res_sub.part_id).unwrap().name, "Bracket_v3");
+}

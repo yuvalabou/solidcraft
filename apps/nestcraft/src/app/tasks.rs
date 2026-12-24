@@ -3,6 +3,65 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Load all mesh/solid items from an external `.stl`, `.3mf`, or `.step`/`.stp` file as `(name, Arc<TriMesh>)` pairs.
+pub(crate) fn load_external_mesh_items(path: &Path) -> Result<Vec<(String, Arc<TriMesh>)>, String> {
+    let file_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Part")
+        .to_owned();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let items: Vec<(String, Arc<TriMesh>)> = if crate::step_import::is_step_ext(&ext) {
+        let loaded = crate::step_import::read_step(&bytes, &file_stem)?;
+        if loaded.is_empty() {
+            return Err("STEP file contained no solids.".to_owned());
+        }
+        let multi = loaded.len() > 1;
+        loaded
+            .into_iter()
+            .map(|it| {
+                let name = if multi && !it.name.trim().is_empty() {
+                    it.name
+                } else {
+                    file_stem.clone()
+                };
+                (name, it.mesh)
+            })
+            .collect()
+    } else if ext == "3mf" {
+        let loaded = threemf::read_threemf(&bytes).map_err(|e| e.to_string())?;
+        if loaded.is_empty() {
+            return Err("3MF file contained no meshes.".to_owned());
+        }
+        let multi = loaded.len() > 1;
+        loaded
+            .into_iter()
+            .map(|it| {
+                let name = if multi && !it.name.trim().is_empty() {
+                    it.name
+                } else {
+                    file_stem.clone()
+                };
+                (name, it.mesh)
+            })
+            .collect()
+    } else if ext == "stl" {
+        let mesh = Arc::new(stl::parse_stl(&bytes).map_err(|e| e.to_string())?);
+        vec![(file_stem, mesh)]
+    } else {
+        return Err(format!(
+            "Unsupported file '{}' (expected .stl, .3mf, .step, or .stp)",
+            path.display()
+        ));
+    };
+    Ok(items)
+}
+
 pub(crate) fn load_single_file_outcome_with_progress(
     path: &Path,
     inner_parallelism: usize,

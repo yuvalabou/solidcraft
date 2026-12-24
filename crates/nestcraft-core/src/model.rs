@@ -40,6 +40,55 @@ pub struct SinterboxGroupSummary {
     pub enclosed_count: usize,
 }
 
+/// Which placed instances receive a replacement mesh in [`BuildJob::replace_part_geometry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplaceScope {
+    /// Update the prototype in place for every instance referencing it.
+    AllInstances,
+    /// Replace only the listed instances; forks a new prototype if sibling instances remain.
+    Instances(Vec<InstanceId>),
+}
+
+/// Local-space alignment applied when substituting a revised mesh for an existing part.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ReplaceAlignment {
+    /// Keep raw local coordinates 1:1 (default for exports sharing the same CAD origin).
+    #[default]
+    OriginToOrigin,
+    /// Translate the replacement mesh so its local bounding-box center matches the old mesh.
+    BBoxCenter,
+    /// Explicit local-space relative transform (`new_local -> old_local`), e.g. from Compare Studio.
+    RelativeTransform(Transform3x4),
+}
+
+/// Options for [`BuildJob::replace_part_geometry`].
+#[derive(Debug, Clone)]
+pub struct ReplacePartOptions {
+    /// Which instances of the source prototype are updated.
+    pub scope: ReplaceScope,
+    /// Local-space alignment applied relative to the old mesh.
+    pub alignment: ReplaceAlignment,
+    /// Optional replacement prototype name (`None` or blank preserves the existing name).
+    pub new_name: Option<String>,
+}
+
+/// Outcome summary returned by [`BuildJob::replace_part_geometry`].
+#[derive(Debug, Clone)]
+pub struct ReplacePartResult {
+    /// Target prototype ID (original when updated in place, or newly forked ID for partial replacement).
+    pub part_id: PartId,
+    /// Every instance ID updated to the replacement mesh.
+    pub replaced_instance_ids: Vec<InstanceId>,
+    /// `true` when a new prototype was created because other instances kept the original mesh.
+    pub forked_prototype: bool,
+    /// Replaced instances lying outside the build envelope / wall margin.
+    pub out_of_bounds_ids: Vec<InstanceId>,
+    /// Replaced instances extending below `min_z_mm`.
+    pub below_floor_ids: Vec<InstanceId>,
+    /// Replaced instances intersecting an active No-Build Zone.
+    pub in_nbz_ids: Vec<InstanceId>,
+}
+
 /// Unique identifier for a hierarchical project tree group in a [`BuildJob`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GroupId(pub u32);
@@ -1052,6 +1101,140 @@ impl BuildJob {
         } else {
             false
         }
+    }
+
+    /// Replace a part prototype's geometry in place (or fork a new prototype for a subset of
+    /// instances) while preserving transforms, visibility/lock/color/group state, and quoting
+    /// metadata.
+    pub fn replace_part_geometry(
+        &mut self,
+        source_part_id: PartId,
+        new_mesh: Arc<TriMesh>,
+        opts: ReplacePartOptions,
+    ) -> Result<ReplacePartResult> {
+        let src_proto = self
+            .part(source_part_id)
+            .cloned()
+            .ok_or_else(|| NestCraftError::InvalidInput(format!("unknown part id {}", source_part_id.0)))?;
+
+        let all_src_ids: Vec<InstanceId> = self
+            .instances
+            .iter()
+            .filter(|i| i.part_id == source_part_id)
+            .map(|i| i.id)
+            .collect();
+        if all_src_ids.is_empty() {
+            return Err(NestCraftError::InvalidInput(format!(
+                "part '{}' has no placed instances",
+                src_proto.name
+            )));
+        }
+
+        let target_ids: Vec<InstanceId> = match opts.scope {
+            ReplaceScope::AllInstances => all_src_ids.clone(),
+            ReplaceScope::Instances(ref requested) => {
+                let req_set: HashSet<InstanceId> = requested.iter().copied().collect();
+                let matched: Vec<InstanceId> = all_src_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| req_set.contains(id))
+                    .collect();
+                if matched.is_empty() {
+                    return Err(NestCraftError::InvalidInput(format!(
+                        "none of the requested instances belong to part '{}'",
+                        src_proto.name
+                    )));
+                }
+                matched
+            }
+        };
+
+        let rel_tf = match opts.alignment {
+            ReplaceAlignment::OriginToOrigin => IDENTITY_TRANSFORM,
+            ReplaceAlignment::BBoxCenter => {
+                let old_b = src_proto.mesh.bounds;
+                let new_b = new_mesh.bounds;
+                [
+                    [1.0, 0.0, 0.0, 0.5 * (old_b[0][0] + old_b[1][0]) - 0.5 * (new_b[0][0] + new_b[1][0])],
+                    [0.0, 1.0, 0.0, 0.5 * (old_b[0][1] + old_b[1][1]) - 0.5 * (new_b[0][1] + new_b[1][1])],
+                    [0.0, 0.0, 1.0, 0.5 * (old_b[0][2] + old_b[1][2]) - 0.5 * (new_b[0][2] + new_b[1][2])],
+                ]
+            }
+            ReplaceAlignment::RelativeTransform(tf) => {
+                let finite = tf.iter().all(|row| row.iter().all(|v| v.is_finite()));
+                if !finite {
+                    return Err(NestCraftError::InvalidInput(
+                        "replacement alignment transform contains non-finite values".to_owned(),
+                    ));
+                }
+                tf
+            }
+        };
+
+        let clean_new_name = opts
+            .new_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let replace_all = target_ids.len() == all_src_ids.len();
+        let target_set: HashSet<InstanceId> = target_ids.iter().copied().collect();
+
+        let (part_id, forked_prototype) = if replace_all {
+            let _ = self.replace_part_mesh(source_part_id, new_mesh);
+            if let Some(name) = clean_new_name {
+                let _ = self.rename_part(source_part_id, name);
+            }
+            (source_part_id, false)
+        } else {
+            let new_name = clean_new_name.unwrap_or_else(|| src_proto.name.clone());
+            let new_pid = self.add_part(new_name, new_mesh);
+            if let Some(new_proto) = self.part_mut(new_pid) {
+                new_proto.default_constraint = src_proto.default_constraint;
+                new_proto.quoting = src_proto.quoting.clone();
+            }
+            (new_pid, true)
+        };
+
+        let apply_rel = opts.alignment != ReplaceAlignment::OriginToOrigin;
+        for inst in &mut self.instances {
+            if !target_set.contains(&inst.id) {
+                continue;
+            }
+            inst.part_id = part_id;
+            if apply_rel {
+                inst.transform = compose_transform(&inst.transform, &rel_tf);
+            }
+        }
+
+        if forked_prototype {
+            self.prune_unused_parts();
+        }
+
+        let mut out_of_bounds_ids = Vec::new();
+        let mut below_floor_ids = Vec::new();
+        let mut in_nbz_ids = Vec::new();
+        for &id in &target_ids {
+            if !self.is_instance_in_bounds(id) {
+                out_of_bounds_ids.push(id);
+            }
+            if !self.is_instance_above_floor(id) {
+                below_floor_ids.push(id);
+            }
+            if self.is_instance_in_no_build_zone(id) {
+                in_nbz_ids.push(id);
+            }
+        }
+
+        Ok(ReplacePartResult {
+            part_id,
+            replaced_instance_ids: target_ids,
+            forked_prototype,
+            out_of_bounds_ids,
+            below_floor_ids,
+            in_nbz_ids,
+        })
     }
 
     /// Rename part prototype `part_id`. Returns `false` if not found, empty after trimming, or unchanged.

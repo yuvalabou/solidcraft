@@ -25,6 +25,7 @@ pub(super) enum TreeAction {
     DeleteGroup(GroupId),
     RemoveEmptyGroups,
     SplitShells(PartId),
+    ReplacePart(PartId),
     TogglePartHidden(PartId, bool),
     TogglePartLocked(PartId, bool),
     DeletePartInstances(PartId),
@@ -314,6 +315,7 @@ fn compute_tree_fingerprint(
     for p in &job.parts {
         p.id.0.hash(&mut hasher);
         p.name.hash(&mut hasher);
+        std::sync::Arc::as_ptr(&p.mesh).hash(&mut hasher);
         p.mesh.indices.len().hash(&mut hasher);
         p.mesh.volume_mm3.to_bits().hash(&mut hasher);
         expanded_parts.contains(&p.id).hash(&mut hasher);
@@ -614,6 +616,10 @@ pub(super) fn draw_parts_tree(
                                     actions.push(TreeAction::Instance(
                                         InstanceContextAction::RenamePart(*part_id),
                                     ));
+                                    ui.close();
+                                }
+                                if ui.button("Replace Part...").clicked() {
+                                    actions.push(TreeAction::ReplacePart(*part_id));
                                     ui.close();
                                 }
                                 ui.separator();

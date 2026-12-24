@@ -102,6 +102,7 @@ fn compute_inspector_fingerprint(
                 v.to_bits().hash(&mut hasher);
             }
             if let Some(p) = job.part(inst.part_id) {
+                std::sync::Arc::as_ptr(&p.mesh).hash(&mut hasher);
                 p.mesh.indices.len().hash(&mut hasher);
                 p.mesh.volume_mm3.to_bits().hash(&mut hasher);
                 p.mesh.surface_area_mm2.to_bits().hash(&mut hasher);
@@ -144,8 +145,17 @@ impl NestCraftApp {
                 .and_then(|i| self.job.part(i.part_id).map(|p| (p.id, p.name.clone())))
             {
                 let mut open_rename = false;
+                let mut open_replace = false;
                 row(ui, "Name", |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if button(ui, "Replace...", Button::Small)
+                            .backing_on_hover_text(
+                                "Replace this part file in place (keeps transforms & settings)",
+                            )
+                            .clicked()
+                        {
+                            open_replace = true;
+                        }
                         if button(ui, "Rename", Button::Small)
                             .backing_on_hover_text("Rename this part (F2)")
                             .clicked()
@@ -163,6 +173,9 @@ impl NestCraftApp {
                 });
                 if open_rename {
                     self.open_rename_part_dialog(part_id);
+                }
+                if open_replace {
+                    self.open_replace_part_dialog(part_id, Some(sel_id));
                 }
             }
 

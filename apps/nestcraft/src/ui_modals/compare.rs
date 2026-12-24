@@ -9,7 +9,6 @@ use nestcraft_core::compare::{
     aligned_bed_transform_b, compare_meshes, deviation_band_rgba, picked_face_from_planar,
     resolve_compare_transforms,
 };
-use nestcraft_core::io::{stl, threemf};
 use nestcraft_core::manifold;
 use nestcraft_core::model::{
     IDENTITY_TRANSFORM, InstanceId, PartId, RotationConstraint, Transform3x4, TriMesh,
@@ -125,38 +124,6 @@ impl CompareUiState {
     pub(crate) fn active_pick_side(&self) -> ComparePickSide {
         self.pending_pick_side
     }
-}
-
-fn load_external_mesh(path: &std::path::Path) -> Result<(String, Arc<TriMesh>), String> {
-    let file_name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("External B")
-        .to_owned();
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
-    let mesh = if crate::step_import::is_step_ext(&ext) {
-        let items = crate::step_import::read_step(&bytes, &file_name)?;
-        items
-            .into_iter()
-            .next()
-            .map(|it| it.mesh)
-            .ok_or_else(|| "STEP file contained no solids.".to_owned())?
-    } else if ext == "3mf" {
-        let items = threemf::read_threemf(&bytes).map_err(|e| e.to_string())?;
-        items
-            .into_iter()
-            .next()
-            .map(|it| it.mesh)
-            .ok_or_else(|| "3MF file contained no meshes.".to_owned())?
-    } else {
-        Arc::new(stl::parse_stl(&bytes).map_err(|e| e.to_string())?)
-    };
-    Ok((file_name, mesh))
 }
 
 impl NestCraftApp {
@@ -511,6 +478,7 @@ impl NestCraftApp {
         let mut do_load_ext = false;
         let mut do_clear_ext = false;
         let mut do_apply_bed = false;
+        let mut do_replace_a = false;
         let mut do_copy = false;
         let mut remove_pair: Option<usize> = None;
 
@@ -773,6 +741,17 @@ impl NestCraftApp {
                         do_apply_bed = true;
                     }
                 }
+                if self.compare_ui.external_b.is_some() {
+                    ui.add_space(3.0);
+                    if button(ui, "Replace A with B...", Button::Small)
+                        .backing_on_hover_text(
+                            "Replace Reference A in the build with this external file using the current alignment",
+                        )
+                        .clicked()
+                    {
+                        do_replace_a = true;
+                    }
+                }
 
                 ui.separator();
 
@@ -1019,8 +998,12 @@ impl NestCraftApp {
                 )
                 .pick_file()
         {
-            match load_external_mesh(&path) {
-                Ok((name, mesh)) => {
+            match crate::app::load_external_mesh_items(&path) {
+                Ok(items) => {
+                    let Some((name, mesh)) = items.into_iter().next() else {
+                        self.compare_ui.last_error = Some("File contained no meshes.".to_owned());
+                        return;
+                    };
                     self.compare_ui.external_b = Some((name.clone(), mesh));
                     self.compare_ui.face_pairs.clear();
                     self.compare_ui.pending_face_a = None;
@@ -1048,6 +1031,30 @@ impl NestCraftApp {
         }
         if do_apply_bed {
             self.apply_compare_alignment_to_bed();
+        }
+        if do_replace_a
+            && let Some(ref_id) = self.compare_ui.ref_instance_id
+            && let Some((ext_name, ext_mesh)) = self.compare_ui.external_b.clone()
+            && let Some(pair) = self.resolve_compare_pair()
+        {
+            let align = match self.compare_ui.alignment {
+                CompareAlignmentMode::OriginToOrigin => {
+                    nestcraft_core::model::ReplaceAlignment::OriginToOrigin
+                }
+                CompareAlignmentMode::BBoxCenter => {
+                    nestcraft_core::model::ReplaceAlignment::BBoxCenter
+                }
+                CompareAlignmentMode::BedPosition | CompareAlignmentMode::AlignFaces => {
+                    aligned_bed_transform_b(&IDENTITY_TRANSFORM, &pair.tf_a, &pair.tf_b)
+                        .map_or(
+                            nestcraft_core::model::ReplaceAlignment::OriginToOrigin,
+                            nestcraft_core::model::ReplaceAlignment::RelativeTransform,
+                        )
+                }
+            };
+            self.close_compare_studio();
+            self.open_replace_part_with_mesh(ref_id, ext_name, ext_mesh, align);
+            return;
         }
         if do_copy && let Some(rep) = &self.compare_ui.report {
             let s = &rep.stats;

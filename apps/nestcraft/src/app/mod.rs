@@ -7,6 +7,7 @@ mod tasks;
 
 pub(crate) use state::*;
 pub(crate) use storage::*;
+pub(crate) use tasks::load_external_mesh_items;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -69,6 +70,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) firewall_ui: crate::ui_modals::firewall::FirewallDialogState,
     pub(crate) color_picker: ColorPickerState,
     pub(crate) rename_part_dlg: RenamePartDialogState,
+    pub(crate) replace_part_dlg: crate::ui_modals::replace_part::ReplacePartDialogState,
     pub(crate) pending_keep_delete: Option<KeepOrDeleteAction>,
     pub(crate) export_stl: ExportStlDialogState,
     /// When true the No-Build Zone mesh can be picked and dragged in the viewport.
@@ -237,6 +239,7 @@ impl NestCraftApp {
             firewall_ui: crate::ui_modals::firewall::FirewallDialogState::default(),
             color_picker: ColorPickerState::default(),
             rename_part_dlg: RenamePartDialogState::default(),
+            replace_part_dlg: crate::ui_modals::replace_part::ReplacePartDialogState::default(),
             pending_keep_delete: None,
             export_stl: ExportStlDialogState::default(),
             nbz_editing: false,
@@ -774,6 +777,7 @@ impl NestCraftApp {
             || self.library.open
             || self.color_picker.open
             || self.rename_part_dlg.open
+            || self.replace_part_dlg.open
             || self.export_stl.open
             || self.report_dialog_open
             || self.quoting_db_dialog_open

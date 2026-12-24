@@ -20,6 +20,7 @@ mod overlays;
 pub(crate) mod preview;
 pub(crate) mod quote_search;
 pub(crate) mod quoting_db;
+pub(crate) mod replace_part;
 mod report;
 pub(crate) mod shell;
 mod sinterbox;

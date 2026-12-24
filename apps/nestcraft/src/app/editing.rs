@@ -1613,6 +1613,107 @@ impl NestCraftApp {
         self.rebuild_analysis_overlay();
     }
 
+    pub(crate) fn invalidate_part_caches(&mut self, part_id: PartId) {
+        self.scene_cache.parts.remove(&part_id);
+        self.manifold_cache.remove(&part_id);
+        self.part_thumbs.remove(&part_id);
+    }
+
+    pub(crate) fn apply_replace_part(
+        &mut self,
+        source_part_id: PartId,
+        new_mesh: Arc<TriMesh>,
+        opts: nestcraft_core::model::ReplacePartOptions,
+        remove_instance_id: Option<InstanceId>,
+    ) -> Result<nestcraft_core::model::ReplacePartResult, String> {
+        let old_name = self
+            .job
+            .part(source_part_id)
+            .map(|p| p.name.clone())
+            .ok_or_else(|| "Target part no longer exists.".to_owned())?;
+        let new_name_label = opts
+            .new_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&old_name)
+            .to_owned();
+
+        self.push_undo();
+        let res = match self
+            .job
+            .replace_part_geometry(source_part_id, new_mesh, opts)
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.undo_stack.pop();
+                return Err(e.to_string());
+            }
+        };
+
+        let mut removed_source = false;
+        if let Some(rm_id) = remove_instance_id
+            && !res.replaced_instance_ids.contains(&rm_id)
+            && self.job.remove_instance(rm_id)
+        {
+            self.euler_edit.remove(&rm_id);
+            self.selected_set.remove(&rm_id);
+            if self.selected == Some(rm_id) {
+                self.selected = res.replaced_instance_ids.first().copied();
+            }
+            removed_source = true;
+        }
+
+        self.invalidate_part_caches(source_part_id);
+        if res.part_id != source_part_id {
+            self.invalidate_part_caches(res.part_id);
+        }
+        self.purge_unused_part_caches();
+
+        for &iid in &res.replaced_instance_ids {
+            if let Some(inst) = self.job.instance(iid) {
+                self.euler_edit.insert(iid, inst.euler_deg());
+            } else {
+                self.euler_edit.remove(&iid);
+            }
+        }
+        self.refresh_error_inspection();
+        if self.report_dialog_open {
+            self.regenerate_report_preview();
+        }
+        self.mark_dirty();
+
+        let count = res.replaced_instance_ids.len();
+        let mut warnings = Vec::new();
+        if !res.out_of_bounds_ids.is_empty() {
+            warnings.push(format!("{} out of bounds", res.out_of_bounds_ids.len()));
+        }
+        if !res.below_floor_ids.is_empty() {
+            warnings.push(format!("{} below Z=0", res.below_floor_ids.len()));
+        }
+        if !res.in_nbz_ids.is_empty() {
+            warnings.push(format!("{} in NBZ", res.in_nbz_ids.len()));
+        }
+        let warn_suffix = if warnings.is_empty() {
+            String::new()
+        } else {
+            format!(" — warning: {}", warnings.join(", "))
+        };
+        let label = if old_name == new_name_label {
+            format!("'{old_name}'")
+        } else {
+            format!("'{old_name}' → '{new_name_label}'")
+        };
+        let rm_note = if removed_source {
+            ", removed source bed part"
+        } else {
+            ""
+        };
+        self.status =
+            format!("Replaced {label} ({count} instance(s) kept in place{rm_note}){warn_suffix}");
+        Ok(res)
+    }
+
     pub(crate) fn purge_unused_part_caches(&mut self) {
         let active: HashSet<PartId> = self.job.parts.iter().map(|p| p.id).collect();
         self.scene_cache.parts.retain(|pid, _| active.contains(pid));

@@ -61,6 +61,7 @@ pub(crate) enum InstanceContextAction {
     ToggleTransparent(InstanceId, bool),
     ToggleLock(InstanceId, bool),
     RenamePart(PartId),
+    ReplacePart(PartId, InstanceId),
     SetColor(InstanceId, Option<[u8; 3]>),
     PickColor(InstanceId),
     SelectAllInstances(PartId),
@@ -123,6 +124,12 @@ pub(crate) fn draw_shared_instance_context_menu(
         }
         if ui.button("Rename Part... (F2)").clicked() {
             emit(ui, InstanceContextAction::RenamePart(info.part_id));
+        }
+        if ui.button("Replace Part...").clicked() {
+            emit(
+                ui,
+                InstanceContextAction::ReplacePart(info.part_id, info.id),
+            );
         }
 
         ui.separator();
@@ -536,6 +543,9 @@ impl NestCraftApp {
             InstanceContextAction::RenamePart(pid) => {
                 self.open_rename_part_dialog(pid);
             }
+            InstanceContextAction::ReplacePart(pid, iid) => {
+                self.open_replace_part_dialog(pid, Some(iid));
+            }
             InstanceContextAction::SetColor(id, color) => {
                 self.ensure_instance_selected(id);
                 self.set_selected_color(color);
@@ -724,6 +734,9 @@ impl NestCraftApp {
                 TreeAction::SplitShells(pid) => {
                     self.push_undo();
                     self.split_part_shells(pid);
+                }
+                TreeAction::ReplacePart(pid) => {
+                    self.open_replace_part_dialog(pid, None);
                 }
                 TreeAction::OpenSinterboxGroup(gid) => {
                     self.select_group_instances(gid);

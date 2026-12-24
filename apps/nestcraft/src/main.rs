@@ -200,6 +200,7 @@ impl eframe::App for NestCraftApp {
         self.draw_firewall_modal(&ctx);
         self.draw_color_picker_modal(&ctx);
         self.draw_rename_part_modal(&ctx);
+        self.draw_replace_part_modal(&ctx);
         self.draw_export_stl_modal(&ctx);
         self.draw_report_modal(&ctx);
         self.draw_quoting_db_modal(&ctx);
