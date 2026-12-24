@@ -301,6 +301,7 @@ impl NestCraftApp {
         (self.split_ui.lip_groove.lip_side as u8).hash(&mut h);
         self.split_ui.lip_groove.variable_thickness.hash(&mut h);
         self.split_ui.lip_groove.min_wall_mm.to_bits().hash(&mut h);
+        self.split_ui.lip_groove.step_angle_deg.to_bits().hash(&mut h);
         self.split_ui.castellated.tooth_width_mm.to_bits().hash(&mut h);
         self.split_ui.castellated.height_mm.to_bits().hash(&mut h);
         self.split_ui.castellated.tolerance_mm.to_bits().hash(&mut h);
@@ -706,6 +707,7 @@ impl NestCraftApp {
                                 &[
                                     (LipGrooveStyle::Step, "Step (Rabbet)"),
                                     (LipGrooveStyle::Tongue, "Tongue"),
+                                    (LipGrooveStyle::HalfLap, "Half-Lap"),
                                 ],
                                 Segments {
                                     dense: true,
@@ -714,79 +716,105 @@ impl NestCraftApp {
                                 },
                             );
                         });
-                        if checkbox_row(
-                            ui,
-                            "split_lip_variable_thickness",
-                            "Variable thickness (50% of cut wall)",
-                            self.split_ui.lip_groove.variable_thickness,
-                        ) {
-                            self.split_ui.lip_groove.variable_thickness =
-                                !self.split_ui.lip_groove.variable_thickness;
-                        }
-                        if self.split_ui.lip_groove.variable_thickness {
-                            row(ui, "Min wall", |ui| {
+                        if self.split_ui.lip_groove.style == LipGrooveStyle::HalfLap {
+                            row(ui, "Stair angle", |ui| {
                                 ui.add(
                                     egui::DragValue::new(
-                                        &mut self.split_ui.lip_groove.min_wall_mm,
+                                        &mut self.split_ui.lip_groove.step_angle_deg,
                                     )
-                                    .range(0.0..=20.0)
-                                    .speed(0.1)
-                                    .suffix(" mm")
-                                    .max_decimals(2),
+                                    .range(0.0..=360.0)
+                                    .speed(1.0)
+                                    .suffix("°")
+                                    .max_decimals(0),
                                 )
                                 .backing_on_hover_text(
-                                    "Areas thinner than this wall thickness are left flat with no lip/groove (0 disables)",
+                                    "Rotate the half-lap stair edge in the cut plane",
                                 );
+                                if button(ui, "+90°", Button::Small)
+                                    .backing_on_hover_text("Rotate the stair edge by 90°")
+                                    .clicked()
+                                {
+                                    self.split_ui.lip_groove.step_angle_deg =
+                                        (self.split_ui.lip_groove.step_angle_deg + 90.0) % 360.0;
+                                }
                             });
-                            ui.weak("Auto-sizes to 50% of local wall thickness; thin areas stay flat");
-                        }
-                        ui.add_enabled_ui(!self.split_ui.lip_groove.variable_thickness, |ui| {
-                            match self.split_ui.lip_groove.style {
-                                LipGrooveStyle::Step => {
-                                    row(ui, "Rim width", |ui| {
-                                        ui.add(
-                                            egui::DragValue::new(
-                                                &mut self.split_ui.lip_groove.lip_width_mm,
-                                            )
-                                            .range(0.4..=20.0)
-                                            .speed(0.1)
-                                            .suffix(" mm")
-                                            .max_decimals(2),
-                                        )
-                                        .backing_on_hover_text(
-                                            "Flush outer rim thickness; inner wall steps into the lip/recess",
-                                        );
-                                    });
-                                }
-                                LipGrooveStyle::Tongue => {
-                                    row(ui, "Outer wall", |ui| {
-                                        ui.add(
-                                            egui::DragValue::new(
-                                                &mut self.split_ui.lip_groove.outer_margin_mm,
-                                            )
-                                            .range(0.4..=20.0)
-                                            .speed(0.1)
-                                            .suffix(" mm")
-                                            .max_decimals(2),
-                                        )
-                                        .backing_on_hover_text(
-                                            "Solid wall margin kept on both outside and inside faces",
-                                        );
-                                    });
-                                    row(ui, "Tongue width", |ui| {
-                                        ui.add(
-                                            egui::DragValue::new(
-                                                &mut self.split_ui.lip_groove.lip_width_mm,
-                                            )
-                                            .range(0.4..=20.0)
-                                            .speed(0.1)
-                                            .suffix(" mm")
-                                            .max_decimals(2),
-                                        );
-                                    });
-                                }
+                            ui.weak("One-sided 50/50 stair across the cut (ideal for solid parts)");
+                        } else {
+                            if checkbox_row(
+                                ui,
+                                "split_lip_variable_thickness",
+                                "Variable thickness (50% of cut wall)",
+                                self.split_ui.lip_groove.variable_thickness,
+                            ) {
+                                self.split_ui.lip_groove.variable_thickness =
+                                    !self.split_ui.lip_groove.variable_thickness;
                             }
-                        });
+                            if self.split_ui.lip_groove.variable_thickness {
+                                row(ui, "Min wall", |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut self.split_ui.lip_groove.min_wall_mm,
+                                        )
+                                        .range(0.0..=20.0)
+                                        .speed(0.1)
+                                        .suffix(" mm")
+                                        .max_decimals(2),
+                                    )
+                                    .backing_on_hover_text(
+                                        "Areas thinner than this wall thickness are left flat with no lip/groove (0 disables)",
+                                    );
+                                });
+                                ui.weak("Auto-sizes to 50% of local wall thickness; thin areas stay flat");
+                            }
+                            ui.add_enabled_ui(!self.split_ui.lip_groove.variable_thickness, |ui| {
+                                match self.split_ui.lip_groove.style {
+                                    LipGrooveStyle::Step => {
+                                        row(ui, "Rim width", |ui| {
+                                            ui.add(
+                                                egui::DragValue::new(
+                                                    &mut self.split_ui.lip_groove.lip_width_mm,
+                                                )
+                                                .range(0.4..=20.0)
+                                                .speed(0.1)
+                                                .suffix(" mm")
+                                                .max_decimals(2),
+                                            )
+                                            .backing_on_hover_text(
+                                                "Flush outer rim thickness; inner wall steps into the lip/recess",
+                                            );
+                                        });
+                                    }
+                                    LipGrooveStyle::Tongue => {
+                                        row(ui, "Outer wall", |ui| {
+                                            ui.add(
+                                                egui::DragValue::new(
+                                                    &mut self.split_ui.lip_groove.outer_margin_mm,
+                                                )
+                                                .range(0.4..=20.0)
+                                                .speed(0.1)
+                                                .suffix(" mm")
+                                                .max_decimals(2),
+                                            )
+                                            .backing_on_hover_text(
+                                                "Solid wall margin kept on both outside and inside faces",
+                                            );
+                                        });
+                                        row(ui, "Tongue width", |ui| {
+                                            ui.add(
+                                                egui::DragValue::new(
+                                                    &mut self.split_ui.lip_groove.lip_width_mm,
+                                                )
+                                                .range(0.4..=20.0)
+                                                .speed(0.1)
+                                                .suffix(" mm")
+                                                .max_decimals(2),
+                                            );
+                                        });
+                                    }
+                                    LipGrooveStyle::HalfLap => {}
+                                }
+                            });
+                        }
                         row(ui, "Height", |ui| {
                             ui.add(
                                 egui::DragValue::new(&mut self.split_ui.lip_groove.height_mm)
@@ -843,6 +871,7 @@ impl NestCraftApp {
                                 (LipGrooveStyle::Step, true) => "Step lip & groove (50% variable)",
                                 (LipGrooveStyle::Tongue, false) => "Tongue & groove",
                                 (LipGrooveStyle::Tongue, true) => "Tongue & groove (50% variable)",
+                                (LipGrooveStyle::HalfLap, _) => "Half-lap stair",
                             };
                             status_line(
                                 ui,

@@ -199,6 +199,7 @@ fn split_lip_groove_step_solid_box_watertight_and_volume() {
             lip_side: PinSide::Negative,
             variable_thickness: false,
             min_wall_mm: 1.6,
+            step_angle_deg: 0.0,
         },
         auto_repair: false,
         ..CutOptions::default()
@@ -266,6 +267,7 @@ fn split_lip_groove_step_thin_hollow_tube_watertight() {
             lip_side: PinSide::Negative,
             variable_thickness: false,
             min_wall_mm: 1.6,
+            step_angle_deg: 0.0,
         },
         auto_repair: false,
         ..CutOptions::default()
@@ -298,6 +300,7 @@ fn split_lip_groove_tongue_hollow_tube_and_pinch_guard() {
             lip_side: PinSide::Negative,
             variable_thickness: false,
             min_wall_mm: 1.6,
+            step_angle_deg: 0.0,
         },
         auto_repair: false,
         ..CutOptions::default()
@@ -337,6 +340,7 @@ fn split_lip_groove_step_diagonal_plane_and_positive_side() {
             lip_side: PinSide::Positive,
             variable_thickness: false,
             min_wall_mm: 1.6,
+            step_angle_deg: 0.0,
         },
         auto_repair: false,
         ..CutOptions::default()
@@ -458,6 +462,7 @@ fn split_joint_hostile_params_never_panic() {
             lip_side: PinSide::Negative,
             variable_thickness: false,
             min_wall_mm: -1.0,
+            step_angle_deg: 0.0,
         },
         ..CutOptions::default()
     };
@@ -658,6 +663,61 @@ fn split_lip_groove_variable_thickness_skips_thin_regions_under_min_wall() {
     assert!(res_ecc.joint_summary.is_some());
     assert!(res_ecc.positive.is_some());
     assert!(res_ecc.negative.is_some());
+}
+
+#[test]
+fn split_lip_groove_half_lap_solid_box_watertight_and_exact_volume() {
+    let b = box_mesh(40.0, 20.0, 20.0).expect("solid box");
+    let plane = CutPlane::from_world_axis(CutAxis::Z, 10.0);
+    let opts = CutOptions {
+        keep: CutKeep::Both,
+        joint_mode: CutJointMode::LipAndGroove,
+        lip_groove: LipGrooveOptions {
+            style: LipGrooveStyle::HalfLap,
+            height_mm: 4.0,
+            tolerance_mm: 0.0,
+            lip_side: PinSide::Negative,
+            step_angle_deg: 0.0,
+            ..LipGrooveOptions::default()
+        },
+        auto_repair: false,
+        ..CutOptions::default()
+    };
+    let (prev, note) = preview_cut_lip_groove(&b, &plane, &opts.lip_groove);
+    assert!(matches!(prev, Some(JointPreview::Castellated { tooth_count: 2, .. })), "note={note:?}");
+
+    let res = split_mesh_by_plane(&b, &plane, &opts).expect("half-lap split");
+    let pos_out = res.positive.expect("pos");
+    let neg_out = res.negative.expect("neg");
+    assert!(pos_out.report.is_watertight_manifold(), "pos: {:?}", pos_out.report);
+    assert!(neg_out.report.is_watertight_manifold(), "neg: {:?}", neg_out.report);
+    assert_eq!(res.joint_summary.as_deref(), Some("half-lap stair"));
+    // Exact zero-tolerance volume conservation (one-sided 50/50 stair: Z spans 8..12).
+    assert!(
+        (pos_out.mesh.volume_mm3 + neg_out.mesh.volume_mm3 - b.volume_mm3).abs() < 1.0,
+        "half-lap vol sum {} != {}",
+        pos_out.mesh.volume_mm3 + neg_out.mesh.volume_mm3,
+        b.volume_mm3
+    );
+    assert!((neg_out.mesh.bounds[1][2] - 12.0).abs() < 1e-2);
+    assert!((pos_out.mesh.bounds[0][2] - 8.0).abs() < 1e-2);
+
+    // With positive tolerance, leaves clean clearance and stays watertight.
+    let tol_opts = CutOptions {
+        lip_groove: LipGrooveOptions {
+            tolerance_mm: 0.25,
+            step_angle_deg: 90.0,
+            lip_side: PinSide::Positive,
+            ..opts.lip_groove
+        },
+        ..opts
+    };
+    let res_tol = split_mesh_by_plane(&b, &plane, &tol_opts).expect("half-lap tol split");
+    let pos_t = res_tol.positive.expect("pos tol");
+    let neg_t = res_tol.negative.expect("neg tol");
+    assert!(pos_t.report.is_watertight_manifold(), "pos_t: {:?}", pos_t.report);
+    assert!(neg_t.report.is_watertight_manifold(), "neg_t: {:?}", neg_t.report);
+    assert!(pos_t.mesh.volume_mm3 + neg_t.mesh.volume_mm3 < b.volume_mm3);
 }
 
 #[test]

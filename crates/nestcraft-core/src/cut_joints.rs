@@ -51,13 +51,16 @@ pub enum CutJointMode {
 /// Cross-section profile style for [`CutJointMode::LipAndGroove`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LipGrooveStyle {
-    /// Half-lap rabbet step: outer rim stays flush while the inner portion steps up.
-    /// Works on thinner walls (~1.6 mm+) and preserves a crisp cosmetic outer seam.
+    /// Perimeter rabbet step: outer rim stays flush while the inner portion steps up.
+    /// Creates a stair on hollow walls and a centered boss/pocket on solid sections.
     #[default]
     Step,
     /// Centered tongue & groove ridge inside the cross-section wall.
     /// Hides the seam on both outside and inside faces (~2.6 mm+ walls).
     Tongue,
+    /// True one-sided half-lap stair joint (`_|¯`) splitting the cut face 50/50 across an axis.
+    /// Ideal for solid parts (zero booleans, exact watertight slab cut with full clearance).
+    HalfLap,
 }
 
 /// Configuration for [`CutJointMode::LipAndGroove`].
@@ -83,6 +86,8 @@ pub struct LipGrooveOptions {
     /// When `variable_thickness` is `true`, areas thinner than this wall thickness (mm)
     /// are left flat (no lip/groove cut there). Set `0.0` to disable.
     pub min_wall_mm: f32,
+    /// In-plane rotation angle (degrees, `0..=360`) orienting the stair edge for [`LipGrooveStyle::HalfLap`].
+    pub step_angle_deg: f32,
 }
 
 impl Default for LipGrooveOptions {
@@ -96,6 +101,7 @@ impl Default for LipGrooveOptions {
             lip_side: PinSide::Negative,
             variable_thickness: false,
             min_wall_mm: 1.6,
+            step_angle_deg: 0.0,
         }
     }
 }
@@ -114,6 +120,7 @@ impl LipGrooveOptions {
             lip_side: self.lip_side,
             variable_thickness: self.variable_thickness,
             min_wall_mm: clamp_finite(self.min_wall_mm, 1.6, 0.0, 20.0),
+            step_angle_deg: clamp_finite(self.step_angle_deg, 0.0, 0.0, 360.0),
         }
     }
 }
@@ -221,6 +228,9 @@ pub fn preview_cut_lip_groove(
         return (None, None);
     };
     let clean = opts.sanitized();
+    if clean.style == LipGrooveStyle::HalfLap {
+        return preview_half_lap(mesh, &norm_plane, &clean);
+    }
     let (u, v, n) = norm_plane.basis();
     let (pos_raw, neg_raw) = clip_mesh_by_plane(mesh, &norm_plane);
     if pos_raw.indices.is_empty() || neg_raw.indices.is_empty() {
@@ -256,6 +266,7 @@ pub fn preview_cut_lip_groove(
             clean.outer_margin_mm + clean.tolerance_mm,
             (clean.lip_width_mm - 2.0 * clean.tolerance_mm).max(0.1),
         ),
+        LipGrooveStyle::HalfLap => Vec::new(),
     };
 
     if lip_loops_2d.is_empty() {
@@ -276,6 +287,7 @@ pub fn preview_cut_lip_groove(
                 "Wall is too thin for tongue ({:.2} mm margins + {:.2} mm ridge) — try Step or Castellated",
                 clean.outer_margin_mm, clean.lip_width_mm
             ),
+            LipGrooveStyle::HalfLap => String::new(),
         };
         return (None, Some(msg));
     }
@@ -427,6 +439,9 @@ pub(super) fn split_lip_and_groove(
     auto_repair: bool,
 ) -> Result<CutResult> {
     let clean = opts.sanitized();
+    if clean.style == LipGrooveStyle::HalfLap {
+        return split_half_lap(mesh, plane, keep, &clean, auto_repair);
+    }
     let (u, v, n) = plane.basis();
     let (pos_raw, neg_raw) = clip_mesh_by_plane(mesh, plane);
     let has_pos = !pos_raw.indices.is_empty();
@@ -479,6 +494,7 @@ pub(super) fn split_lip_and_groove(
 
     // Extract male/female 2D band loops.
     let (male_loops, female_loops, use_step_conformal, note) = match clean.style {
+        LipGrooveStyle::HalfLap => (Vec::new(), Vec::new(), false, None),
         LipGrooveStyle::Tongue => {
             let (m, f) = if clean.variable_thickness {
                 (
@@ -652,6 +668,7 @@ pub(super) fn split_lip_and_groove(
         let depth = if is_male { clean.height_mm } else { groove_depth };
 
         match clean.style {
+            LipGrooveStyle::HalfLap => cap_flat_half(half, cut_loops, plane, u, v, n, is_positive),
             LipGrooveStyle::Tongue => cap_and_extrude_interior_loops(
                 half,
                 cut_loops,
@@ -752,6 +769,7 @@ pub(super) fn split_lip_and_groove(
             (LipGrooveStyle::Step, true) => "step lip & groove (50% variable)",
             (LipGrooveStyle::Tongue, false) => "tongue & groove",
             (LipGrooveStyle::Tongue, true) => "tongue & groove (50% variable)",
+            (LipGrooveStyle::HalfLap, _) => "half-lap stair",
         };
         if is_boolean_step {
             Some(format!("{style_name} (boolean)"))
@@ -1472,6 +1490,202 @@ pub(super) fn split_castellated(
     })
 }
 
+/// Exact 2-step one-sided half-lap stair joint (`_|¯`) preview reusing the castellated preview renderer.
+fn preview_half_lap(
+    mesh: &TriMesh,
+    norm_plane: &CutPlane,
+    clean: &LipGrooveOptions,
+) -> (Option<JointPreview>, Option<String>) {
+    let (u0, v0, n) = norm_plane.basis();
+    let (pos_raw, neg_raw) = clip_mesh_by_plane(mesh, norm_plane);
+    if pos_raw.indices.is_empty() || neg_raw.indices.is_empty() {
+        return (None, Some("Cut plane does not intersect the part".to_owned()));
+    }
+    let pos_w = weld_raw_mesh(&pos_raw.positions, &pos_raw.indices);
+    let loops = extract_cut_loops(&pos_w.positions, &pos_w.indices, norm_plane, u0, v0);
+    let uv_loops: Vec<Vec<[f32; 2]>> = loops.into_iter().map(|l| l.uv).collect();
+    if uv_loops.is_empty() {
+        return (
+            None,
+            Some("No closed cut cross-section found for half-lap stair".to_owned()),
+        );
+    }
+
+    let (u, v) = choose_castellated_basis(
+        u0,
+        v0,
+        &uv_loops,
+        CastellatedAxis::Auto,
+        clean.step_angle_deg,
+    );
+    let (u_min, u_max, v_min, v_max) = loop_bounds_in_basis(&pos_w.positions, norm_plane, u, v);
+    let u_mid = 0.5 * (u_min + u_max);
+    let half_h = 0.5 * clean.height_mm;
+    let flip_phase = clean.lip_side == PinSide::Positive;
+
+    let flank_segments = vec![(
+        norm_plane.lift_3d([u_mid, v_min], 0.0, u, v, n),
+        norm_plane.lift_3d([u_mid, v_max], 0.0, u, v, n),
+    )];
+    let v_mid = 0.5 * (v_min + v_max);
+    let h0 = if !flip_phase { half_h } else { -half_h };
+    let h1 = -h0;
+    let wave_points = vec![
+        norm_plane.lift_3d([u_min, v_mid], h0, u, v, n),
+        norm_plane.lift_3d([u_mid, v_mid], h0, u, v, n),
+        norm_plane.lift_3d([u_mid, v_mid], h1, u, v, n),
+        norm_plane.lift_3d([u_max, v_mid], h1, u, v, n),
+    ];
+
+    let (h_min, h_max) = mesh_extent_along_normal(mesh, norm_plane);
+    let note = if -half_h <= h_min + 0.3 || half_h >= h_max - 0.3 {
+        Some(format!(
+            "Part is shallow near cut plane for {:.1} mm stair height",
+            clean.height_mm
+        ))
+    } else {
+        None
+    };
+
+    (
+        Some(JointPreview::Castellated {
+            flank_segments,
+            wave_points,
+            normal: n,
+            height_mm: clean.height_mm,
+            tooth_count: 2,
+        }),
+        note,
+    )
+}
+
+/// Exact zero-boolean one-sided half-lap stair joint (`_|¯`) splitting the cut face 50/50.
+fn split_half_lap(
+    mesh: &TriMesh,
+    plane: &CutPlane,
+    keep: CutKeep,
+    clean: &LipGrooveOptions,
+    auto_repair: bool,
+) -> Result<CutResult> {
+    let (u0, v0, n) = plane.basis();
+    let (pos_check, neg_check) = clip_mesh_by_plane(mesh, plane);
+    if pos_check.indices.is_empty() || neg_check.indices.is_empty() {
+        let side_out = finalize_side_mesh(mesh.clone(), auto_repair);
+        let has_pos = !pos_check.indices.is_empty();
+        return Ok(CutResult {
+            positive: (has_pos && matches!(keep, CutKeep::Both | CutKeep::Positive))
+                .then(|| side_out.clone()),
+            negative: (!has_pos && matches!(keep, CutKeep::Both | CutKeep::Negative))
+                .then_some(side_out),
+            placed_pins: Vec::new(),
+            skipped_pins_reason: Some(
+                "Cut plane does not intersect this part (no cross-section for half-lap stair)"
+                    .to_owned(),
+            ),
+            joint_summary: None,
+        });
+    }
+
+    let pos_w = weld_raw_mesh(&pos_check.positions, &pos_check.indices);
+    let uv_loops: Vec<Vec<[f32; 2]>> =
+        extract_cut_loops(&pos_w.positions, &pos_w.indices, plane, u0, v0)
+            .into_iter()
+            .map(|l| l.uv)
+            .collect();
+    let (u, v) = choose_castellated_basis(
+        u0,
+        v0,
+        &uv_loops,
+        CastellatedAxis::Auto,
+        clean.step_angle_deg,
+    );
+    let (u_min, u_max, _, _) = loop_bounds_in_basis(&pos_w.positions, plane, u, v);
+    let (h_min, h_max) = mesh_extent_along_normal(mesh, plane);
+    let half_h = 0.5 * clean.height_mm;
+    let span = u_max - u_min;
+
+    let want_pos = matches!(keep, CutKeep::Both | CutKeep::Positive);
+    let want_neg = matches!(keep, CutKeep::Both | CutKeep::Negative);
+
+    if span <= (2.0 * clean.tolerance_mm + 0.8) || -half_h <= h_min + 0.1 || half_h >= h_max - 0.1 {
+        let neg_w = weld_raw_mesh(&neg_check.positions, &neg_check.indices);
+        let pos_loops = extract_cut_loops(&pos_w.positions, &pos_w.indices, plane, u0, v0);
+        let neg_loops = extract_cut_loops(&neg_w.positions, &neg_w.indices, plane, u0, v0);
+        let note = if span <= (2.0 * clean.tolerance_mm + 0.8) {
+            "Cross-section span is too narrow for half-lap stair + tolerance".to_owned()
+        } else {
+            format!(
+                "Part is too shallow near cut plane for {:.1} mm stair height",
+                clean.height_mm
+            )
+        };
+        return Ok(CutResult {
+            positive: want_pos
+                .then(|| cap_flat_half(&pos_w, &pos_loops, plane, u0, v0, n, true))
+                .transpose()?
+                .map(|m| finalize_side_mesh(m, auto_repair)),
+            negative: want_neg
+                .then(|| cap_flat_half(&neg_w, &neg_loops, plane, u0, v0, n, false))
+                .transpose()?
+                .map(|m| finalize_side_mesh(m, auto_repair)),
+            placed_pins: Vec::new(),
+            skipped_pins_reason: Some(note),
+            joint_summary: None,
+        });
+    }
+
+    let bounds = [u_min, 0.5 * (u_min + u_max), u_max];
+    let half_tol = 0.5 * clean.tolerance_mm;
+    let margin_pad = span.max(10.0);
+    let flip_phase = clean.lip_side == PinSide::Positive;
+
+    let negative = if want_neg {
+        let h_base = -half_h;
+        let h_top = (half_h - clean.tolerance_mm).max(h_base + 0.2);
+        let intervals = build_tooth_intervals(&bounds, half_tol, flip_phase, margin_pad);
+        let m = build_castellated_half(mesh, plane, u, v, n, h_base, h_top, true, &intervals)?;
+        Some(finalize_side_mesh(m, auto_repair))
+    } else {
+        None
+    };
+
+    let positive = if want_pos {
+        let flipped_plane = CutPlane {
+            origin: [
+                plane.origin[0] + n[0] * half_h,
+                plane.origin[1] + n[1] * half_h,
+                plane.origin[2] + n[2] * half_h,
+            ],
+            normal: [-n[0], -n[1], -n[2]],
+        };
+        let fn_dir = flipped_plane.normal;
+        let v_f = [-v[0], -v[1], -v[2]];
+        let intervals = build_tooth_intervals(&bounds, half_tol, !flip_phase, margin_pad);
+        let m = build_castellated_half(
+            mesh,
+            &flipped_plane,
+            u,
+            v_f,
+            fn_dir,
+            0.0,
+            clean.height_mm,
+            true,
+            &intervals,
+        )?;
+        Some(finalize_side_mesh(m, auto_repair))
+    } else {
+        None
+    };
+
+    Ok(CutResult {
+        positive,
+        negative,
+        placed_pins: Vec::new(),
+        skipped_pins_reason: None,
+        joint_summary: Some("half-lap stair".to_owned()),
+    })
+}
+
 /// Build one half of a castellated cut in a canonical frame where:
 /// - `body` lies on `h <= h_base`
 /// - teeth protrude from `h = h_base` to `h = h_top` along `+n`
@@ -1694,8 +1908,45 @@ fn build_castellated_half(
     }
 
     let mut final_w = weld_raw_mesh(&merged.positions, &merged.indices);
+    close_three_edge_sliver_holes(&mut final_w);
     flip_collinear_slivers(&mut final_w);
     TriMesh::from_indexed(final_w.positions, final_w.indices)
+}
+
+/// Close any 3-edge open cycle left when ear-clipping skipped a final collinear triangle,
+/// allowing [`flip_collinear_slivers`] to immediately flip it into two non-degenerate triangles.
+fn close_three_edge_sliver_holes(mesh: &mut RawMesh) {
+    let mut directed: HashMap<(u32, u32), usize> = HashMap::with_capacity(mesh.indices.len() * 3);
+    for &[a, b, c] in &mesh.indices {
+        for (e0, e1) in [(a, b), (b, c), (c, a)] {
+            *directed.entry((e0, e1)).or_insert(0) += 1;
+        }
+    }
+    let mut open_rev: HashMap<u32, u32> = HashMap::new();
+    for (&(a, b), &cnt) in &directed {
+        let rev = directed.get(&(b, a)).copied().unwrap_or(0);
+        if cnt > rev {
+            open_rev.entry(b).or_insert(a);
+        }
+    }
+    if open_rev.len() < 3 {
+        return;
+    }
+    let mut visited = std::collections::HashSet::new();
+    for &start in open_rev.keys() {
+        if visited.contains(&start) {
+            continue;
+        }
+        let Some(&b) = open_rev.get(&start) else { continue };
+        let Some(&c) = open_rev.get(&b) else { continue };
+        let Some(&back) = open_rev.get(&c) else { continue };
+        if back == start && start != b && b != c && c != start {
+            mesh.indices.push([start, b, c]);
+            visited.insert(start);
+            visited.insert(b);
+            visited.insert(c);
+        }
+    }
 }
 
 /// Eliminate zero-area collinear triangles `(a, b, c)` (longest edge `a-c`) by flipping
