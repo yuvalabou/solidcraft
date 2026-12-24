@@ -82,6 +82,7 @@ pub(crate) struct CompareUiState {
     pub(crate) bvh_a_cache: Option<(PartId, MeshBvh, bool)>,
     pub(crate) report: Option<CompareReport>,
     pub(crate) last_error: Option<String>,
+    pub(crate) return_to_replace_part: bool,
 }
 
 impl Default for CompareUiState {
@@ -105,6 +106,7 @@ impl Default for CompareUiState {
             bvh_a_cache: None,
             report: None,
             last_error: None,
+            return_to_replace_part: false,
         }
     }
 }
@@ -224,8 +226,15 @@ impl NestCraftApp {
         if !self.compare_ui.open {
             return;
         }
+        let return_to_replace = self.compare_ui.return_to_replace_part;
         self.close_active_studio();
-        self.status = "Exited Compare Meshes.".to_owned();
+        if return_to_replace {
+            self.replace_part_dlg.open = true;
+            self.replace_part_dlg.suppress_esc_once = true;
+            self.status = "Returned to Replace Part.".to_owned();
+        } else {
+            self.status = "Exited Compare Meshes.".to_owned();
+        }
     }
 
     /// Frame camera cleanly onto the combined bounds of both compared meshes.

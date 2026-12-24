@@ -76,6 +76,14 @@ pub(crate) struct ReplacePreflightReport {
     pub(crate) replaced_count: usize,
 }
 
+/// Synthetic prototype ID used exclusively for live bed replacement preview so real
+/// `BuildJob` prototypes and `scene_cache.parts` entries are never overwritten.
+pub(crate) const REPLACE_PREVIEW_PART_ID: PartId = PartId(u32::MAX - 1);
+
+const PREVIEW_OK_RGB: [u8; 3] = [48, 196, 178];
+const PREVIEW_WARN_RGB: [u8; 3] = [240, 172, 48];
+const PREVIEW_ERR_RGB: [u8; 3] = [232, 82, 72];
+
 /// UI and background-check state for the Replace Part modal.
 pub(crate) struct ReplacePartDialogState {
     pub(crate) open: bool,
@@ -94,10 +102,13 @@ pub(crate) struct ReplacePartDialogState {
     pub(crate) rename_to_new: bool,
     pub(crate) auto_repair_if_needed: bool,
     pub(crate) export_after_replace: bool,
+    pub(crate) show_bed_preview: bool,
+    pub(crate) cached_preview_mesh: Option<Arc<TriMesh>>,
     pub(crate) load_error: Option<String>,
     pub(crate) check_gen: u64,
     pub(crate) check_rx: Option<Receiver<ReplacePreflightReport>>,
     pub(crate) preflight: Option<ReplacePreflightReport>,
+    pub(crate) suppress_esc_once: bool,
 }
 
 impl Default for ReplacePartDialogState {
@@ -119,10 +130,13 @@ impl Default for ReplacePartDialogState {
             rename_to_new: true,
             auto_repair_if_needed: false,
             export_after_replace: false,
+            show_bed_preview: true,
+            cached_preview_mesh: None,
             load_error: None,
             check_gen: 0,
             check_rx: None,
             preflight: None,
+            suppress_esc_once: false,
         }
     }
 }
@@ -460,8 +474,11 @@ impl NestCraftApp {
             bed_source_instance_id: bed_candidate,
             remove_bed_source: true,
             rename_to_new: true,
+            show_bed_preview: true,
             ..Default::default()
         };
+        self.scene_cache.parts.remove(&REPLACE_PREVIEW_PART_ID);
+        self.scene_dirty = true;
     }
 
     /// Open the Replace Part modal pre-loaded with a mesh (e.g. handed off from Compare Studio).
@@ -502,12 +519,113 @@ impl NestCraftApp {
             loaded_items: vec![(name, mesh)],
             selected_item_idx: 0,
             rename_to_new: true,
+            show_bed_preview: true,
             ..Default::default()
         };
+        self.scene_cache.parts.remove(&REPLACE_PREVIEW_PART_ID);
+        self.scene_dirty = true;
+    }
+
+    /// Build a non-destructive preview `BuildJob` showing the pending replacement on the real bed.
+    /// Returns `None` when the modal is closed, preview is off, or no replacement mesh is ready.
+    pub(crate) fn build_replace_preview_job(&self) -> Option<BuildJob> {
+        if !self.replace_part_dlg.open || !self.replace_part_dlg.show_bed_preview {
+            return None;
+        }
+        let source_part_id = self.replace_part_dlg.source_part_id?;
+        let preview_mesh = self.replace_part_dlg.cached_preview_mesh.clone()?;
+
+        let mut sim_job = self.job.clone();
+        let res = sim_job
+            .replace_part_geometry(
+                source_part_id,
+                Arc::clone(&preview_mesh),
+                ReplacePartOptions {
+                    scope: self.replace_part_dlg.effective_scope(),
+                    alignment: self.replace_part_dlg.effective_alignment(),
+                    new_name: None,
+                },
+            )
+            .ok()?;
+
+        if self.replace_part_dlg.source_mode == ReplaceSourceMode::BedPart
+            && self.replace_part_dlg.remove_bed_source
+            && let Some(src_id) = self.replace_part_dlg.bed_source_instance_id
+            && !res.replaced_instance_ids.contains(&src_id)
+        {
+            let _ = sim_job.remove_instance(src_id);
+        }
+
+        // Move the previewed instances onto a synthetic PartId so real scene_cache.parts entries
+        // stay untouched until the operator commits.
+        let replaced_set: HashSet<InstanceId> = res.replaced_instance_ids.iter().copied().collect();
+        let proto_inst_count = sim_job
+            .instances
+            .iter()
+            .filter(|i| i.part_id == res.part_id)
+            .count();
+        let replace_proto_in_place =
+            !res.forked_prototype && res.replaced_instance_ids.len() == proto_inst_count;
+        if let Some(proto) = sim_job.part_mut(res.part_id) {
+            if replace_proto_in_place {
+                proto.id = REPLACE_PREVIEW_PART_ID;
+            } else {
+                let mut cloned = proto.clone();
+                cloned.id = REPLACE_PREVIEW_PART_ID;
+                sim_job.parts.push(cloned);
+            }
+        }
+
+        let mut err_ids: HashSet<InstanceId> = HashSet::new();
+        let mut warn_ids: HashSet<InstanceId> = HashSet::new();
+        if let Some(rep) = &self.replace_part_dlg.preflight {
+            for p in &rep.hard_collisions {
+                err_ids.insert(p.a);
+                err_ids.insert(p.b);
+            }
+            for &id in &rep.trapped_ids {
+                err_ids.insert(id);
+            }
+            for &id in &rep.below_floor_ids {
+                err_ids.insert(id);
+            }
+            for &id in &rep.in_nbz_ids {
+                err_ids.insert(id);
+            }
+            for p in &rep.clearance_violations {
+                warn_ids.insert(p.a);
+                warn_ids.insert(p.b);
+            }
+            for &id in &rep.out_of_bounds_ids {
+                warn_ids.insert(id);
+            }
+        }
+
+        for inst in &mut sim_job.instances {
+            if replaced_set.contains(&inst.id) {
+                inst.part_id = REPLACE_PREVIEW_PART_ID;
+                inst.color = Some(if err_ids.contains(&inst.id) {
+                    PREVIEW_ERR_RGB
+                } else if warn_ids.contains(&inst.id) {
+                    PREVIEW_WARN_RGB
+                } else {
+                    PREVIEW_OK_RGB
+                });
+            }
+        }
+
+        Some(sim_job)
+    }
+
+    pub(crate) fn clear_replace_preview(&mut self) {
+        self.replace_part_dlg.cached_preview_mesh = None;
+        self.scene_cache.parts.remove(&REPLACE_PREVIEW_PART_ID);
+        self.scene_dirty = true;
     }
 
     fn restart_replace_preflight(&mut self, ctx: &egui::Context) {
         let Some(source_part_id) = self.replace_part_dlg.source_part_id else {
+            self.clear_replace_preview();
             return;
         };
         let Some((_, new_mesh, remove_id)) =
@@ -515,8 +633,12 @@ impl NestCraftApp {
         else {
             self.replace_part_dlg.check_rx = None;
             self.replace_part_dlg.preflight = None;
+            self.clear_replace_preview();
             return;
         };
+        self.replace_part_dlg.cached_preview_mesh = Some(Arc::clone(&new_mesh));
+        self.scene_cache.parts.remove(&REPLACE_PREVIEW_PART_ID);
+        self.scene_dirty = true;
         self.replace_part_dlg.check_gen = self.replace_part_dlg.check_gen.wrapping_add(1).max(1);
         let check_gen = self.replace_part_dlg.check_gen;
         let rx = spawn_preflight_check(
@@ -543,6 +665,9 @@ impl NestCraftApp {
                 self.replace_part_dlg.check_rx = None;
                 if report.check_gen == self.replace_part_dlg.check_gen {
                     self.replace_part_dlg.preflight = Some(report);
+                    if self.replace_part_dlg.show_bed_preview {
+                        self.scene_dirty = true;
+                    }
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -879,6 +1004,14 @@ impl NestCraftApp {
                 }
 
                 if has_mesh {
+                    if toggle_row(
+                        ui,
+                        "replace_part_preview_bed",
+                        "Preview replacement on bed (teal = ok, amber = warning, red = collision)",
+                        &mut self.replace_part_dlg.show_bed_preview,
+                    ) {
+                        self.scene_dirty = true;
+                    }
                     let rename_lbl = format!("Use new part name (\"{new_stem_display}\")");
                     toggle_row(
                         ui,
@@ -1166,7 +1299,8 @@ impl NestCraftApp {
                 do_cancel = c;
             });
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let suppress_esc = std::mem::take(&mut self.replace_part_dlg.suppress_esc_once);
+        if !suppress_esc && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             do_cancel = true;
         }
 
@@ -1203,8 +1337,10 @@ impl NestCraftApp {
             let bed_src_id = self.replace_part_dlg.bed_source_instance_id;
             self.replace_part_dlg.open = false;
             self.replace_part_dlg.check_rx = None;
+            self.scene_cache.parts.remove(&REPLACE_PREVIEW_PART_ID);
             self.select_instance(Some(anchor_id));
             self.open_compare_studio();
+            self.compare_ui.return_to_replace_part = true;
             if source_mode == ReplaceSourceMode::BedPart
                 && let Some(src_id) = bed_src_id
                 && align != ReplaceAlignMode::BedPose
@@ -1257,6 +1393,7 @@ impl NestCraftApp {
                 Ok(res) => {
                     self.replace_part_dlg.open = false;
                     self.replace_part_dlg.check_rx = None;
+                    self.clear_replace_preview();
                     if export_after {
                         let replaced_ids = res.replaced_instance_ids;
                         self.select_instances(&replaced_ids);
@@ -1280,6 +1417,7 @@ impl NestCraftApp {
         } else if do_cancel || !open {
             self.replace_part_dlg.open = false;
             self.replace_part_dlg.check_rx = None;
+            self.clear_replace_preview();
         }
     }
 }

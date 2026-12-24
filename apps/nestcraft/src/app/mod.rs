@@ -1210,6 +1210,14 @@ impl NestCraftApp {
                 &tokens,
                 &mut self.scene_cache,
             )
+        } else if let Some(preview_job) = self.build_replace_preview_job() {
+            viewport::build_gpu_scene_with_exclude(
+                &preview_job,
+                &self.selected_set,
+                &tokens,
+                &mut self.scene_cache,
+                self.moving_target.as_ref(),
+            )
         } else {
             viewport::build_gpu_scene_with_exclude(
                 &self.job,

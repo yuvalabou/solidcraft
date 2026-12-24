@@ -292,6 +292,7 @@ impl NestCraftApp {
         self.compare_ui.clear_transient();
         self.compare_ui.external_b = None;
         self.compare_ui.face_pairs.clear();
+        self.compare_ui.return_to_replace_part = false;
         self.studio_hud_rect = None;
     }
 

@@ -3893,4 +3893,64 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         app.undo();
         assert!(app.job.instance(shell_id).is_some());
         assert_eq!(app.job.part(pid_orig).unwrap().name, "Bracket");
+
+        // Closing Compare Studio after "Inspect in Compare" returns to Replace Part
+        // and suppresses the same-frame Esc key so Replace does not close immediately.
+        app.open_compare_studio();
+        app.compare_ui.return_to_replace_part = true;
+        app.replace_part_dlg.open = false;
+        app.close_compare_studio();
+        assert!(app.replace_part_dlg.open);
+        assert!(app.replace_part_dlg.suppress_esc_once);
+        assert!(!app.compare_ui.return_to_replace_part);
+    }
+
+    #[test]
+    fn replace_part_bed_preview_uses_synthetic_part_id_without_mutating_job() {
+        let mut app = NestCraftApp::new();
+        let mesh_a = Arc::new(
+            nestcraft_core::primitives::generate_primitive_mesh(
+                &nestcraft_core::primitives::ParametricShape::Box {
+                    width_mm: 10.0,
+                    depth_mm: 10.0,
+                    height_mm: 10.0,
+                },
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            nestcraft_core::primitives::generate_primitive_mesh(
+                &nestcraft_core::primitives::ParametricShape::Box {
+                    width_mm: 16.0,
+                    depth_mm: 16.0,
+                    height_mm: 16.0,
+                },
+            )
+            .unwrap(),
+        );
+        let pid = app.job.add_part("Old", Arc::clone(&mesh_a));
+        let iid = app.job.add_instance_centered_on_floor(pid).unwrap();
+        app.open_replace_part_with_mesh(
+            iid,
+            "New".to_owned(),
+            Arc::clone(&mesh_b),
+            nestcraft_core::model::ReplaceAlignment::OriginToOrigin,
+        );
+        app.replace_part_dlg.cached_preview_mesh = Some(Arc::clone(&mesh_b));
+
+        let preview = app.build_replace_preview_job().unwrap();
+        let preview_id = crate::ui_modals::replace_part::REPLACE_PREVIEW_PART_ID;
+        assert_eq!(preview.instance(iid).unwrap().part_id, preview_id);
+        assert!(Arc::ptr_eq(&preview.part(preview_id).unwrap().mesh, &mesh_b));
+        assert!(preview.instance(iid).unwrap().color.is_some());
+
+        // Real job remains completely untouched.
+        assert_eq!(app.job.instance(iid).unwrap().part_id, pid);
+        assert!(Arc::ptr_eq(&app.job.part(pid).unwrap().mesh, &mesh_a));
+
+        // Disabling preview or clearing it restores normal rendering and drops cache entry.
+        app.replace_part_dlg.show_bed_preview = false;
+        assert!(app.build_replace_preview_job().is_none());
+        app.clear_replace_preview();
+        assert!(!app.scene_cache.parts.contains_key(&preview_id));
     }
