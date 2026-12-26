@@ -2843,7 +2843,7 @@ fn bvh_point_inside_x_ray_rec(
             let c = transform_point(tf, mesh.positions[tri[2] as usize]);
             let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let h = [0.0, e2[2], -e2[1]];
+            let h = [0.0, -e2[2], e2[1]];
             let det = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
             if det.abs() < 1e-8 {
                 continue;

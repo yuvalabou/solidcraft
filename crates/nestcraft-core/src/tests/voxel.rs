@@ -392,4 +392,12 @@ fn bvh_violates_clearance_and_point_inside_match_reference() {
         crate::model::point_inside_mesh_x_ray(outside_pt, &mesh_a, &tf_rot)
     );
     assert!(!bvh_a.point_inside_x_ray(&mesh_a, &tf_rot, outside_pt));
+
+    // Axis-aligned containment (catches +X ray cross-product sign inversions).
+    let big = box_mesh([0.0, 0.0, 0.0], [110.0, 110.0, 110.0]);
+    let bvh_big = MeshBvh::build(&big);
+    let tf_big = transform_from_translation_euler_deg([5.0, 5.0, 0.0], [0.0, 0.0, 0.0]);
+    assert!(bvh_big.point_inside_x_ray(&big, &tf_big, [80.0, 80.0, 80.0]));
+    assert!(!bvh_big.point_inside_x_ray(&big, &tf_big, [120.0, 80.0, 80.0]));
+    assert!(!bvh_big.point_inside_x_ray(&big, &tf_big, [1.0, 80.0, 80.0]));
 }
