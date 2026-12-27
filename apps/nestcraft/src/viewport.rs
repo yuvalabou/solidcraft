@@ -2778,17 +2778,25 @@ pub fn append_split_preview(scene: &mut GpuScene, preview: &SplitOverlayPreview)
             let mut prev_top: Option<[f32; 3]> = None;
             for k in 0..=segs {
                 let ang = (k as f32) * (std::f32::consts::TAU / segs as f32);
-                let ca = ang.cos() * pin.radius_mm;
-                let sa = ang.sin() * pin.radius_mm;
+                let (sa, ca) = ang.sin_cos();
                 let b_pt = [
-                    pin.center_world[0] + u[0] * ca + v[0] * sa,
-                    pin.center_world[1] + u[1] * ca + v[1] * sa,
-                    pin.center_world[2] + u[2] * ca + v[2] * sa,
+                    pin.center_world[0] + u[0] * (ca * pin.radius_mm) + v[0] * (sa * pin.radius_mm),
+                    pin.center_world[1] + u[1] * (ca * pin.radius_mm) + v[1] * (sa * pin.radius_mm),
+                    pin.center_world[2] + u[2] * (ca * pin.radius_mm) + v[2] * (sa * pin.radius_mm),
                 ];
                 let t_pt = [
-                    b_pt[0] + pin_dir[0] * pin.height_mm,
-                    b_pt[1] + pin_dir[1] * pin.height_mm,
-                    b_pt[2] + pin_dir[2] * pin.height_mm,
+                    pin.center_world[0]
+                        + u[0] * (ca * pin.tip_radius_mm)
+                        + v[0] * (sa * pin.tip_radius_mm)
+                        + pin_dir[0] * pin.height_mm,
+                    pin.center_world[1]
+                        + u[1] * (ca * pin.tip_radius_mm)
+                        + v[1] * (sa * pin.tip_radius_mm)
+                        + pin_dir[1] * pin.height_mm,
+                    pin.center_world[2]
+                        + u[2] * (ca * pin.tip_radius_mm)
+                        + v[2] * (sa * pin.tip_radius_mm)
+                        + pin_dir[2] * pin.height_mm,
                 ];
                 if let (Some(pb), Some(pt)) = (prev_base, prev_top) {
                     scene.line(pb, b_pt, pin_col, 2.2, true);

@@ -291,6 +291,7 @@ impl NestCraftApp {
         self.split_ui.pins.count.hash(&mut h);
         self.split_ui.pins.diameter_mm.to_bits().hash(&mut h);
         self.split_ui.pins.height_mm.to_bits().hash(&mut h);
+        self.split_ui.pins.draft_deg.to_bits().hash(&mut h);
         self.split_ui.pins.tolerance_mm.to_bits().hash(&mut h);
         (self.split_ui.pins.pin_side as u8).hash(&mut h);
         (self.split_ui.lip_groove.style as u8).hash(&mut h);
@@ -651,6 +652,18 @@ impl NestCraftApp {
                                     .max_decimals(2),
                             );
                         });
+                        row(ui, "Draft", |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.split_ui.pins.draft_deg)
+                                    .range(0.0..=30.0)
+                                    .speed(0.2)
+                                    .suffix("°")
+                                    .max_decimals(1),
+                            )
+                            .backing_on_hover_text(
+                                "Taper angle per side from base to tip (0° = straight cylinder, 3°–5° typical for easy assembly)",
+                            );
+                        });
                         row(ui, "Tolerance", |ui| {
                             ui.add(
                                 egui::DragValue::new(&mut self.split_ui.pins.tolerance_mm)
@@ -686,10 +699,15 @@ impl NestCraftApp {
                                 ui.weak(note);
                             }
                         } else if !self.split_ui.preview_pins.is_empty() {
+                            let draft_note = if self.split_ui.pins.draft_deg > 0.0 {
+                                format!(", {:.1}° draft", self.split_ui.pins.draft_deg)
+                            } else {
+                                String::new()
+                            };
                             status_line(
                                 ui,
                                 &format!(
-                                    "{} alignment pin(s) ready (socket Ø{:.2} mm × {:.2} mm deep)",
+                                    "{} alignment pin(s) ready (socket Ø{:.2} mm × {:.2} mm deep{draft_note})",
                                     self.split_ui.preview_pins.len(),
                                     self.split_ui.pins.diameter_mm
                                         + 2.0 * self.split_ui.pins.tolerance_mm,

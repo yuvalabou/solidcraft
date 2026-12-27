@@ -113,6 +113,7 @@ fn split_with_alignment_pins_and_tolerance_is_watertight_and_accurate() {
             height_mm: 5.0,
             tolerance_mm: 0.25,
             chamfer_mm: 0.0,
+            draft_deg: 0.0,
             pin_side: PinSide::Negative,
             segments: 24,
         },
@@ -155,6 +156,91 @@ fn split_with_alignment_pins_and_tolerance_is_watertight_and_accurate() {
 }
 
 #[test]
+fn split_with_drafted_alignment_pins_is_watertight_and_tapered() {
+    let b = box_mesh(40.0, 30.0, 30.0).expect("box");
+    let plane = CutPlane::from_world_axis(CutAxis::Z, 15.0);
+    let opts = CutOptions {
+        keep: CutKeep::Both,
+        pins: AlignmentPinOptions {
+            enabled: true,
+            count: 2,
+            diameter_mm: 6.0,
+            height_mm: 5.0,
+            tolerance_mm: 0.25,
+            chamfer_mm: 0.0,
+            draft_deg: 5.0,
+            pin_side: PinSide::Negative,
+            segments: 32,
+        },
+        auto_repair: false,
+        ..CutOptions::default()
+    };
+
+    let res = split_mesh_by_plane(&b, &plane, &opts).expect("split with drafted pins");
+    assert_eq!(res.placed_pins.len(), 2);
+
+    let p0 = res.placed_pins[0];
+    let slope = 5.0_f32.to_radians().tan();
+    let expected_r_tip = 3.0 - 5.0 * slope;
+    let expected_sr_tip = 3.25 - 5.25 * slope;
+    assert!((p0.tip_radius_mm - expected_r_tip).abs() < 1e-4);
+    assert!((p0.socket_tip_radius_mm - expected_sr_tip).abs() < 1e-4);
+    assert!(p0.tip_radius_mm < p0.radius_mm);
+    assert!(p0.socket_tip_radius_mm < p0.socket_radius_mm);
+    assert!(p0.socket_tip_radius_mm > p0.tip_radius_mm);
+
+    let pos_out = res.positive.expect("socket half");
+    let neg_out = res.negative.expect("pin half");
+    assert!(
+        pos_out.report.is_watertight_manifold(),
+        "socket half not watertight: {:?}",
+        pos_out.report
+    );
+    assert!(
+        neg_out.report.is_watertight_manifold(),
+        "pin half not watertight: {:?}",
+        neg_out.report
+    );
+
+    let frustum_vol = |r0: f32, r1: f32, h: f32| -> f64 {
+        f64::from((PI * h / 3.0) * (r0 * r0 + r0 * r1 + r1 * r1))
+    };
+    let half_vol = b.volume_mm3 * 0.5;
+    let expected_pin_vol = 2.0 * frustum_vol(3.0, expected_r_tip, 5.0);
+    let expected_sock_vol = 2.0 * frustum_vol(3.25, expected_sr_tip, 5.25);
+
+    assert!(
+        (neg_out.mesh.volume_mm3 - (half_vol + expected_pin_vol)).abs() < 6.0,
+        "drafted pin half volume {} vs expected {}",
+        neg_out.mesh.volume_mm3,
+        half_vol + expected_pin_vol
+    );
+    assert!(
+        (pos_out.mesh.volume_mm3 - (half_vol - expected_sock_vol)).abs() < 8.0,
+        "drafted socket half volume {} vs expected {}",
+        pos_out.mesh.volume_mm3,
+        half_vol - expected_sock_vol
+    );
+
+    // Extreme/invalid draft angles clamp safely and stay watertight.
+    let extreme = AlignmentPinOptions {
+        enabled: true,
+        diameter_mm: 2.0,
+        height_mm: 10.0,
+        draft_deg: 90.0,
+        ..AlignmentPinOptions::default()
+    }
+    .sanitized();
+    assert_eq!(extreme.draft_deg, 30.0);
+    let nan_opt = AlignmentPinOptions {
+        draft_deg: f32::NAN,
+        ..AlignmentPinOptions::default()
+    }
+    .sanitized();
+    assert_eq!(nan_opt.draft_deg, 3.0);
+}
+
+#[test]
 fn split_pins_respect_thin_part_depth_guard() {
     // Height 6 mm cut at Z=3 -> only 3 mm thick on each side; 5 mm socket must be skipped.
     let thin = box_mesh(30.0, 30.0, 6.0).expect("thin box");
@@ -168,6 +254,7 @@ fn split_pins_respect_thin_part_depth_guard() {
             height_mm: 5.0,
             tolerance_mm: 0.25,
             chamfer_mm: 0.4,
+            draft_deg: 3.0,
             pin_side: PinSide::Negative,
             segments: 24,
         },
@@ -924,6 +1011,7 @@ fn split_local_rotated_axis_and_positive_side_chamfered_pins() {
             height_mm: 4.0,
             tolerance_mm: 0.3,
             chamfer_mm: 0.4,
+            draft_deg: 3.0,
             pin_side: PinSide::Positive,
             segments: 24,
         },

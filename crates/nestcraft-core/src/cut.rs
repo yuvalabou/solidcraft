@@ -224,6 +224,11 @@ pub struct AlignmentPinOptions {
     pub tolerance_mm: f32,
     /// Lead-in chamfer at the male pin tip in millimetres (`0.0..=0.25 * diameter`).
     pub chamfer_mm: f32,
+    /// Draft (taper) angle per side in degrees (`0.0..=30.0`, default `3.0`).
+    ///
+    /// Positive values taper the male pin narrower toward the tip and match the
+    /// female socket slope so radial clearance stays constant along the pin.
+    pub draft_deg: f32,
     /// Which half receives the protruding male pins (the opposite half gets recessed sockets).
     pub pin_side: PinSide,
     /// Radial cylinder segments (`8..=64`, default `24`).
@@ -239,6 +244,7 @@ impl Default for AlignmentPinOptions {
             height_mm: 4.0,
             tolerance_mm: 0.25,
             chamfer_mm: 0.4,
+            draft_deg: 3.0,
             pin_side: PinSide::Negative,
             segments: 24,
         }
@@ -254,6 +260,7 @@ impl AlignmentPinOptions {
         let tolerance_mm = clamp_finite(self.tolerance_mm, 0.25, 0.0, 2.0);
         let max_chamfer = (diameter_mm * 0.25).min(height_mm * 0.35);
         let chamfer_mm = clamp_finite(self.chamfer_mm, 0.4, 0.0, max_chamfer);
+        let draft_deg = clamp_finite(self.draft_deg, 3.0, 0.0, 30.0);
         Self {
             enabled: self.enabled,
             count: self.count.clamp(1, 6),
@@ -261,6 +268,7 @@ impl AlignmentPinOptions {
             height_mm,
             tolerance_mm,
             chamfer_mm,
+            draft_deg,
             pin_side: self.pin_side,
             segments: self.segments.clamp(8, 64),
         }
@@ -307,10 +315,14 @@ pub struct PlacedPin {
     pub center_world: [f32; 3],
     /// Pin center in the cut plane's 2D `(u, v)` coordinates.
     pub uv: [f32; 2],
-    /// Male pin radius (mm).
+    /// Male pin base radius (mm).
     pub radius_mm: f32,
-    /// Female socket radius (`radius_mm + tolerance_mm`).
+    /// Male pin tip radius before chamfer (mm), narrowed when `draft_deg > 0`.
+    pub tip_radius_mm: f32,
+    /// Female socket opening radius (`radius_mm + tolerance_mm`).
     pub socket_radius_mm: f32,
+    /// Female socket bottom radius (mm), matching the pin taper slope.
+    pub socket_tip_radius_mm: f32,
     /// Male pin protrusion length (mm).
     pub height_mm: f32,
     /// Female socket depth (`height_mm + tolerance_mm`).
@@ -1028,13 +1040,21 @@ fn plan_alignment_pins(
         }
     }
 
+    let (tip_radius_mm, socket_tip_radius_mm) = drafted_radii(
+        pin_radius,
+        pin_height,
+        pin_opts.tolerance_mm,
+        pin_opts.draft_deg,
+    );
     let placed: Vec<PlacedPin> = chosen
         .into_iter()
         .map(|uv| PlacedPin {
             center_world: plane.lift_3d(uv, 0.0, u, v, n),
             uv,
             radius_mm: pin_radius,
+            tip_radius_mm,
             socket_radius_mm: socket_radius,
+            socket_tip_radius_mm,
             height_mm: pin_height,
             socket_depth_mm: socket_depth,
         })
@@ -1190,20 +1210,25 @@ fn cap_and_add_pins(
                 }
             }
 
-            // Stitch male pin cylinders or recessed female socket cavities directly onto the circle loops.
+            // Stitch male pin cones/cylinders or recessed female socket cavities directly onto the circle loops.
             for pin in placed_pins {
                 if is_male {
                     let r = pin.radius_mm;
+                    let r_tip = pin.tip_radius_mm;
                     let h = pin.height_mm;
                     let ch = pin_opts.chamfer_mm;
-                    if ch > 1e-3 && ch < r * 0.45 && ch < h * 0.45 {
+                    let eff_slope = if h > 1e-6 { (r - r_tip) / h } else { 0.0 };
+                    if ch > 1e-3 && ch < r_tip * 0.45 && ch < h * 0.45 {
+                        let h_pre = h - ch;
+                        let r_pre = r - eff_slope * h_pre;
+                        let r_end = (r_pre - ch).max(r_tip * 0.5).max(0.15);
                         append_revolved_rings(
                             &mut out,
                             pin.center_world,
                             u_c,
                             v_c,
                             pin_dir,
-                            &[(r, 0.0), (r, h - ch), (r - ch, h)],
+                            &[(r, 0.0), (r_pre, h_pre), (r_end, h)],
                             segs,
                             false,
                         );
@@ -1214,7 +1239,7 @@ fn cap_and_add_pins(
                             u_c,
                             v_c,
                             pin_dir,
-                            &[(r, 0.0), (r, h)],
+                            &[(r, 0.0), (r_tip, h)],
                             segs,
                             false,
                         );
@@ -1226,7 +1251,10 @@ fn cap_and_add_pins(
                         u_c,
                         v_c,
                         pin_dir,
-                        &[(pin.socket_radius_mm, 0.0), (pin.socket_radius_mm, pin.socket_depth_mm)],
+                        &[
+                            (pin.socket_radius_mm, 0.0),
+                            (pin.socket_tip_radius_mm, pin.socket_depth_mm),
+                        ],
                         segs,
                         true,
                     );
@@ -1237,6 +1265,24 @@ fn cap_and_add_pins(
 
     let welded = weld_raw_mesh(&out.positions, &out.indices);
     TriMesh::from_indexed(welded.positions, welded.indices)
+}
+
+/// Compute male pin tip radius and matching female socket bottom radius for a draft angle.
+/// Both share the same effective taper slope so radial clearance stays constant along the pin.
+fn drafted_radii(base_r: f32, height: f32, tol: f32, draft_deg: f32) -> (f32, f32) {
+    if height <= 1e-6 || draft_deg <= 0.0 {
+        return (base_r, base_r + tol);
+    }
+    let min_tip_r = (base_r * 0.25).max(0.2).min(base_r);
+    let slope = draft_deg.to_radians().tan().max(0.0);
+    let taper = (height * slope).min((base_r - min_tip_r).max(0.0));
+    let pin_tip_r = base_r - taper;
+    let eff_slope = taper / height;
+    let socket_depth = height + tol;
+    let socket_tip_r = (base_r + tol - socket_depth * eff_slope)
+        .max(pin_tip_r)
+        .min(base_r + tol);
+    (pin_tip_r, socket_tip_r)
 }
 
 /// Append a revolved cylindrical/chamfered profile defined by `(radius, height)` rings along `+dir`,
