@@ -63,6 +63,7 @@ pub(crate) enum InstanceContextAction {
     RenamePart(PartId),
     ReplacePart(PartId, InstanceId),
     SetColor(InstanceId, Option<[u8; 3]>),
+    AssignUniqueColors(InstanceId),
     PickColor(InstanceId),
     SelectAllInstances(PartId),
     InvertSelection,
@@ -132,6 +133,9 @@ pub(crate) fn draw_shared_instance_context_menu(
                 ui,
                 InstanceContextAction::ReplacePart(info.part_id, info.id),
             );
+        }
+        if info.selected_count > 1 && ui.button("Assign Colors").clicked() {
+            emit(ui, InstanceContextAction::AssignUniqueColors(info.id));
         }
 
         ui.separator();
@@ -225,6 +229,9 @@ pub(crate) fn draw_shared_instance_context_menu(
                     ui,
                     match choice {
                         ColorMenuChoice::OpenPicker => InstanceContextAction::PickColor(info.id),
+                        ColorMenuChoice::AssignUnique => {
+                            InstanceContextAction::AssignUniqueColors(info.id)
+                        }
                         ColorMenuChoice::Set(c) => InstanceContextAction::SetColor(info.id, c),
                     },
                 );
@@ -561,6 +568,10 @@ impl NestCraftApp {
             InstanceContextAction::SetColor(id, color) => {
                 self.ensure_instance_selected(id);
                 self.set_selected_color(color);
+            }
+            InstanceContextAction::AssignUniqueColors(id) => {
+                self.ensure_instance_selected(id);
+                self.assign_unique_colors_to_selected();
             }
             InstanceContextAction::PickColor(id) => {
                 self.ensure_instance_selected(id);

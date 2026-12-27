@@ -194,21 +194,9 @@ fn hsv_to_rgb_u8(h_deg: f32, s: f32, v: f32) -> [u8; 3] {
     ]
 }
 
-/// Choose a distinct RGB color for an imported `part_id`.
-///
-/// Reuses the color of an existing instance of `part_id` when present so duplicate
-/// geometry shares one color. Otherwise picks the first unused color from
-/// [`IMPORT_PART_PALETTE`], falling back to a golden-angle HSV sequence.
-pub fn next_import_color(job: &BuildJob, part_id: PartId) -> [u8; 3] {
-    if let Some(existing) = job
-        .instances
-        .iter()
-        .find(|i| i.part_id == part_id)
-        .and_then(|i| i.color)
-    {
-        return existing;
-    }
-    let used: HashSet<[u8; 3]> = job.instances.iter().filter_map(|i| i.color).collect();
+/// Pick the next distinct RGB color not present in `used`, trying
+/// [`IMPORT_PART_PALETTE`] first and then a golden-angle HSV sequence.
+pub fn next_distinct_color(used: &HashSet<[u8; 3]>) -> [u8; 3] {
     if let Some(&rgb) = IMPORT_PART_PALETTE.iter().find(|c| !used.contains(*c)) {
         return rgb;
     }
@@ -228,6 +216,24 @@ pub fn next_import_color(job: &BuildJob, part_id: PartId) -> [u8; 3] {
         0.48,
         0.84,
     )
+}
+
+/// Choose a distinct RGB color for an imported `part_id`.
+///
+/// Reuses the color of an existing instance of `part_id` when present so duplicate
+/// geometry shares one color. Otherwise picks the first unused color from
+/// [`IMPORT_PART_PALETTE`], falling back to a golden-angle HSV sequence.
+pub fn next_import_color(job: &BuildJob, part_id: PartId) -> [u8; 3] {
+    if let Some(existing) = job
+        .instances
+        .iter()
+        .find(|i| i.part_id == part_id)
+        .and_then(|i| i.color)
+    {
+        return existing;
+    }
+    let used: HashSet<[u8; 3]> = job.instances.iter().filter_map(|i| i.color).collect();
+    next_distinct_color(&used)
 }
 
 fn directional_light(dir: [f32; 3], intensity: f32) -> [f32; 16] {

@@ -4366,3 +4366,32 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert!(app.selected_set.contains(&id1));
         assert!(!app.selected_set.contains(&id2));
     }
+
+    #[test]
+    fn assign_unique_colors_gives_each_selected_part_distinct_color_with_undo() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        app.add_sample_part();
+        app.add_sample_part();
+        let id0 = app.job.instances[0].id;
+        let id1 = app.job.instances[1].id;
+        let id2 = app.job.instances[2].id;
+        let same = Some([10, 20, 30]);
+        app.job.set_instance_color(id0, same);
+        app.job.set_instance_color(id1, same);
+        app.job.set_instance_color(id2, same);
+
+        app.select_instances(&[id0, id1, id2]);
+        app.assign_unique_colors_to_selected();
+
+        let colors: std::collections::HashSet<[u8; 3]> = [id0, id1, id2]
+            .into_iter()
+            .filter_map(|id| app.job.instance(id).and_then(|i| i.color))
+            .collect();
+        assert_eq!(colors.len(), 3, "each selected part should have a unique color");
+
+        app.undo();
+        for id in [id0, id1, id2] {
+            assert_eq!(app.job.instance(id).and_then(|i| i.color), same);
+        }
+    }

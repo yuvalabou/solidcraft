@@ -383,6 +383,7 @@ pub(crate) fn format_elapsed_ms(ms: u64) -> String {
 #[derive(Clone, Copy)]
 pub(crate) enum ColorMenuChoice {
     OpenPicker,
+    AssignUnique,
     Set(Option<[u8; 3]>),
 }
 
@@ -404,6 +405,10 @@ pub(crate) fn show_color_submenu(ui: &mut egui::Ui) -> Option<ColorMenuChoice> {
     ];
     let mut choice = None;
     show_submenu(ui, "Color", |ui| {
+        if ui.button("Assign Colors (Unique)").clicked() {
+            choice = Some(ColorMenuChoice::AssignUnique);
+            ui.close();
+        }
         if ui.button("Color Picker...").clicked() {
             choice = Some(ColorMenuChoice::OpenPicker);
             ui.close();

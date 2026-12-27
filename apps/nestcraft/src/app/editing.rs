@@ -1882,6 +1882,29 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn assign_unique_colors_to_selected(&mut self) {
+        let ids = self.ordered_selected_ids();
+        if ids.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let mut used: HashSet<[u8; 3]> = HashSet::new();
+        let mut changed = 0usize;
+        for id in ids {
+            let color = crate::viewport::next_distinct_color(&used);
+            used.insert(color);
+            if self.job.set_instance_color(id, Some(color)) {
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.mark_dirty();
+            self.status = format!("Assigned unique colors to {changed} selected part(s)");
+        } else {
+            self.undo_stack.pop();
+        }
+    }
+
     pub(crate) fn open_color_picker(&mut self) {
         let fallback = crate::viewport::DEFAULT_PART_RGB;
         let current = self
