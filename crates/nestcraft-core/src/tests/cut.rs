@@ -967,6 +967,9 @@ fn apply_split_results_updates_build_job_and_inherits_metadata() {
     if let Some(inst) = job.instances.iter_mut().find(|i| i.id == iid) {
         inst.color = Some([200, 100, 50]);
     }
+    if let Some(part) = job.part_mut(pid) {
+        part.quoting.amt_blast = true;
+    }
 
     let plane = CutPlane::from_world_axis(CutAxis::Z, 10.0);
     let res = split_mesh_by_plane(&mesh, &plane, &CutOptions::default()).expect("split");
@@ -986,6 +989,12 @@ fn apply_split_results_updates_build_job_and_inherits_metadata() {
     for &cid in &created {
         let inst = job.instance(cid).expect("created inst");
         assert_eq!(inst.color, Some([200, 100, 50]));
+        let q = job.effective_instance_quoting(inst).expect("quoting");
+        assert!(q.amt_blast, "split part should inherit existing quoting");
+        assert!(
+            q.cut_and_glued,
+            "split part should automatically enable cut_and_glued"
+        );
     }
 }
 

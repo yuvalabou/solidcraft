@@ -603,6 +603,9 @@ pub struct PartQuotingParams {
     /// Number of dimensions to check when `inspections` is on (`dims` in formulas).
     #[serde(default)]
     pub inspection_dims: u32,
+    /// Part is cut/split and glued back together in post-processing ("חתוך ומודבק").
+    #[serde(default)]
+    pub cut_and_glued: bool,
     /// Heat-set threaded inserts installed on each part.
     pub inserts: Vec<ThreadedInsertSpec>,
     /// Optional shop-floor / finishing notes printed on the cleaning sheet.
@@ -618,6 +621,7 @@ impl PartQuotingParams {
             && !self.laser_marking
             && !self.serviceability_tag
             && !self.inspections
+            && !self.cut_and_glued
             && self.inserts.iter().all(|ins| ins.qty_per_part == 0)
             && self.shop_notes.trim().is_empty()
     }
@@ -684,6 +688,9 @@ impl PartQuotingParams {
         }
         if self.inspections {
             out.push("Inspections".to_owned());
+        }
+        if self.cut_and_glued {
+            out.push("Cut & Glued".to_owned());
         }
         for ins in &self.inserts {
             if ins.qty_per_part > 0 {
@@ -2290,11 +2297,19 @@ impl BuildJob {
             let inherited_group = src_inst.as_ref().and_then(|s| s.group_id);
             let inherited_color = src_inst.as_ref().and_then(|s| s.color);
             let inherited_transparent = src_inst.as_ref().is_some_and(|s| s.transparent);
+            let inherited_quoting = src_inst
+                .as_ref()
+                .and_then(|s| self.effective_instance_quoting(s).cloned())
+                .unwrap_or_default();
 
             for (mesh_opt, suffix) in [(positive, "+"), (negative, "-")] {
                 if let Some(mesh) = mesh_opt {
                     let name = format!("{base_name} ({suffix})");
                     let pid = self.add_part(name, Arc::new(mesh));
+                    if let Some(part) = self.part_mut(pid) {
+                        part.quoting = inherited_quoting.clone();
+                        part.quoting.cut_and_glued = true;
+                    }
                     let new_id = self.add_instance(pid, IDENTITY_TRANSFORM)?;
                     if let Some(new_inst) = self.instances.iter_mut().find(|i| i.id == new_id) {
                         new_inst.group_id = inherited_group;

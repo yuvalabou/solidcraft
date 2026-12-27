@@ -1158,6 +1158,9 @@ impl NestCraftApp {
                     q_edited = true;
                 }
             }
+            q_edited |= ui
+                .checkbox(&mut q_params.cut_and_glued, "Cut & Glued")
+                .changed();
         });
         ui.horizontal(|ui| {
             ui.label("Test Insert:");

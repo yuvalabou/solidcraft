@@ -375,6 +375,18 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
             formula: FormulaTemplate::Custom("base + dims * rate".to_owned()),
             qty_decay_enabled: false,
         },
+        PostProcessOptionConfig {
+            id: "cut_and_glued".to_owned(),
+            label: "Cut & Glued".to_owned(),
+            enabled: true,
+            base_fee: 0.0,
+            area_rate: 0.0,
+            volume_rate: 0.0,
+            min_fee: 0.0,
+            min_order_price: 0.0,
+            formula: FormulaTemplate::FlatPerPart,
+            qty_decay_enabled: false,
+        },
     ]
 }
 
@@ -2632,7 +2644,7 @@ impl BuildReport {
                     "<tr{warn_cls}><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{ins_cell}</td>\
                      <td class=\"rule\">{}</td>{cost_td}\
                      <td class=\"num\"><span class=\"ltr\">{}</span></td></tr>",
-                    escape_xml(&row.label),
+                    escape_xml(localize_post_process_label(&row.label, is_he)),
                     row.part_qty,
                     escape_xml(&row.rule_summary),
                     format_money_1dp(row.quoted_price),
@@ -3035,151 +3047,151 @@ impl BuildReport {
   .tb-spacer {{ flex: 1; }}\n\
   .sheet {{\n\
     width: 210mm; height: 297mm; margin: 14px auto; padding: 9mm 10mm;\n\
-    background: var(--paper); box-shadow: 0 8px 28px rgba(15,23,42,0.16);\n\
+    background: var(--paper); box-shadow: 0 1px 4px rgba(15,23,42,0.08); border: 1px solid var(--line-soft);\n\
     display: flex; flex-direction: column; position: relative; overflow: hidden;\n\
   }}\n\
   .sheet.sheet-flow {{ height: auto; min-height: 297mm; overflow: visible; }}\n\
   .sheet + .sheet {{ page-break-before: always; break-before: page; }}\n\
   .page-head {{\n\
     display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;\n\
-    padding-bottom: 6px; border-bottom: 2px solid var(--ink); margin-bottom: 7px;\n\
+    padding-bottom: 6px; border-bottom: 1.5px solid var(--ink); margin-bottom: 8px;\n\
   }}\n\
   .brand {{ display: flex; align-items: center; gap: 8px; }}\n\
   .brand-logo {{ max-height: 36px; max-width: 170px; object-fit: contain; display: block; }}\n\
   .brand-mark {{\n\
-    width: 28px; height: 28px; border-radius: 5px; background: var(--ink); color: #fff;\n\
-    display: grid; place-items: center; font-weight: 800; font-size: 11pt; direction: ltr; flex: 0 0 auto;\n\
+    width: 28px; height: 28px; border-radius: 4px; background: var(--ink); color: #fff;\n\
+    display: grid; place-items: center; font-weight: 700; font-size: 10.5pt; direction: ltr; flex: 0 0 auto;\n\
   }}\n\
-  .brand-name {{ font-size: 14pt; font-weight: 800; line-height: 1.05; }}\n\
-  .brand-sub {{ font-size: 7.5pt; color: var(--muted); font-weight: 600; margin-top: 2px; }}\n\
-  .head-side {{ text-align: end; font-size: 8.1pt; color: var(--ink-2); line-height: 1.35; }}\n\
+  .brand-name {{ font-size: 13pt; font-weight: 700; line-height: 1.08; }}\n\
+  .brand-sub {{ font-size: 7.2pt; color: var(--muted); font-weight: 400; margin-top: 1px; }}\n\
+  .head-side {{ text-align: end; font-size: 8pt; color: var(--ink-2); line-height: 1.35; }}\n\
   .head-title-row {{ display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-bottom: 1px; flex-wrap: wrap; }}\n\
-  .doc-tag {{ font-size: 10.5pt; font-weight: 800; color: var(--ink); }}\n\
-  .pill {{ display: inline-block; padding: 1.5px 6px; border-radius: 3px; font-size: 6.8pt; font-weight: 700; }}\n\
+  .doc-tag {{ font-size: 10.5pt; font-weight: 700; color: var(--ink); }}\n\
+  .pill {{ display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 7pt; font-weight: 600; }}\n\
   .pill-baseline {{ background: var(--warn-bg); color: var(--warn-ink); border: 1px solid var(--warn-border); }}\n\
-  .pill-scope {{ background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }}\n\
+  .pill-scope {{ background: transparent; color: var(--accent); border: 1px solid var(--accent-border); }}\n\
   .meta-bar {{\n\
-    display: flex; flex-wrap: wrap; gap: 4px 16px; background: var(--surface);\n\
+    display: flex; flex-wrap: wrap; gap: 4px 16px; background: var(--paper);\n\
     border: 1px solid var(--line-soft); border-radius: 4px; padding: 4.5px 8px;\n\
     margin-bottom: 8px; font-size: 8pt; color: var(--ink-2);\n\
   }}\n\
-  .meta-bar strong {{ color: var(--ink); }}\n\
+  .meta-bar strong {{ color: var(--ink); font-weight: 600; }}\n\
   .meta-note {{ flex-basis: 100%; border-top: 1px dashed var(--line); padding-top: 3px; margin-top: 2px; }}\n\
   .kpi-strip {{ display: grid; grid-template-columns: 1.25fr 1.1fr 0.9fr 0.95fr; gap: 7px; margin-bottom: 8px; }}\n\
-  .kpi {{ border: 1px solid var(--line); border-radius: 5px; padding: 6px 9px; background: var(--paper); }}\n\
-  .kpi.kpi-primary {{ background: var(--accent-soft); border-color: var(--accent-border); border-inline-start: 3.5px solid var(--accent); }}\n\
-  .kpi-lbl {{ font-size: 6.9pt; font-weight: 700; color: var(--muted); }}\n\
+  .kpi {{ border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px; background: var(--paper); }}\n\
+  .kpi.kpi-primary {{ background: var(--paper); border-color: var(--line); border-inline-start: 3px solid var(--accent); }}\n\
+  .kpi-lbl {{ font-size: 7pt; font-weight: 600; color: var(--muted); }}\n\
   .kpi-primary .kpi-lbl {{ color: var(--accent); }}\n\
-  .kpi-val {{ font-size: 14.2pt; font-weight: 800; color: var(--ink); font-variant-numeric: tabular-nums; line-height: 1.18; margin-top: 1px; }}\n\
-  .kpi-val small {{ font-size: 8.4pt; font-weight: 600; color: var(--ink-2); }}\n\
-  .kpi-sub {{ font-size: 6.9pt; color: var(--muted); margin-top: 1px; }}\n\
+  .kpi-val {{ font-size: 13pt; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; line-height: 1.2; margin-top: 1px; }}\n\
+  .kpi-val small {{ font-size: 8pt; font-weight: 400; color: var(--muted); }}\n\
+  .kpi-sub {{ font-size: 7pt; color: var(--muted); margin-top: 1px; }}\n\
   .summary-grid {{ display: grid; grid-template-columns: 0.95fr 1.15fr; gap: 9px; margin-bottom: 8px; }}\n\
-  .card {{ border: 1px solid var(--line); border-radius: 5px; overflow: hidden; background: var(--paper); }}\n\
+  .card {{ border: 1px solid var(--line); border-radius: 4px; overflow: hidden; background: var(--paper); }}\n\
   .card-head {{\n\
     background: var(--surface); border-bottom: 1px solid var(--line); padding: 4px 8px;\n\
-    font-size: 7.5pt; font-weight: 800; color: var(--ink-2);\n\
+    font-size: 7.5pt; font-weight: 600; color: var(--ink);\n\
     display: flex; justify-content: space-between; align-items: center; gap: 6px;\n\
   }}\n\
-  .card-head .hint {{ font-weight: 500; font-size: 6.7pt; color: var(--muted); }}\n\
-  table.spec-tbl, table.cost-tbl {{ width: 100%; border-collapse: collapse; font-size: 8.1pt; font-variant-numeric: tabular-nums; }}\n\
-  table.spec-tbl td, table.cost-tbl th, table.cost-tbl td {{ padding: 3.6px 7px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }}\n\
+  .card-head .hint {{ font-weight: 400; font-size: 7pt; color: var(--muted); }}\n\
+  table.spec-tbl, table.cost-tbl {{ width: 100%; border-collapse: collapse; font-size: 8pt; font-variant-numeric: tabular-nums; }}\n\
+  table.spec-tbl td, table.cost-tbl th, table.cost-tbl td {{ padding: 3.6px 8px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }}\n\
   table.spec-tbl tr:last-child td, table.cost-tbl tr:last-child td {{ border-bottom: 0; }}\n\
-  table.spec-tbl td.lbl {{ color: var(--ink-2); width: 40%; white-space: nowrap; text-align: start; }}\n\
+  table.spec-tbl td.lbl {{ color: var(--ink-2); width: 42%; white-space: nowrap; text-align: start; font-weight: 400; }}\n\
   table.spec-tbl td.val {{ text-align: end; font-weight: 600; color: var(--ink); }}\n\
-  table.spec-tbl td.val .sub {{ display: block; font-weight: 400; color: var(--muted); font-size: 7.1pt; white-space: nowrap; }}\n\
-  table.spec-tbl tr.spec-key td {{ background: var(--surface); padding-top: 4.5px; padding-bottom: 4.5px; }}\n\
-  table.spec-tbl tr.spec-key td.lbl {{ font-weight: 700; color: var(--ink); font-size: 8.5pt; }}\n\
-  table.spec-tbl tr.spec-key td.val {{ font-size: 10.4pt; font-weight: 800; color: var(--ink); line-height: 1.15; white-space: nowrap; }}\n\
-  table.spec-tbl tr.spec-key td.val .sub {{ font-size: 7.1pt; font-weight: 500; margin-top: 1px; }}\n\
-  table.cost-tbl th {{ font-size: 7pt; font-weight: 700; color: var(--muted); background: #fcfdff; border-bottom: 1px solid var(--line); text-align: end; padding: 3.4px 7px; }}\n\
+  table.spec-tbl td.val .sub {{ display: block; font-weight: 400; color: var(--muted); font-size: 7pt; white-space: nowrap; }}\n\
+  table.spec-tbl tr.spec-key td {{ background: transparent; padding-top: 4px; padding-bottom: 4px; }}\n\
+  table.spec-tbl tr.spec-key td.lbl {{ font-weight: 600; color: var(--ink); font-size: 8pt; }}\n\
+  table.spec-tbl tr.spec-key td.val {{ font-size: 8.8pt; font-weight: 600; color: var(--ink); line-height: 1.2; white-space: nowrap; }}\n\
+  table.spec-tbl tr.spec-key td.val .sub {{ font-size: 7pt; font-weight: 400; margin-top: 1px; }}\n\
+  table.cost-tbl th {{ font-size: 7pt; font-weight: 600; color: var(--muted); background: transparent; border-bottom: 1px solid var(--line); text-align: end; padding: 3.4px 8px; }}\n\
   table.cost-tbl th:first-child {{ text-align: start; }}\n\
   table.cost-tbl th.col-build, table.cost-tbl td.col-build {{ border-inline-end: 1px solid var(--line-soft); }}\n\
-  table.cost-tbl td.lbl {{ color: var(--ink-2); text-align: start; }}\n\
-  table.cost-tbl td.lbl small {{ display: block; font-size: 6.5pt; color: var(--muted); line-height: 1.12; }}\n\
-  table.cost-tbl td.num {{ text-align: end; white-space: nowrap; }}\n\
-  table.cost-tbl td.shared {{ text-align: center; background: #fcfdff; color: var(--ink); font-weight: 600; }}\n\
-  table.cost-tbl tr.row-sub td {{ background: var(--surface); font-weight: 700; border-top: 1px solid var(--line); }}\n\
+  table.cost-tbl td.lbl {{ color: var(--ink-2); text-align: start; font-weight: 400; }}\n\
+  table.cost-tbl td.lbl small {{ display: block; font-size: 6.8pt; color: var(--muted); line-height: 1.15; }}\n\
+  table.cost-tbl td.num {{ text-align: end; white-space: nowrap; font-weight: 400; }}\n\
+  table.cost-tbl td.shared {{ text-align: center; background: transparent; color: var(--ink); font-weight: 400; }}\n\
+  table.cost-tbl tr.row-sub td {{ background: var(--surface); font-weight: 600; border-top: 1px solid var(--line); }}\n\
   table.cost-tbl tr.row-mult td {{ font-size: 7.5pt; color: var(--muted); }}\n\
-  table.cost-tbl tr.row-quoted td {{ background: var(--accent-soft); font-weight: 800; color: var(--ink); border-top: 1px solid var(--accent-border); border-bottom: 1px solid var(--accent-border); }}\n\
-  table.cost-tbl tr.row-quoted td.num {{ color: var(--accent); font-size: 8.7pt; }}\n\
-  table.cost-tbl tr.row-avg td {{ font-weight: 600; color: var(--ink-2); font-size: 7.8pt; }}\n\
-  .card-foot {{ padding: 3.2px 8px; background: var(--surface); border-top: 1px solid var(--line-soft); font-size: 6.8pt; color: var(--muted); }}\n\
+  table.cost-tbl tr.row-quoted td {{ background: var(--surface); font-weight: 700; color: var(--ink); border-top: 1.5px solid var(--ink-2); border-bottom: 1px solid var(--line); }}\n\
+  table.cost-tbl tr.row-quoted td.num {{ color: var(--accent); font-size: 8.5pt; font-weight: 700; }}\n\
+  table.cost-tbl tr.row-avg td {{ font-weight: 400; color: var(--ink-2); font-size: 7.8pt; }}\n\
+  .card-foot {{ padding: 3.5px 8px; background: var(--paper); border-top: 1px solid var(--line-soft); font-size: 7pt; color: var(--muted); }}\n\
   .views-section {{ flex: 1 1 0; display: flex; flex-direction: column; min-height: 0; }}\n\
-  .views-section-head {{ display: flex; justify-content: space-between; align-items: baseline; font-size: 7.5pt; font-weight: 800; color: var(--ink-2); margin-bottom: 4px; }}\n\
-  .views-section-head .hint {{ font-weight: 500; font-size: 6.9pt; color: var(--muted); }}\n\
+  .views-section-head {{ display: flex; justify-content: space-between; align-items: baseline; font-size: 7.5pt; font-weight: 600; color: var(--ink); margin-bottom: 4px; }}\n\
+  .views-section-head .hint {{ font-weight: 400; font-size: 7pt; color: var(--muted); }}\n\
   .views-grid {{ flex: 1 1 0; display: grid; grid-template-columns: 1.72fr 1fr; gap: 8px; min-height: 0; max-height: 132mm; }}\n\
-  .views-right {{ display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1fr); gap: 6px; min-height: 0; }}\n\
-  figure.view-box {{ margin: 0; border: 1px solid var(--line); border-radius: 5px; background: #fff; display: flex; flex-direction: column; overflow: hidden; min-height: 0; }}\n\
-  .view-canvas {{ flex: 1 1 0; display: grid; place-items: center; padding: 4px; min-height: 0; overflow: hidden; }}\n\
-  .view-canvas img {{ width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; display: block; }}\n\
-  figure.view-box figcaption {{ font-size: 7pt; font-weight: 700; color: var(--ink-2); background: var(--surface); border-top: 1px solid var(--line-soft); padding: 2.5px 7px; display: flex; justify-content: space-between; }}\n\
-  figure.view-box figcaption .dim {{ font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; }}\n\
-  .p2-head {{ display: flex; justify-content: space-between; align-items: baseline; padding-bottom: 5px; border-bottom: 2px solid var(--ink); margin-bottom: 8px; }}\n\
-  .p2-head h1 {{ margin: 0; font-size: 11.5pt; font-weight: 800; color: var(--ink); }}\n\
-  .p2-meta {{ font-size: 7.4pt; color: var(--muted); font-variant-numeric: tabular-nums; }}\n\
-  table.parts-tbl {{ width: 100%; border-collapse: collapse; font-size: 7.9pt; font-variant-numeric: tabular-nums; margin-bottom: 9px; }}\n\
-  table.parts-tbl caption, table.pp-tbl caption {{ caption-side: top; text-align: start; font-size: 7.4pt; font-weight: 800; color: var(--ink-2); margin-bottom: 3px; }}\n\
+  .views-right {{ display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, 1.45fr) minmax(0, 1fr); gap: 6px; min-height: 0; }}\n\
+  figure.view-box {{ margin: 0; border: 1px solid var(--line); border-radius: 4px; background: #fff; display: flex; flex-direction: column; overflow: hidden; min-height: 0; }}\n\
+  .view-canvas {{ flex: 1 1 0; position: relative; min-height: 0; overflow: hidden; }}\n\
+  .view-canvas img {{ position: absolute; inset: 4px; width: calc(100% - 8px); height: calc(100% - 8px); object-fit: contain; display: block; }}\n\
+  figure.view-box figcaption {{ font-size: 7pt; font-weight: 600; color: var(--ink-2); background: var(--paper); border-top: 1px solid var(--line-soft); padding: 2.5px 7px; display: flex; justify-content: space-between; }}\n\
+  figure.view-box figcaption .dim {{ font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }}\n\
+  .p2-head {{ display: flex; justify-content: space-between; align-items: baseline; padding-bottom: 5px; border-bottom: 1.5px solid var(--ink); margin-bottom: 8px; }}\n\
+  .p2-head h1 {{ margin: 0; font-size: 10.5pt; font-weight: 700; color: var(--ink); }}\n\
+  .p2-meta {{ font-size: 7.5pt; color: var(--muted); font-variant-numeric: tabular-nums; }}\n\
+  table.parts-tbl {{ width: 100%; border-collapse: collapse; font-size: 8pt; font-variant-numeric: tabular-nums; margin-bottom: 9px; }}\n\
+  table.parts-tbl caption, table.pp-tbl caption {{ caption-side: top; text-align: start; font-size: 7.5pt; font-weight: 600; color: var(--ink); margin-bottom: 3px; }}\n\
   table.parts-tbl thead {{ display: table-header-group; }}\n\
   table.parts-tbl tr {{ break-inside: avoid; page-break-inside: avoid; }}\n\
-  table.parts-tbl th {{ background: var(--surface); border: 1px solid var(--line); padding: 4.5px 5px; font-size: 7pt; font-weight: 700; color: var(--ink-2); text-align: start; }}\n\
+  table.parts-tbl th {{ background: var(--surface); border: 1px solid var(--line); padding: 4px 5px; font-size: 7pt; font-weight: 600; color: var(--ink-2); text-align: start; }}\n\
   table.parts-tbl th.num, table.parts-tbl td.num {{ text-align: end; white-space: nowrap; }}\n\
   table.parts-tbl td {{ border: 1px solid var(--line-soft); padding: 4.5px 5px; vertical-align: middle; }}\n\
-  .qty-main {{ font-weight: 800; font-size: 9pt; }}\n\
+  .qty-main {{ font-weight: 700; font-size: 8.5pt; }}\n\
   .part-inner {{ display: flex; align-items: center; gap: 6px; }}\n\
-  .part-thumb {{ width: 34px; height: 34px; flex: 0 0 34px; object-fit: contain; border: 1px solid var(--line); border-radius: 3px; background: #fff; padding: 2px; display: block; }}\n\
+  .part-thumb {{ width: 34px; height: 34px; flex: 0 0 34px; object-fit: contain; border: 1px solid var(--line-soft); border-radius: 3px; background: #fff; padding: 2px; display: block; }}\n\
   .part-thumb-empty {{ background: var(--surface); }}\n\
   .part-info {{ min-width: 0; }}\n\
-  .part-name {{ font-weight: 700; color: var(--ink); font-size: 8.1pt; word-break: break-word; }}\n\
-  .part-sub {{ font-size: 6.6pt; color: var(--muted); margin-top: 1px; }}\n\
-  .mesh-err {{ color: #dc2626; font-weight: 700; }}\n\
+  .part-name {{ font-weight: 600; color: var(--ink); font-size: 8pt; word-break: break-word; }}\n\
+  .part-sub {{ font-size: 7pt; color: var(--muted); margin-top: 1px; }}\n\
+  .mesh-err {{ color: #dc2626; font-weight: 600; }}\n\
   .muted {{ color: #94a3b8; }}\n\
   .finish-tags {{ display: flex; flex-wrap: wrap; gap: 2.5px; }}\n\
-  .ftag {{ display: inline-block; padding: 1px 4.5px; border-radius: 3px; font-size: 6.7pt; background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--line-soft); white-space: nowrap; }}\n\
+  .ftag {{ display: inline-block; padding: 1px 4.5px; border-radius: 3px; font-size: 7pt; background: var(--paper); color: var(--ink-2); border: 1px solid var(--line); white-space: nowrap; }}\n\
   .ftag-manual {{ background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-border); }}\n\
-  .unit-main {{ font-weight: 700; color: var(--ink); }}\n\
-  .unit-split {{ font-size: 6.5pt; color: var(--muted); margin-top: 1px; }}\n\
-  .unit-hmp {{ font-size: 6pt; color: #94a3b8; margin-top: 0.5px; }}\n\
-  .line-tot {{ font-weight: 800; font-size: 8.3pt; color: var(--ink); }}\n\
+  .unit-main {{ font-weight: 600; color: var(--ink); }}\n\
+  .unit-split {{ font-size: 6.8pt; color: var(--muted); margin-top: 1px; }}\n\
+  .unit-hmp {{ font-size: 6.5pt; color: #94a3b8; margin-top: 0.5px; }}\n\
+  .line-tot {{ font-weight: 700; font-size: 8pt; color: var(--ink); }}\n\
   .notes-cell {{ padding: 4px !important; }}\n\
   .note-box {{ min-height: 28px; border: 1px solid var(--line); border-radius: 3px; padding: 3px 5px; font-size: 7pt; color: var(--ink-2); background: #fff; white-space: pre-wrap; word-break: break-word; }}\n\
-  table.parts-tbl tfoot td {{ background: var(--surface-2); border: 1px solid var(--line); border-top: 1.8px solid var(--ink-2); font-weight: 700; padding: 5px; }}\n\
-  .tfoot-split {{ font-size: 6.7pt; font-weight: 600; color: var(--muted); margin-inline-start: 6px; }}\n\
-  .tfoot-hint {{ font-weight: 500; font-size: 6.5pt; color: var(--muted); }}\n\
-  table.pp-tbl {{ width: 100%; border-collapse: collapse; font-size: 7.4pt; font-variant-numeric: tabular-nums; margin-bottom: 9px; break-inside: avoid; page-break-inside: avoid; }}\n\
-  table.pp-tbl th {{ background: var(--surface); border: 1px solid var(--line); padding: 3.5px 5px; font-size: 6.8pt; font-weight: 700; color: var(--ink-2); text-align: start; }}\n\
+  table.parts-tbl tfoot td {{ background: var(--surface); border: 1px solid var(--line); border-top: 1.5px solid var(--ink-2); font-weight: 700; padding: 5px; }}\n\
+  .tfoot-split {{ font-size: 7pt; font-weight: 400; color: var(--muted); margin-inline-start: 6px; }}\n\
+  .tfoot-hint {{ font-weight: 400; font-size: 6.8pt; color: var(--muted); }}\n\
+  table.pp-tbl {{ width: 100%; border-collapse: collapse; font-size: 7.5pt; font-variant-numeric: tabular-nums; margin-bottom: 9px; break-inside: avoid; page-break-inside: avoid; }}\n\
+  table.pp-tbl th {{ background: var(--surface); border: 1px solid var(--line); padding: 3.5px 5px; font-size: 7pt; font-weight: 600; color: var(--ink-2); text-align: start; }}\n\
   table.pp-tbl th.num, table.pp-tbl td.num {{ text-align: end; white-space: nowrap; }}\n\
   table.pp-tbl td {{ border: 1px solid var(--line-soft); padding: 3px 5px; vertical-align: middle; }}\n\
-  table.pp-tbl td.rule {{ font-size: 6.5pt; color: var(--ink-2); }}\n\
+  table.pp-tbl td.rule {{ font-size: 6.8pt; color: var(--ink-2); }}\n\
   table.pp-tbl tr.row-warn td.rule {{ color: var(--warn-ink); }}\n\
-  table.pp-tbl tfoot td {{ background: var(--surface-2); border: 1px solid var(--line); font-weight: 700; padding: 3.8px 5px; }}\n\
-  .calc-card {{ border: 1px solid var(--line); border-radius: 5px; overflow: hidden; background: var(--paper); break-inside: avoid; page-break-inside: avoid; }}\n\
-  .calc-card-head {{ background: #fefce8; border-bottom: 1px solid var(--warn-border); padding: 4.5px 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }}\n\
-  .calc-card-head .title {{ font-size: 7.5pt; font-weight: 800; color: var(--warn-ink); }}\n\
-  .calc-card-head .sub {{ font-size: 6.7pt; color: #a16207; }}\n\
+  table.pp-tbl tfoot td {{ background: var(--surface); border: 1px solid var(--line); font-weight: 600; padding: 3.8px 5px; }}\n\
+  .calc-card {{ border: 1px solid var(--line); border-radius: 4px; overflow: hidden; background: var(--paper); break-inside: avoid; page-break-inside: avoid; }}\n\
+  .calc-card-head {{ background: var(--surface); border-bottom: 1px solid var(--line); padding: 4.5px 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }}\n\
+  .calc-card-head .title {{ font-size: 7.5pt; font-weight: 600; color: var(--ink); }}\n\
+  .calc-card-head .sub {{ font-size: 7pt; color: var(--muted); }}\n\
   .calc-grid {{ display: grid; grid-template-columns: 1fr 1fr; }}\n\
-  .calc-cell {{ padding: 5px 8px; border-inline-end: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); font-size: 6.9pt; line-height: 1.32; }}\n\
+  .calc-cell {{ padding: 5px 8px; border-inline-end: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); font-size: 7pt; line-height: 1.32; }}\n\
   .calc-cell:nth-child(2n) {{ border-inline-end: 0; }}\n\
-  .calc-title {{ font-weight: 800; color: var(--ink); font-size: 7pt; margin-bottom: 2px; display: flex; justify-content: space-between; gap: 6px; }}\n\
-  .tag {{ font-size: 6.1pt; font-weight: 700; padding: 0.5px 4px; border-radius: 3px; background: var(--surface-2); color: var(--ink-2); white-space: nowrap; }}\n\
+  .calc-title {{ font-weight: 600; color: var(--ink); font-size: 7.2pt; margin-bottom: 2px; display: flex; justify-content: space-between; gap: 6px; }}\n\
+  .tag {{ font-size: 6.6pt; font-weight: 600; padding: 0.5px 4px; border-radius: 3px; background: var(--surface); color: var(--ink-2); border: 1px solid var(--line-soft); white-space: nowrap; }}\n\
   .tag-alert {{ background: var(--warn-bg); color: var(--warn-ink); border: 1px solid var(--warn-border); }}\n\
-  .formula-eq {{ direction: ltr; unicode-bidi: isolate; text-align: left; font-family: Consolas, \"Courier New\", monospace; font-size: 6.35pt; color: var(--ink-2); background: var(--surface); padding: 2px 4px; border-radius: 3px; margin: 2px 0; }}\n\
+  .formula-eq {{ direction: ltr; unicode-bidi: isolate; text-align: left; font-family: Consolas, \"Courier New\", monospace; font-size: 6.6pt; color: var(--ink-2); background: var(--surface); padding: 2px 4px; border-radius: 3px; margin: 2px 0; }}\n\
   .calc-eval {{ color: var(--ink); font-variant-numeric: tabular-nums; }}\n\
-  .calc-eval strong {{ color: var(--accent); }}\n\
-  .calc-note {{ font-size: 6.3pt; color: var(--muted); margin-top: 1px; }}\n\
-  .bridge-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 5px 8px; background: var(--surface); border-bottom: 1px solid var(--line-soft); font-size: 6.9pt; font-variant-numeric: tabular-nums; }}\n\
-  .bridge-label {{ font-weight: 800; font-size: 6.5pt; color: var(--ink-2); margin-inline-end: 2px; }}\n\
+  .calc-eval strong {{ color: var(--accent); font-weight: 600; }}\n\
+  .calc-note {{ font-size: 6.6pt; color: var(--muted); margin-top: 1px; }}\n\
+  .bridge-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 5px 8px; background: var(--paper); border-bottom: 1px solid var(--line-soft); font-size: 7pt; font-variant-numeric: tabular-nums; }}\n\
+  .bridge-label {{ font-weight: 600; font-size: 6.8pt; color: var(--ink-2); margin-inline-end: 2px; }}\n\
   .b-chip {{ background: #fff; border: 1px solid var(--line); border-radius: 3px; padding: 1.5px 5px; white-space: nowrap; }}\n\
   .b-chip.b-warn {{ border-color: var(--warn-border); background: var(--warn-bg); color: var(--warn-ink); }}\n\
-  .b-chip.b-total {{ border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); font-weight: 800; }}\n\
-  .b-op {{ color: var(--muted); font-weight: 700; }}\n\
-  .review-foot {{ padding: 4.5px 8px; background: #fff; font-size: 6.5pt; color: var(--ink-2); line-height: 1.32; }}\n\
-  .page-foot {{ margin-top: auto; padding-top: 6px; border-top: 1px solid var(--line-soft); display: flex; justify-content: space-between; font-size: 6.8pt; color: var(--muted); }}\n\
+  .b-chip.b-total {{ border-color: var(--accent-border); background: var(--paper); color: var(--accent); font-weight: 700; }}\n\
+  .b-op {{ color: var(--muted); font-weight: 600; }}\n\
+  .review-foot {{ padding: 4.5px 8px; background: #fff; font-size: 6.8pt; color: var(--ink-2); line-height: 1.32; }}\n\
+  .page-foot {{ margin-top: auto; padding-top: 6px; border-top: 1px solid var(--line-soft); display: flex; justify-content: space-between; font-size: 7pt; color: var(--muted); }}\n\
   body.hide-internal .internal-only {{ display: none !important; }}\n\
   body.hide-internal .unit-hmp {{ display: none !important; }}\n\
   @media print {{\n\
     html, body {{ background: #fff; }}\n\
     .no-print {{ display: none !important; }}\n\
-    .sheet {{ width: auto; height: 276mm; max-height: 276mm; margin: 0; padding: 0; box-shadow: none; overflow: hidden; }}\n\
+    .sheet {{ width: auto; height: 276mm; max-height: 276mm; margin: 0; padding: 0; border: 0; box-shadow: none; overflow: hidden; }}\n\
     .sheet.sheet-flow {{ height: auto; min-height: 276mm; max-height: none; overflow: visible; }}\n\
   }}\n\
 </style>\n\
@@ -3628,6 +3640,13 @@ pub fn compute_part_addon_items_with_context(
         items.push((
             "Inspections".to_owned(),
             eval_pp("inspections", 0.0, 0.0),
+            false,
+        ));
+    }
+    if quoting.cut_and_glued {
+        items.push((
+            "Cut & Glued".to_owned(),
+            eval_pp("cut_and_glued", 0.0, 0.0),
             false,
         ));
     }
@@ -4463,6 +4482,8 @@ fn describe_breakdown_rule(
         Some("serviceability_tag")
     } else if summary_label == "Inspections" {
         Some("inspections")
+    } else if summary_label == "Cut & Glued" {
+        Some("cut_and_glued")
     } else {
         None
     };
@@ -4527,6 +4548,14 @@ fn describe_breakdown_rule(
     (text, shortfall)
 }
 
+fn localize_post_process_label(label: &str, is_he: bool) -> &str {
+    if is_he && label == "Cut & Glued" {
+        "חתוך ומודבק"
+    } else {
+        label
+    }
+}
+
 fn post_process_enabled_on_part(id: &str, q: &PartQuotingParams) -> bool {
     match id {
         "amt_blast" => q.amt_blast,
@@ -4535,6 +4564,7 @@ fn post_process_enabled_on_part(id: &str, q: &PartQuotingParams) -> bool {
         "laser_marking" => q.laser_marking,
         "serviceability_tag" => q.serviceability_tag,
         "inspections" => q.inspections,
+        "cut_and_glued" => q.cut_and_glued,
         _ => false,
     }
 }
@@ -4547,6 +4577,7 @@ fn post_process_label_matches(id: &str, label: &str, q: &PartQuotingParams) -> b
         "laser_marking" => label == q.laser_label(),
         "serviceability_tag" => label == "Serviceability Tag",
         "inspections" => label == "Inspections",
+        "cut_and_glued" => label == "Cut & Glued",
         _ => false,
     }
 }

@@ -525,6 +525,14 @@ impl NestCraftApp {
                                     }
                                 });
                             }
+                            if checkbox_row(
+                                ui,
+                                "part_cut_and_glued",
+                                "Cut & Glued",
+                                q.cut_and_glued,
+                            ) {
+                                edits.push(PostProcessEdit::SetCutAndGlued(!q.cut_and_glued));
+                            }
 
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
@@ -729,6 +737,7 @@ impl NestCraftApp {
                 PostProcessEdit::SetServiceabilityTag(v) => q.serviceability_tag = *v,
                 PostProcessEdit::SetInspections(v) => q.inspections = *v,
                 PostProcessEdit::SetInspectionDims(n) => q.inspection_dims = (*n).clamp(1, 1000),
+                PostProcessEdit::SetCutAndGlued(v) => q.cut_and_glued = *v,
                 PostProcessEdit::AddInsert(spec) => q.inserts.push(spec.clone()),
                 PostProcessEdit::UpdateInsert { index, spec } => {
                     if let Some(existing) = q.inserts.get_mut(*index) {
@@ -766,6 +775,7 @@ pub(crate) enum PostProcessEdit {
     SetServiceabilityTag(bool),
     SetInspections(bool),
     SetInspectionDims(u32),
+    SetCutAndGlued(bool),
     AddInsert(ThreadedInsertSpec),
     UpdateInsert {
         index: usize,

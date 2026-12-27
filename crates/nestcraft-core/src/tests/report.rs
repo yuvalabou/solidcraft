@@ -1529,3 +1529,40 @@ fn quote_reconciliation_post_process_markup_and_calc_sheet_toggle() {
     assert!(!html_off.contains("Cost (pre-markup)"));
     assert!(!html_off.contains("Handl "));
 }
+
+#[test]
+fn cut_and_glued_post_process_flows_to_english_and_hebrew_quotes() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Large Frame", box_mesh(40.0, 20.0, 10.0));
+    if let Some(p) = job.part_mut(pid) {
+        p.quoting.cut_and_glued = true;
+        assert!(!p.quoting.is_empty());
+        assert_eq!(p.quoting.badges(), vec!["Cut & Glued".to_owned()]);
+    }
+    let _ = job.add_instance(
+        pid,
+        [
+            [1.0, 0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+    );
+
+    let mut cfg = QuotingConfig::for_job(&job);
+    // Simulate a legacy saved config missing `cut_and_glued`.
+    cfg.post_processes.retain(|pp| pp.id != "cut_and_glued");
+    let cfg = cfg.sanitized();
+    assert!(cfg.post_process_by_id("cut_and_glued").is_some());
+
+    let rep_en = BuildReport::generate_with_config(&job, &cfg);
+    assert!(rep_en
+        .post_process_breakdown
+        .iter()
+        .any(|r| r.label == "Cut & Glued" && r.part_qty == 1));
+    assert!(rep_en.to_html().contains("Cut &amp; Glued"));
+
+    let mut he_cfg = cfg;
+    he_cfg.quote_language = QuoteLanguage::Hebrew;
+    let html_he = BuildReport::generate_with_config(&job, &he_cfg).to_html();
+    assert!(html_he.contains("חתוך ומודבק"));
+}
