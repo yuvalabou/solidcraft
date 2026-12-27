@@ -375,3 +375,46 @@ fn multi_instance_stack_is_deterministic_and_clearance_safe() {
         col.pairs
     );
 }
+
+#[test]
+fn vhacd_handles_degenerate_and_sliver_meshes_without_panicking() {
+    // Near-coplanar multi-triangle sheet with >12 triangles (enters V-HACD path) and tiny Z wobble.
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    let n = 12_u32;
+    for i in 0..n {
+        let angle = (i as f32) * std::f32::consts::TAU / (n as f32);
+        let r = 20.0;
+        let z_top = 0.02 + if i % 2 == 0 { 1e-4 } else { -1e-4 };
+        positions.push([r * angle.cos(), r * angle.sin(), 0.0]);
+        positions.push([r * angle.cos(), r * angle.sin(), z_top]);
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let b0 = i * 2;
+        let t0 = b0 + 1;
+        let b1 = j * 2;
+        let t1 = b1 + 1;
+        indices.push([b0, b1, t1]);
+        indices.push([b0, t1, t0]);
+    }
+    let mesh = Arc::new(TriMesh::from_indexed(positions, indices).expect("sliver mesh"));
+    let shape = build_vhacd_shape(&mesh, Quat::IDENTITY, [PHYS_SCALE; 3], 32, 16);
+    assert!(shape.compute_local_aabb().extents().max_element() > 0.0);
+
+    // Ensure gravity_settle completes without panicking on the same mesh.
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Sliver", mesh);
+    let _ = job
+        .add_instance(pid, transform_from_translation_euler_deg([40.0, 40.0, 20.0], [0.0, 0.0, 0.0]))
+        .expect("sliver instance");
+    let cfg = GravitySettleConfig {
+        min_distance_mm: 2.0,
+        wall_margin_mm: 2.0,
+        min_z_mm: 1.0,
+        max_steps: 20,
+        ..GravitySettleConfig::default()
+    };
+    let res = gravity_settle(&mut job, &cfg, None, None).expect("settle sliver");
+    assert!(res.max_z_after_mm.is_finite());
+}

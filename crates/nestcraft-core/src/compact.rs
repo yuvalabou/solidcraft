@@ -292,6 +292,50 @@ fn build_vhacd_shape(
     build_vhacd_from_data(&verts, &valid_indices, mesh.indices.len(), lo, hi, resolution, max_convex_hulls)
 }
 
+fn try_vhacd_compound(
+    params: &VHACDParameters,
+    verts: &[Vector],
+    valid_indices: &[[u32; 3]],
+) -> Option<SharedShape> {
+    // parry3d 0.26 calls `try_convex_hull(...).unwrap()` inside VHACD::decompose and
+    // compute_{exact_,}convex_hulls, so degenerate/near-coplanar meshes can unwind with
+    // ConvexHullError::InternalError("Internal error: exiting an unfinished work.").
+    let decomp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        VHACD::decompose(params, verts, valid_indices, true)
+    }))
+    .ok()?;
+
+    let raw_hulls = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decomp.compute_exact_convex_hulls(verts, valid_indices)
+    }))
+    .or_else(|_| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decomp.compute_convex_hulls(params.convex_hull_downsampling)
+        }))
+    })
+    .ok()?;
+
+    let mut parts: Vec<(Pose, SharedShape)> = Vec::new();
+    for (hull_verts, hull_indices) in raw_hulls {
+        if hull_verts.len() >= 4
+            && let Some(convex) = (!hull_indices.is_empty())
+                .then(|| SharedShape::convex_mesh(hull_verts.clone(), &hull_indices))
+                .flatten()
+                .or_else(|| SharedShape::convex_hull(&hull_verts))
+        {
+            parts.push((Pose::IDENTITY, convex));
+        }
+    }
+
+    if parts.len() == 1 {
+        parts.pop().map(|(_, single)| single)
+    } else if parts.len() > 1 {
+        Some(SharedShape::compound(parts))
+    } else {
+        None
+    }
+}
+
 fn build_vhacd_from_data(
     verts: &[Vector],
     valid_indices: &[[u32; 3]],
@@ -340,25 +384,17 @@ fn build_vhacd_from_data(
         ..VHACDParameters::default()
     };
 
-    let decomp = VHACD::decompose(&params, verts, valid_indices, true);
-    let mut parts: Vec<(Pose, SharedShape)> = Vec::new();
-    for (hull_verts, hull_indices) in decomp.compute_exact_convex_hulls(verts, valid_indices) {
-        if hull_verts.len() >= 4
-            && let Some(convex) = (!hull_indices.is_empty())
-                .then(|| SharedShape::convex_mesh(hull_verts.clone(), &hull_indices))
-                .flatten()
-                .or_else(|| SharedShape::convex_hull(&hull_verts))
-        {
-            parts.push((Pose::IDENTITY, convex));
-        }
+    if let Some(shape) = try_vhacd_compound(&params, verts, valid_indices) {
+        return shape;
     }
 
-    if parts.len() == 1 {
-        if let Some((_, single)) = parts.pop() {
-            return single;
-        }
-    } else if parts.len() > 1 {
-        return SharedShape::compound(parts);
+    let retry_params = VHACDParameters {
+        convex_hull_approximation: true,
+        resolution: (params.resolution / 2).max(12),
+        ..params
+    };
+    if let Some(shape) = try_vhacd_compound(&retry_params, verts, valid_indices) {
+        return shape;
     }
 
     SharedShape::convex_hull(verts).unwrap_or_else(fallback_box)
