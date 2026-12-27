@@ -131,6 +131,13 @@ impl NestCraftApp {
                                     .desired_width(180.0),
                             );
                             ui.end_row();
+                            ui.label("Requested Date:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.job.metadata.requested_date)
+                                    .hint_text("e.g. 2026-12-31")
+                                    .desired_width(180.0),
+                            );
+                            ui.end_row();
                             ui.label("Operator / By:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.job.metadata.prepared_by)

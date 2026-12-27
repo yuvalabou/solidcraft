@@ -969,6 +969,8 @@ pub struct BedMetadata {
     pub order_number: String,
     /// Customer or project name.
     pub customer: String,
+    /// Requested delivery / completion date (displayed bold on cleaning sheets).
+    pub requested_date: String,
     /// Operator or estimator name.
     pub prepared_by: String,
     /// Optional short quote / build note.
@@ -982,6 +984,7 @@ impl BedMetadata {
             && self.quote_number.trim().is_empty()
             && self.order_number.trim().is_empty()
             && self.customer.trim().is_empty()
+            && self.requested_date.trim().is_empty()
             && self.prepared_by.trim().is_empty()
             && self.notes.trim().is_empty()
     }

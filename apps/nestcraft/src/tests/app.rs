@@ -2416,6 +2416,7 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         app.select_instance(Some(i1));
         app.toggle_select_instance(i2);
 
+        app.job.metadata.requested_date = "2026-12-31".to_owned();
         let cfg = CleaningSheetConfig {
             scope: CleaningSheetScope::Selected,
             group_identical: true,
@@ -2451,6 +2452,10 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert!(html.contains("TestBed"));
         assert!(html.contains("data:image/png;base64,"));
         assert!(html.contains("&times;2"));
+        assert!(html.contains("Requested Date"));
+        assert!(html.contains("<strong><span dir=\"auto\">2026-12-31</span></strong>"));
+        assert!(html.contains("Priority"));
+        assert!(html.contains("aria-label=\"Priority\""));
     }
 
     fn test_torus_mesh(major_r: f32, minor_r: f32, seg_u: usize, seg_v: usize) -> Arc<TriMesh> {

@@ -311,6 +311,14 @@ impl CleaningSheet {
                 escape_xml(self.metadata.customer.trim())
             )
         };
+        let requested_date_html = if self.metadata.requested_date.trim().is_empty() {
+            "<span class=\"job-blank\" aria-label=\"Requested date\"></span>".to_owned()
+        } else {
+            format!(
+                "<strong><span dir=\"auto\">{}</span></strong>",
+                escape_xml(self.metadata.requested_date.trim())
+            )
+        };
         let notes_banner_html = if self.metadata.notes.trim().is_empty() {
             String::new()
         } else {
@@ -880,6 +888,14 @@ impl CleaningSheet {
         <div class=\"job-label\">Customer</div>\n\
         <div class=\"job-value\">{customer_html}</div>\n\
       </div>\n\
+      <div class=\"job-cell\">\n\
+        <div class=\"job-label\">Requested Date</div>\n\
+        <div class=\"job-value\">{requested_date_html}</div>\n\
+      </div>\n\
+      <div class=\"job-cell\">\n\
+        <div class=\"job-label\">Priority</div>\n\
+        <div class=\"job-value\"><span class=\"job-blank\" aria-label=\"Priority\"></span></div>\n\
+      </div>\n\
     </section>\n\
     {notes_banner_html}\n\
     {empty_notice}\n\
@@ -949,6 +965,7 @@ impl CleaningSheet {
             count_summary = count_summary,
             order_html = order_html,
             customer_html = customer_html,
+            requested_date_html = requested_date_html,
             notes_banner_html = notes_banner_html,
             operator_html = operator_html,
             empty_notice = empty_notice,
