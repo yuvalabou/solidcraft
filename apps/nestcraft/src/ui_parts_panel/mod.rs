@@ -79,6 +79,7 @@ pub(crate) enum InstanceContextAction {
     OpenCompare(InstanceId),
     ShellsToParts(InstanceId),
     RepairMesh(PartId),
+    OpenReduceMesh(InstanceId),
     InspectErrors(PartId, Option<InstanceId>),
     MergeSelected,
     OpenBoolean,
@@ -188,6 +189,9 @@ pub(crate) fn draw_shared_instance_context_menu(
             ui.separator();
             if ui.button("Repair Mesh").clicked() {
                 emit(ui, InstanceContextAction::RepairMesh(info.part_id));
+            }
+            if ui.button("Reduce Mesh...").clicked() {
+                emit(ui, InstanceContextAction::OpenReduceMesh(info.id));
             }
             if ui.button("Show Mesh Errors").clicked() {
                 emit(
@@ -616,6 +620,10 @@ impl NestCraftApp {
             InstanceContextAction::OpenMoveFace(id) => {
                 self.ensure_instance_selected(id);
                 self.open_move_face_dialog();
+            }
+            InstanceContextAction::OpenReduceMesh(id) => {
+                self.ensure_instance_selected(id);
+                self.open_reduce_mesh_dialog();
             }
             InstanceContextAction::OpenMeasure(id) => {
                 self.ensure_instance_selected(id);

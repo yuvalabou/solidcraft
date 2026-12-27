@@ -652,6 +652,24 @@ impl NestCraftApp {
                                 }
                                 if icon_label_button(
                                     ui,
+                                    "Reduce",
+                                    "nc_repair_mesh",
+                                    !self.job.instances.is_empty() && self.calc_task.is_none(),
+                                    self.reduce_mesh_ui.open,
+                                )
+                                .backing_on_hover_text(
+                                    "Reduce triangle count of closed mesh(es) using SolidCraft's QEM reducer",
+                                )
+                                .clicked()
+                                {
+                                    if self.reduce_mesh_ui.open {
+                                        self.reduce_mesh_ui.open = false;
+                                    } else {
+                                        self.open_reduce_mesh_dialog();
+                                    }
+                                }
+                                if icon_label_button(
+                                    ui,
                                     "Cut / Split",
                                     "nc_split_part",
                                     !self.job.instances.is_empty() && self.calc_task.is_none(),

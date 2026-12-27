@@ -267,6 +267,12 @@ pub(crate) enum CalcOutcome {
         keep_originals: bool,
     },
     ZCompFailed(String),
+    ReduceMeshReady {
+        results: Vec<crate::ui_modals::reduce_mesh::ReduceMeshOutput>,
+        source_ids: Vec<InstanceId>,
+        keep_originals: bool,
+    },
+    ReduceMeshFailed(String),
 }
 
 pub(crate) struct BackgroundCalcTask {

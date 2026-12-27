@@ -654,7 +654,9 @@ fn draw_two_tier_progress_modal(
     file_frac: f32,
 ) {
     let width = 340.0;
-    centered_progress_window(ctx, title).show(ctx, |ui| {
+    centered_progress_window(ctx, title)
+        .id(egui::Id::unique(format!("nestcraft_progress_modal:{title}")))
+        .show(ctx, |ui| {
         ui.set_min_width(width);
         ui.label(global_label);
         ui.add_space(4.0);
@@ -685,7 +687,9 @@ fn draw_progress_modal(
     subtitle: Option<&str>,
 ) {
     let width = if subtitle.is_some() { 320.0 } else { 280.0 };
-    centered_progress_window(ctx, title).show(ctx, |ui| {
+    centered_progress_window(ctx, title)
+        .id(egui::Id::unique(format!("nestcraft_progress_modal:{title}")))
+        .show(ctx, |ui| {
         ui.set_min_width(width);
         ui.label(label);
         ui.add_space(6.0);

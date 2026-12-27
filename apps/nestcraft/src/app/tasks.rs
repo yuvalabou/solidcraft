@@ -1195,6 +1195,17 @@ impl NestCraftApp {
                         self.z_comp_ui.last_error = Some(err.clone());
                         self.status = format!("Z-Compensation failed: {err}");
                     }
+                    CalcOutcome::ReduceMeshReady {
+                        results,
+                        source_ids,
+                        keep_originals,
+                    } => {
+                        self.apply_reduce_mesh_results(results, &source_ids, keep_originals);
+                    }
+                    CalcOutcome::ReduceMeshFailed(err) => {
+                        self.reduce_mesh_ui.last_error = Some(err.clone());
+                        self.status = format!("Mesh reduction failed: {err}");
+                    }
                     CalcOutcome::SplitReady {
                         results,
                         keep_originals,

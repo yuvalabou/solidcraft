@@ -66,6 +66,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) z_comp_ui: crate::ui_modals::compensate::ZCompUiState,
     pub(crate) edit_mesh_ui: crate::ui_modals::edit_mesh::EditMeshUiState,
     pub(crate) move_face_ui: crate::ui_modals::move_face::MoveFaceUiState,
+    pub(crate) reduce_mesh_ui: crate::ui_modals::reduce_mesh::ReduceMeshUiState,
     pub(crate) split_ui: crate::ui_modals::split::SplitUiState,
     pub(crate) firewall_ui: crate::ui_modals::firewall::FirewallDialogState,
     pub(crate) color_picker: ColorPickerState,
@@ -244,6 +245,7 @@ impl NestCraftApp {
             z_comp_ui: crate::ui_modals::compensate::ZCompUiState::default(),
             edit_mesh_ui: crate::ui_modals::edit_mesh::EditMeshUiState::default(),
             move_face_ui: crate::ui_modals::move_face::MoveFaceUiState::default(),
+            reduce_mesh_ui: crate::ui_modals::reduce_mesh::ReduceMeshUiState::default(),
             split_ui: crate::ui_modals::split::SplitUiState::default(),
             firewall_ui: crate::ui_modals::firewall::FirewallDialogState::default(),
             color_picker: ColorPickerState::default(),
@@ -780,6 +782,7 @@ impl NestCraftApp {
             || self.z_comp_ui.open
             || self.edit_mesh_ui.open
             || self.move_face_ui.open
+            || self.reduce_mesh_ui.open
             || self.split_ui.open
             || self.firewall_ui.open
             || self.library.open

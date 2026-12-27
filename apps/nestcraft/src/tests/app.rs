@@ -4047,3 +4047,277 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         app.clear_replace_preview();
         assert!(!app.scene_cache.parts.contains_key(&preview_id));
     }
+
+    #[test]
+    fn scale_modal_live_updates_other_dims_and_requests_repaint() {
+        let mut app = NestCraftApp::new();
+        let mesh = Arc::new(
+            nestcraft_core::primitives::generate_primitive_mesh(
+                &nestcraft_core::primitives::ParametricShape::Box {
+                    width_mm: 100.0,
+                    depth_mm: 50.0,
+                    height_mm: 20.0,
+                },
+            )
+            .unwrap(),
+        );
+        let pid = app.job.add_part("Rect", mesh);
+        let iid = app.job.add_instance_centered_on_floor(pid).unwrap();
+        app.selected_set.insert(iid);
+        app.open_scale_dialog();
+        app.scale_dlg.uniform = true;
+        app.scale_dlg.mode_idx = 1; // Absolute (mm)
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 820.0));
+        let collect_dim_boxes = |shapes: &[egui::epaint::ClippedShape]| {
+            let mut texts = Vec::new();
+            fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, String)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        out.push((t.visual_bounding_rect().center(), t.galley.text().to_owned()));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for child in v {
+                            walk(child, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in shapes {
+                walk(&cs.shape, &mut texts);
+            }
+            let mut boxes: Vec<(egui::Pos2, String)> = texts
+                .iter()
+                .filter(|(_, s)| s == " mm")
+                .filter_map(|(mm_pos, _)| {
+                    texts
+                        .iter()
+                        .filter(|(p, s)| (p.y - mm_pos.y).abs() < 4.0 && p.x < mm_pos.x && s.trim().parse::<f32>().is_ok())
+                        .max_by(|a, b| a.0.x.total_cmp(&b.0.x))
+                        .map(|(p, s)| (*p, s.clone()))
+                })
+                .collect();
+            boxes.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+            boxes
+        };
+        let run_frame = |app: &mut NestCraftApp, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_scale_modal(ui.ctx()),
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        // Frame 1 & 2: lay out the centered window and discover the Size X/Y/Z DragValue positions.
+        let _ = run_frame(&mut app, vec![]);
+        let out = run_frame(&mut app, vec![]);
+        let boxes = collect_dim_boxes(&out.shapes);
+        assert_eq!(boxes.len(), 3, "expected 3 dim boxes, got {boxes:?}");
+        let size_y_pos = boxes[1].0;
+
+        // Click Size Y to enter edit mode (select-all), then type "100" without Enter or blur.
+        let _ = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(size_y_pos),
+                egui::Event::PointerButton {
+                    pos: size_y_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: size_y_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let typed = run_frame(&mut app, vec![egui::Event::Text("100".to_owned())]);
+        assert!((app.scale_dlg.abs_mm[0] - 200.0).abs() < 1e-3);
+        assert!((app.scale_dlg.abs_mm[1] - 100.0).abs() < 1e-3);
+        assert!((app.scale_dlg.abs_mm[2] - 40.0).abs() < 1e-3);
+        assert!((app.scale_dlg.pct[0] - 200.0).abs() < 1e-3);
+        assert!((app.scale_dlg.factor[0] - 2.0).abs() < 1e-4);
+        assert!(
+            typed
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero()),
+            "editing Size Y must request an immediate repaint so Size X updates live"
+        );
+
+        // Next frame (with no input) must display the live-updated Size X and Size Z text.
+        let after = run_frame(&mut app, vec![]);
+        let after_boxes = collect_dim_boxes(&after.shapes);
+        assert_eq!(after_boxes.len(), 2, "Size Y is in TextEdit mode; X and Z show mm suffix: {after_boxes:?}");
+        assert!(after_boxes[0].1.starts_with("200"), "Size X text = {:?}", after_boxes[0].1);
+        assert!(after_boxes[1].1.starts_with("40"), "Size Z text = {:?}", after_boxes[1].1);
+
+        // Per-Axis mode: editing Size X must not alter Size Y or Size Z.
+        app.scale_dlg.uniform = false;
+        let _ = run_frame(&mut app, vec![]);
+        let size_x_pos = collect_dim_boxes(&run_frame(&mut app, vec![]).shapes)[0].0;
+        let _ = run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(size_x_pos),
+                egui::Event::PointerButton {
+                    pos: size_x_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: size_x_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(&mut app, vec![egui::Event::Text("50".to_owned())]);
+        assert!((app.scale_dlg.abs_mm[0] - 50.0).abs() < 1e-3);
+        assert!((app.scale_dlg.abs_mm[1] - 100.0).abs() < 1e-3);
+        assert!((app.scale_dlg.abs_mm[2] - 40.0).abs() < 1e-3);
+        assert!((app.scale_dlg.pct[0] - 50.0).abs() < 1e-3);
+        assert!((app.scale_dlg.pct[1] - 200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn reduce_mesh_reuses_solidcraft_reducer_in_place_and_keep_original_with_undo() {
+        let mut app = NestCraftApp::new();
+        // Sphere with high segment count gives a closed mesh that QEM reduces cleanly.
+        let sphere = Arc::new(
+            nestcraft_core::primitives::generate_primitive_mesh(
+                &nestcraft_core::primitives::ParametricShape::Sphere {
+                    diameter_mm: 30.0,
+                    segments: 24,
+                },
+            )
+            .unwrap(),
+        );
+        let orig_tris = sphere.indices.len();
+        assert!(orig_tris > 200, "expected high-poly sphere, got {orig_tris}");
+        let pid = app.job.add_part("Sphere", sphere);
+        let i1 = app.job.add_instance_centered_on_floor(pid).unwrap();
+        let i2 = app.job.duplicate_instance(i1, 1).unwrap()[0];
+        let i2_t_before = app.job.instance(i2).unwrap().transform;
+
+        // Reduce in-place: both shared instances update and keep their transforms, with undo.
+        let target = orig_tris / 2;
+        let out = crate::ui_modals::reduce_mesh::reduce_trimesh(
+            pid,
+            &app.job.part(pid).unwrap().mesh,
+            target,
+        )
+        .expect("solidcraft reduce_trimesh should succeed on closed sphere");
+        assert!(out.achieved_tris < orig_tris);
+        assert_eq!(out.mesh.indices.len(), out.achieved_tris);
+        assert!(out.mesh.volume_mm3 > 0.0);
+
+        app.apply_reduce_mesh_results(vec![out], &[i1, i2], false);
+        assert_eq!(app.job.instances.len(), 2);
+        assert!(app.job.part(pid).unwrap().mesh.indices.len() < orig_tris);
+        assert_eq!(app.job.instance(i2).unwrap().transform, i2_t_before);
+        assert!(app.status.contains("Reduced 1 part(s):"));
+
+        assert!(app.undo());
+        assert_eq!(app.job.part(pid).unwrap().mesh.indices.len(), orig_tris);
+
+        // Keep original mode creates one shared reduced prototype and clones selected instances.
+        let out2 = crate::ui_modals::reduce_mesh::reduce_trimesh(
+            pid,
+            &app.job.part(pid).unwrap().mesh,
+            target,
+        )
+        .unwrap();
+        let reduced_tris = out2.achieved_tris;
+        app.apply_reduce_mesh_results(vec![out2], &[i1, i2], true);
+        assert_eq!(app.job.instances.len(), 4);
+        assert_eq!(app.job.part(pid).unwrap().mesh.indices.len(), orig_tris);
+        let new_pids: std::collections::HashSet<_> = app
+            .selected_set
+            .iter()
+            .filter_map(|id| app.job.instance(*id).map(|i| i.part_id))
+            .collect();
+        assert_eq!(new_pids.len(), 1);
+        let new_pid = *new_pids.iter().next().unwrap();
+        assert_ne!(new_pid, pid);
+        assert_eq!(app.job.part(new_pid).unwrap().mesh.indices.len(), reduced_tris);
+
+        // Reject target >= original cleanly.
+        let err = crate::ui_modals::reduce_mesh::reduce_trimesh(
+            pid,
+            &app.job.part(pid).unwrap().mesh,
+            orig_tris,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn progress_modal_never_clashes_with_same_title_tool_window() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let iid = app.job.instances[0].id;
+        app.selected_set.insert(iid);
+        app.open_reduce_mesh_dialog();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.calc_task = Some(BackgroundCalcTask {
+            title: "Reduce Mesh".to_owned(),
+            show_progress: true,
+            completed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            total: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rx,
+        });
+        let ctx = egui::Context::default();
+        crate::icons::install_look_and_icons(&ctx);
+        solidcraft_theme::apply(&ctx);
+        ctx.options_mut(|o| o.warn_on_id_clash = true);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 820.0));
+        let mut frame = |frame_i: usize| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.draw_reduce_mesh_modal(ui.ctx());
+                    app.draw_calc_progress_modal(ui.ctx());
+                },
+            );
+            out.textures_delta.clear();
+            let mut errs = Vec::new();
+            fn walk(s: &egui::Shape, errs: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(t) => {
+                        let txt = t.galley.text();
+                        if txt.contains("use of") {
+                            errs.push(txt.to_owned());
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for c in v {
+                            walk(c, errs);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                walk(&cs.shape, &mut errs);
+            }
+            assert!(errs.is_empty(), "frame {frame_i} ID clashes: {errs:#?}");
+        };
+        frame(0);
+        frame(1);
+    }

@@ -417,6 +417,7 @@ impl NestCraftApp {
                 .inner
             });
 
+            let base = self.scale_dlg.base_dims;
             match self.scale_dlg.mode_idx {
                 0 => {
                     if self.scale_dlg.uniform {
@@ -430,19 +431,33 @@ impl NestCraftApp {
                                 )
                                 .changed()
                             {
-                                self.scale_dlg.pct[1] = self.scale_dlg.pct[0];
-                                self.scale_dlg.pct[2] = self.scale_dlg.pct[0];
+                                let pct = self.scale_dlg.pct[0];
+                                let ratio = pct / 100.0;
+                                for j in 0..3 {
+                                    if j != 0 {
+                                        self.scale_dlg.pct[j] = pct;
+                                    }
+                                    self.scale_dlg.factor[j] = ratio;
+                                    self.scale_dlg.abs_mm[j] = (base[j] * ratio).max(0.01);
+                                }
                             }
                         });
                     } else {
                         for (k, lbl) in [(0, "X"), (1, "Y"), (2, "Z")] {
                             row(ui, lbl, |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.scale_dlg.pct[k])
-                                        .range(0.1..=10000.0)
-                                        .speed(1.0)
-                                        .suffix(" %"),
-                                );
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.scale_dlg.pct[k])
+                                            .range(0.1..=10000.0)
+                                            .speed(1.0)
+                                            .suffix(" %"),
+                                    )
+                                    .changed()
+                                {
+                                    let ratio = self.scale_dlg.pct[k] / 100.0;
+                                    self.scale_dlg.factor[k] = ratio;
+                                    self.scale_dlg.abs_mm[k] = (base[k] * ratio).max(0.01);
+                                }
                             });
                         }
                     }
@@ -458,13 +473,22 @@ impl NestCraftApp {
                                         .suffix(" mm"),
                                 )
                                 .changed()
-                                && self.scale_dlg.uniform
                             {
-                                let ratio = self.scale_dlg.abs_mm[k] / self.scale_dlg.base_dims[k].max(1e-4);
-                                for j in 0..3 {
-                                    if j != k {
-                                        self.scale_dlg.abs_mm[j] = (self.scale_dlg.base_dims[j] * ratio).max(0.01);
+                                let ratio = self.scale_dlg.abs_mm[k] / base[k].max(1e-4);
+                                if self.scale_dlg.uniform {
+                                    for j in 0..3 {
+                                        if j != k {
+                                            self.scale_dlg.abs_mm[j] = (base[j] * ratio).max(0.01);
+                                        }
+                                        self.scale_dlg.factor[j] = ratio;
+                                        self.scale_dlg.pct[j] = ratio * 100.0;
                                     }
+                                    if k > 0 {
+                                        ctx.request_repaint();
+                                    }
+                                } else {
+                                    self.scale_dlg.factor[k] = ratio;
+                                    self.scale_dlg.pct[k] = ratio * 100.0;
                                 }
                             }
                         });
@@ -482,19 +506,32 @@ impl NestCraftApp {
                                 )
                                 .changed()
                             {
-                                self.scale_dlg.factor[1] = self.scale_dlg.factor[0];
-                                self.scale_dlg.factor[2] = self.scale_dlg.factor[0];
+                                let ratio = self.scale_dlg.factor[0];
+                                for j in 0..3 {
+                                    if j != 0 {
+                                        self.scale_dlg.factor[j] = ratio;
+                                    }
+                                    self.scale_dlg.pct[j] = ratio * 100.0;
+                                    self.scale_dlg.abs_mm[j] = (base[j] * ratio).max(0.01);
+                                }
                             }
                         });
                     } else {
                         for (k, lbl) in [(0, "Factor X"), (1, "Factor Y"), (2, "Factor Z")] {
                             row(ui, lbl, |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.scale_dlg.factor[k])
-                                        .range(0.001..=1000.0)
-                                        .speed(0.05)
-                                        .suffix(" ×"),
-                                );
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.scale_dlg.factor[k])
+                                            .range(0.001..=1000.0)
+                                            .speed(0.05)
+                                            .suffix(" ×"),
+                                    )
+                                    .changed()
+                                {
+                                    let ratio = self.scale_dlg.factor[k];
+                                    self.scale_dlg.pct[k] = ratio * 100.0;
+                                    self.scale_dlg.abs_mm[k] = (base[k] * ratio).max(0.01);
+                                }
                             });
                         }
                     }
