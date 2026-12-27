@@ -2808,7 +2808,8 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     #[test]
     fn quote_search_dirs_roundtrip_and_find_matching_order_folders() {
         use crate::ui_modals::quote_search::{
-            index_quote_order_dirs_cancellable, is_quote_or_order_dir_name,
+            ScanOptions, filter_indexed_quote_dirs, index_quote_order_dirs_cancellable,
+            index_quote_order_dirs_with_options, is_quote_or_order_dir_name,
             load_quote_search_dirs_from_dir, load_quote_search_index_from_dir,
             save_quote_search_dirs_to_dir, save_quote_search_index_to_dir,
             search_quote_order_dirs,
@@ -2838,7 +2839,7 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
 
         save_quote_search_dirs_to_dir(&dir, &[orders_root.clone()]).expect("save dirs");
         let loaded = load_quote_search_dirs_from_dir(&dir);
-        assert_eq!(loaded, vec![orders_root]);
+        assert_eq!(loaded, vec![orders_root.clone()]);
 
         // Empty query returns only SO* and PQ* directories (no intermediate or STL/Q-* folders).
         let all_hits = search_quote_order_dirs(&loaded, "", 20);
@@ -2899,6 +2900,98 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         // Re-opening the dialog clears the finished banner.
         app.open_quote_search_dialog();
         assert!(app.quote_search.scan_finished_banner.is_none());
+
+        // Fast default scan skips nested SO/PQ inside an already-matched SO folder and stops at depth 4;
+        // deep scan (depth 6, descend_into_matches) finds both.
+        let nested_so = so_folder.join("SO-nested-inside");
+        let deep_so = orders_root
+            .join("d1")
+            .join("d2")
+            .join("d3")
+            .join("d4")
+            .join("SO-depth5");
+        assert!(std::fs::create_dir_all(&nested_so).is_ok());
+        assert!(std::fs::create_dir_all(&deep_so).is_ok());
+
+        let fast_idx = index_quote_order_dirs_with_options(
+            &loaded,
+            ScanOptions::for_ui(false, false),
+            None,
+            None,
+            None,
+            None,
+        );
+        let fast_names: Vec<&str> = fast_idx.folders.iter().map(|f| f.name.as_str()).collect();
+        assert!(!fast_names.contains(&"SO-nested-inside"));
+        assert!(!fast_names.contains(&"SO-depth5"));
+        assert!(!fast_idx.leaf_mtimes.is_empty());
+
+        let deep_idx = index_quote_order_dirs_with_options(
+            &loaded,
+            ScanOptions::for_ui(true, false),
+            None,
+            None,
+            None,
+            None,
+        );
+        let deep_names: Vec<&str> = deep_idx.folders.iter().map(|f| f.name.as_str()).collect();
+        assert!(deep_names.contains(&"SO-nested-inside"));
+        assert!(deep_names.contains(&"SO-depth5"));
+
+        // Incremental (Quick) scan preserves folders and leaf_mtimes from cache.
+        let inc_idx = index_quote_order_dirs_with_options(
+            &loaded,
+            ScanOptions::for_ui(false, true),
+            Some(&fast_idx),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(inc_idx.folders, fast_idx.folders);
+        assert_eq!(inc_idx.leaf_mtimes, fast_idx.leaf_mtimes);
+
+        // Partial sort returns exact top-K ordering when max_results < total matches.
+        let (top1, total) = filter_indexed_quote_dirs(&fast_idx, "", 1);
+        assert_eq!(total, 2);
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0].name, "pq-2026-1099_Beta_Clip");
+
+        // Legacy v1 JSON index file still loads seamlessly.
+        let legacy_json = serde_json::json!({
+            "dirs": loaded,
+            "folders": [{
+                "name": "SO-2026-1042_Bracket",
+                "name_lower": "so-2026-1042_bracket",
+                "rel_path_lower": "2026/acme/so-2026-1042_bracket",
+                "path": so_folder,
+                "depth": 3
+            }]
+        });
+        assert!(
+            std::fs::write(
+                dir.join("quote_search_index.json"),
+                serde_json::to_vec(&legacy_json).expect("legacy json")
+            )
+            .is_ok()
+        );
+        let from_legacy = load_quote_search_index_from_dir(&dir, &loaded).expect("load v1 index");
+        assert_eq!(from_legacy.folders.len(), 1);
+        assert_eq!(from_legacy.folders[0].name, "SO-2026-1042_Bracket");
+
+        // Streaming callback receives discovered matches during scan.
+        let mut streamed = 0usize;
+        let mut cb = |batch: Vec<_>| {
+            streamed += batch.len();
+        };
+        let _ = index_quote_order_dirs_with_options(
+            &loaded,
+            ScanOptions::for_ui(false, false),
+            None,
+            None,
+            None,
+            Some(&mut cb),
+        );
+        assert_eq!(streamed, fast_idx.folders.len());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

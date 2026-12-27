@@ -259,6 +259,20 @@ pub(crate) fn save_json_atomic<T: serde::Serialize + ?Sized>(
         .map_err(|e| format!("Failed to write {filename}: {e}"))
 }
 
+/// Serialize `value` as compact JSON (no pretty whitespace) and write it atomically.
+pub(crate) fn save_json_compact_atomic<T: serde::Serialize + ?Sized>(
+    dir: &Path,
+    filename: &str,
+    value: &T,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    let json = serde_json::to_vec(value)
+        .map_err(|e| format!("Failed to serialize {filename}: {e}"))?;
+    write_bytes_atomic(&dir.join(filename), &json)
+        .map_err(|e| format!("Failed to write {filename}: {e}"))
+}
+
 /// Read and deserialize JSON from `dir/filename`, returning `None` if missing or invalid.
 pub(crate) fn load_json_from_dir<T: serde::de::DeserializeOwned>(
     dir: &Path,
