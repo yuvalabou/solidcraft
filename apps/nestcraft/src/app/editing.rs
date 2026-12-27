@@ -702,6 +702,25 @@ impl NestCraftApp {
         };
     }
 
+    pub(crate) fn invert_selection(&mut self) {
+        let inverted_ids: Vec<InstanceId> = self
+            .job
+            .instances
+            .iter()
+            .filter(|inst| {
+                self.job.is_instance_visible(inst) && !self.selected_set.contains(&inst.id)
+            })
+            .map(|inst| inst.id)
+            .collect();
+        self.select_instances(&inverted_ids);
+        let count = inverted_ids.len();
+        self.status = if count == 0 {
+            "Selection cleared (no unselected visible parts)".to_owned()
+        } else {
+            format!("Inverted selection ({count} visible part(s))")
+        };
+    }
+
     pub(crate) fn toggle_select_instance(&mut self, id: InstanceId) {
         if self.selected_set.contains(&id) {
             self.selected_set.remove(&id);

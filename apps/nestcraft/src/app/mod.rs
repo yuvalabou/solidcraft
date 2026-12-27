@@ -858,6 +858,10 @@ impl NestCraftApp {
                 self.select_all_visible();
                 return;
             }
+            if cmd && !shift && !alt && i.key_pressed(egui::Key::I) {
+                self.invert_selection();
+                return;
+            }
             if cmd && !shift && i.key_pressed(egui::Key::Z) {
                 self.undo();
                 return;

@@ -65,6 +65,7 @@ pub(crate) enum InstanceContextAction {
     SetColor(InstanceId, Option<[u8; 3]>),
     PickColor(InstanceId),
     SelectAllInstances(PartId),
+    InvertSelection,
     GroupSelected(InstanceId),
     UngroupSelected(InstanceId),
     SetGroup(InstanceId, Option<GroupId>),
@@ -231,6 +232,9 @@ pub(crate) fn draw_shared_instance_context_menu(
             ui.separator();
             if ui.button("Select All Instances").clicked() {
                 emit(ui, InstanceContextAction::SelectAllInstances(info.part_id));
+            }
+            if ui.button("Invert Selection (Ctrl+I)").clicked() {
+                emit(ui, InstanceContextAction::InvertSelection);
             }
             if ui.button("Group Selected").clicked() {
                 emit(ui, InstanceContextAction::GroupSelected(info.id));
@@ -573,6 +577,9 @@ impl NestCraftApp {
                 let count = ids.len();
                 self.select_instances(&ids);
                 self.status = format!("Selected all {count} instance(s) of part");
+            }
+            InstanceContextAction::InvertSelection => {
+                self.invert_selection();
             }
             InstanceContextAction::GroupSelected(id) => {
                 self.ensure_instance_selected(id);

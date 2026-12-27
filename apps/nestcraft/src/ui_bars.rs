@@ -375,7 +375,7 @@ impl NestCraftApp {
                             }
                             let _ = button(ui, "?", Button::Small).backing_on_hover_text(
                                 "Shortcuts:\n\
-                                 Ctrl+A: Select All   |   Ctrl+D: Duplicate   |   Ctrl+Z / Ctrl+Y: Undo / Redo   |   Del: Delete\n\
+                                 Ctrl+A: Select All   |   Ctrl+I: Invert Selection   |   Ctrl+D: Duplicate   |   Ctrl+Z / Ctrl+Y: Undo / Redo   |   Del: Delete\n\
                                  X / Y / Z: Rotate +45° X / Y / Z (Shift: -45°)   |   R: +90° Z\n\
                                  Ctrl+Down: Drop Z=0   |   C: Center XY   |   H: Hide   |   L: Lock\n\
                                  Arrows / PgUp/PgDn: Nudge 1 mm (Shift: 10 mm, Ctrl: 0.1 mm)\n\

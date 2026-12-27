@@ -1193,6 +1193,7 @@ impl NestCraftApp {
                         enum EmptyMenuAction {
                             Import,
                             SelectAll,
+                            InvertSelection,
                             ClearSelection,
                             Nest2d,
                             Nest3d,
@@ -1218,6 +1219,10 @@ impl NestCraftApp {
                             }
                             if has_parts && ui.button("Select All (Ctrl+A)").clicked() {
                                 empty_act = Some(EmptyMenuAction::SelectAll);
+                                ui.close();
+                            }
+                            if has_parts && ui.button("Invert Selection (Ctrl+I)").clicked() {
+                                empty_act = Some(EmptyMenuAction::InvertSelection);
                                 ui.close();
                             }
                             if has_sel && ui.button("Clear Selection (Esc)").clicked() {
@@ -1305,6 +1310,7 @@ impl NestCraftApp {
                                     }
                                 }
                                 EmptyMenuAction::SelectAll => self.select_all_visible(),
+                                EmptyMenuAction::InvertSelection => self.invert_selection(),
                                 EmptyMenuAction::ClearSelection => self.select_instance(None),
                                 EmptyMenuAction::Nest2d => self.open_nest2d_dialog(),
                                 EmptyMenuAction::Nest3d => self.open_nest3d_dialog(),

@@ -4328,3 +4328,41 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         frame(0);
         frame(1);
     }
+
+    #[test]
+    fn invert_selection_flips_visible_parts_and_skips_hidden() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        app.add_sample_part();
+        app.add_sample_part();
+        let id0 = app.job.instances[0].id;
+        let id1 = app.job.instances[1].id;
+        let id2 = app.job.instances[2].id;
+        app.job.set_instance_hidden(id2, true);
+
+        // Select id0 -> invert selects only visible unselected id1 (skips hidden id2).
+        app.select_instance(Some(id0));
+        app.invert_selection();
+        assert_eq!(app.selected_set.len(), 1);
+        assert!(app.selected_set.contains(&id1));
+        assert!(!app.selected_set.contains(&id0));
+        assert!(!app.selected_set.contains(&id2));
+
+        // Invert again flips back to id0.
+        app.invert_selection();
+        assert_eq!(app.selected_set.len(), 1);
+        assert!(app.selected_set.contains(&id0));
+
+        // When all visible parts are selected, invert clears the selection.
+        app.select_all_visible();
+        assert_eq!(app.selected_set.len(), 2);
+        app.invert_selection();
+        assert!(app.selected_set.is_empty());
+
+        // When nothing is selected, invert selects all visible parts.
+        app.invert_selection();
+        assert_eq!(app.selected_set.len(), 2);
+        assert!(app.selected_set.contains(&id0));
+        assert!(app.selected_set.contains(&id1));
+        assert!(!app.selected_set.contains(&id2));
+    }
