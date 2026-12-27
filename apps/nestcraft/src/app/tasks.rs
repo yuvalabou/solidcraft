@@ -447,18 +447,34 @@ impl NestCraftApp {
         show_progress: bool,
         work: impl FnOnce(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicBool>) -> CalcOutcome + Send + 'static,
     ) {
+        self.spawn_calc_task_with_stage(title, show_progress, String::new(), move |c, t, cancel, _stage| {
+            work(c, t, cancel)
+        });
+    }
+
+    pub(crate) fn spawn_calc_task_with_stage(
+        &mut self,
+        title: &str,
+        show_progress: bool,
+        initial_stage: String,
+        work: impl FnOnce(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicBool>, Arc<Mutex<String>>) -> CalcOutcome
+            + Send
+            + 'static,
+    ) {
         if let Some(prev) = &self.calc_task {
             prev.cancel.store(true, Ordering::Relaxed);
         }
         let completed = Arc::new(AtomicUsize::new(0));
         let total = Arc::new(AtomicUsize::new(1));
+        let stage = Arc::new(Mutex::new(initial_stage));
         let cancel = Arc::new(AtomicBool::new(false));
         let c = completed.clone();
         let t = total.clone();
+        let s = stage.clone();
         let cancel_worker = cancel.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let out = work(c, t, cancel_worker);
+            let out = work(c, t, cancel_worker, s);
             let _ = tx.send(out);
         });
         self.calc_task = Some(BackgroundCalcTask {
@@ -466,6 +482,8 @@ impl NestCraftApp {
             show_progress,
             completed,
             total,
+            stage,
+            started_at: std::time::Instant::now(),
             cancel,
             rx,
         });

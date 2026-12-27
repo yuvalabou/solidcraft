@@ -4276,6 +4276,10 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
             show_progress: true,
             completed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             total: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            stage: Arc::new(std::sync::Mutex::new(
+                "Reducing 'Sample Part' (12,000 → 6,000 tris, 50%)...".to_owned(),
+            )),
+            started_at: std::time::Instant::now(),
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rx,
         });

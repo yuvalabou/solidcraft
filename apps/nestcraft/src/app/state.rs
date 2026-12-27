@@ -280,6 +280,8 @@ pub(crate) struct BackgroundCalcTask {
     pub(crate) show_progress: bool,
     pub(crate) completed: Arc<AtomicUsize>,
     pub(crate) total: Arc<AtomicUsize>,
+    pub(crate) stage: Arc<Mutex<String>>,
+    pub(crate) started_at: std::time::Instant,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) rx: Receiver<CalcOutcome>,
 }

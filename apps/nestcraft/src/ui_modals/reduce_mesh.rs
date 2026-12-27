@@ -3,7 +3,7 @@
 //! running on a background worker.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 
 use cad_values::Vec3;
@@ -74,11 +74,39 @@ pub(crate) fn compute_target_triangles(
     }
 }
 
+fn fmt_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn set_stage(stage: &Mutex<String>, msg: String) {
+    if let Ok(mut g) = stage.lock() {
+        *g = msg;
+    }
+}
+
 /// Simplify a NestCraft [`TriMesh`] using SolidCraft's kernel mesh reducer.
+#[cfg(test)]
 pub(crate) fn reduce_trimesh(
     part_id: PartId,
     mesh: &TriMesh,
     target_tris: usize,
+) -> Result<ReduceMeshOutput, String> {
+    reduce_trimesh_with_stage(part_id, mesh, target_tris, &mut |_| {})
+}
+
+fn reduce_trimesh_with_stage(
+    part_id: PartId,
+    mesh: &TriMesh,
+    target_tris: usize,
+    on_stage: &mut impl FnMut(&str),
 ) -> Result<ReduceMeshOutput, String> {
     let original_tris = mesh.indices.len();
     if original_tris == 0 {
@@ -89,6 +117,7 @@ pub(crate) fn reduce_trimesh(
             "Target ({target_tris}) must be less than original ({original_tris}) triangles"
         ));
     }
+    on_stage("Preparing");
     let points: Vec<Vec3> = mesh
         .positions
         .iter()
@@ -96,9 +125,11 @@ pub(crate) fn reduce_trimesh(
         .collect();
     let body = solidcraft_kernel::mesh_body(&points, &mesh.indices)
         .map_err(|e| format!("Failed to prepare mesh: {e}"))?;
+    on_stage("Reducing");
     let (reduced, achieved_tris, removed_degenerate) =
         solidcraft_kernel::reduce_mesh_with_cleanup(&body, target_tris)
             .map_err(|e| e.to_string())?;
+    on_stage("Finalizing");
     let (out_pos, out_tris) = reduced
         .triangle_mesh()
         .ok_or_else(|| "Reducer did not return a triangle mesh".to_owned())?;
@@ -347,27 +378,75 @@ impl NestCraftApp {
         let count = work.len();
         self.reduce_mesh_ui.last_error = None;
 
-        self.spawn_calc_task_cancellable("Reduce Mesh", true, move |completed, total, cancel| {
-            total.store(count, Ordering::Relaxed);
-            let mut results = Vec::with_capacity(count);
-            for (idx, (pid, name, mesh, target)) in work.into_iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    return CalcOutcome::ReduceMeshFailed("Mesh reduction cancelled".to_owned());
-                }
-                match reduce_trimesh(pid, &mesh, target) {
-                    Ok(out) => results.push(out),
-                    Err(e) => {
-                        return CalcOutcome::ReduceMeshFailed(format!("'{name}': {e}"));
+        let initial_stage = if let Some((_, first_name, first_mesh, first_target)) = work.first() {
+            let prefix = if count > 1 {
+                format!("Part 1/{count}: ")
+            } else {
+                String::new()
+            };
+            let orig = first_mesh.indices.len();
+            let pct_kept = (*first_target as f64 / orig.max(1) as f64) * 100.0;
+            format!(
+                "{prefix}Preparing '{first_name}' ({} → {} tris, {pct_kept:.0}%)...",
+                fmt_count(orig),
+                fmt_count(*first_target),
+            )
+        } else {
+            "Preparing mesh reduction...".to_owned()
+        };
+
+        self.spawn_calc_task_with_stage(
+            "Reduce Mesh",
+            true,
+            initial_stage,
+            move |completed, total, cancel, stage| {
+                total.store(count, Ordering::Relaxed);
+                let mut results = Vec::with_capacity(count);
+                for (idx, (pid, name, mesh, target)) in work.into_iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return CalcOutcome::ReduceMeshFailed(
+                            "Mesh reduction cancelled".to_owned(),
+                        );
                     }
+                    let orig = mesh.indices.len();
+                    let pct_kept = (target as f64 / orig.max(1) as f64) * 100.0;
+                    let prefix = if count > 1 {
+                        format!("Part {}/{count}: ", idx + 1)
+                    } else {
+                        String::new()
+                    };
+                    let mut on_stage = |phase: &str| {
+                        let msg = match phase {
+                            "Preparing" => format!(
+                                "{prefix}Preparing '{name}' ({} → {} tris, {pct_kept:.0}%)...",
+                                fmt_count(orig),
+                                fmt_count(target),
+                            ),
+                            "Reducing" => format!(
+                                "{prefix}Reducing '{name}' ({} → {} tris, {pct_kept:.0}%)...",
+                                fmt_count(orig),
+                                fmt_count(target),
+                            ),
+                            "Finalizing" => format!("{prefix}Finalizing '{name}'..."),
+                            _ => format!("{prefix}{phase} '{name}'..."),
+                        };
+                        set_stage(&stage, msg);
+                    };
+                    match reduce_trimesh_with_stage(pid, &mesh, target, &mut on_stage) {
+                        Ok(out) => results.push(out),
+                        Err(e) => {
+                            return CalcOutcome::ReduceMeshFailed(format!("'{name}': {e}"));
+                        }
+                    }
+                    completed.store(idx + 1, Ordering::Relaxed);
                 }
-                completed.store(idx + 1, Ordering::Relaxed);
-            }
-            CalcOutcome::ReduceMeshReady {
-                results,
-                source_ids,
-                keep_originals,
-            }
-        });
+                CalcOutcome::ReduceMeshReady {
+                    results,
+                    source_ids,
+                    keep_originals,
+                }
+            },
+        );
     }
 
     /// Commit completed mesh reductions to the build job with a single undo step.

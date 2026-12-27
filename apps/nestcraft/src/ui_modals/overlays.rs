@@ -634,14 +634,29 @@ impl NestCraftApp {
         let total = task.total.load(std::sync::atomic::Ordering::Relaxed).max(1);
         let done = task.completed.load(std::sync::atomic::Ordering::Relaxed).min(total);
         let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
-        draw_progress_modal(
-            ctx,
-            &task.title,
-            &format!("Calculating... {done}/{total} ({:.0}%)", frac * 100.0),
-            frac,
-            false,
-            None,
-        );
+        let elapsed = crate::app::format_elapsed_ms(task.started_at.elapsed().as_millis() as u64);
+        let stage = task
+            .stage
+            .try_lock()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.clone());
+        let (label, show_percentage, subtitle) = match stage {
+            Some(stage_text) => {
+                let sub = if total > 1 {
+                    format!("{done}/{total} complete ({:.0}%) · {elapsed} elapsed", frac * 100.0)
+                } else {
+                    format!("{elapsed} elapsed")
+                };
+                (stage_text, total > 1, sub)
+            }
+            None => (
+                format!("Calculating... {done}/{total} ({:.0}%)", frac * 100.0),
+                false,
+                format!("{elapsed} elapsed"),
+            ),
+        };
+        draw_progress_modal(ctx, &task.title, &label, frac, show_percentage, Some(&subtitle));
     }
 }
 
@@ -686,7 +701,7 @@ fn draw_progress_modal(
     show_percentage: bool,
     subtitle: Option<&str>,
 ) {
-    let width = if subtitle.is_some() { 320.0 } else { 280.0 };
+    let width = if subtitle.is_some() { 340.0 } else { 280.0 };
     centered_progress_window(ctx, title)
         .id(egui::Id::unique(format!("nestcraft_progress_modal:{title}")))
         .show(ctx, |ui| {
