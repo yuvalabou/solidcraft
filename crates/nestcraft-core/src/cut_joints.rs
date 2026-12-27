@@ -2,8 +2,8 @@
 //! - **Lip & Groove** (`Step` / rabbet and centered `Tongue` & groove) via 2D cross-section
 //!   signed-distance fields, marching squares, and direct conformal stitching (with boolean
 //!   fallback when a stepped rabbet crosses a curved or tapered hollow inner wall).
-//! - **Castellated** (square-wave / finger joint) via exact multi-plane slab clipping and
-//!   conformal loop capping (zero wall thinning, zero 3D booleans).
+//! - **Castellated / Dovetail** (square-wave or self-locking trapezoidal finger joint) via exact
+//!   multi-plane slab clipping and conformal loop capping (zero wall thinning, zero 3D booleans).
 
 use std::collections::HashMap;
 
@@ -33,6 +33,12 @@ const CONTOUR_RDP_EPS_MM: f32 = 0.025;
 /// Maximum allowed `|dot(tri_normal, dir)|` for treating an inner hole wall as vertical
 /// along the lip direction in the conformal Step fast path.
 const VERTICAL_HOLE_NORMAL_TOL: f32 = 0.08;
+/// Minimum tooth neck width (mm) preserved when clamping dovetail angle against pitch & height.
+const MIN_DOVETAIL_NECK_MM: f32 = 0.8;
+/// Maximum allowed dovetail flank angle (degrees).
+const MAX_DOVETAIL_ANGLE_DEG: f32 = 35.0;
+/// Default dovetail flank angle (degrees) for interlocking teeth.
+const DEFAULT_DOVETAIL_ANGLE_DEG: f32 = 15.0;
 
 /// Which interlocking joint geometry to generate along the split plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,14 +143,14 @@ pub enum CastellatedAxis {
     AlongV,
 }
 
-/// Configuration for [`CutJointMode::Castellated`] (square-wave / finger joint).
+/// Configuration for [`CutJointMode::Castellated`] (dovetail / square-wave finger joint).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CastellatedOptions {
     /// Nominal width of each tooth/valley along the stepping axis (mm).
     pub tooth_width_mm: f32,
     /// Total peak-to-valley tooth height centered on the cut plane (mm).
     pub height_mm: f32,
-    /// Clearance tolerance (mm) applied laterally between mating flanks and at the `-` tooth tips.
+    /// Clearance tolerance (mm) applied perpendicular to mating flanks and at the `-` tooth tips.
     pub tolerance_mm: f32,
     /// Stepping direction in the cut plane.
     pub axis: CastellatedAxis,
@@ -152,6 +158,9 @@ pub struct CastellatedOptions {
     pub angle_deg: f32,
     /// Swap which half starts with a protruding tooth at the negative end.
     pub flip_phase: bool,
+    /// Dovetail flank taper angle in degrees (`0.0..=35.0`).
+    /// `0.0` produces straight square teeth; values `> 0.0` produce self-locking dovetail teeth.
+    pub dovetail_angle_deg: f32,
 }
 
 impl Default for CastellatedOptions {
@@ -163,6 +172,7 @@ impl Default for CastellatedOptions {
             axis: CastellatedAxis::Auto,
             angle_deg: 0.0,
             flip_phase: false,
+            dovetail_angle_deg: DEFAULT_DOVETAIL_ANGLE_DEG,
         }
     }
 }
@@ -180,6 +190,12 @@ impl CastellatedOptions {
             axis: self.axis,
             angle_deg: clamp_finite(self.angle_deg, 0.0, 0.0, 180.0),
             flip_phase: self.flip_phase,
+            dovetail_angle_deg: clamp_finite(
+                self.dovetail_angle_deg,
+                DEFAULT_DOVETAIL_ANGLE_DEG,
+                0.0,
+                MAX_DOVETAIL_ANGLE_DEG,
+            ),
         }
     }
 }
@@ -378,6 +394,13 @@ pub fn preview_cut_castellated(
     let (u_min, u_max, v_min, v_max) = loop_bounds_in_basis(&pos_w.positions, &norm_plane, u, v);
     let bounds = compute_tooth_boundaries(u_min, u_max, clean.tooth_width_mm);
     let tooth_count = bounds.len().saturating_sub(1);
+    let (dovetail_deg, dovetail_clamped) = effective_dovetail_angle_deg(
+        &bounds,
+        clean.height_mm,
+        clean.tolerance_mm,
+        clean.dovetail_angle_deg,
+    );
+    let slope = dovetail_deg.to_radians().tan();
 
     let half_h = 0.5 * clean.height_mm;
     let flank_segments: Vec<([f32; 3], [f32; 3])> = bounds
@@ -391,14 +414,28 @@ pub fn preview_cut_castellated(
         })
         .collect();
 
-    // Build a clean square-wave polyline along the cross-section centerline in `v`.
+    // Build a clean dovetail (or square-wave when angle == 0) polyline along the centerline in `v`.
     let v_mid = 0.5 * (v_min + v_max);
     let mut wave_points: Vec<[f32; 3]> = Vec::new();
     for i in 0..tooth_count {
-        let a = bounds[i];
-        let b = bounds[i + 1];
         let is_high = i.is_multiple_of(2) != clean.flip_phase;
         let h = if is_high { half_h } else { -half_h };
+        let s_left = if i == 0 {
+            0.0_f32
+        } else if (i - 1).is_multiple_of(2) != clean.flip_phase {
+            1.0
+        } else {
+            -1.0
+        };
+        let s_right = if i + 1 == tooth_count {
+            0.0_f32
+        } else if is_high {
+            1.0
+        } else {
+            -1.0
+        };
+        let a = bounds[i] + s_left * h * slope;
+        let b = bounds[i + 1] + s_right * h * slope;
         wave_points.push(norm_plane.lift_3d([a, v_mid], h, u, v, n));
         wave_points.push(norm_plane.lift_3d([b, v_mid], h, u, v, n));
     }
@@ -411,6 +448,8 @@ pub fn preview_cut_castellated(
             "Part is shallow near cut plane for {:.1} mm tooth height",
             clean.height_mm
         ))
+    } else if dovetail_clamped {
+        Some(dovetail_clamp_note(dovetail_deg))
     } else {
         None
     };
@@ -1436,15 +1475,40 @@ pub(super) fn split_castellated(
     }
 
     let half_tol = 0.5 * clean.tolerance_mm;
-    let margin_pad = clean.tooth_width_mm.max(10.0);
+    let (dovetail_deg, dovetail_clamped) = effective_dovetail_angle_deg(
+        &bounds,
+        clean.height_mm,
+        clean.tolerance_mm,
+        clean.dovetail_angle_deg,
+    );
+    let skipped_pins_reason = dovetail_clamped.then(|| dovetail_clamp_note(dovetail_deg));
 
     let negative = if want_neg {
         // `-` side: body below `h = -H/2`, teeth up to `h = +H/2 - tol` on even parity (unless flipped).
         let h_base = -half_h;
         let h_top = (half_h - clean.tolerance_mm).max(h_base + 0.2);
-        let intervals = build_tooth_intervals(&bounds, half_tol, clean.flip_phase, margin_pad);
+        let flank_planes = build_dovetail_flank_planes(
+            plane,
+            u,
+            n,
+            &bounds,
+            half_tol,
+            clean.flip_phase,
+            true,
+            dovetail_deg,
+        );
+        let keep_first_strip = !clean.flip_phase;
         let m = build_castellated_half(
-            mesh, plane, u, v, n, h_base, h_top, true, &intervals,
+            mesh,
+            plane,
+            u,
+            v,
+            v,
+            n,
+            h_base,
+            h_top,
+            &flank_planes,
+            keep_first_strip,
         )?;
         Some(finalize_side_mesh(m, auto_repair))
     } else {
@@ -1464,29 +1528,46 @@ pub(super) fn split_castellated(
         let fn_dir = flipped_plane.normal;
         // Keep right-handed `(u, v_f, fn_dir)` basis matching `u`.
         let v_f = [-v[0], -v[1], -v[2]];
-        let intervals = build_tooth_intervals(&bounds, half_tol, !clean.flip_phase, margin_pad);
+        let flank_planes = build_dovetail_flank_planes(
+            plane,
+            u,
+            n,
+            &bounds,
+            half_tol,
+            clean.flip_phase,
+            false,
+            dovetail_deg,
+        );
+        let keep_first_strip = clean.flip_phase;
         let m = build_castellated_half(
             mesh,
             &flipped_plane,
             u,
             v_f,
+            v,
             fn_dir,
             0.0,
             clean.height_mm,
-            true,
-            &intervals,
+            &flank_planes,
+            keep_first_strip,
         )?;
         Some(finalize_side_mesh(m, auto_repair))
     } else {
         None
     };
 
+    let summary = if dovetail_deg > 0.0 {
+        format!("dovetail joint ({tooth_count} teeth, {dovetail_deg:.0}°)")
+    } else {
+        format!("castellated joint ({tooth_count} teeth)")
+    };
+
     Ok(CutResult {
         positive,
         negative,
         placed_pins: Vec::new(),
-        skipped_pins_reason: None,
-        joint_summary: Some(format!("castellated joint ({tooth_count} teeth)")),
+        skipped_pins_reason,
+        joint_summary: Some(summary),
     })
 }
 
@@ -1636,14 +1717,25 @@ fn split_half_lap(
 
     let bounds = [u_min, 0.5 * (u_min + u_max), u_max];
     let half_tol = 0.5 * clean.tolerance_mm;
-    let margin_pad = span.max(10.0);
     let flip_phase = clean.lip_side == PinSide::Positive;
 
     let negative = if want_neg {
         let h_base = -half_h;
         let h_top = (half_h - clean.tolerance_mm).max(h_base + 0.2);
-        let intervals = build_tooth_intervals(&bounds, half_tol, flip_phase, margin_pad);
-        let m = build_castellated_half(mesh, plane, u, v, n, h_base, h_top, true, &intervals)?;
+        let flank_planes =
+            build_dovetail_flank_planes(plane, u, n, &bounds, half_tol, flip_phase, true, 0.0);
+        let m = build_castellated_half(
+            mesh,
+            plane,
+            u,
+            v,
+            v,
+            n,
+            h_base,
+            h_top,
+            &flank_planes,
+            !flip_phase,
+        )?;
         Some(finalize_side_mesh(m, auto_repair))
     } else {
         None
@@ -1660,17 +1752,19 @@ fn split_half_lap(
         };
         let fn_dir = flipped_plane.normal;
         let v_f = [-v[0], -v[1], -v[2]];
-        let intervals = build_tooth_intervals(&bounds, half_tol, !flip_phase, margin_pad);
+        let flank_planes =
+            build_dovetail_flank_planes(plane, u, n, &bounds, half_tol, flip_phase, false, 0.0);
         let m = build_castellated_half(
             mesh,
             &flipped_plane,
             u,
             v_f,
+            v,
             fn_dir,
             0.0,
             clean.height_mm,
-            true,
-            &intervals,
+            &flank_planes,
+            flip_phase,
         )?;
         Some(finalize_side_mesh(m, auto_repair))
     } else {
@@ -1686,21 +1780,24 @@ fn split_half_lap(
     })
 }
 
-/// Build one half of a castellated cut in a canonical frame where:
+/// Build one half of a castellated / dovetail cut in a canonical frame where:
 /// - `body` lies on `h <= h_base`
 /// - teeth protrude from `h = h_base` to `h = h_top` along `+n`
-/// - each kept tooth spans `u in [lo, hi]` from `intervals`.
+/// - `flank_planes` are strictly ordered left-to-right internal boundary planes (vertical for
+///   square teeth, slanted for dovetail teeth), with `v_flank` perpendicular to every flank normal.
+/// - `keep_first_strip` selects strips `0, 2, 4, ...` when `true` or `1, 3, 5, ...` when `false`.
 #[allow(clippy::too_many_arguments)]
 fn build_castellated_half(
     mesh: &TriMesh,
     plane: &CutPlane,
     u: [f32; 3],
     v: [f32; 3],
+    v_flank: [f32; 3],
     n: [f32; 3],
     h_base: f32,
     h_top: f32,
-    _keep_body_below: bool,
-    intervals: &[(f32, f32)],
+    flank_planes: &[CutPlane],
+    keep_first_strip: bool,
 ) -> Result<TriMesh> {
     let base_plane = CutPlane {
         origin: [
@@ -1724,37 +1821,16 @@ fn build_castellated_half(
         .unwrap_or_else(|_| mesh.clone());
     let (_beyond_raw, slab_raw) = clip_mesh_by_plane(&above_mesh, &top_plane);
 
-    // Collect deduplicated internal vertical flank positions in ascending `u` order.
-    let mut flank_us: Vec<f32> = Vec::with_capacity(intervals.len() * 2);
-    for &(lo, hi) in intervals {
-        flank_us.push(lo);
-        flank_us.push(hi);
-    }
-    flank_us.sort_by(f32::total_cmp);
-    flank_us.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
-
-    let flank_planes: Vec<CutPlane> = flank_us
-        .iter()
-        .map(|&bu| CutPlane {
-            origin: [
-                plane.origin[0] + u[0] * bu,
-                plane.origin[1] + u[1] * bu,
-                plane.origin[2] + u[2] * bu,
-            ],
-            normal: u,
-        })
-        .collect();
-
-    // Subdivide `body`'s boundary edges on `base_plane` at the exact same vertical flank planes
+    // Subdivide `body`'s boundary edges on `base_plane` at the exact same flank planes
     // so every tooth base shares bit-for-bit identical vertices with `body`.
     let mut body = weld_raw_mesh(&body_raw.positions, &body_raw.indices);
-    for fp in &flank_planes {
+    for fp in flank_planes {
         body = subdivide_raw_mesh_on_base_plane(&body, &base_plane, fp);
     }
 
     // Cap `slab` on both `base_plane` (`-n`) and `top_plane` (`+n`) BEFORE clipping along
-    // `flank_planes`, so every resulting vertical strip is already closed on top & bottom
-    // and only open along its left/right vertical flank planes!
+    // `flank_planes`, so every resulting strip is already closed on top & bottom
+    // and only open along its left/right flank planes.
     let mut slab_closed = weld_raw_mesh(&slab_raw.positions, &slab_raw.indices);
     let top_loops = extract_cut_loops(&slab_closed.positions, &slab_closed.indices, &top_plane, u, v);
     // Top of tooth faces `+n` (CCW in `(u, v)` -> face_neg_n = false).
@@ -1765,75 +1841,57 @@ fn build_castellated_half(
     let mut current = weld_raw_mesh(&slab_closed.positions, &slab_closed.indices);
     let mut combined = body;
 
-    let total_flanks = flank_planes.len();
-    // Each `current` chunk before plane `k` spans `(-inf, flank_us[0])` for `k==0`,
-    // `[flank_us[k-1], flank_us[k])` for `0 < k < total_flanks`, and `[flank_us[last], +inf)` after.
-    let mut strips: Vec<(Option<f32>, Option<f32>, RawMesh)> = Vec::with_capacity(total_flanks + 1);
-    for (k, fp) in flank_planes.iter().enumerate() {
+    let mut strips: Vec<(Option<CutPlane>, Option<CutPlane>, RawMesh)> =
+        Vec::with_capacity(flank_planes.len() + 1);
+    for (k, &fp) in flank_planes.iter().enumerate() {
+        let lo_fp = (k > 0).then(|| flank_planes[k - 1]);
+        let hi_fp = Some(fp);
         if current.indices.is_empty() {
-            break;
+            strips.push((lo_fp, hi_fp, RawMesh::default()));
+            continue;
         }
         let Ok(cur_tri) = TriMesh::from_indexed(current.positions.clone(), current.indices.clone())
         else {
-            break;
+            strips.push((lo_fp, hi_fp, RawMesh::default()));
+            current = RawMesh::default();
+            continue;
         };
-        let (right, left) = clip_mesh_by_plane(&cur_tri, fp);
-        let lo_u = (k > 0).then(|| flank_us[k - 1]);
-        let hi_u = Some(flank_us[k]);
-        if !left.indices.is_empty() {
-            strips.push((lo_u, hi_u, weld_raw_mesh(&left.positions, &left.indices)));
-        }
+        let (right, left) = clip_mesh_by_plane(&cur_tri, &fp);
+        strips.push((lo_fp, hi_fp, weld_raw_mesh(&left.positions, &left.indices)));
         current = weld_raw_mesh(&right.positions, &right.indices);
     }
-    if !current.indices.is_empty() {
-        let lo_u = flank_us.last().copied();
-        strips.push((lo_u, None, current));
-    }
+    let last_lo = flank_planes.last().copied();
+    strips.push((last_lo, None, current));
 
-    // Keep strips whose midpoint lies inside any tooth interval.
+    // Keep strips alternating with `keep_first_strip`.
     let n_vec = Vec3::from_array(n);
-    for (lo_opt, hi_opt, strip) in strips {
-        let mid_u = match (lo_opt, hi_opt) {
-            (Some(a), Some(b)) => 0.5 * (a + b),
-            (Some(a), None) => a + 1.0,
-            (None, Some(b)) => b - 1.0,
-            (None, None) => continue,
-        };
-        let keep_strip = intervals
-            .iter()
-            .any(|&(ia, ib)| mid_u > ia + 1e-4 && mid_u < ib - 1e-4);
+    let v_flank_vec = Vec3::from_array(v_flank);
+    for (strip_idx, (lo_opt, hi_opt, strip)) in strips.into_iter().enumerate() {
+        let keep_strip = strip_idx.is_multiple_of(2) == keep_first_strip;
         if !keep_strip || strip.indices.is_empty() {
             continue;
         }
 
-        // Because `slab_closed` was capped on top and bottom before vertical clipping,
-        // the strip's left & right vertical flank loops are now 100% closed!
+        // Because `slab_closed` was capped on top and bottom before flank clipping,
+        // the strip's left & right flank loops are now 100% closed.
         let mut s = strip;
         let s_closed_ref = RawMesh {
             positions: s.positions.clone(),
             indices: s.indices.clone(),
         };
-        if let Some(lo_u) = lo_opt {
-            let lp = CutPlane {
-                origin: [
-                    plane.origin[0] + u[0] * lo_u,
-                    plane.origin[1] + u[1] * lo_u,
-                    plane.origin[2] + u[2] * lo_u,
-                ],
-                normal: u,
-            };
-            append_strip_flank(&s_closed_ref, &mut s, &lp, v, n, u, true);
+        if let Some(lp) = lo_opt {
+            let fv = Vec3::from_array(lp.normal)
+                .cross(v_flank_vec)
+                .normalize_or(n_vec)
+                .to_array();
+            append_strip_flank(&s_closed_ref, &mut s, &lp, v_flank, fv, lp.normal, true);
         }
-        if let Some(hi_u) = hi_opt {
-            let rp = CutPlane {
-                origin: [
-                    plane.origin[0] + u[0] * hi_u,
-                    plane.origin[1] + u[1] * hi_u,
-                    plane.origin[2] + u[2] * hi_u,
-                ],
-                normal: u,
-            };
-            append_strip_flank(&s_closed_ref, &mut s, &rp, v, n, u, false);
+        if let Some(rp) = hi_opt {
+            let fv = Vec3::from_array(rp.normal)
+                .cross(v_flank_vec)
+                .normalize_or(n_vec)
+                .to_array();
+            append_strip_flank(&s_closed_ref, &mut s, &rp, v_flank, fv, rp.normal, false);
         }
 
         // Drop the internal tooth-base cap triangles lying on `base_plane` with normal `-n`.
@@ -2232,34 +2290,107 @@ fn compute_tooth_boundaries(u_min: f32, u_max: f32, tooth_width_mm: f32) -> Vec<
     (0..=count).map(|i| u_min + pitch * i as f32).collect()
 }
 
-/// Build shrunk tooth intervals `[lo, hi]` for one side of the castellated cut.
-/// Outer ends extend past the mesh by `pad` so outer silhouette edges are never trimmed.
-fn build_tooth_intervals(
+/// Compute the maximum safe dovetail flank angle (`<= requested_deg`) such that every
+/// tooth's narrow neck stays at least `MIN_DOVETAIL_NECK_MM` wide after perpendicular tolerance.
+/// Returns `(effective_angle_deg, was_clamped)`.
+fn effective_dovetail_angle_deg(
+    bounds: &[f32],
+    height_mm: f32,
+    tolerance_mm: f32,
+    requested_deg: f32,
+) -> (f32, bool) {
+    let req = requested_deg.clamp(0.0, MAX_DOVETAIL_ANGLE_DEG);
+    if req <= 1e-3 || bounds.len() < 3 || height_mm <= 1e-3 {
+        return (0.0, false);
+    }
+    let min_pitch = bounds
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold(f32::INFINITY, f32::min);
+    let neck = |rad: f64| -> f64 {
+        let (s, c) = rad.sin_cos();
+        let tan_a = s / c;
+        f64::from(min_pitch) - f64::from(height_mm) * tan_a - f64::from(tolerance_mm) / c
+    };
+    let target = f64::from(MIN_DOVETAIL_NECK_MM);
+    let req_rad = f64::from(req).to_radians();
+    if neck(req_rad) >= target {
+        return (req, false);
+    }
+    if neck(0.0) < target {
+        return (0.0, true);
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = req_rad;
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if neck(mid) >= target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo.to_degrees() as f32, true)
+}
+
+fn dovetail_clamp_note(effective_deg: f32) -> String {
+    if effective_deg > 0.05 {
+        format!(
+            "Dovetail angle clamped to {effective_deg:.1}° to keep tooth necks ≥ {MIN_DOVETAIL_NECK_MM:.1} mm"
+        )
+    } else {
+        "Tooth width too narrow for dovetail angle — using square teeth".to_owned()
+    }
+}
+
+/// Build left-to-right internal flank planes for one half (`is_neg_half = true` for `-`, `false` for `+`).
+///
+/// Each plane separates tooth `k - 1` (left, `signed_distance <= 0`) from tooth `k` (right, `>= 0`).
+/// When `dovetail_deg > 0`, flanks tilt so every tooth is wider at its tip than at its base,
+/// locking the joint against pulling apart along `n`. Tolerance shifts each flank inward into
+/// this half's kept teeth along the flank normal by `half_tol`.
+#[allow(clippy::too_many_arguments)]
+fn build_dovetail_flank_planes(
+    plane: &CutPlane,
+    u: [f32; 3],
+    n: [f32; 3],
     bounds: &[f32],
     half_tol: f32,
     flip_phase: bool,
-    pad: f32,
-) -> Vec<(f32, f32)> {
+    is_neg_half: bool,
+    dovetail_deg: f32,
+) -> Vec<CutPlane> {
     let count = bounds.len().saturating_sub(1);
-    let mut out = Vec::new();
-    for i in 0..count {
-        let is_tooth = i.is_multiple_of(2) != flip_phase;
-        if !is_tooth {
-            continue;
-        }
-        let lo = if i == 0 {
-            bounds[i] - pad
-        } else {
-            bounds[i] + half_tol
-        };
-        let hi = if i + 1 == count {
-            bounds[i + 1] + pad
-        } else {
-            bounds[i + 1] - half_tol
-        };
-        if hi > lo + 1e-3 {
-            out.push((lo, hi));
-        }
+    if count < 2 {
+        return Vec::new();
+    }
+    let rad = f64::from(dovetail_deg.clamp(0.0, MAX_DOVETAIL_ANGLE_DEG)).to_radians();
+    let (sin_a, cos_a) = rad.sin_cos();
+    let u_vec = Vec3::from_array(u);
+    let mut out = Vec::with_capacity(count - 1);
+    for k in 1..count {
+        let left_is_neg = (k - 1).is_multiple_of(2) != flip_phase;
+        let s_k = if left_is_neg { 1.0_f64 } else { -1.0_f64 };
+        let fn_k = Vec3::new(
+            (f64::from(u[0]) * cos_a - f64::from(n[0]) * (s_k * sin_a)) as f32,
+            (f64::from(u[1]) * cos_a - f64::from(n[1]) * (s_k * sin_a)) as f32,
+            (f64::from(u[2]) * cos_a - f64::from(n[2]) * (s_k * sin_a)) as f32,
+        )
+        .normalize_or(u_vec)
+        .to_array();
+        // Keep left tooth (`k - 1`) -> shrink inward by shifting `-half_tol`;
+        // keep right tooth (`k`) -> shrink inward by shifting `+half_tol`.
+        let keep_left = left_is_neg == is_neg_half;
+        let shift = if keep_left { -half_tol } else { half_tol };
+        let origin = [
+            plane.origin[0] + u[0] * bounds[k] + fn_k[0] * shift,
+            plane.origin[1] + u[1] * bounds[k] + fn_k[1] * shift,
+            plane.origin[2] + u[2] * bounds[k] + fn_k[2] * shift,
+        ];
+        out.push(CutPlane {
+            origin,
+            normal: fn_k,
+        });
     }
     out
 }

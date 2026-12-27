@@ -366,6 +366,7 @@ fn split_castellated_box_zero_tol_exact_volume_and_watertight() {
             axis: CastellatedAxis::Auto,
             angle_deg: 0.0,
             flip_phase: false,
+            dovetail_angle_deg: 0.0,
         },
         auto_repair: false,
         ..CutOptions::default()
@@ -403,6 +404,7 @@ fn split_castellated_thin_hollow_tube_with_tolerance() {
             axis: CastellatedAxis::Auto,
             angle_deg: 0.0,
             flip_phase: false,
+            dovetail_angle_deg: 0.0,
         },
         auto_repair: false,
         ..CutOptions::default()
@@ -435,6 +437,7 @@ fn split_castellated_rotated_angle_and_diagonal_plane() {
             axis: CastellatedAxis::AlongU,
             angle_deg: 45.0,
             flip_phase: true,
+            dovetail_angle_deg: 0.0,
         },
         auto_repair: false,
         ..CutOptions::default()
@@ -444,6 +447,153 @@ fn split_castellated_rotated_angle_and_diagonal_plane() {
     let neg_out = res.negative.expect("neg");
     assert!(pos_out.report.is_watertight_manifold(), "pos: {:?}", pos_out.report);
     assert!(neg_out.report.is_watertight_manifold(), "neg: {:?}", neg_out.report);
+}
+
+#[test]
+fn split_dovetail_box_zero_tol_exact_volume_and_interlocking_geometry() {
+    let b = box_mesh(40.0, 20.0, 20.0).expect("box");
+    let plane = CutPlane::from_world_axis(CutAxis::Z, 10.0);
+    let opts = CutOptions {
+        keep: CutKeep::Both,
+        joint_mode: CutJointMode::Castellated,
+        castellated: CastellatedOptions {
+            tooth_width_mm: 8.0,
+            height_mm: 4.0,
+            tolerance_mm: 0.0,
+            axis: CastellatedAxis::Auto,
+            angle_deg: 0.0,
+            flip_phase: false,
+            dovetail_angle_deg: 15.0,
+        },
+        auto_repair: false,
+        ..CutOptions::default()
+    };
+    let (prev, prev_note) = preview_cut_castellated(&b, &plane, &opts.castellated);
+    assert!(prev_note.is_none(), "unexpected note: {prev_note:?}");
+    let Some(JointPreview::Castellated {
+        wave_points,
+        tooth_count,
+        ..
+    }) = prev
+    else {
+        panic!("expected dovetail preview");
+    };
+    assert_eq!(tooth_count, 5);
+    // Adjacent high/low corners at the same flank boundary must slant outward (dovetail flare).
+    let p_high_end = wave_points[1];
+    let p_low_start = wave_points[2];
+    assert!(
+        p_high_end[0] > p_low_start[0] + 0.5,
+        "expected dovetail flare: high_end={p_high_end:?}, low_start={p_low_start:?}"
+    );
+
+    let res = split_mesh_by_plane(&b, &plane, &opts).expect("dovetail split");
+    let pos_out = res.positive.expect("pos");
+    let neg_out = res.negative.expect("neg");
+    assert!(pos_out.report.is_watertight_manifold(), "pos: {:?}", pos_out.report);
+    assert!(neg_out.report.is_watertight_manifold(), "neg: {:?}", neg_out.report);
+    assert!(
+        res.joint_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("dovetail joint (5 teeth, 15°)"))
+    );
+    assert!(
+        (pos_out.mesh.volume_mm3 + neg_out.mesh.volume_mm3 - b.volume_mm3).abs() < 1.0,
+        "zero-tol dovetail volume sum {} != {}",
+        pos_out.mesh.volume_mm3 + neg_out.mesh.volume_mm3,
+        b.volume_mm3
+    );
+    assert!((neg_out.mesh.bounds[1][2] - 12.0).abs() < 1e-2);
+    assert!((pos_out.mesh.bounds[0][2] - 8.0).abs() < 1e-2);
+
+    // Verify mechanical interlock: `-` tooth 0 is wider at its tip (Z=12) than at its base (Z=8).
+    let tooth0_tip_max_x = neg_out
+        .mesh
+        .positions
+        .iter()
+        .filter(|p| p[2] > 11.95 && p[0] < -5.0)
+        .map(|p| p[0])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let tooth0_base_max_x = neg_out
+        .mesh
+        .positions
+        .iter()
+        .filter(|p| (p[2] - 8.0).abs() < 0.05 && p[0] > -14.0 && p[0] < -5.0)
+        .map(|p| p[0])
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        tooth0_tip_max_x > tooth0_base_max_x + 0.9,
+        "tooth 0 should flare wider at tip ({tooth0_tip_max_x}) than base ({tooth0_base_max_x})"
+    );
+}
+
+#[test]
+fn split_dovetail_tolerance_thin_tube_diagonal_and_clamp() {
+    // 1. Thin hollow tube with positive tolerance and flipped phase.
+    let tube = tube_mesh(30.0, 28.0, 24.0, 36).expect("1mm wall tube");
+    let plane = CutPlane::from_world_axis(CutAxis::Z, 12.0);
+    let opts = CutOptions {
+        keep: CutKeep::Both,
+        joint_mode: CutJointMode::Castellated,
+        castellated: CastellatedOptions {
+            tooth_width_mm: 6.0,
+            height_mm: 4.0,
+            tolerance_mm: 0.25,
+            axis: CastellatedAxis::Auto,
+            angle_deg: 0.0,
+            flip_phase: true,
+            dovetail_angle_deg: 18.0,
+        },
+        auto_repair: false,
+        ..CutOptions::default()
+    };
+    let res = split_mesh_by_plane(&tube, &plane, &opts).expect("dovetail thin tube");
+    let pos_out = res.positive.expect("pos");
+    let neg_out = res.negative.expect("neg");
+    assert!(pos_out.report.is_watertight_manifold(), "pos: {:?}", pos_out.report);
+    assert!(neg_out.report.is_watertight_manifold(), "neg: {:?}", neg_out.report);
+    assert!(
+        pos_out.mesh.volume_mm3 + neg_out.mesh.volume_mm3 < tube.volume_mm3,
+        "positive tolerance must leave clearance volume"
+    );
+    assert!((pos_out.mesh.bounds[0][2] - 10.0).abs() < 1e-2);
+    assert!((neg_out.mesh.bounds[1][2] - 13.75).abs() < 1e-2);
+
+    // 2. Diagonal plane with rotated angle.
+    let b = box_mesh(32.0, 32.0, 28.0).expect("box");
+    let diag = CutPlane::from_point_normal([0.0, 0.0, 14.0], [1.0, 0.0, 1.0], 0.0).expect("plane");
+    let diag_res = split_mesh_by_plane(&b, &diag, &opts).expect("diagonal dovetail");
+    assert!(diag_res.positive.expect("pos").report.is_watertight_manifold());
+    assert!(diag_res.negative.expect("neg").report.is_watertight_manifold());
+
+    // 3. Narrow teeth with steep angle clamp cleanly instead of self-intersecting.
+    let narrow_opts = CutOptions {
+        keep: CutKeep::Both,
+        joint_mode: CutJointMode::Castellated,
+        castellated: CastellatedOptions {
+            tooth_width_mm: 3.0,
+            height_mm: 10.0,
+            tolerance_mm: 0.25,
+            axis: CastellatedAxis::Auto,
+            angle_deg: 0.0,
+            flip_phase: false,
+            dovetail_angle_deg: 35.0,
+        },
+        auto_repair: false,
+        ..CutOptions::default()
+    };
+    let narrow_res = split_mesh_by_plane(&b, &CutPlane::from_world_axis(CutAxis::Z, 14.0), &narrow_opts)
+        .expect("clamped dovetail");
+    assert!(narrow_res.positive.expect("pos").report.is_watertight_manifold());
+    assert!(narrow_res.negative.expect("neg").report.is_watertight_manifold());
+    assert!(
+        narrow_res
+            .skipped_pins_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("clamped") || s.contains("square teeth")),
+        "expected clamp note, got {:?}",
+        narrow_res.skipped_pins_reason
+    );
 }
 
 #[test]
@@ -477,6 +627,7 @@ fn split_joint_hostile_params_never_panic() {
             axis: CastellatedAxis::Auto,
             angle_deg: f32::NEG_INFINITY,
             flip_phase: false,
+            dovetail_angle_deg: f32::NAN,
         },
         ..CutOptions::default()
     };

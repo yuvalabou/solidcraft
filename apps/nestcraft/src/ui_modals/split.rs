@@ -308,6 +308,7 @@ impl NestCraftApp {
         (self.split_ui.castellated.axis as u8).hash(&mut h);
         self.split_ui.castellated.angle_deg.to_bits().hash(&mut h);
         self.split_ui.castellated.flip_phase.hash(&mut h);
+        self.split_ui.castellated.dovetail_angle_deg.to_bits().hash(&mut h);
         (self.split_ui.keep as u8).hash(&mut h);
         h.finish()
     }
@@ -610,7 +611,7 @@ impl NestCraftApp {
                             (CutJointMode::None, "None"),
                             (CutJointMode::Pins, "Pins"),
                             (CutJointMode::LipAndGroove, "Lip/Groove"),
-                            (CutJointMode::Castellated, "Castellated"),
+                            (CutJointMode::Castellated, "Dovetail"),
                         ],
                         Segments {
                             dense: true,
@@ -886,6 +887,38 @@ impl NestCraftApp {
                         }
                     }
                     CutJointMode::Castellated => {
+                        let mut is_dovetail = self.split_ui.castellated.dovetail_angle_deg > 0.0;
+                        row(ui, "Profile", |ui| {
+                            if segmented_enum(
+                                ui,
+                                &mut is_dovetail,
+                                &[(true, "Dovetail"), (false, "Square")],
+                                Segments {
+                                    dense: true,
+                                    workspace_accent: true,
+                                    ..Default::default()
+                                },
+                            ) {
+                                self.split_ui.castellated.dovetail_angle_deg =
+                                    if is_dovetail { 15.0 } else { 0.0 };
+                            }
+                        });
+                        if is_dovetail {
+                            row(ui, "Taper angle", |ui| {
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.split_ui.castellated.dovetail_angle_deg,
+                                    )
+                                    .range(0.0..=35.0)
+                                    .speed(0.5)
+                                    .suffix("°")
+                                    .max_decimals(1),
+                                )
+                                .backing_on_hover_text(
+                                    "Dovetail flank angle locking teeth against pulling apart (0° = square teeth)",
+                                );
+                            });
+                        }
                         row(ui, "Tooth width", |ui| {
                             ui.add(
                                 egui::DragValue::new(
@@ -958,10 +991,18 @@ impl NestCraftApp {
                         } else if let Some(JointPreview::Castellated { tooth_count, .. }) =
                             &self.split_ui.preview_joint
                         {
+                            let kind = if self.split_ui.castellated.dovetail_angle_deg > 0.0 {
+                                format!(
+                                    "dovetail teeth ({:.0}°)",
+                                    self.split_ui.castellated.dovetail_angle_deg
+                                )
+                            } else {
+                                "square teeth".to_owned()
+                            };
                             status_line(
                                 ui,
                                 &format!(
-                                    "{tooth_count} interlocking teeth ready ({:.2} mm flank & tip gap)",
+                                    "{tooth_count} interlocking {kind} ready ({:.2} mm flank & tip gap)",
                                     self.split_ui.castellated.tolerance_mm
                                 ),
                                 StatusTone::Dim,
