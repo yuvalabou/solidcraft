@@ -171,8 +171,8 @@ fn part_finishing_and_inserts_flow_to_quote_nestc_and_cleaning_sheet() {
     let html = rep.to_html();
     assert!(!html.contains("Add-ons:"));
     assert!(!html.contains("Total Inserts:"));
-    assert!(html.contains("8 total inserts"));
-    assert!(html.contains("8&times; M3"));
+    assert!(html.contains("8 inserts"));
+    assert!(html.contains("Inserts: M3"));
     let csv = rep.to_csv();
     assert!(csv.contains("Total Inserts,8"));
     assert!(csv.contains("AMT BLAST"));
@@ -359,7 +359,7 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
     // HTML prints consolidated parts table (no `no-print` class on `.parts-appendix`) and post-process breakdown.
     let html = rep.to_html();
     assert!(!html.contains("parts-appendix no-print"));
-    assert!(html.contains("<section class=\"parts-appendix\">"));
+    assert!(html.contains("parts-appendix\""));
     assert!(html.contains(">Qty</th>"));
     assert!(html.contains("Finish Summary"));
     assert!(html.contains("Notes</th>"));
@@ -367,9 +367,9 @@ fn quote_lines_consolidate_instances_and_split_multi_finish_options() {
     assert!(html.contains("AMT BLAST"));
     assert!(html.contains("Dye: Black"));
     assert!(html.contains("2x M3 (8 total)"));
-    assert!(html.contains("8 total inserts"));
-    assert!(html.contains("Post-Processing Price Breakdown"));
-    assert!(html.contains("<th class=\"num\">Inserts</th>"));
+    assert!(html.contains("8 inserts"));
+    assert!(html.contains("Post-Processing &amp; Hardware Summary"));
+    assert!(html.contains("Total Qty</th>"));
     assert!(html.contains("Inserts: M3"));
 
     let csv = rep.to_csv();
@@ -619,7 +619,7 @@ fn paint_finishes_multicolor_laser_and_hebrew_text_flow_to_quote_and_nestc() {
     let mut no_table_cfg = QuotingConfig::for_job(&loaded);
     no_table_cfg.include_parts_table = false;
     let rep_no_table = BuildReport::generate_with_config(&loaded, &no_table_cfg);
-    assert!(!rep_no_table.to_html().contains("<section class=\"parts-appendix\">"));
+    assert!(!rep_no_table.to_html().contains("parts-appendix\""));
     let pdf_no_table = rep_no_table.to_pdf().expect("pdf without parts table");
     assert!(pdf_no_table.starts_with(b"%PDF-"));
     // Without the parts appendix, only 1 page is emitted.
@@ -1106,7 +1106,9 @@ fn part_rows_consolidate_finish_summary_notes_and_html_thumbnails() {
     let html = rep.to_html();
     assert!(html.contains("Finish Summary"));
     assert!(html.contains("class=\"part-thumb\""));
-    assert!(html.contains("AMT BLAST, Dye: Black, 4x M3 (8 total)"));
+    assert!(html.contains("<span class=\"ftag\">AMT BLAST</span>"));
+    assert!(html.contains("<span class=\"ftag\">Dye: Black</span>"));
+    assert!(html.contains("<span class=\"ftag\">4x M3 (8 total)</span>"));
     assert!(html.contains("<div class=\"note-box\">Check M3 depth</div>"));
     assert!(html.contains("<div class=\"note-box\"></div>"));
 }
@@ -1265,7 +1267,7 @@ fn multi_bed_quote_shared_order_and_overflow() {
 
     // HTML, PDF, and CSV all render cleanly and include order scope info.
     let html = rep_ded.to_html();
-    assert!(html.contains("Order Scope:"));
+    assert!(html.contains("Order Scope"));
     assert!(html.contains("20 pcs (8/bed"));
     assert!(html.contains("3 builds (2 full + 1 partial)"));
     let csv = rep_ded.to_csv();
@@ -1436,7 +1438,7 @@ fn per_part_build_price_matches_machine_quote_divided_by_parts() {
     let html = rep.to_html();
     let per_part_b = format_money_1dp(expected);
     assert!(html.contains(&format!(
-        "<tr><td class=\"lbl\">Part:</td><td class=\"num build-col\">{per_part_b}</td>"
+        "<tr class=\"row-avg\"><td class=\"lbl\">Avg. / Part (print only)</td><td class=\"num col-build\"><span class=\"ltr\">{per_part_b}</span></td>"
     )));
 
     let csv = rep.to_csv();
@@ -1444,4 +1446,86 @@ fn per_part_build_price_matches_machine_quote_divided_by_parts() {
 
     let pdf = rep.to_pdf().expect("pdf");
     assert!(pdf.starts_with(b"%PDF-"));
+}
+
+#[test]
+fn quote_reconciliation_post_process_markup_and_calc_sheet_toggle() {
+    use crate::model::{PartQuotingParams, ThreadedInsertSpec};
+
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Housing", box_mesh(55.0, 45.0, 34.0));
+    if let Some(proto) = job.part_mut(pid) {
+        proto.quoting = PartQuotingParams {
+            amt_blast: true,
+            dye_dipping: true,
+            dye_color: "Black".to_owned(),
+            inserts: vec![ThreadedInsertSpec::from_catalog("m3", 4)],
+            ..Default::default()
+        };
+    }
+    for i in 0..3 {
+        job.add_instance(
+            pid,
+            [
+                [1.0, 0.0, 0.0, 10.0 + (i as f32) * 60.0],
+                [0.0, 1.0, 0.0, 10.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        )
+        .expect("inst");
+    }
+
+    // Default: inherits part_margin for post-processing and shows Calculation Basis.
+    let mut cfg = QuotingConfig::for_job(&job);
+    cfg.part_qty_decay.mode = QtyDecayMode::PowerLaw;
+    cfg.part_qty_decay.power_exp = -0.15;
+    let rep = BuildReport::generate_with_config(&job, &cfg);
+    let recon = rep.reconciliation();
+    let bridged = recon.page1_print_parts
+        + recon.qty_decay_delta
+        + recon.min_floor_delta
+        + recon.addons_quoted_total;
+    assert!(
+        (bridged - recon.page2_grand_total).abs() < 1e-6,
+        "reconciliation bridge {bridged} must equal grand total {}",
+        recon.page2_grand_total
+    );
+    for row in &rep.part_rows {
+        let sum = row.allocation.handling_per_part
+            + row.allocation.material_per_part
+            + row.allocation.printing_per_part;
+        assert!((sum - row.allocation.pre_margin_base).abs() < 1e-9);
+    }
+    let html_on = rep.to_html();
+    assert!(html_on.contains("Calculation Basis"));
+    assert!(html_on.contains("Direct Cost (pre-margin)"));
+    assert!(html_on.contains("Cost (pre-markup)"));
+    assert!(html_on.contains("Already included in the parts table above"));
+    assert!(html_on.contains("Handl "));
+    assert!(!html_on.contains("excl. VAT"));
+    assert!(!html_on.contains("Sintered Volume"));
+
+    // Hebrew RTL output uses natural Hebrew phrasing and dir="rtl".
+    let mut he_cfg = cfg.clone();
+    he_cfg.quote_language = QuoteLanguage::Hebrew;
+    let html_he = BuildReport::generate_with_config(&job, &he_cfg).to_html();
+    assert!(html_he.contains("lang=\"he\" dir=\"rtl\""));
+    assert!(html_he.contains("סה״כ להצעה"));
+    assert!(html_he.contains("איך המחיר מחושב"));
+    assert!(html_he.contains("כלול בטבלת החלקים מעל"));
+
+    // Explicit post-processing markup = 1.00x (no markup) and calc sheet OFF.
+    let mut cust_cfg = cfg;
+    cust_cfg.post_process_margin = Some(1.0);
+    cust_cfg.include_calculation_sheet = false;
+    let rep_cust = BuildReport::generate_with_config(&job, &cust_cfg);
+    assert!((rep_cust.config.effective_post_process_margin() - 1.0).abs() < 1e-9);
+    assert!(
+        (rep_cust.reconciliation().addons_quoted_total - rep_cust.addons_total_cost).abs() < 1e-6
+    );
+    let html_off = rep_cust.to_html();
+    assert!(!html_off.contains("Calculation Basis"));
+    assert!(!html_off.contains("Direct Cost (pre-margin)"));
+    assert!(!html_off.contains("Cost (pre-markup)"));
+    assert!(!html_off.contains("Handl "));
 }

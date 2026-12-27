@@ -2655,8 +2655,8 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert!(pdf.windows(6).any(|w| w == b"ImSide"));
 
         let html = rep.to_html();
-        assert!(html.contains("Outbox Size:"));
-        assert!(html.contains("Handling:"));
+        assert!(html.contains("Outbox"));
+        assert!(html.contains("Handling"));
         assert!(html.contains("data:image/png;base64,"));
 
         // Verify quoting.json round-trip persistence.

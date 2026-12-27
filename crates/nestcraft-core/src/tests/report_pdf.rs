@@ -132,10 +132,10 @@ fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
     assert_eq!(page2_xobjs.len(), 1);
     assert_eq!(page2_xobjs[0].0, "ImPart0");
     let page2_text = String::from_utf8_lossy(page2_bytes);
-    assert!(page2_text.contains("Parts & Post-Processing Breakdown"));
+    assert!(page2_text.contains("Parts Breakdown & Calculation Basis"));
     assert!(page2_text.contains("Finish Summary"));
     assert!(page2_text.contains("Notes"));
-    assert!(page2_text.contains("6 total inserts"));
+    assert!(page2_text.contains("6 ins"));
     assert!(page2_text.contains("Enclosure"));
     assert!(page2_text.contains("ImPart0"));
     assert!(page2_text.contains("AMT BLAST"));
@@ -143,16 +143,27 @@ fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
     assert!(page2_text.contains("4x M3"));
     assert!(page2_text.contains("2x M4"));
     assert!(page2_text.contains("Mask internal threads"));
-    assert!(page2_text.contains("Post-Processing Price Breakdown"));
-    assert!(page2_text.contains("(Inserts)"));
+    assert!(page2_text.contains("POST-PROCESSING & HARDWARE SUMMARY"));
+    assert!(page2_text.contains("Total Qty"));
     assert!(page2_text.contains("Inserts: M3"));
     assert!(page2_text.contains("Inserts: M4"));
+    assert!(page2_text.contains("CALCULATION BASIS - LEGACY 2022 PENTAHO MODEL"));
     assert!(page2_text.contains("Page 2 / 2"));
 
     let pdf_bytes = rep.to_pdf().expect("pdf");
     assert!(pdf_bytes.starts_with(b"%PDF-"));
     assert!(pdf_bytes.windows(8).any(|w| w == b"/Count 2"));
     assert!(pdf_bytes.windows(7).any(|w| w == b"ImPart0"));
+
+    // Turning off include_calculation_sheet omits internal costs & formula card while staying 2 pages.
+    let mut cust_cfg = rep.config.clone();
+    cust_cfg.include_calculation_sheet = false;
+    let rep_cust = BuildReport::generate_with_config(&job, &cust_cfg);
+    let cust_pages = build_parts_pages(&rep_cust, &thumbs);
+    assert_eq!(cust_pages.len(), 1);
+    let cust_p2 = String::from_utf8_lossy(&cust_pages[0].0);
+    assert!(!cust_p2.contains("CALCULATION BASIS"));
+    assert!(!cust_p2.contains("Cost \\(pre-markup\\)"));
 }
 
 #[test]

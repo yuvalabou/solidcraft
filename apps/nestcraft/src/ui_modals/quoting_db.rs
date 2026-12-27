@@ -418,6 +418,46 @@ impl NestCraftApp {
 
         ui.add_space(8.0);
         ui.separator();
+        ui.label(egui::RichText::new("Post-Processing & Inserts Markup").strong());
+        ui.horizontal_wrapped(|ui| {
+            let mut inherit = self.quoting_config.post_process_margin.is_none();
+            if ui
+                .checkbox(
+                    &mut inherit,
+                    format!(
+                        "Inherit Parts Markup (×{:.2})",
+                        self.quoting_config.part_margin
+                    ),
+                )
+                .changed()
+            {
+                self.quoting_config.post_process_margin = if inherit {
+                    None
+                } else {
+                    Some(self.quoting_config.part_margin)
+                };
+                changed = true;
+            }
+            if let Some(m) = self.quoting_config.post_process_margin.as_mut() {
+                if ui
+                    .add(
+                        egui::DragValue::new(m)
+                            .speed(0.05)
+                            .range(1.0..=20.0)
+                            .prefix("×"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if button(ui, "No Markup (×1.00)", Button::Small).clicked() {
+                    *m = 1.0;
+                    changed = true;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.separator();
         ui.label(egui::RichText::new("Dye Color Surcharge").strong());
         ui.horizontal(|ui| {
             ui.label("Dye Other Color (non-Black):");
@@ -913,6 +953,32 @@ impl NestCraftApp {
                     )
                     .changed();
                 ui.end_row();
+
+                ui.label("Calc Basis:");
+                changed |= ui
+                    .checkbox(
+                        &mut self.quoting_config.include_calculation_sheet,
+                        "Include Calculation Basis & 2022 formulas in HTML/PDF quotes",
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("HTML Language:");
+                ui.horizontal(|ui| {
+                    for lang in nestcraft_core::report::QuoteLanguage::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut self.quoting_config.quote_language,
+                                lang,
+                                lang.label(),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+                ui.end_row();
             });
 
         ui.add_space(10.0);
@@ -1179,7 +1245,7 @@ impl NestCraftApp {
                 ui.end_row();
 
                 for (label, cost, _) in &preview.addon_items {
-                    let quoted = cost * self.quoting_config.part_margin;
+                    let quoted = cost * self.quoting_config.effective_post_process_margin();
                     ui.label(format!("  + {label}:"));
                     ui.label(format!("{} {cur}", format_money_1dp(quoted)));
                     ui.end_row();

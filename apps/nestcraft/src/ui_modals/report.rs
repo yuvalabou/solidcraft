@@ -1,6 +1,6 @@
 use super::{centered_modal_window, open_file_in_default_app};
 use crate::app::*;
-use nestcraft_core::report::{QuoteScope, format_money_1dp};
+use nestcraft_core::report::{QuoteLanguage, QuoteScope, format_money_1dp};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::{Button, StatusTone, button, status_line};
 
@@ -33,24 +33,75 @@ impl NestCraftApp {
 
         if let Some(rep) = self.report_preview.clone() {
             let cur = rep.config.currency_code.clone();
+            let pp_margin = rep.config.effective_post_process_margin();
+            let recon = rep.reconciliation();
+            let show_internal = self.quoting_config.include_calculation_sheet;
             centered_modal_window(ctx, "SLS Quote & Build Report", &mut open)
                 .resizable(true)
-                .default_width(760.0)
+                .default_width(820.0)
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("Machine:").strong());
-                        ui.label(format!(
-                            "{} ({:.0}×{:.0}×{:.0} mm)",
-                            rep.machine_name,
-                            rep.machine_size_mm[0],
-                            rep.machine_size_mm[1],
-                            rep.machine_size_mm[2],
-                        ));
+                        ui.label(egui::RichText::new("Machine:").small().color(t.text_dim));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} ({:.0}×{:.0}×{:.0} mm)",
+                                rep.machine_name,
+                                rep.machine_size_mm[0],
+                                rep.machine_size_mm[1],
+                                rep.machine_size_mm[2],
+                            ))
+                            .strong()
+                            .size(t.font_subtitle),
+                        );
                         ui.separator();
-                        ui.label(egui::RichText::new("Material:").strong());
-                        ui.label(&rep.material.name);
+                        ui.label(egui::RichText::new("Material:").small().color(t.text_dim));
+                        ui.label(
+                            egui::RichText::new(&rep.material.name)
+                                .strong()
+                                .size(t.font_subtitle),
+                        );
                         ui.separator();
                         ui.label(egui::RichText::new(&rep.created_at).small().color(t.text_dim));
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        egui::Frame::new()
+                            .fill(t.panel)
+                            .stroke(egui::Stroke::new(1.0, t.accent))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("QUOTED PARTS TOTAL").small().color(t.accent));
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {cur}",
+                                        format_money_1dp(recon.page2_grand_total)
+                                    ))
+                                    .strong()
+                                    .color(t.accent),
+                                );
+                            });
+                        ui.separator();
+                        ui.label(format!(
+                            "Full Build: {} {cur} (×{:.2})",
+                            format_money_1dp(rep.margin_build_price),
+                            rep.config.build_margin
+                        ));
+                        ui.separator();
+                        let display_h = if rep.is_multi_bed_order() {
+                            rep.order_est_build_hours
+                        } else {
+                            rep.est_build_hours
+                        };
+                        ui.label(format!("Time: {display_h:.1} h"));
+                        ui.separator();
+                        ui.label(format!(
+                            "{} parts · {} unique · {:.2}% density",
+                            rep.order_part_count,
+                            rep.part_rows.len(),
+                            rep.platform_density_pct
+                        ));
                     });
 
                     ui.add_space(4.0);
@@ -206,70 +257,54 @@ impl NestCraftApp {
                     ui.add_space(6.0);
                     ui.separator();
 
-                    // Dual-column Pentaho-style quote summary (Metadata | Build vs. Parts).
+                    // Dual-column quote summary (Build Specifications | Cost Comparison).
                     ui.columns(2, |cols| {
-                        cols[0].label(egui::RichText::new("Platform Summary").strong());
+                        cols[0].label(egui::RichText::new("Build Specifications").strong());
                         cols[0].add_space(4.0);
                         egui::Grid::new("quote_left_meta_grid")
-                            .num_columns(4)
-                            .spacing([10.0, 5.0])
+                            .num_columns(2)
+                            .spacing([14.0, 5.0])
                             .show(&mut cols[0], |ui| {
-                                ui.label("");
-                                ui.label(egui::RichText::new("X").small().color(t.text_dim));
-                                ui.label(egui::RichText::new("Y").small().color(t.text_dim));
-                                ui.label(egui::RichText::new("Z").small().color(t.text_dim));
-                                ui.end_row();
-
-                                ui.label("Outbox Size:");
-                                ui.label(format!("{:.1}", rep.outbox_mm[0]));
-                                ui.label(format!("{:.1}", rep.outbox_mm[1]));
-                                ui.label(format!("{:.3}", rep.outbox_mm[2]));
-                                ui.end_row();
-
-                                ui.label("Parts on Platform:");
-                                ui.label("");
-                                ui.label("");
-                                ui.label(egui::RichText::new(format!("{}", rep.included_parts.len())).strong());
+                                ui.label("Outbox (X × Y × Z):");
+                                ui.label(format!(
+                                    "{:.1} × {:.1} × {:.1} mm",
+                                    rep.outbox_mm[0], rep.outbox_mm[1], rep.outbox_mm[2]
+                                ));
                                 ui.end_row();
 
                                 ui.label("Platform Density:");
-                                ui.label("");
-                                ui.label("");
                                 ui.label(format!("{:.2}%", rep.platform_density_pct));
                                 ui.end_row();
 
-                                ui.label("Platform Weight:");
-                                ui.label(&rep.material.short_code);
-                                ui.label(format!("{:.2}", rep.platform_weight_kg));
-                                ui.label("Kg");
+                                ui.label("Platform Cake Weight:");
+                                ui.label(format!(
+                                    "{:.2} kg ({} · {:.1} mm pillow)",
+                                    rep.platform_weight_kg,
+                                    rep.material.short_code,
+                                    rep.config.pillow_z_mm
+                                ));
+                                ui.end_row();
+
+                                ui.label("Footprint Ratio:");
+                                ui.label(format!("{:.1}% of bed XY", rep.footprint_ratio * 100.0));
                                 ui.end_row();
 
                                 ui.label("Est. Build Time:");
                                 if rep.is_multi_bed_order() {
                                     ui.label(
-                                        egui::RichText::new(format!("{:.1} h/bed", rep.est_build_hours))
-                                            .small()
-                                            .color(t.text_dim),
-                                    );
-                                    ui.label("");
-                                    ui.label(
                                         egui::RichText::new(format!(
-                                            "{:.1} h total",
-                                            rep.order_est_build_hours
+                                            "{:.1} h/bed ({:.1} h total)",
+                                            rep.est_build_hours, rep.order_est_build_hours
                                         ))
                                         .strong(),
                                     );
                                 } else {
-                                    ui.label("");
-                                    ui.label("");
                                     ui.label(format!("{:.1} h", rep.est_build_hours));
                                 }
                                 ui.end_row();
 
                                 if rep.is_multi_bed_order() {
                                     ui.label(egui::RichText::new("Order Scope:").strong());
-                                    ui.label("");
-                                    ui.label("");
                                     ui.label(
                                         egui::RichText::new(rep.order_scope_summary())
                                             .strong()
@@ -279,21 +314,21 @@ impl NestCraftApp {
                                 }
                             });
 
-                        cols[1].label(egui::RichText::new("Quote Breakdown").strong());
+                        cols[1].label(egui::RichText::new("Cost Comparison (Build vs. Parts)").strong());
                         cols[1].add_space(4.0);
                         egui::Grid::new("quote_right_cost_grid")
                             .num_columns(4)
                             .spacing([12.0, 5.0])
                             .show(&mut cols[1], |ui| {
-                                ui.label("");
-                                ui.label(egui::RichText::new("Build:").small().color(t.text_dim));
-                                ui.label(egui::RichText::new("Parts:").small().color(t.text_dim));
+                                ui.label(egui::RichText::new("Component").small().color(t.text_dim));
+                                ui.label(egui::RichText::new("Build").small().color(t.text_dim));
+                                ui.label(egui::RichText::new("Parts").small().color(t.text_dim));
                                 ui.label("");
                                 ui.end_row();
 
-                                ui.label("Handling:");
-                                ui.label(format_money_1dp(rep.handling_cost));
-                                ui.label(format_money_1dp(rep.handling_cost));
+                                ui.label("Handling (shared):");
+                                ui.label(egui::RichText::new(format_money_1dp(rep.handling_cost)).strong());
+                                ui.label(egui::RichText::new("—").color(t.text_dim));
                                 ui.label(&cur);
                                 ui.end_row();
 
@@ -309,19 +344,21 @@ impl NestCraftApp {
                                 ui.label(&cur);
                                 ui.end_row();
 
-                                ui.label(egui::RichText::new("Total:").strong());
-                                ui.label(egui::RichText::new(format_money_1dp(rep.total_build_cost)).strong());
-                                ui.label(egui::RichText::new(format_money_1dp(rep.total_parts_cost)).strong());
-                                ui.label(&cur);
-                                ui.end_row();
+                                if show_internal {
+                                    ui.label(egui::RichText::new("Direct Cost (pre-margin):").strong());
+                                    ui.label(egui::RichText::new(format_money_1dp(rep.total_build_cost)).strong());
+                                    ui.label(egui::RichText::new(format_money_1dp(rep.total_parts_cost)).strong());
+                                    ui.label(&cur);
+                                    ui.end_row();
 
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Margin ({:.2}× / {:.2}×):",
-                                        rep.config.build_margin, rep.config.part_margin
-                                    ))
-                                    .strong(),
-                                );
+                                    ui.label("Markup Multiplier:");
+                                    ui.label(format!("×{:.2}", rep.config.build_margin));
+                                    ui.label(format!("×{:.2}", rep.config.part_margin));
+                                    ui.label("");
+                                    ui.end_row();
+                                }
+
+                                ui.label(egui::RichText::new("Quoted Print Price:").strong());
                                 ui.label(
                                     egui::RichText::new(format_money_1dp(rep.margin_build_price))
                                         .strong()
@@ -335,17 +372,9 @@ impl NestCraftApp {
                                 ui.label(&cur);
                                 ui.end_row();
 
-                                ui.label(egui::RichText::new("Part:").strong());
-                                ui.label(
-                                    egui::RichText::new(format_money_1dp(rep.per_part_build_price()))
-                                        .strong()
-                                        .color(t.accent),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format_money_1dp(rep.per_part_price))
-                                        .strong()
-                                        .color(t.accent),
-                                );
+                                ui.label(egui::RichText::new("Avg. / Part (print only):").strong());
+                                ui.label(format_money_1dp(rep.per_part_build_price()));
+                                ui.label(format_money_1dp(rep.per_part_price));
                                 ui.label(&cur);
                                 ui.end_row();
                             });
@@ -425,23 +454,82 @@ impl NestCraftApp {
                             });
                         });
 
-                    if !rep.insert_procurement.is_empty() {
-                        let summary: Vec<String> = rep
-                            .insert_procurement
-                            .iter()
-                            .map(|(thread, qty)| format!("{qty}× {thread}"))
-                            .collect();
-                        ui.add_space(4.0);
-                        status_line(
-                            ui,
-                            &format!(
-                                "Hardware Procurement ({} total inserts): {}",
-                                rep.total_inserts,
-                                summary.join("  |  ")
-                            ),
-                            StatusTone::Dim,
-                        );
-                    }
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new("Calculation Basis — Legacy 2022 Model (Supervisor Review)")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "1. Handling ({:.1}% of Parts): MAX({:.1}, ROUND({:.1} × {}^{:.3}, 1)) × {} = {} {cur} (floor {})",
+                                    rep.handling_share_of_parts_pct(),
+                                    rep.config.handling_min_per_part,
+                                    rep.config.handling_coeff,
+                                    rep.order_part_count.min(rep.config.handling_cap_qty.max(1)),
+                                    rep.config.handling_exp,
+                                    rep.order_part_count,
+                                    format_money_1dp(rep.handling_cost),
+                                    if rep.handling_floor_hit { "active" } else { "not hit" },
+                                ))
+                                .small(),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "2. Build Time & Print: ROUND({:.1}/{:.1}, 1) + {:.1} = {:.1} h × {:.0}/h = {} {cur} (Parts ×{:.1}% XY = {})",
+                                    rep.outbox_mm[2],
+                                    rep.config.build_rate_mm_per_hr,
+                                    rep.config.setup_hrs,
+                                    rep.est_build_hours,
+                                    rep.config.machine_cost_per_hr,
+                                    format_money_1dp(rep.printing_build_cost),
+                                    rep.footprint_ratio * 100.0,
+                                    format_money_1dp(rep.printing_parts_cost),
+                                ))
+                                .small(),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "3. Material ({:.0}% virgin, {:.1} mm pillow, {:.1}/kg): Cake {:.3} kg → {} | Parts {:.3} kg → {} {cur}",
+                                    rep.material.recovery_rate * 100.0,
+                                    rep.config.pillow_z_mm,
+                                    rep.material.powder_price_per_kg,
+                                    rep.platform_weight_kg,
+                                    format_money_1dp(rep.material_build_cost),
+                                    rep.parts_bbox_weight_kg,
+                                    format_money_1dp(rep.material_parts_cost),
+                                ))
+                                .small(),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "4. Markups & Alloc: Build ×{:.2} | Parts ×{:.2} | Post-Process ×{pp_margin:.2} | Min Part {:.1} | H=1/N, M=eff. wt, P=bbox vol",
+                                    rep.config.build_margin,
+                                    rep.config.part_margin,
+                                    rep.config.part_min_price,
+                                ))
+                                .small(),
+                            );
+                            let addon_note = if recon.min_order_shortfall_quoted > 1e-6 {
+                                format!(" (incl. +{} min order)", format_money_1dp(recon.min_order_shortfall_quoted))
+                            } else {
+                                String::new()
+                            };
+                            status_line(
+                                ui,
+                                &format!(
+                                    "P.1 → P.2 Reconciliation: P.1 Print {} + Decay {} + Min Floor {} + Add-ons {}{addon_note} = P.2 Total {} {cur}",
+                                    format_money_1dp(recon.page1_print_parts),
+                                    format_money_1dp(recon.qty_decay_delta),
+                                    format_money_1dp(recon.min_floor_delta),
+                                    format_money_1dp(recon.addons_quoted_total),
+                                    format_money_1dp(recon.page2_grand_total),
+                                ),
+                                if recon.min_order_shortfall_quoted > 1e-6 {
+                                    StatusTone::Warning
+                                } else {
+                                    StatusTone::Dim
+                                },
+                            );
+                        });
 
                     ui.add_space(6.0);
                     ui.separator();
@@ -523,7 +611,32 @@ impl NestCraftApp {
                                         } else {
                                             ui.label(&row.finish_summary);
                                         }
-                                        ui.label(format_money_1dp(row.unit_price));
+                                        ui.vertical(|ui| {
+                                            ui.label(egui::RichText::new(format_money_1dp(row.unit_price)).strong());
+                                            if row.addons_unit_price > 1e-6 {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} + {}",
+                                                        format_money_1dp(row.base_unit_price),
+                                                        format_money_1dp(row.addons_unit_price)
+                                                    ))
+                                                    .small()
+                                                    .color(t.text_dim),
+                                                );
+                                            }
+                                            if show_internal {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Handl {} · Mat {} · Print {}",
+                                                        format_money_1dp(row.allocation.handling_per_part),
+                                                        format_money_1dp(row.allocation.material_per_part),
+                                                        format_money_1dp(row.allocation.printing_per_part),
+                                                    ))
+                                                    .small()
+                                                    .color(t.text_dim),
+                                                );
+                                            }
+                                        });
                                         ui.label(
                                             egui::RichText::new(format_money_1dp(row.line_total))
                                                 .strong(),
@@ -584,23 +697,32 @@ impl NestCraftApp {
 
                     if !rep.post_process_breakdown.is_empty() {
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Post-Processing Price Breakdown").strong());
+                        ui.label(
+                            egui::RichText::new(
+                                "Post-Processing & Hardware Summary (already included above — breakdown only, not added)",
+                            )
+                            .strong(),
+                        );
                         ui.add_space(2.0);
+                        let pp_cols = if show_internal { 6 } else { 5 };
                         egui::Grid::new("report_pp_breakdown_grid")
                             .striped(true)
-                            .num_columns(5)
-                            .spacing([14.0, 3.0])
+                            .num_columns(pp_cols)
+                            .spacing([12.0, 3.0])
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new("Post-Process").small().color(t.text_dim));
+                                ui.label(egui::RichText::new("Process / Hardware").small().color(t.text_dim));
                                 ui.label(egui::RichText::new("Parts").small().color(t.text_dim));
-                                ui.label(egui::RichText::new("Inserts").small().color(t.text_dim));
+                                ui.label(egui::RichText::new("Total Qty").small().color(t.text_dim));
+                                ui.label(egui::RichText::new("Active Rule (pre-markup)").small().color(t.text_dim));
+                                if show_internal {
+                                    ui.label(
+                                        egui::RichText::new(format!("Cost (pre-markup, {cur})"))
+                                            .small()
+                                            .color(t.text_dim),
+                                    );
+                                }
                                 ui.label(
-                                    egui::RichText::new(format!("Base Cost ({cur})"))
-                                        .small()
-                                        .color(t.text_dim),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("Quoted ({cur})"))
+                                    egui::RichText::new(format!("Price (×{pp_margin:.2}, {cur})"))
                                         .small()
                                         .color(t.text_dim),
                                 );
@@ -622,18 +744,35 @@ impl NestCraftApp {
                                     } else {
                                         ui.label(egui::RichText::new("-").color(t.text_dim));
                                     }
-                                    ui.label(format_money_1dp(row.cost));
+                                    let rule_col = if row.shortfall_pre_markup > 1e-6 {
+                                        t.warning
+                                    } else {
+                                        t.text_dim
+                                    };
+                                    ui.label(egui::RichText::new(&row.rule_summary).small().color(rule_col));
+                                    if show_internal {
+                                        ui.label(format_money_1dp(row.cost));
+                                    }
                                     ui.label(format_money_1dp(row.quoted_price));
                                     ui.end_row();
                                 }
-                                ui.label(egui::RichText::new("Total Post-Processing").strong());
+                                ui.label(egui::RichText::new("Total Post-Processing & Hardware").strong());
                                 ui.label("");
                                 if inserts_sum > 0 {
-                                    ui.label(egui::RichText::new(inserts_sum.to_string()).strong());
+                                    ui.label(egui::RichText::new(format!("{inserts_sum} inserts")).strong());
                                 } else {
                                     ui.label("");
                                 }
-                                ui.label(egui::RichText::new(format_money_1dp(cost_sum)).strong());
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Markup ×{pp_margin:.2} (configured in Quoting DB)"
+                                    ))
+                                    .small()
+                                    .color(t.text_dim),
+                                );
+                                if show_internal {
+                                    ui.label(egui::RichText::new(format_money_1dp(cost_sum)).strong());
+                                }
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "{} {cur}",
@@ -647,15 +786,40 @@ impl NestCraftApp {
                     }
 
                     ui.separator();
-                    if ui
-                        .checkbox(
-                            &mut self.quoting_config.include_parts_table,
-                            "Include Parts Table in Quote (HTML/PDF)",
-                        )
-                        .changed()
-                    {
-                        config_changed = true;
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.quoting_config.include_parts_table,
+                                "Include Parts Table (HTML/PDF)",
+                            )
+                            .changed()
+                        {
+                            config_changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.quoting_config.include_calculation_sheet,
+                                "Include Calculation Basis in Quote (HTML/PDF)",
+                            )
+                            .changed()
+                        {
+                            config_changed = true;
+                        }
+                        ui.separator();
+                        ui.label("HTML Language:");
+                        for lang in QuoteLanguage::ALL {
+                            if ui
+                                .selectable_value(
+                                    &mut self.quoting_config.quote_language,
+                                    lang,
+                                    lang.label(),
+                                )
+                                .changed()
+                            {
+                                config_changed = true;
+                            }
+                        }
+                    });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if button(ui, "Export PDF...", Button::Primary).clicked() {

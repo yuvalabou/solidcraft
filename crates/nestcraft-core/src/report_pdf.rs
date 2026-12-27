@@ -52,7 +52,7 @@ impl BuildReport {
             && !logo_bytes.is_empty()
             && let Some(img) = decode_png_to_opaque_rgb(logo_bytes)
         {
-            let (x, y, w, h) = fit_box(img.width, img.height, 45.0, 756.0, 170.0, 48.0, false);
+            let (x, y, w, h) = fit_box(img.width, img.height, 36.0, 772.0, 170.0, 34.0, false);
             placed.push(PlacedImage {
                 name: "ImLogo",
                 image: img,
@@ -66,12 +66,12 @@ impl BuildReport {
             false
         };
 
-        // Bottom 4-view platform renders.
+        // Bottom 4-view platform renders (fitted inside framed caption boxes on Page 1).
         for (name, png, x0, y0, mw, mh) in [
-            ("ImIso", &self.views.iso_png, 45.0, 55.0, 340.0, 455.0),
-            ("ImFront", &self.views.front_png, 398.0, 370.0, 152.0, 135.0),
-            ("ImTop", &self.views.top_png, 398.0, 212.0, 152.0, 148.0),
-            ("ImSide", &self.views.side_png, 398.0, 55.0, 152.0, 145.0),
+            ("ImIso", &self.views.iso_png, 40.0, 61.0, 342.0, 431.0),
+            ("ImFront", &self.views.front_png, 400.0, 365.0, 155.0, 127.0),
+            ("ImTop", &self.views.top_png, 400.0, 211.0, 155.0, 127.0),
+            ("ImSide", &self.views.side_png, 400.0, 61.0, 155.0, 123.0),
         ] {
             if !png.is_empty()
                 && let Some(img) = decode_png_to_opaque_rgb(png)
@@ -245,9 +245,507 @@ fn build_page_content(
     placed: &[PlacedImage],
     total_pages: usize,
 ) -> Vec<u8> {
-    let mut c = Content::new();
+    const LEFT: f32 = 36.0;
+    const RIGHT: f32 = 559.0;
+    const W: f32 = RIGHT - LEFT;
 
-    // Draw embedded images first (logo + 4 platform views).
+    let mut c = Content::new();
+    let cur = sanitize_pdf_ascii(&rep.config.currency_code);
+    let recon = rep.reconciliation();
+    let show_internal = rep.config.include_calculation_sheet;
+
+    // Header band.
+    if !has_logo {
+        c.set_fill_rgb(0.06, 0.09, 0.16);
+        draw_text_left(&mut c, b"F2", 16.0, LEFT, 788.0, &rep.config.company_name);
+        c.set_fill_rgb(0.39, 0.45, 0.55);
+        draw_text_left(&mut c, b"F1", 7.5, LEFT, 775.0, "Additive Manufacturing Quotation");
+    }
+
+    let mut head_right = if !rep.metadata.quote_number.trim().is_empty() {
+        format!("{}  |  ", rep.metadata.quote_number.trim())
+    } else {
+        String::new()
+    };
+    head_right.push_str(&match rep.quote_scope {
+        crate::report::QuoteScope::OnBedOnly => "On Build Plate (1 bed)".to_owned(),
+        crate::report::QuoteScope::FullOrderShared => {
+            format!("Full Order Shared ({:.1} beds)", rep.estimated_beds)
+        }
+        crate::report::QuoteScope::FullOrderDedicated => {
+            format!("Full Order Dedicated ({} builds)", rep.total_builds)
+        }
+    });
+    if show_internal {
+        head_right.push_str("  [2022 Baseline]");
+    }
+    c.set_fill_rgb(0.06, 0.09, 0.16);
+    draw_text_right(
+        &mut c,
+        b"F2",
+        8.5,
+        RIGHT,
+        792.0,
+        &truncate_to_width(&head_right, 8.5, 320.0),
+    );
+    c.set_fill_rgb(0.39, 0.45, 0.55);
+    draw_text_right(&mut c, b"F1", 7.5, RIGHT, 779.0, &format!("Created: {}", rep.created_at));
+
+    c.set_stroke_rgb(0.06, 0.09, 0.16);
+    c.set_line_width(1.4);
+    draw_line(&mut c, LEFT, 768.0, RIGHT, 768.0);
+
+    // Optional metadata bar (no Currency/VAT clutter).
+    let mut meta_parts = Vec::new();
+    if !rep.metadata.customer.trim().is_empty() {
+        meta_parts.push(format!("Customer: {}", rep.metadata.customer.trim()));
+    }
+    if !rep.metadata.bed_name.trim().is_empty() {
+        meta_parts.push(format!("Bed: {}", rep.metadata.bed_name.trim()));
+    }
+    if !rep.metadata.prepared_by.trim().is_empty() {
+        meta_parts.push(format!("Prepared by: {}", rep.metadata.prepared_by.trim()));
+    }
+    let has_notes = !rep.metadata.notes.trim().is_empty();
+    let kpi_top = if !meta_parts.is_empty() || has_notes {
+        let bar_h = if !meta_parts.is_empty() && has_notes { 27.0 } else { 16.0 };
+        let bar_bot = 762.0 - bar_h;
+        draw_filled_rect(&mut c, LEFT, bar_bot, W, bar_h, (0.973, 0.980, 0.988));
+        draw_stroked_rect(&mut c, LEFT, bar_bot, W, bar_h, (0.886, 0.910, 0.941), 0.5);
+        c.set_fill_rgb(0.20, 0.25, 0.33);
+        if !meta_parts.is_empty() {
+            draw_text_left(
+                &mut c,
+                b"F1",
+                7.6,
+                LEFT + 6.0,
+                762.0 - 11.0,
+                &truncate_to_width(&meta_parts.join("   |   "), 7.6, W - 12.0),
+            );
+        }
+        if has_notes {
+            let ny = if meta_parts.is_empty() { bar_bot + 5.0 } else { bar_bot + 4.5 };
+            draw_text_left(
+                &mut c,
+                b"F1",
+                7.2,
+                LEFT + 6.0,
+                ny,
+                &truncate_to_width(&format!("Notes: {}", rep.metadata.notes.trim()), 7.2, W - 12.0),
+            );
+        }
+        bar_bot - 6.0
+    } else {
+        760.0
+    };
+
+    // 4-KPI Hero Strip.
+    let kpi_h = 38.0;
+    let kpi_bot = kpi_top - kpi_h;
+    let gap = 6.0;
+    let kw = [148.0_f32, 132.0, 110.0, W - 148.0 - 132.0 - 110.0 - gap * 3.0];
+    let display_hours = if rep.is_multi_bed_order() {
+        rep.order_est_build_hours
+    } else {
+        rep.est_build_hours
+    };
+    let time_sub = if rep.is_multi_bed_order() {
+        format!("{:.1} h/bed | {} builds", rep.est_build_hours, rep.total_builds)
+    } else {
+        format!(
+            "{:.1} mm @ {:.0}/h + {:.1} h setup",
+            rep.outbox_mm[2], rep.config.build_rate_mm_per_hr, rep.config.setup_hrs
+        )
+    };
+    let kpis = [
+        (
+            "QUOTED PARTS TOTAL",
+            format!("{} {cur}", format_money_1dp(recon.page2_grand_total)),
+            format!(
+                "Print {} + Add-ons {}",
+                format_money_1dp(recon.base_print_total),
+                format_money_1dp(recon.addons_quoted_total)
+            ),
+            true,
+        ),
+        (
+            "FULL BUILD QUOTE (SOLO)",
+            format!("{} {cur}", format_money_1dp(rep.margin_build_price)),
+            format!("Full cake | print only (x{:.2})", rep.config.build_margin),
+            false,
+        ),
+        ("EST. BUILD TIME", format!("{display_hours:.1} h"), time_sub, false),
+        (
+            "PARTS & DENSITY",
+            format!("{} parts", rep.order_part_count),
+            format!(
+                "{} unique | {:.2}% | {:.1}% XY",
+                rep.part_rows.len(),
+                rep.platform_density_pct,
+                rep.footprint_ratio * 100.0
+            ),
+            false,
+        ),
+    ];
+    let mut kx = LEFT;
+    for (idx, (lbl, val, sub, is_primary)) in kpis.iter().enumerate() {
+        let w = kw[idx];
+        if *is_primary {
+            draw_filled_rect(&mut c, kx, kpi_bot, w, kpi_h, (0.937, 0.965, 1.0));
+            draw_stroked_rect(&mut c, kx, kpi_bot, w, kpi_h, (0.749, 0.859, 0.996), 0.7);
+            draw_filled_rect(&mut c, kx, kpi_bot, 2.5, kpi_h, (0.114, 0.306, 0.847));
+            c.set_fill_rgb(0.114, 0.306, 0.847);
+        } else {
+            draw_filled_rect(&mut c, kx, kpi_bot, w, kpi_h, (1.0, 1.0, 1.0));
+            draw_stroked_rect(&mut c, kx, kpi_bot, w, kpi_h, (0.796, 0.835, 0.882), 0.6);
+            c.set_fill_rgb(0.39, 0.45, 0.55);
+        }
+        draw_text_left(&mut c, b"F2", 6.2, kx + 7.0, kpi_bot + kpi_h - 10.0, lbl);
+        c.set_fill_rgb(0.06, 0.09, 0.16);
+        draw_text_left(&mut c, b"F2", 11.5, kx + 7.0, kpi_bot + 14.5, val);
+        c.set_fill_rgb(0.39, 0.45, 0.55);
+        draw_text_left(
+            &mut c,
+            b"F1",
+            6.2,
+            kx + 7.0,
+            kpi_bot + 5.0,
+            &truncate_to_width(sub, 6.2, w - 12.0),
+        );
+        kx += w + gap;
+    }
+
+    // Two-column Summary Cards: Build Specifications | Cost Comparison.
+    let cards_top = kpi_bot - 8.0;
+    let cards_bot = 524.0;
+    let cards_h = cards_top - cards_bot;
+    let left_card_w = 238.0;
+    let right_card_x = LEFT + left_card_w + 8.0;
+    let right_card_w = RIGHT - right_card_x;
+
+    // Left Card: Build Specifications (enlarged stacked Machine & Material rows; no Sintered Volume).
+    draw_filled_rect(&mut c, LEFT, cards_bot, left_card_w, cards_h, (1.0, 1.0, 1.0));
+    draw_stroked_rect(&mut c, LEFT, cards_bot, left_card_w, cards_h, (0.796, 0.835, 0.882), 0.6);
+    draw_filled_rect(&mut c, LEFT, cards_top - 15.0, left_card_w, 15.0, (0.973, 0.980, 0.988));
+    c.set_stroke_rgb(0.796, 0.835, 0.882);
+    c.set_line_width(0.5);
+    draw_line(&mut c, LEFT, cards_top - 15.0, LEFT + left_card_w, cards_top - 15.0);
+    c.set_fill_rgb(0.20, 0.25, 0.33);
+    draw_text_left(&mut c, b"F2", 7.0, LEFT + 6.0, cards_top - 10.5, "BUILD SPECIFICATIONS");
+
+    let mut sy = cards_top - 15.0;
+    let lx_l = LEFT + 6.0;
+    let lx_r = LEFT + left_card_w - 6.0;
+    let draw_key_spec = |c: &mut Content, top_y: f32, lbl: &str, big_val: &str, sub: &str| -> f32 {
+        let h = 25.0;
+        draw_filled_rect(c, LEFT + 0.5, top_y - h, left_card_w - 1.0, h, (0.973, 0.980, 0.988));
+        c.set_stroke_rgb(0.886, 0.910, 0.941);
+        c.set_line_width(0.45);
+        draw_line(c, LEFT, top_y - h, LEFT + left_card_w, top_y - h);
+        c.set_fill_rgb(0.06, 0.09, 0.16);
+        draw_text_left(c, b"F2", 8.0, lx_l, top_y - 14.5, lbl);
+        draw_text_right(c, b"F2", 10.0, lx_r, top_y - 11.5, &truncate_to_width(big_val, 10.0, 155.0));
+        c.set_fill_rgb(0.39, 0.45, 0.55);
+        draw_text_right(c, b"F1", 6.8, lx_r, top_y - 21.0, &truncate_to_width(sub, 6.8, 155.0));
+        top_y - h
+    };
+    sy = draw_key_spec(
+        &mut c,
+        sy,
+        "Machine",
+        &rep.machine_name,
+        &format!(
+            "{:.0} x {:.0} x {:.0} mm",
+            rep.machine_size_mm[0], rep.machine_size_mm[1], rep.machine_size_mm[2]
+        ),
+    );
+    sy = draw_key_spec(&mut c, sy, "Material", &rep.material.short_code, &rep.material.name);
+
+    let spec_rows: Vec<(&str, String)> = {
+        let mut r = vec![
+            (
+                "Outbox (X x Y x Z)",
+                format!("{:.1} x {:.1} x {:.1} mm", rep.outbox_mm[0], rep.outbox_mm[1], rep.outbox_mm[2]),
+            ),
+            ("Platform Density", format!("{:.2}%", rep.platform_density_pct)),
+            (
+                "Platform Cake Weight",
+                format!("{:.2} kg (pillow {:.1} mm)", rep.platform_weight_kg, rep.config.pillow_z_mm),
+            ),
+            ("Footprint Ratio", format!("{:.1}% of bed XY", rep.footprint_ratio * 100.0)),
+        ];
+        if rep.is_multi_bed_order() {
+            r.push(("Order Scope", rep.order_scope_compact_pdf()));
+        }
+        r
+    };
+    let rem_spec_h = (sy - cards_bot).max(60.0);
+    let srow_h = rem_spec_h / (spec_rows.len().max(1) as f32);
+    for (idx, (lbl, val)) in spec_rows.iter().enumerate() {
+        let bot = sy - srow_h;
+        if idx + 1 < spec_rows.len() {
+            c.set_stroke_rgb(0.886, 0.910, 0.941);
+            c.set_line_width(0.4);
+            draw_line(&mut c, LEFT, bot, LEFT + left_card_w, bot);
+        }
+        let ty = bot + srow_h * 0.5 - 2.6;
+        c.set_fill_rgb(0.20, 0.25, 0.33);
+        draw_text_left(&mut c, b"F1", 7.4, lx_l, ty, lbl);
+        c.set_fill_rgb(0.06, 0.09, 0.16);
+        draw_text_right(
+            &mut c,
+            b"F2",
+            7.6,
+            lx_r,
+            ty,
+            &truncate_to_width(val, 7.6, 130.0),
+        );
+        sy = bot;
+    }
+
+    // Right Card: Cost Comparison (Build vs. Parts).
+    draw_filled_rect(&mut c, right_card_x, cards_bot, right_card_w, cards_h, (1.0, 1.0, 1.0));
+    draw_stroked_rect(&mut c, right_card_x, cards_bot, right_card_w, cards_h, (0.796, 0.835, 0.882), 0.6);
+    draw_filled_rect(&mut c, right_card_x, cards_top - 15.0, right_card_w, 15.0, (0.973, 0.980, 0.988));
+    c.set_stroke_rgb(0.796, 0.835, 0.882);
+    c.set_line_width(0.5);
+    draw_line(&mut c, right_card_x, cards_top - 15.0, RIGHT, cards_top - 15.0);
+    c.set_fill_rgb(0.20, 0.25, 0.33);
+    draw_text_left(&mut c, b"F2", 7.0, right_card_x + 6.0, cards_top - 10.5, &format!("COST COMPARISON ({cur})"));
+    c.set_fill_rgb(0.39, 0.45, 0.55);
+    draw_text_right(&mut c, b"F1", 6.2, RIGHT - 6.0, cards_top - 10.2, "Build = solo | Parts = shared");
+
+    let rx_lbl = right_card_x + 6.0;
+    let rx_build = RIGHT - 68.0;
+    let rx_parts = RIGHT - 6.0;
+    let mut cy = cards_top - 15.0;
+    draw_filled_rect(&mut c, right_card_x + 0.5, cy - 13.0, right_card_w - 1.0, 13.0, (0.988, 0.992, 1.0));
+    c.set_fill_rgb(0.39, 0.45, 0.55);
+    draw_text_left(&mut c, b"F2", 6.4, rx_lbl, cy - 9.0, "COMPONENT");
+    draw_text_right(&mut c, b"F2", 6.4, rx_build, cy - 9.0, "BUILD");
+    draw_text_right(&mut c, b"F2", 6.4, rx_parts, cy - 9.0, "PARTS");
+    c.set_stroke_rgb(0.796, 0.835, 0.882);
+    draw_line(&mut c, right_card_x, cy - 13.0, RIGHT, cy - 13.0);
+    cy -= 13.0;
+
+    let footer_h = 13.0;
+    let cost_body_h = (cy - (cards_bot + footer_h)).max(60.0);
+    let cost_row_count = if show_internal { 7.0_f32 } else { 5.0_f32 };
+    let crow_h = cost_body_h / cost_row_count;
+    let mid_col_x = rx_build + 6.0;
+
+    let draw_cost_row = |c: &mut Content,
+                         top_y: f32,
+                         lbl: &str,
+                         sub: Option<&str>,
+                         b_val: &str,
+                         p_val: &str,
+                         shared: bool,
+                         bg: Option<(f32, f32, f32)>,
+                         bold: bool,
+                         accent: bool|
+     -> f32 {
+        let bot = top_y - crow_h;
+        if let Some(rgb) = bg {
+            draw_filled_rect(c, right_card_x + 0.5, bot, right_card_w - 1.0, crow_h, rgb);
+        }
+        c.set_stroke_rgb(0.886, 0.910, 0.941);
+        c.set_line_width(0.4);
+        draw_line(c, right_card_x, bot, RIGHT, bot);
+        if !shared {
+            draw_line(c, mid_col_x, bot, mid_col_x, top_y);
+        }
+        let font = if bold { b"F2" } else { b"F1" };
+        if accent {
+            c.set_fill_rgb(0.06, 0.09, 0.16);
+        } else {
+            c.set_fill_rgb(0.20, 0.25, 0.33);
+        }
+        if let Some(s) = sub {
+            draw_text_left(c, font, 7.3, rx_lbl, bot + crow_h * 0.5 + 0.5, lbl);
+            c.set_fill_rgb(0.39, 0.45, 0.55);
+            draw_text_left(c, b"F1", 5.8, rx_lbl, bot + 2.5, &truncate_to_width(s, 5.8, 128.0));
+        } else {
+            draw_text_left(c, font, 7.3, rx_lbl, bot + crow_h * 0.5 - 2.5, lbl);
+        }
+        if accent {
+            c.set_fill_rgb(0.114, 0.306, 0.847);
+        } else {
+            c.set_fill_rgb(0.06, 0.09, 0.16);
+        }
+        let vy = bot + crow_h * 0.5 - 2.5;
+        if shared {
+            draw_text_centered(c, b"F2", 7.6, (rx_build + rx_parts) * 0.5 - 12.0, vy, b_val);
+        } else {
+            draw_text_right(c, font, 7.6, rx_build, vy, b_val);
+            draw_text_right(c, font, 7.6, rx_parts, vy, p_val);
+        }
+        bot
+    };
+
+    cy = draw_cost_row(
+        &mut c,
+        cy,
+        "Handling",
+        Some(&format!("Shared curve across {} parts", rep.order_part_count)),
+        &format_money_1dp(rep.handling_cost),
+        "",
+        true,
+        None,
+        false,
+        false,
+    );
+    cy = draw_cost_row(
+        &mut c,
+        cy,
+        "Printing",
+        Some(&format!(
+            "{:.1} h x {:.0}/h (Parts: x{:.1}% XY)",
+            rep.est_build_hours,
+            rep.config.machine_cost_per_hr,
+            rep.footprint_ratio * 100.0
+        )),
+        &format_money_1dp(rep.printing_build_cost),
+        &format_money_1dp(rep.printing_parts_cost),
+        false,
+        None,
+        false,
+        false,
+    );
+    cy = draw_cost_row(
+        &mut c,
+        cy,
+        "Material",
+        Some(&format!(
+            "Cake {:.2} kg | Parts {:.2} kg",
+            rep.platform_weight_kg, rep.parts_bbox_weight_kg
+        )),
+        &format_money_1dp(rep.material_build_cost),
+        &format_money_1dp(rep.material_parts_cost),
+        false,
+        None,
+        false,
+        false,
+    );
+    if show_internal {
+        cy = draw_cost_row(
+            &mut c,
+            cy,
+            "Direct Cost (pre-margin)",
+            None,
+            &format_money_1dp(rep.total_build_cost),
+            &format_money_1dp(rep.total_parts_cost),
+            false,
+            Some((0.973, 0.980, 0.988)),
+            true,
+            false,
+        );
+        cy = draw_cost_row(
+            &mut c,
+            cy,
+            "Markup Multiplier",
+            None,
+            &format!("x{:.2}", rep.config.build_margin),
+            &format!("x{:.2}", rep.config.part_margin),
+            false,
+            None,
+            false,
+            false,
+        );
+    }
+    cy = draw_cost_row(
+        &mut c,
+        cy,
+        "Quoted Print Price",
+        None,
+        &format_money_1dp(rep.margin_build_price),
+        &format_money_1dp(rep.margin_parts_price),
+        false,
+        Some((0.937, 0.965, 1.0)),
+        true,
+        true,
+    );
+    let _ = draw_cost_row(
+        &mut c,
+        cy,
+        "Avg. / Part (print only)",
+        None,
+        &format_money_1dp(rep.per_part_build_price()),
+        &format_money_1dp(rep.per_part_price),
+        false,
+        None,
+        false,
+        false,
+    );
+
+    draw_filled_rect(&mut c, right_card_x + 0.5, cards_bot + 0.5, right_card_w - 1.0, footer_h, (0.973, 0.980, 0.988));
+    c.set_fill_rgb(0.39, 0.45, 0.55);
+    let p1_foot_note = if show_internal {
+        format!(
+            "Print-only summary. Parts, add-ons (+{} {cur}) & formula review on Page 2.",
+            format_money_1dp(recon.addons_quoted_total)
+        )
+    } else {
+        format!(
+            "Print-only summary. Itemized parts & add-ons (+{} {cur}) on Page 2.",
+            format_money_1dp(recon.addons_quoted_total)
+        )
+    };
+    draw_text_left(
+        &mut c,
+        b"F1",
+        6.0,
+        rx_lbl,
+        cards_bot + 4.2,
+        &truncate_to_width(&p1_foot_note, 6.0, right_card_w - 12.0),
+    );
+
+    // Platform Layout Views header + 4 framed view boxes with captions.
+    c.set_fill_rgb(0.20, 0.25, 0.33);
+    draw_text_left(&mut c, b"F2", 7.2, LEFT, 502.0, "PLATFORM LAYOUT VIEWS");
+    c.set_fill_rgb(0.39, 0.45, 0.55);
+    draw_text_right(
+        &mut c,
+        b"F1",
+        6.5,
+        RIGHT,
+        502.0,
+        &format!("Visible parts inside {} (grid: 20 mm)", rep.machine_name),
+    );
+
+    let frames = [
+        (LEFT, 44.0_f32, 350.0_f32, 452.0_f32, "Isometric View", format!("Z height {:.1} mm", rep.outbox_mm[2])),
+        (
+            396.0,
+            348.0,
+            163.0,
+            148.0,
+            "Front (XZ)",
+            format!("{:.1} x {:.1} mm", rep.outbox_mm[0], rep.outbox_mm[2]),
+        ),
+        (
+            396.0,
+            194.0,
+            163.0,
+            148.0,
+            "Top (XY)",
+            format!("Outbox {:.1}%", rep.footprint_ratio * 100.0),
+        ),
+        (
+            396.0,
+            44.0,
+            163.0,
+            144.0,
+            "Side (YZ)",
+            format!("{:.1} x {:.1} mm", rep.outbox_mm[1], rep.outbox_mm[2]),
+        ),
+    ];
+    for (fx, fy, fw, fh, _, _) in &frames {
+        draw_filled_rect(&mut c, *fx, *fy, *fw, *fh, (1.0, 1.0, 1.0));
+        draw_stroked_rect(&mut c, *fx, *fy, *fw, *fh, (0.796, 0.835, 0.882), 0.6);
+    }
+
+    // Draw embedded images (logo + 4 platform views) inside their frames.
     for item in placed {
         c.save_state();
         c.transform([item.w, 0.0, 0.0, item.h, item.x, item.y]);
@@ -255,153 +753,36 @@ fn build_page_content(
         c.restore_state();
     }
 
-    // Text fallback header when no PNG logo is set.
-    if !has_logo {
-        c.set_fill_rgb(0.24, 0.26, 0.30);
-        draw_text_left(&mut c, b"F2", 18.0, 45.0, 774.0, &rep.config.company_name);
+    // Draw crisp caption strip at the bottom of each view box.
+    for (fx, fy, fw, _, cap, dim) in &frames {
+        let cap_h = 13.0;
+        draw_filled_rect(&mut c, *fx + 0.5, *fy + 0.5, *fw - 1.0, cap_h, (0.973, 0.980, 0.988));
+        c.set_stroke_rgb(0.886, 0.910, 0.941);
+        c.set_line_width(0.45);
+        draw_line(&mut c, *fx, *fy + cap_h + 0.5, *fx + *fw, *fy + cap_h + 0.5);
+        c.set_fill_rgb(0.20, 0.25, 0.33);
+        draw_text_left(&mut c, b"F2", 6.4, *fx + 5.0, *fy + 4.3, cap);
+        c.set_fill_rgb(0.39, 0.45, 0.55);
+        draw_text_right(&mut c, b"F1", 6.1, *fx + *fw - 5.0, *fy + 4.3, dim);
     }
 
-    // Standard black text & vector rules.
-    c.set_fill_rgb(0.05, 0.05, 0.07);
-    c.set_stroke_rgb(0.12, 0.12, 0.15);
-
-    // Creation date row.
-    draw_text_left(&mut c, b"F1", 9.0, 45.0, 735.0, "Report creation date:");
-    draw_text_right(&mut c, b"F1", 9.0, 550.0, 735.0, &rep.created_at);
-
-    // Optional per-bed / per-quote metadata in the top-right header.
-    let mut header_meta_lines: Vec<String> = Vec::new();
-    if !rep.metadata.quote_number.trim().is_empty() {
-        header_meta_lines.push(format!("Quote #: {}", rep.metadata.quote_number.trim()));
-    }
-    if !rep.metadata.bed_name.trim().is_empty() {
-        header_meta_lines.push(format!("Bed: {}", rep.metadata.bed_name.trim()));
-    }
-    if !rep.metadata.customer.trim().is_empty() {
-        header_meta_lines.push(format!("Customer: {}", rep.metadata.customer.trim()));
-    }
-    if !rep.metadata.prepared_by.trim().is_empty() {
-        header_meta_lines.push(format!("Prepared By: {}", rep.metadata.prepared_by.trim()));
-    }
-    let mut meta_y = 788.0_f32;
-    for line in header_meta_lines {
-        c.set_fill_rgb(0.18, 0.20, 0.25);
-        draw_text_right(
-            &mut c,
-            b"F1",
-            9.0,
-            550.0,
-            meta_y,
-            &truncate_to_width(&line, 9.0, 310.0),
-        );
-        meta_y -= 12.0;
-    }
-    c.set_fill_rgb(0.05, 0.05, 0.07);
-    if !rep.metadata.notes.trim().is_empty() {
-        let note_line = format!("Notes: {}", rep.metadata.notes.trim());
-        draw_text_left(
-            &mut c,
-            b"F1",
-            8.5,
-            45.0,
-            723.0,
-            &truncate_to_width(&note_line, 8.5, 505.0),
-        );
-    }
-
-    // Structural rules matching sample.pdf.
-    c.set_line_width(0.7);
-    // Central vertical divider between metadata and pricing.
-    draw_line(&mut c, 305.0, 532.0, 305.0, 720.0);
-    // Main header underline across both columns.
-    draw_line(&mut c, 45.0, 682.0, 550.0, 682.0);
-    // Short vertical divider between Build and Parts header.
-    draw_line(&mut c, 434.0, 684.0, 434.0, 700.0);
-    // Vertical divider between Build and Parts numbers (Printing..Part rows).
-    draw_line(&mut c, 434.0, 533.0, 434.0, 654.0);
-
-    // Left table horizontal row rules.
-    c.set_line_width(0.55);
-    for &rule_y in &[656.0_f32, 631.0, 606.0, 581.0, 556.0] {
-        draw_line(&mut c, 45.0, rule_y, 305.0, rule_y);
-    }
-
-    // Left column headers (X, Y, Z).
-    let fs = 10.5_f32;
-    draw_text_right(&mut c, b"F1", fs, 185.0, 688.0, "X");
-    draw_text_right(&mut c, b"F1", fs, 240.0, 688.0, "Y");
-    draw_text_right(&mut c, b"F1", fs, 298.0, 688.0, "Z");
-
-    // Left column rows.
-    draw_text_left(&mut c, b"F1", fs, 45.0, 662.0, "Outbox Size:");
-    draw_text_right(&mut c, b"F1", fs, 185.0, 662.0, &format!("{:.1}", rep.outbox_mm[0]));
-    draw_text_right(&mut c, b"F1", fs, 240.0, 662.0, &format!("{:.1}", rep.outbox_mm[1]));
-    draw_text_right(&mut c, b"F1", fs, 298.0, 662.0, &format!("{:.3}", rep.outbox_mm[2]));
-
-    draw_text_left(&mut c, b"F1", fs, 45.0, 637.0, "Parts on Platform:");
-    draw_text_right(&mut c, b"F1", fs, 298.0, 637.0, &format!("{}", rep.included_parts.len()));
-
-    draw_text_left(&mut c, b"F1", fs, 45.0, 612.0, "Platform Density:");
-    draw_text_right(&mut c, b"F1", fs, 268.0, 612.0, &format!("{:.2}", rep.platform_density_pct));
-
-    draw_text_left(&mut c, b"F1", fs, 45.0, 587.0, "Machine:");
-    draw_text_right(&mut c, b"F1", fs, 298.0, 587.0, &rep.machine_name);
-
-    draw_text_left(&mut c, b"F1", fs, 45.0, 562.0, "Material:");
-    draw_text_left(&mut c, b"F1", fs, 140.0, 562.0, &rep.material.short_code);
-    draw_text_right(&mut c, b"F1", fs, 264.0, 562.0, &format!("{:.2}", rep.platform_weight_kg));
-    draw_text_right(&mut c, b"F1", fs, 298.0, 562.0, "Kg");
-
-    if rep.is_multi_bed_order() {
-        draw_text_left(&mut c, b"F2", fs, 45.0, 537.0, "Order Scope:");
-        draw_text_right(&mut c, b"F2", fs, 298.0, 537.0, &rep.order_scope_compact_pdf());
-    }
-
-    // Right column headers (Build: | Parts:).
-    draw_text_right(&mut c, b"F1", fs, 424.0, 688.0, "Build:");
-    draw_text_right(&mut c, b"F1", fs, 496.0, 688.0, "Parts:");
-
-    let cur = &rep.config.currency_code;
-
-    // Handling row (centered across Build & Parts).
-    draw_text_left(&mut c, b"F1", fs, 314.0, 662.0, "Handling:");
-    draw_text_centered(&mut c, b"F1", fs, 434.0, 662.0, &format_money_1dp(rep.handling_cost));
-    draw_text_right(&mut c, b"F1", fs, 550.0, 662.0, cur);
-
-    // Printing row.
-    draw_text_left(&mut c, b"F1", fs, 314.0, 637.0, "Printing:");
-    draw_text_right(&mut c, b"F1", fs, 426.0, 637.0, &format_money_1dp(rep.printing_build_cost));
-    draw_text_right(&mut c, b"F1", fs, 498.0, 637.0, &format_money_1dp(rep.printing_parts_cost));
-    draw_text_right(&mut c, b"F1", fs, 550.0, 637.0, cur);
-
-    // Material row.
-    draw_text_left(&mut c, b"F1", fs, 314.0, 612.0, "Material:");
-    draw_text_right(&mut c, b"F1", fs, 426.0, 612.0, &format_money_1dp(rep.material_build_cost));
-    draw_text_right(&mut c, b"F1", fs, 498.0, 612.0, &format_money_1dp(rep.material_parts_cost));
-    draw_text_right(&mut c, b"F1", fs, 550.0, 612.0, cur);
-
-    // Total row.
-    draw_text_left(&mut c, b"F1", fs, 314.0, 587.0, "Total:");
-    draw_text_right(&mut c, b"F1", fs, 426.0, 587.0, &format_money_1dp(rep.total_build_cost));
-    draw_text_right(&mut c, b"F1", fs, 498.0, 587.0, &format_money_1dp(rep.total_parts_cost));
-    draw_text_right(&mut c, b"F1", fs, 550.0, 587.0, cur);
-
-    // Margin row.
-    draw_text_left(&mut c, b"F1", fs, 314.0, 562.0, "Margin:");
-    draw_text_right(&mut c, b"F1", fs, 426.0, 562.0, &format_money_1dp(rep.margin_build_price));
-    draw_text_right(&mut c, b"F1", fs, 498.0, 562.0, &format_money_1dp(rep.margin_parts_price));
-    draw_text_right(&mut c, b"F1", fs, 550.0, 562.0, cur);
-
-    // Per-part row.
-    draw_text_left(&mut c, b"F1", fs, 314.0, 537.0, "Part:");
-    draw_text_right(&mut c, b"F1", fs, 426.0, 537.0, &format_money_1dp(rep.per_part_build_price()));
-    draw_text_right(&mut c, b"F1", fs, 498.0, 537.0, &format_money_1dp(rep.per_part_price));
-    draw_text_right(&mut c, b"F1", fs, 550.0, 537.0, cur);
-
-    if total_pages > 1 {
-        c.set_fill_rgb(0.45, 0.47, 0.52);
-        draw_text_right(&mut c, b"F1", 8.0, 550.0, 28.0, &format!("Page 1 / {total_pages}"));
-    }
+    // Page 1 footer.
+    c.set_stroke_rgb(0.886, 0.910, 0.941);
+    c.set_line_width(0.45);
+    draw_line(&mut c, LEFT, 34.0, RIGHT, 34.0);
+    c.set_fill_rgb(0.45, 0.47, 0.52);
+    draw_text_left(
+        &mut c,
+        b"F1",
+        6.8,
+        LEFT,
+        24.0,
+        &format!(
+            "{} | {} / {}",
+            rep.config.company_name, rep.machine_name, rep.material.short_code
+        ),
+    );
+    draw_text_right(&mut c, b"F1", 6.8, RIGHT, 24.0, &format!("Page 1 / {total_pages}"));
 
     c.finish().to_vec()
 }
@@ -417,32 +798,35 @@ fn build_parts_pages(
         return Vec::new();
     }
 
-    const LEFT: f32 = 45.0;
-    const RIGHT: f32 = 550.0;
+    const LEFT: f32 = 36.0;
+    const RIGHT: f32 = 559.0;
     const TABLE_W: f32 = RIGHT - LEFT;
-    const BOTTOM_Y: f32 = 54.0;
-    const HEADER_H: f32 = 18.0;
-    const MIN_PART_ROW_H: f32 = 34.0;
-    const PP_ROW_H: f32 = 15.5;
-    const FS: f32 = 8.0;
-    const FS_FINISH: f32 = 7.5;
-    const FS_NOTE: f32 = 7.2;
-    const FS_SUB: f32 = 6.8;
+    const BOTTOM_Y: f32 = 46.0;
+    const HEADER_H: f32 = 17.0;
+    const MIN_PART_ROW_H: f32 = 36.0;
+    const PP_ROW_H: f32 = 14.5;
+    const FS: f32 = 7.6;
+    const FS_FINISH: f32 = 7.0;
+    const FS_NOTE: f32 = 6.9;
+    const FS_SUB: f32 = 6.2;
 
-    // Column anchors across 45..550 pt (505 pt usable width).
-    const COL_QTY_R: f32 = 64.0;
-    const THUMB_X: f32 = 70.0;
-    const THUMB_SIZE: f32 = 28.0;
-    const COL_PART_L: f32 = 102.0;
-    const COL_PART_MAX_W: f32 = 112.0;
-    const COL_FINISH_L: f32 = 218.0;
-    const COL_FINISH_MAX_W: f32 = 112.0;
-    const COL_UNIT_R: f32 = 378.0;
-    const COL_TOT_R: f32 = 430.0;
-    const COL_NOTES_L: f32 = 438.0;
+    // Column anchors across 36..559 pt (523 pt usable width).
+    const COL_QTY_R: f32 = 58.0;
+    const THUMB_X: f32 = 63.0;
+    const THUMB_SIZE: f32 = 26.0;
+    const COL_PART_L: f32 = 93.0;
+    const COL_PART_MAX_W: f32 = 104.0;
+    const COL_FINISH_L: f32 = 201.0;
+    const COL_FINISH_MAX_W: f32 = 104.0;
+    const COL_UNIT_R: f32 = 408.0;
+    const COL_TOT_R: f32 = 456.0;
+    const COL_NOTES_L: f32 = 463.0;
     const COL_NOTES_W: f32 = RIGHT - COL_NOTES_L;
 
     let cur = sanitize_pdf_ascii(&rep.config.currency_code);
+    let show_internal = rep.config.include_calculation_sheet;
+    let pp_margin = rep.config.effective_post_process_margin();
+    let recon = rep.reconciliation();
     let meta_right = format!(
         "{}  |  {}  |  {}",
         rep.machine_name, rep.material.short_code, rep.created_at
@@ -450,63 +834,45 @@ fn build_parts_pages(
 
     let start_page = |is_continuation: bool| -> (Content, Vec<(String, Ref)>, f32) {
         let mut c = Content::new();
-        c.set_fill_rgb(0.08, 0.10, 0.14);
-        let title = if is_continuation {
-            "Parts & Post-Processing Breakdown (cont.)"
-        } else {
-            "Parts & Post-Processing Breakdown"
+        c.set_fill_rgb(0.06, 0.09, 0.16);
+        let title = match (show_internal, is_continuation) {
+            (true, true) => "Parts Breakdown & Calculation Basis (cont.)",
+            (true, false) => "Parts Breakdown & Calculation Basis",
+            (false, true) => "Parts & Post-Processing Breakdown (cont.)",
+            (false, false) => "Parts & Post-Processing Breakdown",
         };
-        draw_text_left(&mut c, b"F2", 12.0, LEFT, 794.0, title);
-        c.set_fill_rgb(0.38, 0.40, 0.46);
-        draw_text_right(&mut c, b"F1", 8.0, RIGHT, 795.0, &meta_right);
+        draw_text_left(&mut c, b"F2", 11.5, LEFT, 796.0, title);
+        c.set_fill_rgb(0.39, 0.45, 0.55);
+        draw_text_right(&mut c, b"F1", 7.5, RIGHT, 797.0, &meta_right);
 
-        c.set_stroke_rgb(0.20, 0.22, 0.28);
-        c.set_line_width(0.8);
-        draw_line(&mut c, LEFT, 785.0, RIGHT, 785.0);
+        c.set_stroke_rgb(0.06, 0.09, 0.16);
+        c.set_line_width(1.2);
+        draw_line(&mut c, LEFT, 787.0, RIGHT, 787.0);
 
-        let mut y = 772.0;
+        let mut y = 775.0;
         if !is_continuation {
-            c.set_fill_rgb(0.15, 0.17, 0.22);
+            c.set_fill_rgb(0.20, 0.25, 0.33);
             let count_line = if rep.is_multi_bed_order() {
                 format!(
-                    "Order Parts: {}",
+                    "Included Parts - {}",
                     rep.order_scope_summary().replace('·', "|")
                 )
             } else if rep.excluded_oob_count > 0 {
                 format!(
-                    "Included Parts: {}  ({} excluded out-of-bounds)",
-                    rep.included_parts.len(),
+                    "Included Parts - {} parts ({} unique, {} excluded OOB)",
+                    rep.order_part_count,
+                    rep.part_rows.len(),
                     rep.excluded_oob_count
                 )
             } else {
-                format!("Included Parts: {}", rep.included_parts.len())
+                format!(
+                    "Included Parts - {} parts ({} unique)",
+                    rep.order_part_count,
+                    rep.part_rows.len()
+                )
             };
-            draw_text_left(&mut c, b"F1", 8.5, LEFT, y, &count_line);
-            y -= 13.0;
-
-            if !rep.insert_procurement.is_empty() {
-                let items: Vec<String> = rep
-                    .insert_procurement
-                    .iter()
-                    .map(|(thread, qty)| format!("{qty}x {thread}"))
-                    .collect();
-                let proc_text = format!(
-                    "Hardware Procurement ({} total inserts): {}",
-                    rep.total_inserts,
-                    items.join("  |  ")
-                );
-                c.set_fill_rgb(0.25, 0.28, 0.34);
-                draw_text_left(
-                    &mut c,
-                    b"F1",
-                    8.5,
-                    LEFT,
-                    y,
-                    &truncate_to_width(&proc_text, 8.5, TABLE_W),
-                );
-                y -= 13.0;
-            }
-            y -= 3.0;
+            draw_text_left(&mut c, b"F2", 7.6, LEFT, y, &count_line);
+            y -= 8.0;
         }
         (c, Vec::new(), y)
     };
@@ -652,16 +1018,58 @@ fn build_parts_pages(
             fy -= 9.0;
         }
 
-        // Unit & Total prices
-        c.set_fill_rgb(0.06, 0.07, 0.10);
+        // Unit (stacked: total / Print + Add-on / Handl Mat Print when internal) & Total prices.
+        c.set_fill_rgb(0.06, 0.09, 0.16);
+        let unit_top_y = if show_internal {
+            mid_text_y + 7.5
+        } else if row.addons_unit_price > 1e-6 {
+            mid_text_y + 3.5
+        } else {
+            mid_text_y
+        };
         draw_text_right(
             &mut c,
-            b"F1",
+            b"F2",
             FS,
             COL_UNIT_R,
-            mid_text_y,
+            unit_top_y,
             &format_money_1dp(row.unit_price),
         );
+        let mut sub_y = unit_top_y - 8.0;
+        if row.addons_unit_price > 1e-6 {
+            c.set_fill_rgb(0.39, 0.45, 0.55);
+            draw_text_right(
+                &mut c,
+                b"F1",
+                6.0,
+                COL_UNIT_R,
+                sub_y,
+                &format!(
+                    "{} + {}",
+                    format_money_1dp(row.base_unit_price),
+                    format_money_1dp(row.addons_unit_price)
+                ),
+            );
+            sub_y -= 7.2;
+        }
+        if show_internal {
+            c.set_fill_rgb(0.55, 0.60, 0.68);
+            let floor_tag = if row.allocation.min_floor_applied { " min" } else { "" };
+            draw_text_right(
+                &mut c,
+                b"F1",
+                5.4,
+                COL_UNIT_R,
+                sub_y,
+                &format!(
+                    "Handl {} | Mat {} | Print {}{floor_tag}",
+                    format_money_1dp(row.allocation.handling_per_part),
+                    format_money_1dp(row.allocation.material_per_part),
+                    format_money_1dp(row.allocation.printing_per_part),
+                ),
+            );
+        }
+        c.set_fill_rgb(0.06, 0.09, 0.16);
         draw_text_right(
             &mut c,
             b"F2",
@@ -729,61 +1137,66 @@ fn build_parts_pages(
         tot_text_y,
         &format!("{}", rep.order_part_count),
     );
-    draw_text_left(&mut c, b"F2", FS, THUMB_X, tot_text_y, "Parts & Post-Processing Total");
-    if rep.total_inserts > 0 {
-        draw_text_left(
-            &mut c,
-            b"F2",
-            FS,
-            COL_FINISH_L,
-            tot_text_y,
-            &truncate_to_width(
-                &format!("{} total inserts", rep.total_inserts),
-                FS,
-                COL_FINISH_MAX_W,
-            ),
-        );
-    }
+    draw_text_left(
+        &mut c,
+        b"F2",
+        FS,
+        THUMB_X,
+        tot_text_y,
+        &format!(
+            "Parts & Post-Processing Total (Print {} + Add-ons {})",
+            format_money_1dp(recon.base_print_total),
+            format_money_1dp(recon.addons_quoted_total),
+        ),
+    );
     draw_text_right(
         &mut c,
         b"F2",
         FS,
         COL_TOT_R,
         tot_text_y,
-        &format_money_1dp(parts_total),
+        &format!("{} {cur}", format_money_1dp(parts_total)),
     );
-    draw_text_left(&mut c, b"F2", FS, COL_NOTES_L, tot_text_y, &cur);
+    c.set_fill_rgb(0.39, 0.45, 0.55);
+    draw_text_left(&mut c, b"F1", 5.8, COL_NOTES_L, tot_text_y + 0.5, "Subline: Print + Add-on");
     y = tot_bot;
 
-    // Aggregated Post-Processing Price Breakdown sub-table.
+    // Aggregated Post-Processing & Hardware Summary (single home for totals & active rules).
     if !rep.post_process_breakdown.is_empty() {
-        const PP_RIGHT: f32 = 480.0;
+        const PP_RIGHT: f32 = RIGHT;
         const PP_W: f32 = PP_RIGHT - LEFT;
         const PP_PROC_L: f32 = LEFT + 4.0;
-        const PP_PROC_MAX_W: f32 = 165.0;
-        const PP_PARTS_R: f32 = 250.0;
-        const PP_INSERTS_R: f32 = 308.0;
-        const PP_COST_R: f32 = 392.0;
+        const PP_PROC_MAX_W: f32 = 108.0;
+        const PP_PARTS_R: f32 = 178.0;
+        const PP_INSERTS_R: f32 = 224.0;
+        const PP_RULE_L: f32 = 232.0;
+        const PP_RULE_MAX_W: f32 = 188.0;
+        const PP_COST_R: f32 = 486.0;
         const PP_QUOTED_R: f32 = PP_RIGHT - 4.0;
 
         let draw_pp_header = |c: &mut Content, top_y: f32| -> f32 {
             let bot_y = top_y - HEADER_H;
-            draw_filled_rect(c, LEFT, bot_y, PP_W, HEADER_H, (0.94, 0.95, 0.97));
-            c.set_stroke_rgb(0.55, 0.58, 0.64);
+            draw_filled_rect(c, LEFT, bot_y, PP_W, HEADER_H, (0.973, 0.980, 0.988));
+            c.set_stroke_rgb(0.796, 0.835, 0.882);
             c.set_line_width(0.6);
             draw_line(c, LEFT, top_y, PP_RIGHT, top_y);
             draw_line(c, LEFT, bot_y, PP_RIGHT, bot_y);
-            let ty = bot_y + 5.5;
-            c.set_fill_rgb(0.10, 0.12, 0.16);
-            draw_text_left(c, b"F2", FS, PP_PROC_L, ty, "Post-Process");
-            draw_text_right(c, b"F2", FS, PP_PARTS_R, ty, "Parts");
-            draw_text_right(c, b"F2", FS, PP_INSERTS_R, ty, "Inserts");
-            draw_text_right(c, b"F2", FS, PP_COST_R, ty, &format!("Base Cost ({cur})"));
-            draw_text_right(c, b"F2", FS, PP_QUOTED_R, ty, &format!("Quoted ({cur})"));
+            let ty = bot_y + 5.2;
+            c.set_fill_rgb(0.20, 0.25, 0.33);
+            draw_text_left(c, b"F2", 6.8, PP_PROC_L, ty, "Process / Hardware");
+            draw_text_right(c, b"F2", 6.8, PP_PARTS_R, ty, "Parts");
+            draw_text_right(c, b"F2", 6.8, PP_INSERTS_R, ty, "Total Qty");
+            draw_text_left(c, b"F2", 6.8, PP_RULE_L, ty, "Active Rule (pre-markup)");
+            if show_internal {
+                draw_text_right(c, b"F2", 6.8, PP_COST_R, ty, "Cost (pre-markup)");
+                draw_text_right(c, b"F2", 6.8, PP_QUOTED_R, ty, &format!("Price (x{pp_margin:.2})"));
+            } else {
+                draw_text_right(c, b"F2", 6.8, PP_QUOTED_R, ty, &format!("Price ({cur})"));
+            }
             bot_y
         };
 
-        let min_block_h = 22.0 + HEADER_H + PP_ROW_H + HEADER_H;
+        let min_block_h = 24.0 + HEADER_H + PP_ROW_H + HEADER_H;
         if y - min_block_h < BOTTOM_Y {
             finished_pages.push((c, page_xobjs));
             let (new_c, new_xobjs, new_y) = start_page(true);
@@ -791,12 +1204,21 @@ fn build_parts_pages(
             page_xobjs = new_xobjs;
             y = new_y;
         } else {
-            y -= 20.0;
+            y -= 16.0;
         }
 
-        c.set_fill_rgb(0.08, 0.10, 0.14);
-        draw_text_left(&mut c, b"F2", 10.0, LEFT, y, "Post-Processing Price Breakdown");
-        y -= 8.0;
+        c.set_fill_rgb(0.20, 0.25, 0.33);
+        draw_text_left(
+            &mut c,
+            b"F2",
+            7.4,
+            LEFT,
+            y,
+            &format!(
+                "POST-PROCESSING & HARDWARE SUMMARY ({cur} - already included above, breakdown only, not added)"
+            ),
+        );
+        y -= 6.0;
         y = draw_pp_header(&mut c, y);
 
         let mut pp_cost_sum = 0.0_f64;
@@ -812,33 +1234,46 @@ fn build_parts_pages(
             }
             let bot_y = y - PP_ROW_H;
             if idx % 2 == 1 {
-                draw_filled_rect(&mut c, LEFT, bot_y, PP_W, PP_ROW_H, (0.975, 0.98, 0.99));
+                draw_filled_rect(&mut c, LEFT, bot_y, PP_W, PP_ROW_H, (0.98, 0.985, 0.992));
             }
-            let ty = bot_y + 4.5;
-            c.set_fill_rgb(0.08, 0.10, 0.14);
+            c.set_stroke_rgb(0.886, 0.910, 0.941);
+            c.set_line_width(0.35);
+            draw_line(&mut c, LEFT, bot_y, PP_RIGHT, bot_y);
+            let ty = bot_y + 4.3;
+            c.set_fill_rgb(0.06, 0.09, 0.16);
             draw_text_left(
                 &mut c,
                 b"F1",
-                FS,
+                6.9,
                 PP_PROC_L,
                 ty,
-                &truncate_to_width(&row.label, FS, PP_PROC_MAX_W),
+                &truncate_to_width(&row.label, 6.9, PP_PROC_MAX_W),
             );
-            draw_text_right(&mut c, b"F1", FS, PP_PARTS_R, ty, &format!("{}", row.part_qty));
-            let ins_str = row
-                .insert_qty
-                .map(|q| q.to_string())
-                .unwrap_or_else(|| "-".to_owned());
-            draw_text_right(&mut c, b"F1", FS, PP_INSERTS_R, ty, &ins_str);
-            draw_text_right(&mut c, b"F1", FS, PP_COST_R, ty, &format_money_1dp(row.cost));
-            draw_text_right(
+            draw_text_right(&mut c, b"F1", 6.9, PP_PARTS_R, ty, &format!("{}", row.part_qty));
+            let ins_str = row.insert_qty.map(|q| q.to_string()).unwrap_or_else(|| "-".to_owned());
+            draw_text_right(&mut c, b"F1", 6.9, PP_INSERTS_R, ty, &ins_str);
+            if row.shortfall_pre_markup > 1e-6 {
+                c.set_fill_rgb(0.573, 0.251, 0.055);
+            } else {
+                c.set_fill_rgb(0.20, 0.25, 0.33);
+            }
+            draw_text_left(
                 &mut c,
                 b"F1",
-                FS,
-                PP_QUOTED_R,
+                6.3,
+                PP_RULE_L,
                 ty,
-                &format_money_1dp(row.quoted_price),
+                &truncate_to_width(
+                    &row.rule_summary,
+                    6.3,
+                    if show_internal { PP_RULE_MAX_W } else { 250.0 },
+                ),
             );
+            c.set_fill_rgb(0.06, 0.09, 0.16);
+            if show_internal {
+                draw_text_right(&mut c, b"F1", 6.9, PP_COST_R, ty, &format_money_1dp(row.cost));
+            }
+            draw_text_right(&mut c, b"F1", 6.9, PP_QUOTED_R, ty, &format_money_1dp(row.quoted_price));
             pp_cost_sum += row.cost;
             pp_quoted_sum += row.quoted_price;
             if let Some(ins_qty) = row.insert_qty {
@@ -855,25 +1290,243 @@ fn build_parts_pages(
             y = draw_pp_header(&mut c, new_y);
         }
         let pp_tot_bot = y - HEADER_H;
-        draw_filled_rect(&mut c, LEFT, pp_tot_bot, PP_W, HEADER_H, (0.92, 0.94, 0.96));
-        c.set_stroke_rgb(0.45, 0.50, 0.58);
-        c.set_line_width(0.8);
+        draw_filled_rect(&mut c, LEFT, pp_tot_bot, PP_W, HEADER_H, (0.945, 0.961, 0.976));
+        c.set_stroke_rgb(0.55, 0.58, 0.64);
+        c.set_line_width(0.7);
         draw_line(&mut c, LEFT, y, PP_RIGHT, y);
         draw_line(&mut c, LEFT, pp_tot_bot, PP_RIGHT, pp_tot_bot);
-        let ty = pp_tot_bot + 5.5;
-        c.set_fill_rgb(0.06, 0.07, 0.10);
-        draw_text_left(&mut c, b"F2", FS, PP_PROC_L, ty, "Total Post-Processing");
+        let ty = pp_tot_bot + 5.2;
+        c.set_fill_rgb(0.06, 0.09, 0.16);
+        draw_text_left(&mut c, b"F2", 6.9, PP_PROC_L, ty, "Total Post-Processing & Hardware");
         if pp_inserts_sum > 0 {
-            draw_text_right(&mut c, b"F2", FS, PP_INSERTS_R, ty, &pp_inserts_sum.to_string());
+            draw_text_right(&mut c, b"F2", 6.9, PP_INSERTS_R, ty, &format!("{pp_inserts_sum} ins"));
         }
-        draw_text_right(&mut c, b"F2", FS, PP_COST_R, ty, &format_money_1dp(pp_cost_sum));
+        c.set_fill_rgb(0.39, 0.45, 0.55);
+        let foot_note = if show_internal {
+            format!("Price = Cost x {pp_margin:.2} (DB setting; applies to min order & inserts)")
+        } else {
+            "Final price (included in totals above)".to_owned()
+        };
+        draw_text_left(&mut c, b"F1", 5.8, PP_RULE_L, ty + 0.5, &truncate_to_width(&foot_note, 5.8, 195.0));
+        c.set_fill_rgb(0.06, 0.09, 0.16);
+        if show_internal {
+            draw_text_right(&mut c, b"F2", 6.9, PP_COST_R, ty, &format_money_1dp(pp_cost_sum));
+        }
         draw_text_right(
             &mut c,
             b"F2",
-            FS,
+            6.9,
             PP_QUOTED_R,
             ty,
             &format!("{} {cur}", format_money_1dp(pp_quoted_sum)),
+        );
+        y = pp_tot_bot;
+    }
+
+    // Compact 2x2 Calculation Basis & Reconciliation Card (stays on Page 2 when space permits).
+    if show_internal {
+        const CALC_H: f32 = 148.0;
+        if y - (CALC_H + 14.0) < BOTTOM_Y {
+            finished_pages.push((c, page_xobjs));
+            let (new_c, new_xobjs, new_y) = start_page(true);
+            c = new_c;
+            page_xobjs = new_xobjs;
+            y = new_y;
+        } else {
+            y -= 14.0;
+        }
+
+        let card_top = y;
+        let card_bot = y - CALC_H;
+        let half_w = TABLE_W * 0.5;
+        let head_h = 16.0;
+        let cell_h = 46.0;
+        let bridge_h = 19.0;
+        let foot_h = CALC_H - head_h - cell_h * 2.0 - bridge_h;
+
+        draw_filled_rect(&mut c, LEFT, card_bot, TABLE_W, CALC_H, (1.0, 1.0, 1.0));
+        draw_stroked_rect(&mut c, LEFT, card_bot, TABLE_W, CALC_H, (0.796, 0.835, 0.882), 0.6);
+        draw_filled_rect(&mut c, LEFT + 0.5, card_top - head_h, TABLE_W - 1.0, head_h, (0.996, 0.988, 0.910));
+        c.set_stroke_rgb(0.988, 0.827, 0.302);
+        c.set_line_width(0.6);
+        draw_line(&mut c, LEFT, card_top - head_h, RIGHT, card_top - head_h);
+        c.set_fill_rgb(0.573, 0.251, 0.055);
+        draw_text_left(
+            &mut c,
+            b"F2",
+            7.0,
+            LEFT + 6.0,
+            card_top - 10.8,
+            "CALCULATION BASIS - LEGACY 2022 PENTAHO MODEL (SUPERVISOR REVIEW)",
+        );
+        c.set_fill_rgb(0.631, 0.384, 0.027);
+        draw_text_right(
+            &mut c,
+            b"F1",
+            6.1,
+            RIGHT - 6.0,
+            card_top - 10.5,
+            "Editable in Quoting Database",
+        );
+
+        let r1_top = card_top - head_h;
+        let r2_top = r1_top - cell_h;
+        let br_top = r2_top - cell_h;
+        c.set_stroke_rgb(0.886, 0.910, 0.941);
+        c.set_line_width(0.45);
+        draw_line(&mut c, LEFT, r2_top, RIGHT, r2_top);
+        draw_line(&mut c, LEFT, br_top, RIGHT, br_top);
+        draw_line(&mut c, LEFT + half_w, br_top, LEFT + half_w, r1_top);
+
+        let draw_calc_cell = |c: &mut Content,
+                              cx: f32,
+                              ctop: f32,
+                              title: &str,
+                              badge: &str,
+                              eq: &str,
+                              eval: &str,
+                              note: &str| {
+            let cw = half_w;
+            c.set_fill_rgb(0.06, 0.09, 0.16);
+            draw_text_left(c, b"F2", 6.8, cx + 6.0, ctop - 10.5, title);
+            c.set_fill_rgb(0.39, 0.45, 0.55);
+            draw_text_right(c, b"F2", 5.8, cx + cw - 6.0, ctop - 10.2, badge);
+            draw_filled_rect(c, cx + 6.0, ctop - 23.0, cw - 12.0, 10.0, (0.973, 0.980, 0.988));
+            c.set_fill_rgb(0.20, 0.25, 0.33);
+            draw_text_left(c, b"F1", 5.6, cx + 8.5, ctop - 19.8, &truncate_to_width(eq, 5.6, cw - 17.0));
+            c.set_fill_rgb(0.06, 0.09, 0.16);
+            draw_text_left(c, b"F2", 6.1, cx + 6.0, ctop - 31.8, &truncate_to_width(eval, 6.1, cw - 12.0));
+            c.set_fill_rgb(0.39, 0.45, 0.55);
+            draw_text_left(c, b"F1", 5.5, cx + 6.0, ctop - 40.5, &truncate_to_width(note, 5.5, cw - 12.0));
+        };
+
+        let n_ord = rep.order_part_count;
+        draw_calc_cell(
+            &mut c,
+            LEFT,
+            r1_top,
+            "1. Handling Power-Law Curve",
+            &format!("{:.1}% of Parts", rep.handling_share_of_parts_pct()),
+            "MAX(min, ROUND(coeff * MIN(cap, N)^exp, 1)) * N",
+            &format!(
+                "MAX({:.1}, ROUND({:.1} * {}^{:.3}, 1)) * {n_ord} = {} {cur}",
+                rep.config.handling_min_per_part,
+                rep.config.handling_coeff,
+                n_ord.min(rep.config.handling_cap_qty.max(1)),
+                rep.config.handling_exp,
+                format_money_1dp(rep.handling_cost)
+            ),
+            &format!(
+                "Cap: {} | Min: {:.1}/part ({}) | Shared in Build & Parts",
+                rep.config.handling_cap_qty,
+                rep.config.handling_min_per_part,
+                if rep.handling_floor_hit { "active" } else { "not hit" }
+            ),
+        );
+        draw_calc_cell(
+            &mut c,
+            LEFT + half_w,
+            r1_top,
+            "2. Build Time & Machine Printing",
+            &format!("{:.1}% XY", rep.footprint_ratio * 100.0),
+            "T = ROUND(Z / speed, 1) + setup | Print = T * rate",
+            &format!(
+                "ROUND({:.1}/{:.1},1)+{:.1} = {:.1}h x {:.0} = {} (Parts {})",
+                rep.outbox_mm[2],
+                rep.config.build_rate_mm_per_hr,
+                rep.config.setup_hrs,
+                rep.est_build_hours,
+                rep.config.machine_cost_per_hr,
+                format_money_1dp(rep.printing_build_cost),
+                format_money_1dp(rep.printing_parts_cost)
+            ),
+            &format!(
+                "Raw print: {:.2}h | Bed {:.0} cm2 | Outbox {:.0} cm2",
+                rep.t_build_raw_hrs,
+                (f64::from(rep.machine_size_mm[0]) * f64::from(rep.machine_size_mm[1])) / 100.0,
+                (rep.outbox_mm[0] * rep.outbox_mm[1]) / 100.0
+            ),
+        );
+        draw_calc_cell(
+            &mut c,
+            LEFT,
+            r2_top,
+            "3. Material & Powder Cake",
+            &format!("{:.0}% virgin", rep.material.recovery_rate * 100.0),
+            "((pillow + unsint)*bulk + V_s*sint) * virgin * price",
+            &format!(
+                "Build {:.3} kg -> {} | Parts {:.3} kg -> {} {cur}",
+                rep.platform_weight_kg,
+                format_money_1dp(rep.material_build_cost),
+                rep.parts_bbox_weight_kg,
+                format_money_1dp(rep.material_parts_cost)
+            ),
+            &format!(
+                "M_BB {:.2}L | P_BB {:.2}L | Pillow {:.1}mm | rho {:.2}/{:.2} | {:.1}/kg",
+                rep.cake_volume_cm3 / 1000.0,
+                rep.parts_bbox_volume_cm3 / 1000.0,
+                rep.config.pillow_z_mm,
+                rep.material.bulk_density_g_cm3,
+                rep.material.sintered_density_g_cm3,
+                rep.material.powder_price_per_kg
+            ),
+        );
+        let min_hit_any = rep.part_rows.iter().any(|r| r.allocation.min_floor_applied);
+        draw_calc_cell(
+            &mut c,
+            LEFT + half_w,
+            r2_top,
+            "4. Margins, Floors & Allocation",
+            rep.config.part_qty_decay.mode.label(),
+            "Unit = MAX(min_pc, (H+M+P) * margin * decay) + add-ons",
+            &format!(
+                "Build x{:.2} | Parts x{:.2} | PP x{pp_margin:.2} | Min {:.1} ({})",
+                rep.config.build_margin,
+                rep.config.part_margin,
+                rep.config.part_min_price,
+                if min_hit_any { "active" } else { "not hit" }
+            ),
+            "Alloc: H = 1/N equal | M = eff. powder wt | P = bbox vol",
+        );
+
+        // Reconciliation strip.
+        let br_bot = br_top - bridge_h;
+        draw_filled_rect(&mut c, LEFT + 0.5, br_bot, TABLE_W - 1.0, bridge_h, (0.973, 0.980, 0.988));
+        c.set_stroke_rgb(0.886, 0.910, 0.941);
+        draw_line(&mut c, LEFT, br_bot, RIGHT, br_bot);
+        let addon_note = if recon.min_order_shortfall_quoted > 1e-6 {
+            format!(" (incl. +{} min order)", format_money_1dp(recon.min_order_shortfall_quoted))
+        } else {
+            String::new()
+        };
+        let bridge_text = format!(
+            "P.1 -> P.2 RECONCILIATION:  P.1 Print {}  +  Decay {}  +  Min Floor {}  +  Add-ons {}{addon_note}  =  P.2 Total {} {cur}",
+            format_money_1dp(recon.page1_print_parts),
+            format_money_1dp(recon.qty_decay_delta),
+            format_money_1dp(recon.min_floor_delta),
+            format_money_1dp(recon.addons_quoted_total),
+            format_money_1dp(recon.page2_grand_total),
+        );
+        c.set_fill_rgb(0.06, 0.09, 0.16);
+        draw_text_left(
+            &mut c,
+            b"F2",
+            6.1,
+            LEFT + 6.0,
+            br_bot + 6.5,
+            &truncate_to_width(&bridge_text, 6.1, TABLE_W - 12.0),
+        );
+
+        // Supervisor Review Levers footnote.
+        c.set_fill_rgb(0.20, 0.25, 0.33);
+        let rev_line = "Supervisor Review Levers (unchanged since 2022): Hourly machine rate | Build speed | Setup time | Powder pillow | Virgin refresh | Powder price | Handling curve | Print & PP markups | Min order floors.";
+        draw_text_left(
+            &mut c,
+            b"F1",
+            5.6,
+            LEFT + 6.0,
+            card_bot + foot_h * 0.5 - 2.0,
+            &truncate_to_width(rev_line, 5.6, TABLE_W - 12.0),
         );
     }
 

@@ -532,6 +532,29 @@ impl QtyDecayConfig {
     }
 }
 
+/// Language & direction used for exported HTML quote sheets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QuoteLanguage {
+    #[default]
+    English,
+    Hebrew,
+}
+
+impl QuoteLanguage {
+    pub const ALL: [Self; 2] = [Self::English, Self::Hebrew];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::English => "EN (LTR)",
+            Self::Hebrew => "HE (RTL)",
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Editable quoting configuration & persisted branding settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -582,6 +605,17 @@ pub struct QuotingConfig {
     pub laser_base_fee: f64,
     /// Include the itemized parts & post-processing table in exported HTML/PDF quotes (default `true`).
     pub include_parts_table: bool,
+    /// Include internal direct costs, markups, and the compact 2022 calculation basis block
+    /// on Page 2 (HTML/PDF). Controlled by checkbox in the Quote modal & Quoting DB.
+    #[serde(default = "default_true")]
+    pub include_calculation_sheet: bool,
+    /// Optional markup multiplier applied to post-processing & inserts.
+    /// `None` keeps legacy behavior (inherits `part_margin`). Set `Some(1.0)` for no markup.
+    #[serde(default)]
+    pub post_process_margin: Option<f64>,
+    /// Output language/direction for exported HTML quote sheets (default English LTR).
+    #[serde(default)]
+    pub quote_language: QuoteLanguage,
     /// Editable SLS material catalog (replaces hardcoded `SLS_MATERIALS`).
     #[serde(default)]
     pub materials: Vec<MaterialEntry>,
@@ -633,6 +667,9 @@ impl Default for QuotingConfig {
             paint_area_rate: 0.25,
             laser_base_fee: 15.0,
             include_parts_table: true,
+            include_calculation_sheet: true,
+            post_process_margin: None,
+            quote_language: QuoteLanguage::English,
             materials: default_materials(),
             machines: default_machine_pricings(),
             inserts: default_insert_catalog(),
@@ -663,6 +700,19 @@ impl QuotingConfig {
         let mut cfg = Self::default();
         cfg.apply_machine_defaults(&job.machine);
         cfg
+    }
+
+    /// Effective markup multiplier applied to post-processing & inserts.
+    /// Returns `post_process_margin` when explicitly set, otherwise inherits `part_margin`.
+    pub fn effective_post_process_margin(&self) -> f64 {
+        match self.post_process_margin {
+            Some(m) if m.is_finite() => m.clamp(1.0, 20.0),
+            _ => if self.part_margin.is_finite() {
+                self.part_margin.clamp(1.0, 20.0)
+            } else {
+                1.3
+            },
+        }
     }
 
     /// Look up a material by `id` from `self.materials`, falling back to `PA2200` / first entry.
@@ -935,6 +985,12 @@ impl QuotingConfig {
             paint_area_rate: paint_area,
             laser_base_fee: laser_base,
             include_parts_table: self.include_parts_table,
+            include_calculation_sheet: self.include_calculation_sheet,
+            post_process_margin: self
+                .post_process_margin
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(1.0, 20.0)),
+            quote_language: self.quote_language,
             materials,
             machines,
             inserts,
@@ -1085,6 +1141,32 @@ pub struct QuoteOptions {
     pub manifold_by_part: HashMap<u32, bool>,
 }
 
+/// Per-part pre-markup cost allocation breakdown (single source of truth for Page 2 audit).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PartAllocationBreakdown {
+    pub handling_per_part: f64,
+    pub material_per_part: f64,
+    pub printing_per_part: f64,
+    pub pre_margin_base: f64,
+    pub qty_decay_mult: f64,
+    pub min_floor_applied: bool,
+    pub base_unit_price: f64,
+}
+
+/// Exact numeric bridge tying Page 1 `margin_parts_price` to Page 2 `parts_table_total()`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct QuoteReconciliation {
+    pub page1_print_parts: f64,
+    pub qty_decay_delta: f64,
+    pub min_floor_delta: f64,
+    pub base_print_total: f64,
+    pub addons_pre_markup_total: f64,
+    pub addons_quoted_total: f64,
+    pub min_order_shortfall_pre_markup: f64,
+    pub min_order_shortfall_quoted: f64,
+    pub page2_grand_total: f64,
+}
+
 /// Consolidated single-row-per-part entry for the Page 2 quoting table (PDF, HTML, and UI).
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotePartRow {
@@ -1117,6 +1199,8 @@ pub struct QuotePartRow {
     pub line_total: f64,
     /// Total threaded insert count across `qty` copies of this part.
     pub total_inserts: u32,
+    /// Exact pre-markup cost shares (`Handling`, `Material`, `Printing`), decay, and floor flag.
+    pub allocation: PartAllocationBreakdown,
 }
 
 /// Aggregated post-processing / hardware add-on total across all included parts.
@@ -1128,10 +1212,14 @@ pub struct PostProcessBreakdownRow {
     pub part_qty: usize,
     /// Total number of inserts across all included parts for insert rows (`None` for non-insert processes).
     pub insert_qty: Option<u32>,
-    /// Total pre-margin cost across all included parts.
+    /// Total pre-markup cost across all included parts (incl. any batch `min_order_price` shortfall).
     pub cost: f64,
-    /// Total quoted price (`cost * part_margin`) across all included parts.
+    /// Total price after applying `QuotingConfig::effective_post_process_margin()`.
     pub quoted_price: f64,
+    /// Concise human-readable active rule description (pre-markup).
+    pub rule_summary: String,
+    /// Pre-markup shortfall added to satisfy a batch `min_order_price`, if triggered (`0.0` otherwise).
+    pub shortfall_pre_markup: f64,
 }
 
 /// Complete SLS build report and Pentaho-compatible quotation generated from a `BuildJob`.
@@ -1179,14 +1267,34 @@ pub struct BuildReport {
     pub sintered_mass_g: f64,
     /// Total powder weight on the platform (`PLATFORM_WEIGHT`, kg) including pillow & cake.
     pub platform_weight_kg: f64,
+    /// Parts bounding-box powder weight (`P_BB`, kg) used for the Parts material basis.
+    pub parts_bbox_weight_kg: f64,
+    /// Bottom powder pillow volume in liters.
+    pub pillow_liters: f64,
+    /// Unsintered bed cake volume in liters (`M_BB - V_PARTS`).
+    pub unsintered_bed_liters: f64,
+    /// Unsintered parts-bbox volume in liters (`P_BB - V_PARTS`).
+    pub unsintered_pbb_liters: f64,
     /// Platform packing density (`V_PARTS / M_BB × 100`, %).
     pub platform_density_pct: f64,
     /// Parts bounding-box density (`V_PARTS / P_BB × 100`, %).
     pub part_bbox_density_pct: f64,
     /// XY footprint utilization `(outbox_x × outbox_y) / (bed_x × bed_y)` clamped to `[0, 1]`.
     pub footprint_ratio: f64,
+    /// Unrounded vertical print time (`outbox_z / build_rate_mm_per_hr`) in hours.
+    pub t_build_raw_hrs: f64,
+    /// Rounded vertical print time before adding `setup_hrs`.
+    pub t_build_rounded_hrs: f64,
     /// Estimated build time (`T_BUILD + setup_hrs`) in hours.
     pub est_build_hours: f64,
+    /// Unrounded per-part handling value from the power-law curve.
+    pub handling_per_part_raw: f64,
+    /// Effective per-part handling value after rounding and `handling_min_per_part` floor.
+    pub handling_per_part_effective: f64,
+    /// `true` when `handling_min_per_part` clamped the power-law curve upward.
+    pub handling_floor_hit: bool,
+    /// Sum of pre-markup batch `min_order_price` shortfalls added across post-processes.
+    pub min_order_shortfall_pre_markup: f64,
     /// Power-law handling cost (`FIXED_PRICE_FOR_PARTS`), shared across Build & Parts.
     pub handling_cost: f64,
     /// Full-build printing cost `(T_BUILD + setup_hrs) × machine_cost_per_hr`.
@@ -1538,6 +1646,8 @@ impl BuildReport {
             inserts_total_cost += ins_cost_per_part * qf;
         }
         // Enforce batch-level minimum order price for every enabled post-process that sets one.
+        let mut pp_shortfalls: HashMap<String, f64> = HashMap::new();
+        let mut min_order_shortfall_pre_markup = 0.0_f64;
         for pp in &config.post_processes {
             if !pp.enabled || pp.min_order_price <= 0.0 {
                 continue;
@@ -1559,7 +1669,10 @@ impl BuildReport {
                 }
             }
             if batch_qty > 0 && batch_total < pp.min_order_price {
-                let shortfall_per_part = (pp.min_order_price - batch_total) / (batch_qty as f64);
+                let shortfall_total = pp.min_order_price - batch_total;
+                let shortfall_per_part = shortfall_total / (batch_qty as f64);
+                *pp_shortfalls.entry(pp.id.clone()).or_insert(0.0) += shortfall_total;
+                min_order_shortfall_pre_markup += shortfall_total;
                 for g in &mut part_groups {
                     if post_process_enabled_on_part(&pp.id, &g.quoting) {
                         if let Some(item) = g.addon_items.iter_mut().find(|(lbl, _, is_ins)| {
@@ -1708,6 +1821,7 @@ impl BuildReport {
             }
         };
 
+        let pp_margin = config.effective_post_process_margin();
         let addons_total_cost = finishing_total_cost + inserts_total_cost;
         let total_build_cost = handling_cost + printing_build_cost + material_build_cost;
         let total_parts_cost = handling_cost + printing_parts_cost + material_parts_cost;
@@ -1727,19 +1841,19 @@ impl BuildReport {
             .iter()
             .map(|g| (g.qty, g.size_mm, g.volume_cm3))
             .collect();
-        let group_base_costs = allocate_part_base_unit_costs_entry(
+        let group_allocs = allocate_part_cost_components_entry(
             &group_metrics,
             handling_cost,
             material_parts_cost,
             printing_parts_cost,
             &material,
+            &config,
         );
         for (row, &g_idx) in included_parts.iter_mut().zip(&included_part_group_indices) {
-            let base_cost = group_base_costs.get(g_idx).copied().unwrap_or(0.0);
-            let qty = part_groups.get(g_idx).map_or(1, |g| g.qty);
-            let decay_mult = config.part_qty_decay.multiplier_for_qty(qty);
-            let base_unit = ((base_cost * config.part_margin) * decay_mult).max(config.part_min_price);
-            row.unit_price = base_unit + row.addons_cost * config.part_margin;
+            let base_unit = group_allocs
+                .get(g_idx)
+                .map_or(0.0, |a| a.base_unit_price);
+            row.unit_price = base_unit + row.addons_cost * pp_margin;
         }
 
         // Consolidate quote lines per part prototype; always itemize each post-process / insert
@@ -1750,9 +1864,8 @@ impl BuildReport {
         let mut pp_index: HashMap<String, usize> = HashMap::new();
         for (g_idx, group) in part_groups.into_iter().enumerate() {
             let qty_f = group.qty as f64;
-            let base_cost = group_base_costs.get(g_idx).copied().unwrap_or(0.0);
-            let decay_mult = config.part_qty_decay.multiplier_for_qty(group.qty);
-            let base_unit = ((base_cost * config.part_margin) * decay_mult).max(config.part_min_price);
+            let allocation = group_allocs.get(g_idx).copied().unwrap_or_default();
+            let base_unit = allocation.base_unit_price;
             let notes = group.quoting.shop_notes.trim().to_owned();
             if group.addon_items.is_empty() {
                 let finish_summary = group.sinterbox_enclosed_badge.unwrap_or_default();
@@ -1774,6 +1887,7 @@ impl BuildReport {
                     unit_price: base_unit,
                     line_total: base_unit * qty_f,
                     total_inserts: 0,
+                    allocation,
                 });
                 quote_lines.push(QuoteLineItem {
                     part_id: group.part_id,
@@ -1810,7 +1924,7 @@ impl BuildReport {
                 let mut part_total_inserts = 0u32;
                 let mut finish_parts: Vec<String> = Vec::with_capacity(group.addon_items.len() + 1);
                 for (label, cost, is_insert) in group.addon_items {
-                    let addon_unit = cost * config.part_margin;
+                    let addon_unit = cost * pp_margin;
                     addons_unit_sum += addon_unit;
                     let (summary_label, line_insert_qty) = if is_insert {
                         match label.split_once("x ") {
@@ -1848,18 +1962,28 @@ impl BuildReport {
                                 );
                             }
                             row.cost += cost * qty_f;
-                            row.quoted_price = row.cost * config.part_margin;
+                            row.quoted_price = row.cost * pp_margin;
                         }
                     } else {
                         let idx = post_process_breakdown.len();
                         pp_index.insert(summary_label.clone(), idx);
                         let total_cost = cost * qty_f;
+                        let (rule_summary, shortfall_pre_markup) =
+                            describe_breakdown_rule(
+                                &summary_label,
+                                is_insert,
+                                &group.quoting,
+                                &config,
+                                &pp_shortfalls,
+                            );
                         post_process_breakdown.push(PostProcessBreakdownRow {
                             label: summary_label,
                             part_qty: group.qty,
                             insert_qty: line_insert_qty,
                             cost: total_cost,
-                            quoted_price: total_cost * config.part_margin,
+                            quoted_price: total_cost * pp_margin,
+                            rule_summary,
+                            shortfall_pre_markup,
                         });
                     }
                     quote_lines.push(QuoteLineItem {
@@ -1900,6 +2024,7 @@ impl BuildReport {
                     unit_price: finished_unit,
                     line_total: finished_unit * qty_f,
                     total_inserts: part_total_inserts,
+                    allocation,
                 });
                 quote_lines.push(QuoteLineItem {
                     part_id: group.part_id,
@@ -1930,6 +2055,26 @@ impl BuildReport {
             outbox_mm[2] + config.pillow_z_mm
         };
 
+        let handling_capped_n = order_part_count.min(config.handling_cap_qty.max(1)) as f64;
+        let handling_per_part_raw = if order_part_count == 0 {
+            0.0
+        } else {
+            config.handling_coeff * handling_capped_n.powf(config.handling_exp)
+        };
+        let handling_rounded = (handling_per_part_raw * 10.0).round() / 10.0;
+        let handling_per_part_effective = if order_part_count == 0 {
+            0.0
+        } else {
+            handling_rounded.max(config.handling_min_per_part)
+        };
+        let handling_floor_hit = order_part_count > 0 && handling_rounded < config.handling_min_per_part;
+        let t_build_raw_hrs = if outbox_mm[2] > 0.0 {
+            outbox_mm[2] / config.build_rate_mm_per_hr.max(0.5)
+        } else {
+            0.0
+        };
+        let t_build_rounded_hrs = (t_build_raw_hrs * 10.0).round() / 10.0;
+
         Self {
             created_at: current_timestamp_string(),
             metadata: job.metadata.clone(),
@@ -1959,10 +2104,20 @@ impl BuildReport {
             parts_bbox_volume_cm3: bed_pricing.parts_bbox_volume_cm3,
             sintered_mass_g: total_part_volume_cm3 * material.sintered_density_g_cm3,
             platform_weight_kg: bed_pricing.platform_weight_kg,
+            parts_bbox_weight_kg: bed_pricing.parts_bbox_weight_kg,
+            pillow_liters: bed_pricing.pillow_liters,
+            unsintered_bed_liters: bed_pricing.unsintered_bed_liters,
+            unsintered_pbb_liters: bed_pricing.unsintered_pbb_liters,
             platform_density_pct: bed_pricing.platform_density_pct,
             part_bbox_density_pct: bed_pricing.part_bbox_density_pct,
             footprint_ratio: bed_pricing.footprint_ratio,
+            t_build_raw_hrs,
+            t_build_rounded_hrs,
             est_build_hours: bed_pricing.est_build_hours,
+            handling_per_part_raw,
+            handling_per_part_effective,
+            handling_floor_hit,
+            min_order_shortfall_pre_markup,
             handling_cost,
             printing_build_cost,
             printing_parts_cost,
@@ -2078,9 +2233,74 @@ impl BuildReport {
         }
     }
 
-    /// Render a single-page A4 print-optimized HTML quote sheet modeled after `sample.pdf`.
+    /// Share of `total_parts_cost` attributable to the handling curve (`0..=100`).
+    pub fn handling_share_of_parts_pct(&self) -> f64 {
+        if self.total_parts_cost > 1e-9 {
+            (self.handling_cost / self.total_parts_cost) * 100.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Build the exact numeric reconciliation bridge between Page 1 `margin_parts_price`
+    /// and Page 2 `parts_table_total()`.
+    pub fn reconciliation(&self) -> QuoteReconciliation {
+        let pp_margin = self.config.effective_post_process_margin();
+        let mut qty_decay_delta = 0.0_f64;
+        let mut min_floor_delta = 0.0_f64;
+        let mut base_print_total = 0.0_f64;
+        for row in &self.part_rows {
+            let qf = row.qty as f64;
+            let pre_decay = row.allocation.pre_margin_base * self.config.part_margin;
+            let after_decay = pre_decay * row.allocation.qty_decay_mult;
+            qty_decay_delta += (after_decay - pre_decay) * qf;
+            if row.allocation.base_unit_price > after_decay + 1e-9 {
+                min_floor_delta += (row.allocation.base_unit_price - after_decay) * qf;
+            }
+            base_print_total += row.base_unit_price * qf;
+        }
+        let addons_pre_markup_total = self.addons_total_cost;
+        let addons_quoted_total = addons_pre_markup_total * pp_margin;
+        let min_order_shortfall_pre_markup = self.min_order_shortfall_pre_markup;
+        let min_order_shortfall_quoted = min_order_shortfall_pre_markup * pp_margin;
+        QuoteReconciliation {
+            page1_print_parts: self.margin_parts_price,
+            qty_decay_delta,
+            min_floor_delta,
+            base_print_total,
+            addons_pre_markup_total,
+            addons_quoted_total,
+            min_order_shortfall_pre_markup,
+            min_order_shortfall_quoted,
+            page2_grand_total: self.parts_table_total(),
+        }
+    }
+
+    /// Render a print-optimized 2-page A4 HTML quote sheet (English LTR or Hebrew RTL).
+    /// Page 1 fits strictly on one A4 sheet; Page 2 flows to Page 3+ only when parts overflow.
     pub fn to_html(&self) -> String {
+        let is_he = self.config.quote_language == QuoteLanguage::Hebrew;
+        let show_internal = self.config.include_calculation_sheet;
+        let lang_attr = if is_he { "he" } else { "en" };
+        let dir_attr = if is_he { "rtl" } else { "ltr" };
         let cur = escape_xml(&self.config.currency_code);
+        let cur_disp = if is_he && self.config.currency_code.eq_ignore_ascii_case("ILS") {
+            "₪".to_owned()
+        } else {
+            cur.clone()
+        };
+        let pp_margin = self.config.effective_post_process_margin();
+        let recon = self.reconciliation();
+        let unique_count = self.part_rows.len();
+        let total_parts = self.order_part_count;
+        let scope_pill = html_scope_pill(self, is_he);
+        let unit_mm = if is_he { "מ״מ" } else { "mm" };
+        let unit_kg = if is_he { "ק״ג" } else { "kg" };
+        let unit_hr = if is_he { "שע׳" } else { "h" };
+        let unit_cm3 = if is_he { "סמ״ק" } else { "cm³" };
+        let unit_cm2 = if is_he { "סמ״ר" } else { "cm²" };
+
+        let l = QuoteLabels::for_lang(is_he);
         let header_brand = match &self.logo_png {
             Some(bytes) if !bytes.is_empty() => {
                 let b64 = encode_base64(bytes);
@@ -2089,49 +2309,59 @@ impl BuildReport {
                     escape_xml(&self.config.company_name)
                 )
             }
-            _ => format!(
-                "<div class=\"brand-text\">{}</div>",
-                escape_xml(&self.config.company_name)
-            ),
+            _ => {
+                let mark: String = self
+                    .config
+                    .company_name
+                    .split_whitespace()
+                    .filter_map(|w| w.chars().next())
+                    .take(2)
+                    .collect();
+                let mark = if mark.is_empty() { "NC".to_owned() } else { mark.to_uppercase() };
+                format!(
+                    "<div class=\"brand-mark\" aria-hidden=\"true\">{}</div>\
+                     <div><div class=\"brand-name\"><span class=\"ltr-inline\">{}</span></div>\
+                     <div class=\"brand-sub\">{}</div></div>",
+                    escape_xml(&mark),
+                    escape_xml(&self.config.company_name),
+                    l.brand_sub,
+                )
+            }
         };
 
-        let views_html = if self.views.has_any() {
-            let iso_tag = img_or_placeholder(&self.views.iso_png, "Isometric View", "view-iso");
-            let front_tag = img_or_placeholder(&self.views.front_png, "Front View", "view-ortho");
-            let top_tag = img_or_placeholder(&self.views.top_png, "Top View", "view-ortho");
-            let side_tag = img_or_placeholder(&self.views.side_png, "Side View", "view-ortho");
+        let baseline_pill_html = if show_internal {
+            format!("<span class=\"pill pill-baseline internal-only\">{}</span>", l.baseline_pill)
+        } else {
+            String::new()
+        };
+        let toolbar_toggle_html = if show_internal {
             format!(
-                "<section class=\"views-grid\">\
-                   <div class=\"views-left\">{iso_tag}</div>\
-                   <div class=\"views-right\">{front_tag}{top_tag}{side_tag}</div>\
-                 </section>"
+                "<label><input type=\"checkbox\" checked onchange=\"document.body.classList.toggle('hide-internal', !this.checked)\"> {}</label>",
+                l.toggle_calc
             )
         } else {
             String::new()
         };
 
         let mut meta_items = Vec::new();
-        if !self.metadata.quote_number.trim().is_empty() {
+        if !self.metadata.customer.trim().is_empty() {
             meta_items.push(format!(
-                "<span><strong>Quote #:</strong> {}</span>",
-                escape_xml(self.metadata.quote_number.trim())
+                "<span><strong>{}:</strong> {}</span>",
+                l.customer,
+                escape_xml(self.metadata.customer.trim())
             ));
         }
         if !self.metadata.bed_name.trim().is_empty() {
             meta_items.push(format!(
-                "<span><strong>Bed:</strong> {}</span>",
+                "<span><strong>{}:</strong> <span class=\"ltr\">{}</span></span>",
+                l.bed,
                 escape_xml(self.metadata.bed_name.trim())
-            ));
-        }
-        if !self.metadata.customer.trim().is_empty() {
-            meta_items.push(format!(
-                "<span><strong>Customer:</strong> {}</span>",
-                escape_xml(self.metadata.customer.trim())
             ));
         }
         if !self.metadata.prepared_by.trim().is_empty() {
             meta_items.push(format!(
-                "<span><strong>Prepared By:</strong> {}</span>",
+                "<span><strong>{}:</strong> {}</span>",
+                l.prepared_by,
                 escape_xml(self.metadata.prepared_by.trim())
             ));
         }
@@ -2142,14 +2372,132 @@ impl BuildReport {
                 String::new()
             } else {
                 format!(
-                    "<div class=\"job-notes\"><strong>Notes:</strong> {}</div>",
+                    "<span class=\"meta-note\"><strong>{}:</strong> {}</span>",
+                    l.notes,
                     escape_xml(self.metadata.notes.trim())
                 )
             };
             format!(
-                "<div class=\"job-meta-bar\"><div class=\"job-meta-items\">{}</div>{notes_html}</div>",
+                "<section class=\"meta-bar\" aria-label=\"{}\">{}{notes_html}</section>",
+                l.meta_aria,
                 meta_items.join("")
             )
+        };
+
+        let quote_num_html = if self.metadata.quote_number.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<span class=\"doc-tag\"><span class=\"ltr\">{}</span></span>",
+                escape_xml(self.metadata.quote_number.trim())
+            )
+        };
+
+        let display_hours = if self.is_multi_bed_order() {
+            self.order_est_build_hours
+        } else {
+            self.est_build_hours
+        };
+        let time_sub = if self.is_multi_bed_order() {
+            format!(
+                "{} {} &middot; {} {}",
+                format_money_1dp(self.est_build_hours),
+                if is_he { "שע׳ למגש" } else { "h/bed" },
+                self.total_builds,
+                if is_he { "הדפסות" } else { "builds" },
+            )
+        } else if is_he {
+            format!(
+                "גובה <span class=\"ltr\">{:.1}</span> מ״מ + <span class=\"ltr\">{:.1}</span> שע׳ הכנה",
+                self.outbox_mm[2], self.config.setup_hrs
+            )
+        } else {
+            format!(
+                "{:.1} mm @ {:.0} mm/h + {:.1} h setup",
+                self.outbox_mm[2], self.config.build_rate_mm_per_hr, self.config.setup_hrs
+            )
+        };
+        let order_scope_row_html = if self.is_multi_bed_order() {
+            format!(
+                "          <tr><td class=\"lbl\">{}</td><td class=\"val\">{}</td></tr>\n",
+                l.order_scope,
+                escape_xml(&self.order_scope_summary())
+            )
+        } else {
+            String::new()
+        };
+
+        let internal_cost_rows_html = if show_internal {
+            format!(
+                "            <tr class=\"row-sub internal-only\"><td class=\"lbl\">{}</td><td class=\"num col-build\"><span class=\"ltr\">{}</span></td><td class=\"num\"><span class=\"ltr\">{}</span></td></tr>\n\
+                 <tr class=\"row-mult internal-only\"><td class=\"lbl\">{}</td><td class=\"num col-build\"><span class=\"ltr\">&times;{:.2}</span></td><td class=\"num\"><span class=\"ltr\">&times;{:.2}</span></td></tr>\n",
+                l.direct_cost_lbl,
+                format_money_1dp(self.total_build_cost),
+                format_money_1dp(self.total_parts_cost),
+                l.markup_lbl,
+                self.config.build_margin,
+                self.config.part_margin,
+            )
+        } else {
+            String::new()
+        };
+
+        let views_html = if self.views.has_any() {
+            let iso_dim = format!(
+                "{} <span class=\"ltr\">{:.1}</span> {unit_mm}",
+                l.height_lbl, self.outbox_mm[2]
+            );
+            let front_dim = format!(
+                "<span class=\"ltr\">{:.1} &times; {:.1}</span> {unit_mm}",
+                self.outbox_mm[0], self.outbox_mm[2]
+            );
+            let top_dim = format!(
+                "{} <span class=\"ltr\">{:.1}%</span>",
+                l.util_short,
+                self.footprint_ratio * 100.0
+            );
+            let side_dim = format!(
+                "<span class=\"ltr\">{:.1} &times; {:.1}</span> {unit_mm}",
+                self.outbox_mm[1], self.outbox_mm[2]
+            );
+            let fig = |png: &[u8], cap: &str, dim: &str| {
+                let inner = if png.is_empty() {
+                    String::new()
+                } else {
+                    let b64 = encode_base64(png);
+                    format!(
+                        "<img src=\"data:image/png;base64,{b64}\" alt=\"{}\">",
+                        escape_xml(cap)
+                    )
+                };
+                format!(
+                    "<figure class=\"view-box\"><div class=\"view-canvas\">{inner}</div>\
+                     <figcaption><span>{cap}</span><span class=\"dim\">{dim}</span></figcaption></figure>"
+                )
+            };
+            format!(
+                "<section class=\"views-section\" aria-label=\"{}\">\
+                   <div class=\"views-section-head\">\
+                     <span>{}</span>\
+                     <span class=\"hint\">{} <span class=\"ltr\">{}</span> ({}: <span class=\"ltr\">20</span> {unit_mm})</span>\
+                   </div>\
+                   <div class=\"views-grid\">\
+                     {}\
+                     <div class=\"views-right\">{}{}{}</div>\
+                   </div>\
+                 </section>",
+                l.views_title,
+                l.views_title,
+                l.views_hint_prefix,
+                escape_xml(&self.machine_name),
+                l.grid_lbl,
+                fig(&self.views.iso_png, l.view_iso, &iso_dim),
+                fig(&self.views.front_png, l.view_front, &front_dim),
+                fig(&self.views.top_png, l.view_top, &top_dim),
+                fig(&self.views.side_png, l.view_side, &side_dim),
+            )
+        } else {
+            String::new()
         };
 
         let mut parts_rows = String::new();
@@ -2169,10 +2517,19 @@ impl BuildReport {
             } else {
                 " <span class=\"mesh-err\">[Mesh Err]</span>".to_owned()
             };
-            let finish_html = if row.finish_summary.is_empty() {
-                "<span class=\"muted\">-</span>".to_owned()
+            let finish_html = if row.finish_summary.trim().is_empty() {
+                "<span class=\"muted\">&mdash;</span>".to_owned()
             } else {
-                escape_xml(&row.finish_summary)
+                let chips: Vec<String> = row
+                    .finish_summary
+                    .split(", ")
+                    .map(|chip| {
+                        let is_manual = chip.starts_with("Paint:");
+                        let cls = if is_manual { "ftag ftag-manual" } else { "ftag" };
+                        format!("<span class=\"{cls}\">{}</span>", escape_xml(chip))
+                    })
+                    .collect();
+                format!("<div class=\"finish-tags\">{}</div>", chips.join(""))
             };
             let notes_html = if row.notes.trim().is_empty() {
                 "<div class=\"note-box\"></div>".to_owned()
@@ -2184,20 +2541,49 @@ impl BuildReport {
             };
             let qty_cell = if self.is_multi_bed_order() && row.qty != row.on_bed_qty {
                 format!(
-                    "{}<div class=\"part-sub\">{}/bed</div>",
-                    row.qty, row.on_bed_qty
+                    "<span class=\"qty-main\">{}</span><div class=\"part-sub\">{}/{}</div>",
+                    row.qty,
+                    row.on_bed_qty,
+                    if is_he { "מגש" } else { "bed" }
                 )
             } else {
-                format!("{}", row.qty)
+                format!("<span class=\"qty-main\">{}</span>", row.qty)
+            };
+            let split_sub = if row.addons_unit_price > 1e-6 {
+                format!(
+                    "<div class=\"unit-split\"><span class=\"ltr\">{} + {}</span></div>",
+                    format_money_1dp(row.base_unit_price),
+                    format_money_1dp(row.addons_unit_price)
+                )
+            } else {
+                String::new()
+            };
+            let hmp_sub = if show_internal {
+                let floor_tag = if row.allocation.min_floor_applied {
+                    if is_he { " &middot; מינ׳" } else { " &middot; min" }
+                } else {
+                    ""
+                };
+                format!(
+                    "<div class=\"unit-hmp\">{} <span class=\"ltr\">{}</span> &middot; {} <span class=\"ltr\">{}</span> &middot; {} <span class=\"ltr\">{}</span>{floor_tag}</div>",
+                    l.short_handling,
+                    format_money_1dp(row.allocation.handling_per_part),
+                    l.short_material,
+                    format_money_1dp(row.allocation.material_per_part),
+                    l.short_printing,
+                    format_money_1dp(row.allocation.printing_per_part),
+                )
+            } else {
+                String::new()
             };
             let _ = writeln!(
                 parts_rows,
                 "<tr>\
-                   <td class=\"num qty-cell\">{qty_cell}</td>\
-                   <td class=\"part-cell\"><div class=\"part-cell-inner\">{thumb_html}<div class=\"part-info\"><div class=\"part-name\">{}</div><div class=\"part-sub\">{:.1} &times; {:.1} &times; {:.1} mm &middot; {:.1} cm&sup3;{mesh_badge}</div></div></div></td>\
-                   <td class=\"finish-cell\">{finish_html}</td>\
-                   <td class=\"num\">{}</td>\
-                   <td class=\"num\"><strong>{}</strong></td>\
+                   <td class=\"num\">{qty_cell}</td>\
+                   <td><div class=\"part-inner\">{thumb_html}<div class=\"part-info\"><div class=\"part-name\">{}</div><div class=\"part-sub\"><span class=\"ltr\">{:.1}&times;{:.1}&times;{:.1}</span> {unit_mm} &middot; <span class=\"ltr\">{:.1}</span> {unit_cm3} &middot; <span class=\"ltr\">{:.0}</span> {unit_cm2}{mesh_badge}</div></div></div></td>\
+                   <td>{finish_html}</td>\
+                   <td class=\"num\"><div class=\"unit-main\"><span class=\"ltr\">{}</span></div>{split_sub}{hmp_sub}</td>\
+                   <td class=\"num\"><span class=\"line-tot\"><span class=\"ltr\">{}</span></span></td>\
                    <td class=\"notes-cell\">{notes_html}</td>\
                  </tr>",
                 escape_xml(&row.name),
@@ -2205,25 +2591,12 @@ impl BuildReport {
                 row.size_mm[1],
                 row.size_mm[2],
                 row.volume_cm3,
+                row.area_cm2,
                 format_money_1dp(row.unit_price),
                 format_money_1dp(row.line_total),
             );
         }
-        let procurement_html = if self.insert_procurement.is_empty() {
-            String::new()
-        } else {
-            let items: Vec<String> = self
-                .insert_procurement
-                .iter()
-                .map(|(thread, qty)| format!("<strong>{qty}&times; {}</strong>", escape_xml(thread)))
-                .collect();
-            format!(
-                "<p style=\"font-size:9pt;margin:8px 0;\">Hardware Procurement (<strong>{} total inserts</strong>): {}</p>",
-                self.total_inserts,
-                items.join(" &nbsp;|&nbsp; ")
-            )
-        };
-        let parts_table_total = self.parts_table_total();
+
         let pp_breakdown_html = if self.post_process_breakdown.is_empty() {
             String::new()
         } else {
@@ -2240,256 +2613,727 @@ impl BuildReport {
                 let ins_cell = row
                     .insert_qty
                     .map(|q| q.to_string())
-                    .unwrap_or_else(|| "-".to_owned());
+                    .unwrap_or_else(|| "&mdash;".to_owned());
+                let warn_cls = if row.shortfall_pre_markup > 1e-6 {
+                    " class=\"row-warn\""
+                } else {
+                    ""
+                };
+                let cost_td = if show_internal {
+                    format!(
+                        "<td class=\"num internal-only\"><span class=\"ltr\">{}</span></td>",
+                        format_money_1dp(row.cost)
+                    )
+                } else {
+                    String::new()
+                };
                 let _ = writeln!(
                     pp_rows,
-                    "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                    "<tr{warn_cls}><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{ins_cell}</td>\
+                     <td class=\"rule\">{}</td>{cost_td}\
+                     <td class=\"num\"><span class=\"ltr\">{}</span></td></tr>",
                     escape_xml(&row.label),
                     row.part_qty,
-                    ins_cell,
-                    format_money_1dp(row.cost),
+                    escape_xml(&row.rule_summary),
                     format_money_1dp(row.quoted_price),
                 );
             }
             let pp_inserts_footer = if pp_inserts_sum > 0 {
-                pp_inserts_sum.to_string()
+                if is_he {
+                    format!("{pp_inserts_sum} אינסרטים")
+                } else {
+                    format!("{pp_inserts_sum} inserts")
+                }
             } else {
-                "-".to_owned()
+                "&mdash;".to_owned()
+            };
+            let pp_markup_note = if show_internal {
+                if is_he {
+                    format!(
+                        "מקדם <span class=\"ltr\">&times;{pp_margin:.2}</span> (מוגדר במאגר התמחור; חל גם על מינימום ואינסרטים)"
+                    )
+                } else {
+                    format!(
+                        "Price = Cost &times; {pp_margin:.2} (configured in Quoting DB; applies to min order &amp; inserts)"
+                    )
+                }
+            } else if is_he {
+                "מחיר סופי (כלול בסיכום מעל)".to_owned()
+            } else {
+                "Final price (included in totals above)".to_owned()
+            };
+            let cost_th = if show_internal {
+                format!(
+                    "<th scope=\"col\" class=\"num internal-only\" style=\"width:13%\">{}</th>",
+                    l.pp_col_cost
+                )
+            } else {
+                String::new()
+            };
+            let cost_tfoot = if show_internal {
+                format!(
+                    "<td class=\"num internal-only\"><span class=\"ltr\">{}</span></td>",
+                    format_money_1dp(pp_cost_sum)
+                )
+            } else {
+                String::new()
+            };
+            let price_header = if show_internal {
+                format!("{} (<span class=\"ltr\">&times;{pp_margin:.2}</span>)", l.pp_col_price)
+            } else {
+                l.pp_col_price.to_owned()
             };
             format!(
-                "<div class=\"pp-breakdown\">\n\
-                   <h3>Post-Processing Price Breakdown</h3>\n\
-                   <table class=\"parts-tbl pp-tbl\">\n\
-                     <thead><tr><th>Post-Process</th><th class=\"num\">Parts</th><th class=\"num\">Inserts</th><th class=\"num\">Base Cost ({cur})</th><th class=\"num\">Quoted Price ({cur})</th></tr></thead>\n\
-                     <tbody>{pp_rows}</tbody>\n\
-                     <tfoot><tr><td colspan=\"2\">Total Post-Processing</td><td class=\"num\">{pp_inserts_footer}</td><td class=\"num\">{}</td><td class=\"num\">{} {cur}</td></tr></tfoot>\n\
-                   </table>\n\
-                 </div>",
-                format_money_1dp(pp_cost_sum),
+                "<table class=\"pp-tbl\">\n\
+                   <caption>{} ({cur_disp} &middot; {})</caption>\n\
+                   <thead><tr>\
+                     <th scope=\"col\" style=\"width:22%\">{}</th>\
+                     <th scope=\"col\" class=\"num\" style=\"width:7%\">{}</th>\
+                     <th scope=\"col\" class=\"num\" style=\"width:10%\">{}</th>\
+                     <th scope=\"col\" style=\"width:35%\">{}</th>{cost_th}\
+                     <th scope=\"col\" class=\"num\" style=\"width:13%\">{price_header}</th>\
+                   </tr></thead>\n\
+                   <tbody>{pp_rows}</tbody>\n\
+                   <tfoot><tr>\
+                     <td colspan=\"2\">{}</td>\
+                     <td class=\"num\">{pp_inserts_footer}</td>\
+                     <td class=\"rule\">{pp_markup_note}</td>{cost_tfoot}\
+                     <td class=\"num\"><span class=\"ltr\">{}</span> {cur_disp}</td>\
+                   </tr></tfoot>\n\
+                 </table>",
+                l.pp_title,
+                l.pp_included_note,
+                l.pp_col_process,
+                l.pp_col_parts,
+                l.pp_col_total_qty,
+                l.pp_col_rule,
+                l.pp_total_row,
                 format_money_1dp(pp_quoted_sum),
             )
         };
-        let parts_appendix_html = if !self.config.include_parts_table || self.part_rows.is_empty() {
-            String::new()
-        } else {
-            let n_order = self.order_part_count;
-            let heading = if self.is_multi_bed_order() {
+
+        let calc_card_html = if show_internal {
+            let handling_share_pct = self.handling_share_of_parts_pct();
+            let handling_badge = if handling_share_pct >= 40.0 {
                 format!(
-                    "Order Parts &amp; Post-Processing ({})",
-                    escape_xml(&self.order_scope_summary())
+                    "<span class=\"tag tag-alert\">{:.1}% {}</span>",
+                    handling_share_pct, l.of_parts_cost
                 )
             } else {
                 format!(
-                    "Included Parts &amp; Post-Processing ({} inside machine, {} excluded out-of-bounds)",
-                    self.included_parts.len(),
-                    self.excluded_oob_count
+                    "<span class=\"tag\">{:.1}% {}</span>",
+                    handling_share_pct, l.of_parts_cost
                 )
             };
-            let total_str = format_money_1dp(parts_table_total);
-            let inserts_footer = if self.total_inserts > 0 {
-                format!("{} total inserts", self.total_inserts)
+            let handling_floor_note = if self.handling_floor_hit {
+                l.floor_active
+            } else {
+                l.floor_not_hit
+            };
+            let decay_badge = match self.config.part_qty_decay.mode {
+                QtyDecayMode::None => l.decay_off.to_owned(),
+                other => other.label().to_owned(),
+            };
+            let min_hit_any = self.part_rows.iter().any(|r| r.allocation.min_floor_applied);
+            let min_part_note = if min_hit_any {
+                l.floor_active
+            } else {
+                l.floor_not_hit
+            };
+            let (addons_chip_cls, addons_chip_note) = if recon.min_order_shortfall_quoted > 1e-6 {
+                let note = if is_he {
+                    format!(
+                        " (כולל <span class=\"ltr\">+{}</span> השלמה למינ׳)",
+                        format_money_1dp(recon.min_order_shortfall_quoted)
+                    )
+                } else {
+                    format!(
+                        " (incl. +{} min order)",
+                        format_money_1dp(recon.min_order_shortfall_quoted)
+                    )
+                };
+                ("b-chip b-warn", note)
+            } else {
+                ("b-chip", String::new())
+            };
+            let mult_note = if self.is_multi_bed_order() {
+                format!(
+                    " &middot; {}: <span class=\"ltr\">{:.2}</span> ({} {})",
+                    l.est_beds_lbl,
+                    self.estimated_beds,
+                    self.total_builds,
+                    if is_he { "מגשים" } else { "builds" }
+                )
             } else {
                 String::new()
             };
             format!(
-                "<section class=\"parts-appendix\">\n\
-                   <h2>{heading}</h2>\n\
-                   {procurement_html}\n\
-                   <table class=\"parts-tbl\">\n\
-                     <thead><tr><th class=\"num\" style=\"width:44px\">Qty</th><th>Part</th><th style=\"width:24%\">Finish Summary</th><th class=\"num\" style=\"width:68px\">Unit ({cur})</th><th class=\"num\" style=\"width:72px\">Total ({cur})</th><th style=\"width:22%\">Notes</th></tr></thead>\n\
-                     <tbody>{parts_rows}</tbody>\n\
-                     <tfoot><tr><td class=\"num\">{n_order}</td><td>Parts &amp; Post-Processing Total</td><td>{inserts_footer}</td><td></td><td class=\"num\">{total_str} {cur}</td><td></td></tr></tfoot>\n\
-                   </table>\n\
-                   {pp_breakdown_html}\n\
-                 </section>"
-            )
-        };
-        let order_scope_row_html = if self.is_multi_bed_order() {
-            format!(
-                "            <tr><td class=\"lbl\">Order Scope:</td><td class=\"num\" colspan=\"3\"><strong>{}</strong></td></tr>\n",
-                escape_xml(&self.order_scope_summary())
+                "<section class=\"calc-card internal-only\" aria-label=\"{}\">\n\
+                   <div class=\"calc-card-head\">\n\
+                     <span class=\"title\">{}</span>\n\
+                     <span class=\"sub\">{}</span>\n\
+                   </div>\n\
+                   <div class=\"calc-grid\">\n\
+                     <div class=\"calc-cell\">\n\
+                       <div class=\"calc-title\"><span>{}</span>{handling_badge}</div>\n\
+                       <div class=\"formula-eq\">MAX(min, ROUND(coeff &times; MIN(cap, N)^exp, 1)) &times; N</div>\n\
+                       <div class=\"calc-eval\"><span class=\"ltr\">MAX({:.1}, ROUND({:.1} &times; {}^{:.3}, 1)) &times; {total_parts} = {} &times; {total_parts}</span> = <strong><span class=\"ltr\">{}</span> {cur_disp}</strong></div>\n\
+                       <div class=\"calc-note\">{}: {} &middot; {}: <span class=\"ltr\">{:.1}</span> ({handling_floor_note})</div>\n\
+                     </div>\n\
+                     <div class=\"calc-cell\">\n\
+                       <div class=\"calc-title\"><span>{}</span><span class=\"tag\">{} <span class=\"ltr\">{:.1}%</span></span></div>\n\
+                       <div class=\"formula-eq\">T = ROUND(Z / speed, 1) + setup &middot; Print = T &times; rate</div>\n\
+                       <div class=\"calc-eval\"><span class=\"ltr\">ROUND({:.1} / {:.1}, 1) + {:.1}</span> = <strong><span class=\"ltr\">{:.1}</span> {unit_hr}</strong> &times; <span class=\"ltr\">{:.0}</span> = <strong><span class=\"ltr\">{}</span></strong> ({}: <strong><span class=\"ltr\">{}</span></strong>)</div>\n\
+                       <div class=\"calc-note\">{}: <span class=\"ltr\">{:.2}</span> {unit_hr} &middot; {}: <span class=\"ltr\">{:.0}</span> {unit_cm2} &middot; {}: <span class=\"ltr\">{:.0}</span> {unit_cm2}{mult_note}</div>\n\
+                     </div>\n\
+                     <div class=\"calc-cell\">\n\
+                       <div class=\"calc-title\"><span>{}</span><span class=\"tag\">{:.0}% {}</span></div>\n\
+                       <div class=\"formula-eq\">((pillow + unsint) &times; &rho;_bulk + V_s &times; &rho;_sint) &times; virgin &times; price</div>\n\
+                       <div class=\"calc-eval\">{}: <span class=\"ltr\">{:.3}</span> {unit_kg} &rarr; <strong><span class=\"ltr\">{}</span></strong> &nbsp;|&nbsp; {}: <span class=\"ltr\">{:.3}</span> {unit_kg} &rarr; <strong><span class=\"ltr\">{}</span> {cur_disp}</strong></div>\n\
+                       <div class=\"calc-note\">M_BB <span class=\"ltr\">{:.2}</span> L &middot; P_BB <span class=\"ltr\">{:.2}</span> L &middot; {}: <span class=\"ltr\">{:.1}</span> {unit_mm} &middot; &rho; <span class=\"ltr\">{:.2}/{:.2}</span> &middot; <span class=\"ltr\">{:.1}</span>/{unit_kg}</div>\n\
+                     </div>\n\
+                     <div class=\"calc-cell\">\n\
+                       <div class=\"calc-title\"><span>{}</span><span class=\"tag\">{decay_badge}</span></div>\n\
+                       <div class=\"formula-eq\">Unit = MAX(min_pc, (H + M + P) &times; margin &times; decay) + add-ons</div>\n\
+                       <div class=\"calc-eval\">{} <strong><span class=\"ltr\">&times;{:.2}</span></strong> &middot; {} <strong><span class=\"ltr\">&times;{:.2}</span></strong> &middot; {} <strong><span class=\"ltr\">&times;{pp_margin:.2}</span></strong> &middot; {}: <strong><span class=\"ltr\">{:.1}</span></strong> ({min_part_note})</div>\n\
+                       <div class=\"calc-note\">{}</div>\n\
+                     </div>\n\
+                   </div>\n\
+                   <div class=\"bridge-bar\">\n\
+                     <span class=\"bridge-label\">{}</span>\n\
+                     <span class=\"b-chip\">{} <strong><span class=\"ltr\">{}</span></strong></span>\n\
+                     <span class=\"b-op\">+</span>\n\
+                     <span class=\"b-chip\">{} <strong><span class=\"ltr\">{}</span></strong></span>\n\
+                     <span class=\"b-op\">+</span>\n\
+                     <span class=\"b-chip\">{} <strong><span class=\"ltr\">{}</span></strong></span>\n\
+                     <span class=\"b-op\">+</span>\n\
+                     <span class=\"{addons_chip_cls}\">{} <strong><span class=\"ltr\">{}</span></strong>{addons_chip_note}</span>\n\
+                     <span class=\"b-op\">=</span>\n\
+                     <span class=\"b-chip b-total\">{} <span class=\"ltr\">{}</span> {cur_disp}</span>\n\
+                   </div>\n\
+                   <div class=\"review-foot\"><strong>{}</strong> {}</div>\n\
+                 </section>",
+                l.calc_title,
+                l.calc_title,
+                l.calc_sub,
+                l.calc_c1_title,
+                self.config.handling_min_per_part,
+                self.config.handling_coeff,
+                total_parts.min(self.config.handling_cap_qty.max(1)),
+                self.config.handling_exp,
+                format_money_1dp(self.handling_per_part_effective),
+                format_money_1dp(self.handling_cost),
+                l.cap_lbl,
+                self.config.handling_cap_qty,
+                l.min_floor_lbl,
+                self.config.handling_min_per_part,
+                l.calc_c2_title,
+                l.util_short,
+                self.footprint_ratio * 100.0,
+                self.outbox_mm[2],
+                self.config.build_rate_mm_per_hr,
+                self.config.setup_hrs,
+                self.est_build_hours,
+                self.config.machine_cost_per_hr,
+                format_money_1dp(self.printing_build_cost),
+                l.col_parts,
+                format_money_1dp(self.printing_parts_cost),
+                l.raw_print_lbl,
+                self.t_build_raw_hrs,
+                l.bed_area_lbl,
+                (f64::from(self.machine_size_mm[0]) * f64::from(self.machine_size_mm[1])) / 100.0,
+                l.used_area_lbl,
+                (self.outbox_mm[0] * self.outbox_mm[1]) / 100.0,
+                l.calc_c3_title,
+                self.material.recovery_rate * 100.0,
+                l.virgin_lbl,
+                l.col_build,
+                self.platform_weight_kg,
+                format_money_1dp(self.material_build_cost),
+                l.col_parts,
+                self.parts_bbox_weight_kg,
+                format_money_1dp(self.material_parts_cost),
+                self.cake_volume_cm3 / 1000.0,
+                self.parts_bbox_volume_cm3 / 1000.0,
+                l.pillow_lbl,
+                self.config.pillow_z_mm,
+                self.material.bulk_density_g_cm3,
+                self.material.sintered_density_g_cm3,
+                self.material.powder_price_per_kg,
+                l.calc_c4_title,
+                l.col_build,
+                self.config.build_margin,
+                l.col_parts,
+                self.config.part_margin,
+                l.pp_short,
+                l.min_part_lbl,
+                self.config.part_min_price,
+                l.alloc_note,
+                l.bridge_lbl,
+                l.bridge_p1,
+                format_money_1dp(recon.page1_print_parts),
+                l.bridge_decay,
+                format_money_1dp(recon.qty_decay_delta),
+                l.bridge_floor,
+                format_money_1dp(recon.min_floor_delta),
+                l.bridge_addons,
+                format_money_1dp(recon.addons_quoted_total),
+                l.bridge_total,
+                format_money_1dp(recon.page2_grand_total),
+                l.review_title,
+                l.review_body,
             )
         } else {
             String::new()
         };
 
+        let parts_page_html = if !self.config.include_parts_table || self.part_rows.is_empty() {
+            String::new()
+        } else {
+            let caption = if self.is_multi_bed_order() {
+                format!(
+                    "{} &mdash; {}",
+                    l.parts_caption_prefix,
+                    escape_xml(&self.order_scope_summary())
+                )
+            } else if self.excluded_oob_count > 0 {
+                format!(
+                    "{} &mdash; {total_parts} {} ({unique_count} {}, {} {})",
+                    l.parts_caption_prefix,
+                    l.parts_word,
+                    l.unique_word,
+                    self.excluded_oob_count,
+                    l.excluded_word,
+                )
+            } else {
+                format!(
+                    "{} &mdash; {total_parts} {} ({unique_count} {})",
+                    l.parts_caption_prefix, l.parts_word, l.unique_word,
+                )
+            };
+            let grand_total_str = format_money_1dp(recon.page2_grand_total);
+            let split_footer = format!(
+                "({} <span class=\"ltr\">{}</span> + {} <span class=\"ltr\">{}</span>)",
+                l.print_short,
+                format_money_1dp(recon.base_print_total),
+                l.addons_short,
+                format_money_1dp(recon.addons_quoted_total),
+            );
+            let meta_right = format!(
+                "{} | {} | {} | {}",
+                if self.metadata.quote_number.trim().is_empty() {
+                    "SLS Quote"
+                } else {
+                    self.metadata.quote_number.trim()
+                },
+                self.machine_name,
+                self.material.short_code,
+                self.created_at
+            );
+            let p2_heading = if show_internal {
+                l.p2_title
+            } else if is_he {
+                "פירוט חלקים וגימורים"
+            } else {
+                "Parts &amp; Post-Processing Breakdown"
+            };
+            format!(
+                "<section class=\"sheet sheet-flow parts-appendix\" aria-label=\"{p2_heading}\">\n\
+                   <header class=\"p2-head\">\n\
+                     <h1>{p2_heading}</h1>\n\
+                     <div class=\"p2-meta\"><span class=\"ltr\">{}</span></div>\n\
+                   </header>\n\
+                   <table class=\"parts-tbl\">\n\
+                     <caption>{caption}</caption>\n\
+                     <thead><tr>\
+                       <th scope=\"col\" class=\"num\" style=\"width:40px\">{}</th>\
+                       <th scope=\"col\" style=\"width:28%\">{}</th>\
+                       <th scope=\"col\" style=\"width:19%\">{}</th>\
+                       <th scope=\"col\" class=\"num\" style=\"width:20%\">{} ({cur_disp})</th>\
+                       <th scope=\"col\" class=\"num\" style=\"width:10%\">{} ({cur_disp})</th>\
+                       <th scope=\"col\" style=\"width:17%\">{}</th>\
+                     </tr></thead>\n\
+                     <tbody>{parts_rows}</tbody>\n\
+                     <tfoot><tr>\
+                       <td class=\"num\">{total_parts}</td>\
+                       <td colspan=\"3\">{} <span class=\"tfoot-split\">{split_footer}</span></td>\
+                       <td class=\"num\"><span class=\"ltr\">{grand_total_str}</span> {cur_disp}</td>\
+                       <td class=\"tfoot-hint\">{}</td>\
+                     </tr></tfoot>\n\
+                   </table>\n\
+                   {pp_breakdown_html}\n\
+                   {calc_card_html}\n\
+                   <footer class=\"page-foot\">\n\
+                     <span><span class=\"ltr-inline\">{}</span> &middot; <span class=\"ltr\">{}</span></span>\n\
+                     <span>{}</span>\n\
+                   </footer>\n\
+                 </section>",
+                escape_xml(&meta_right),
+                l.col_qty,
+                l.col_part,
+                l.col_finish,
+                l.col_unit,
+                l.col_total,
+                l.col_notes,
+                l.parts_total_lbl,
+                l.unit_hint,
+                escape_xml(&self.config.company_name),
+                escape_xml(self.metadata.quote_number.trim()),
+                l.page_2_of_2,
+            )
+        };
+
+        let p1_footer_label = if parts_page_html.is_empty() {
+            l.page_1_of_1
+        } else {
+            l.page_1_of_2
+        };
+        let doc_title_num = if self.metadata.quote_number.trim().is_empty() {
+            self.machine_name.clone()
+        } else {
+            self.metadata.quote_number.trim().to_owned()
+        };
+
         format!(
             "<!DOCTYPE html>\n\
-<html lang=\"en\">\n\
+<html lang=\"{lang_attr}\" dir=\"{dir_attr}\">\n\
 <head>\n\
 <meta charset=\"utf-8\">\n\
-<title>SLS Quote &mdash; {machine}</title>\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<title>SLS Quote &mdash; {doc_title}</title>\n\
 <style>\n\
-  @page {{ size: A4 portrait; margin: 12mm; }}\n\
+  :root {{\n\
+    --ink: #0f172a; --ink-2: #334155; --muted: #64748b;\n\
+    --line: #cbd5e1; --line-soft: #e2e8f0;\n\
+    --surface: #f8fafc; --surface-2: #f1f5f9;\n\
+    --accent: #1d4ed8; --accent-soft: #eff6ff; --accent-border: #bfdbfe;\n\
+    --warn-bg: #fffbeb; --warn-border: #fcd34d; --warn-ink: #92400e;\n\
+    --paper: #ffffff; --canvas: #e2e8f0;\n\
+  }}\n\
+  @page {{ size: A4 portrait; margin: 9mm; }}\n\
   * {{ box-sizing: border-box; }}\n\
   html, body {{\n\
-    margin: 0; padding: 0; background: #ffffff; color: #111827;\n\
-    font-family: Arial, \"Segoe UI\", -apple-system, sans-serif;\n\
-    font-size: 10.5pt; line-height: 1.35;\n\
+    margin: 0; padding: 0; background: var(--canvas); color: var(--ink);\n\
+    font-family: \"Segoe UI\", Arial, \"Heebo\", \"Rubik\", -apple-system, sans-serif;\n\
+    font-size: 9pt; line-height: 1.32;\n\
     -webkit-print-color-adjust: exact; print-color-adjust: exact;\n\
   }}\n\
+  .ltr {{ direction: ltr; unicode-bidi: isolate; display: inline-block; }}\n\
+  .ltr-inline {{ direction: ltr; unicode-bidi: isolate; }}\n\
   .toolbar {{\n\
-    position: sticky; top: 0; z-index: 10;\n\
-    display: flex; align-items: center; gap: 10px;\n\
-    padding: 8px 16px; background: #f8fafc; border-bottom: 1px solid #cbd5e1;\n\
-    font-size: 13px;\n\
+    position: sticky; top: 0; z-index: 20;\n\
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;\n\
+    padding: 9px 18px; background: #0f172a; color: #f8fafc; font-size: 12.5px;\n\
+    border-bottom: 1px solid #334155;\n\
   }}\n\
+  .toolbar label {{ display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: #e2e8f0; font-size: 12px; }}\n\
   .tb-btn {{\n\
-    appearance: none; border: 1px solid #2563eb; background: #2563eb; color: #fff;\n\
-    border-radius: 5px; padding: 6px 14px; font-weight: 600; cursor: pointer;\n\
+    appearance: none; border: 1px solid #3b82f6; background: #2563eb; color: #fff;\n\
+    border-radius: 5px; padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer; font-family: inherit;\n\
   }}\n\
   .tb-btn:hover {{ background: #1d4ed8; }}\n\
-  .page {{\n\
-    max-width: 190mm; margin: 0 auto; padding: 8mm 4mm;\n\
+  .tb-spacer {{ flex: 1; }}\n\
+  .sheet {{\n\
+    width: 210mm; height: 297mm; margin: 14px auto; padding: 9mm 10mm;\n\
+    background: var(--paper); box-shadow: 0 8px 28px rgba(15,23,42,0.16);\n\
+    display: flex; flex-direction: column; position: relative; overflow: hidden;\n\
   }}\n\
-  .brand-row {{ margin-bottom: 10px; }}\n\
-  .brand-logo {{ max-height: 46px; max-width: 180px; object-fit: contain; display: block; }}\n\
-  .brand-text {{ font-size: 18pt; font-weight: 800; letter-spacing: 0.02em; color: #374151; }}\n\
-  .date-row {{\n\
-    display: flex; justify-content: space-between; align-items: baseline;\n\
-    font-size: 9pt; color: #111827; margin-bottom: 10px;\n\
+  .sheet.sheet-flow {{ height: auto; min-height: 297mm; overflow: visible; }}\n\
+  .sheet + .sheet {{ page-break-before: always; break-before: page; }}\n\
+  .page-head {{\n\
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;\n\
+    padding-bottom: 6px; border-bottom: 2px solid var(--ink); margin-bottom: 7px;\n\
   }}\n\
-  .job-meta-bar {{ font-size: 9pt; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px; padding: 5px 8px; margin-bottom: 10px; }}\n\
-  .job-meta-items {{ display: flex; flex-wrap: wrap; gap: 6px 18px; }}\n\
-  .job-notes {{ margin-top: 3px; color: #374151; }}\n\
-  .summary-wrap {{\n\
-    display: grid; grid-template-columns: 1fr 1fr;\n\
-    border-collapse: collapse; margin-bottom: 18px;\n\
+  .brand {{ display: flex; align-items: center; gap: 8px; }}\n\
+  .brand-logo {{ max-height: 36px; max-width: 170px; object-fit: contain; display: block; }}\n\
+  .brand-mark {{\n\
+    width: 28px; height: 28px; border-radius: 5px; background: var(--ink); color: #fff;\n\
+    display: grid; place-items: center; font-weight: 800; font-size: 11pt; direction: ltr; flex: 0 0 auto;\n\
   }}\n\
-  .summary-left {{\n\
-    border-right: 1px solid #111827; padding-right: 8px;\n\
+  .brand-name {{ font-size: 14pt; font-weight: 800; line-height: 1.05; }}\n\
+  .brand-sub {{ font-size: 7.5pt; color: var(--muted); font-weight: 600; margin-top: 2px; }}\n\
+  .head-side {{ text-align: end; font-size: 8.1pt; color: var(--ink-2); line-height: 1.35; }}\n\
+  .head-title-row {{ display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-bottom: 1px; flex-wrap: wrap; }}\n\
+  .doc-tag {{ font-size: 10.5pt; font-weight: 800; color: var(--ink); }}\n\
+  .pill {{ display: inline-block; padding: 1.5px 6px; border-radius: 3px; font-size: 6.8pt; font-weight: 700; }}\n\
+  .pill-baseline {{ background: var(--warn-bg); color: var(--warn-ink); border: 1px solid var(--warn-border); }}\n\
+  .pill-scope {{ background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }}\n\
+  .meta-bar {{\n\
+    display: flex; flex-wrap: wrap; gap: 4px 16px; background: var(--surface);\n\
+    border: 1px solid var(--line-soft); border-radius: 4px; padding: 4.5px 8px;\n\
+    margin-bottom: 8px; font-size: 8pt; color: var(--ink-2);\n\
   }}\n\
-  .summary-right {{ padding-left: 10px; }}\n\
-  table.meta-tbl, table.cost-tbl {{\n\
-    width: 100%; border-collapse: collapse; font-size: 10.5pt;\n\
+  .meta-bar strong {{ color: var(--ink); }}\n\
+  .meta-note {{ flex-basis: 100%; border-top: 1px dashed var(--line); padding-top: 3px; margin-top: 2px; }}\n\
+  .kpi-strip {{ display: grid; grid-template-columns: 1.25fr 1.1fr 0.9fr 0.95fr; gap: 7px; margin-bottom: 8px; }}\n\
+  .kpi {{ border: 1px solid var(--line); border-radius: 5px; padding: 6px 9px; background: var(--paper); }}\n\
+  .kpi.kpi-primary {{ background: var(--accent-soft); border-color: var(--accent-border); border-inline-start: 3.5px solid var(--accent); }}\n\
+  .kpi-lbl {{ font-size: 6.9pt; font-weight: 700; color: var(--muted); }}\n\
+  .kpi-primary .kpi-lbl {{ color: var(--accent); }}\n\
+  .kpi-val {{ font-size: 14.2pt; font-weight: 800; color: var(--ink); font-variant-numeric: tabular-nums; line-height: 1.18; margin-top: 1px; }}\n\
+  .kpi-val small {{ font-size: 8.4pt; font-weight: 600; color: var(--ink-2); }}\n\
+  .kpi-sub {{ font-size: 6.9pt; color: var(--muted); margin-top: 1px; }}\n\
+  .summary-grid {{ display: grid; grid-template-columns: 0.95fr 1.15fr; gap: 9px; margin-bottom: 8px; }}\n\
+  .card {{ border: 1px solid var(--line); border-radius: 5px; overflow: hidden; background: var(--paper); }}\n\
+  .card-head {{\n\
+    background: var(--surface); border-bottom: 1px solid var(--line); padding: 4px 8px;\n\
+    font-size: 7.5pt; font-weight: 800; color: var(--ink-2);\n\
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;\n\
   }}\n\
-  table.meta-tbl th, table.cost-tbl th {{\n\
-    font-weight: 400; text-align: center; padding: 3px 4px;\n\
-    border-bottom: 1px solid #111827;\n\
-  }}\n\
-  table.meta-tbl td {{\n\
-    padding: 5px 4px; border-bottom: 0.8px solid #111827;\n\
-    font-variant-numeric: tabular-nums;\n\
-  }}\n\
-  table.meta-tbl td.num {{ text-align: right; }}\n\
-  table.meta-tbl td.lbl {{ text-align: left; white-space: nowrap; }}\n\
-  table.cost-tbl td {{\n\
-    padding: 4px 5px; font-variant-numeric: tabular-nums;\n\
-  }}\n\
-  table.cost-tbl td.lbl {{ text-align: left; white-space: nowrap; }}\n\
-  table.cost-tbl td.num {{ text-align: right; }}\n\
-  table.cost-tbl td.cur {{ text-align: right; width: 32px; padding-left: 8px; }}\n\
-  table.cost-tbl td.build-col {{ border-right: 0.8px solid #111827; padding-right: 8px; }}\n\
-  table.cost-tbl th.build-col {{ border-right: 0.8px solid #111827; }}\n\
-  table.cost-tbl td.handling-val {{ text-align: center; }}\n\
-  .views-grid {{\n\
-    display: grid; grid-template-columns: 1.85fr 1fr; gap: 10px;\n\
-    align-items: center; margin-top: 10px;\n\
-  }}\n\
-  .views-left {{ display: flex; justify-content: center; align-items: center; }}\n\
-  .views-right {{ display: flex; flex-direction: column; gap: 8px; align-items: center; }}\n\
-  .view-iso {{ width: 100%; max-height: 120mm; object-fit: contain; display: block; }}\n\
-  .view-ortho {{ width: 100%; max-height: 38mm; object-fit: contain; display: block; }}\n\
-  .parts-appendix {{ margin-top: 18px; page-break-before: always; break-before: page; }}\n\
-  .parts-appendix h2 {{ font-size: 11pt; margin: 0 0 8px 0; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; }}\n\
-  .parts-appendix h3 {{ font-size: 10pt; margin: 14px 0 6px 0; color: #1f2937; }}\n\
-  table.parts-tbl {{ width: 100%; border-collapse: collapse; font-size: 9pt; }}\n\
+  .card-head .hint {{ font-weight: 500; font-size: 6.7pt; color: var(--muted); }}\n\
+  table.spec-tbl, table.cost-tbl {{ width: 100%; border-collapse: collapse; font-size: 8.1pt; font-variant-numeric: tabular-nums; }}\n\
+  table.spec-tbl td, table.cost-tbl th, table.cost-tbl td {{ padding: 3.6px 7px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }}\n\
+  table.spec-tbl tr:last-child td, table.cost-tbl tr:last-child td {{ border-bottom: 0; }}\n\
+  table.spec-tbl td.lbl {{ color: var(--ink-2); width: 40%; white-space: nowrap; text-align: start; }}\n\
+  table.spec-tbl td.val {{ text-align: end; font-weight: 600; color: var(--ink); }}\n\
+  table.spec-tbl td.val .sub {{ display: block; font-weight: 400; color: var(--muted); font-size: 7.1pt; white-space: nowrap; }}\n\
+  table.spec-tbl tr.spec-key td {{ background: var(--surface); padding-top: 4.5px; padding-bottom: 4.5px; }}\n\
+  table.spec-tbl tr.spec-key td.lbl {{ font-weight: 700; color: var(--ink); font-size: 8.5pt; }}\n\
+  table.spec-tbl tr.spec-key td.val {{ font-size: 10.4pt; font-weight: 800; color: var(--ink); line-height: 1.15; white-space: nowrap; }}\n\
+  table.spec-tbl tr.spec-key td.val .sub {{ font-size: 7.1pt; font-weight: 500; margin-top: 1px; }}\n\
+  table.cost-tbl th {{ font-size: 7pt; font-weight: 700; color: var(--muted); background: #fcfdff; border-bottom: 1px solid var(--line); text-align: end; padding: 3.4px 7px; }}\n\
+  table.cost-tbl th:first-child {{ text-align: start; }}\n\
+  table.cost-tbl th.col-build, table.cost-tbl td.col-build {{ border-inline-end: 1px solid var(--line-soft); }}\n\
+  table.cost-tbl td.lbl {{ color: var(--ink-2); text-align: start; }}\n\
+  table.cost-tbl td.lbl small {{ display: block; font-size: 6.5pt; color: var(--muted); line-height: 1.12; }}\n\
+  table.cost-tbl td.num {{ text-align: end; white-space: nowrap; }}\n\
+  table.cost-tbl td.shared {{ text-align: center; background: #fcfdff; color: var(--ink); font-weight: 600; }}\n\
+  table.cost-tbl tr.row-sub td {{ background: var(--surface); font-weight: 700; border-top: 1px solid var(--line); }}\n\
+  table.cost-tbl tr.row-mult td {{ font-size: 7.5pt; color: var(--muted); }}\n\
+  table.cost-tbl tr.row-quoted td {{ background: var(--accent-soft); font-weight: 800; color: var(--ink); border-top: 1px solid var(--accent-border); border-bottom: 1px solid var(--accent-border); }}\n\
+  table.cost-tbl tr.row-quoted td.num {{ color: var(--accent); font-size: 8.7pt; }}\n\
+  table.cost-tbl tr.row-avg td {{ font-weight: 600; color: var(--ink-2); font-size: 7.8pt; }}\n\
+  .card-foot {{ padding: 3.2px 8px; background: var(--surface); border-top: 1px solid var(--line-soft); font-size: 6.8pt; color: var(--muted); }}\n\
+  .views-section {{ flex: 1 1 0; display: flex; flex-direction: column; min-height: 0; }}\n\
+  .views-section-head {{ display: flex; justify-content: space-between; align-items: baseline; font-size: 7.5pt; font-weight: 800; color: var(--ink-2); margin-bottom: 4px; }}\n\
+  .views-section-head .hint {{ font-weight: 500; font-size: 6.9pt; color: var(--muted); }}\n\
+  .views-grid {{ flex: 1 1 0; display: grid; grid-template-columns: 1.72fr 1fr; gap: 8px; min-height: 0; max-height: 132mm; }}\n\
+  .views-right {{ display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1fr); gap: 6px; min-height: 0; }}\n\
+  figure.view-box {{ margin: 0; border: 1px solid var(--line); border-radius: 5px; background: #fff; display: flex; flex-direction: column; overflow: hidden; min-height: 0; }}\n\
+  .view-canvas {{ flex: 1 1 0; display: grid; place-items: center; padding: 4px; min-height: 0; overflow: hidden; }}\n\
+  .view-canvas img {{ width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; display: block; }}\n\
+  figure.view-box figcaption {{ font-size: 7pt; font-weight: 700; color: var(--ink-2); background: var(--surface); border-top: 1px solid var(--line-soft); padding: 2.5px 7px; display: flex; justify-content: space-between; }}\n\
+  figure.view-box figcaption .dim {{ font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; }}\n\
+  .p2-head {{ display: flex; justify-content: space-between; align-items: baseline; padding-bottom: 5px; border-bottom: 2px solid var(--ink); margin-bottom: 8px; }}\n\
+  .p2-head h1 {{ margin: 0; font-size: 11.5pt; font-weight: 800; color: var(--ink); }}\n\
+  .p2-meta {{ font-size: 7.4pt; color: var(--muted); font-variant-numeric: tabular-nums; }}\n\
+  table.parts-tbl {{ width: 100%; border-collapse: collapse; font-size: 7.9pt; font-variant-numeric: tabular-nums; margin-bottom: 9px; }}\n\
+  table.parts-tbl caption, table.pp-tbl caption {{ caption-side: top; text-align: start; font-size: 7.4pt; font-weight: 800; color: var(--ink-2); margin-bottom: 3px; }}\n\
   table.parts-tbl thead {{ display: table-header-group; }}\n\
   table.parts-tbl tr {{ break-inside: avoid; page-break-inside: avoid; }}\n\
-  table.parts-tbl th, table.parts-tbl td {{ border: 1px solid #d1d5db; padding: 5px 6px; text-align: left; vertical-align: middle; }}\n\
-  table.parts-tbl th {{ background: #f8fafc; }}\n\
-  table.parts-tbl th.num, table.parts-tbl td.num {{ text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }}\n\
-  table.parts-tbl td.qty-cell {{ font-weight: 600; }}\n\
-  .part-cell-inner {{ display: flex; align-items: center; gap: 7px; }}\n\
-  .part-thumb {{ width: 42px; height: 42px; flex: 0 0 42px; object-fit: contain; border: 1px solid #e2e8f0; border-radius: 3px; background: #ffffff; display: block; }}\n\
-  .part-thumb-empty {{ background: #f8fafc; }}\n\
+  table.parts-tbl th {{ background: var(--surface); border: 1px solid var(--line); padding: 4.5px 5px; font-size: 7pt; font-weight: 700; color: var(--ink-2); text-align: start; }}\n\
+  table.parts-tbl th.num, table.parts-tbl td.num {{ text-align: end; white-space: nowrap; }}\n\
+  table.parts-tbl td {{ border: 1px solid var(--line-soft); padding: 4.5px 5px; vertical-align: middle; }}\n\
+  .qty-main {{ font-weight: 800; font-size: 9pt; }}\n\
+  .part-inner {{ display: flex; align-items: center; gap: 6px; }}\n\
+  .part-thumb {{ width: 34px; height: 34px; flex: 0 0 34px; object-fit: contain; border: 1px solid var(--line); border-radius: 3px; background: #fff; padding: 2px; display: block; }}\n\
+  .part-thumb-empty {{ background: var(--surface); }}\n\
   .part-info {{ min-width: 0; }}\n\
-  .part-name {{ font-weight: 600; color: #111827; word-break: break-word; }}\n\
-  .part-sub {{ font-size: 7.5pt; color: #64748b; margin-top: 1px; }}\n\
+  .part-name {{ font-weight: 700; color: var(--ink); font-size: 8.1pt; word-break: break-word; }}\n\
+  .part-sub {{ font-size: 6.6pt; color: var(--muted); margin-top: 1px; }}\n\
   .mesh-err {{ color: #dc2626; font-weight: 700; }}\n\
   .muted {{ color: #94a3b8; }}\n\
-  .finish-cell {{ font-size: 8.5pt; color: #1f2937; }}\n\
-  .notes-cell {{ padding: 4px 5px !important; }}\n\
-  .note-box {{ min-height: 36px; border: 1px solid #cbd5e1; border-radius: 3px; padding: 3px 5px; font-size: 8pt; color: #1f2937; background: #ffffff; white-space: pre-wrap; word-break: break-word; }}\n\
-  table.parts-tbl tfoot td {{ font-weight: 700; background: #f1f5f9; border-top: 1.5px solid #94a3b8; }}\n\
-  .pp-breakdown {{ margin-top: 12px; break-inside: avoid; page-break-inside: avoid; }}\n\
-  table.pp-tbl {{ max-width: 155mm; }}\n\
+  .finish-tags {{ display: flex; flex-wrap: wrap; gap: 2.5px; }}\n\
+  .ftag {{ display: inline-block; padding: 1px 4.5px; border-radius: 3px; font-size: 6.7pt; background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--line-soft); white-space: nowrap; }}\n\
+  .ftag-manual {{ background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-border); }}\n\
+  .unit-main {{ font-weight: 700; color: var(--ink); }}\n\
+  .unit-split {{ font-size: 6.5pt; color: var(--muted); margin-top: 1px; }}\n\
+  .unit-hmp {{ font-size: 6pt; color: #94a3b8; margin-top: 0.5px; }}\n\
+  .line-tot {{ font-weight: 800; font-size: 8.3pt; color: var(--ink); }}\n\
+  .notes-cell {{ padding: 4px !important; }}\n\
+  .note-box {{ min-height: 28px; border: 1px solid var(--line); border-radius: 3px; padding: 3px 5px; font-size: 7pt; color: var(--ink-2); background: #fff; white-space: pre-wrap; word-break: break-word; }}\n\
+  table.parts-tbl tfoot td {{ background: var(--surface-2); border: 1px solid var(--line); border-top: 1.8px solid var(--ink-2); font-weight: 700; padding: 5px; }}\n\
+  .tfoot-split {{ font-size: 6.7pt; font-weight: 600; color: var(--muted); margin-inline-start: 6px; }}\n\
+  .tfoot-hint {{ font-weight: 500; font-size: 6.5pt; color: var(--muted); }}\n\
+  table.pp-tbl {{ width: 100%; border-collapse: collapse; font-size: 7.4pt; font-variant-numeric: tabular-nums; margin-bottom: 9px; break-inside: avoid; page-break-inside: avoid; }}\n\
+  table.pp-tbl th {{ background: var(--surface); border: 1px solid var(--line); padding: 3.5px 5px; font-size: 6.8pt; font-weight: 700; color: var(--ink-2); text-align: start; }}\n\
+  table.pp-tbl th.num, table.pp-tbl td.num {{ text-align: end; white-space: nowrap; }}\n\
+  table.pp-tbl td {{ border: 1px solid var(--line-soft); padding: 3px 5px; vertical-align: middle; }}\n\
+  table.pp-tbl td.rule {{ font-size: 6.5pt; color: var(--ink-2); }}\n\
+  table.pp-tbl tr.row-warn td.rule {{ color: var(--warn-ink); }}\n\
+  table.pp-tbl tfoot td {{ background: var(--surface-2); border: 1px solid var(--line); font-weight: 700; padding: 3.8px 5px; }}\n\
+  .calc-card {{ border: 1px solid var(--line); border-radius: 5px; overflow: hidden; background: var(--paper); break-inside: avoid; page-break-inside: avoid; }}\n\
+  .calc-card-head {{ background: #fefce8; border-bottom: 1px solid var(--warn-border); padding: 4.5px 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }}\n\
+  .calc-card-head .title {{ font-size: 7.5pt; font-weight: 800; color: var(--warn-ink); }}\n\
+  .calc-card-head .sub {{ font-size: 6.7pt; color: #a16207; }}\n\
+  .calc-grid {{ display: grid; grid-template-columns: 1fr 1fr; }}\n\
+  .calc-cell {{ padding: 5px 8px; border-inline-end: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); font-size: 6.9pt; line-height: 1.32; }}\n\
+  .calc-cell:nth-child(2n) {{ border-inline-end: 0; }}\n\
+  .calc-title {{ font-weight: 800; color: var(--ink); font-size: 7pt; margin-bottom: 2px; display: flex; justify-content: space-between; gap: 6px; }}\n\
+  .tag {{ font-size: 6.1pt; font-weight: 700; padding: 0.5px 4px; border-radius: 3px; background: var(--surface-2); color: var(--ink-2); white-space: nowrap; }}\n\
+  .tag-alert {{ background: var(--warn-bg); color: var(--warn-ink); border: 1px solid var(--warn-border); }}\n\
+  .formula-eq {{ direction: ltr; unicode-bidi: isolate; text-align: left; font-family: Consolas, \"Courier New\", monospace; font-size: 6.35pt; color: var(--ink-2); background: var(--surface); padding: 2px 4px; border-radius: 3px; margin: 2px 0; }}\n\
+  .calc-eval {{ color: var(--ink); font-variant-numeric: tabular-nums; }}\n\
+  .calc-eval strong {{ color: var(--accent); }}\n\
+  .calc-note {{ font-size: 6.3pt; color: var(--muted); margin-top: 1px; }}\n\
+  .bridge-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 5px 8px; background: var(--surface); border-bottom: 1px solid var(--line-soft); font-size: 6.9pt; font-variant-numeric: tabular-nums; }}\n\
+  .bridge-label {{ font-weight: 800; font-size: 6.5pt; color: var(--ink-2); margin-inline-end: 2px; }}\n\
+  .b-chip {{ background: #fff; border: 1px solid var(--line); border-radius: 3px; padding: 1.5px 5px; white-space: nowrap; }}\n\
+  .b-chip.b-warn {{ border-color: var(--warn-border); background: var(--warn-bg); color: var(--warn-ink); }}\n\
+  .b-chip.b-total {{ border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); font-weight: 800; }}\n\
+  .b-op {{ color: var(--muted); font-weight: 700; }}\n\
+  .review-foot {{ padding: 4.5px 8px; background: #fff; font-size: 6.5pt; color: var(--ink-2); line-height: 1.32; }}\n\
+  .page-foot {{ margin-top: auto; padding-top: 6px; border-top: 1px solid var(--line-soft); display: flex; justify-content: space-between; font-size: 6.8pt; color: var(--muted); }}\n\
+  body.hide-internal .internal-only {{ display: none !important; }}\n\
+  body.hide-internal .unit-hmp {{ display: none !important; }}\n\
   @media print {{\n\
+    html, body {{ background: #fff; }}\n\
     .no-print {{ display: none !important; }}\n\
-    .page {{ max-width: none; padding: 0; }}\n\
+    .sheet {{ width: auto; height: 276mm; max-height: 276mm; margin: 0; padding: 0; box-shadow: none; overflow: hidden; }}\n\
+    .sheet.sheet-flow {{ height: auto; min-height: 276mm; max-height: none; overflow: visible; }}\n\
   }}\n\
 </style>\n\
 </head>\n\
 <body>\n\
   <div class=\"toolbar no-print\">\n\
-    <span><strong>SLS Quote Sheet</strong> &mdash; {machine} ({mat_code})</span>\n\
-    <button type=\"button\" class=\"tb-btn\" style=\"margin-left:auto\" onclick=\"window.print()\">Print / Save PDF</button>\n\
+    <strong>{toolbar_title}</strong>\n\
+    {toolbar_toggle_html}\n\
+    <span class=\"tb-spacer\"></span>\n\
+    <button type=\"button\" class=\"tb-btn\" onclick=\"window.print()\">{print_btn}</button>\n\
   </div>\n\
-  <main class=\"page\">\n\
-    <div class=\"brand-row\">{header_brand}</div>\n\
-    <div class=\"date-row\">\n\
-      <span>Report creation date:</span>\n\
-      <span>{created_at}</span>\n\
-    </div>\n\
-    {meta_strip_html}\n\
-    <section class=\"summary-wrap\">\n\
-      <div class=\"summary-left\">\n\
-        <table class=\"meta-tbl\">\n\
-          <thead><tr><th></th><th>X</th><th>Y</th><th>Z</th></tr></thead>\n\
-          <tbody>\n\
-            <tr><td class=\"lbl\">Outbox Size:</td><td class=\"num\">{ox:.1}</td><td class=\"num\">{oy:.1}</td><td class=\"num\">{oz:.3}</td></tr>\n\
-            <tr><td class=\"lbl\" colspan=\"3\">Parts on Platform:</td><td class=\"num\">{n}</td></tr>\n\
-            <tr><td class=\"lbl\" colspan=\"2\">Platform Density:</td><td class=\"num\" colspan=\"2\">{dens:.2}</td></tr>\n\
-            <tr><td class=\"lbl\">Machine:</td><td class=\"num\" colspan=\"3\">{machine}</td></tr>\n\
-            <tr><td class=\"lbl\">Material:</td><td>{mat_code}</td><td class=\"num\">{weight:.2}</td><td class=\"num\">Kg</td></tr>\n\
-{order_scope_row_html}          </tbody>\n\
-        </table>\n\
+  <main class=\"sheet\">\n\
+    <header class=\"page-head\">\n\
+      <div class=\"brand\">{header_brand}</div>\n\
+      <div class=\"head-side\">\n\
+        <div class=\"head-title-row\">\n\
+          {quote_num_html}\n\
+          <span class=\"pill pill-scope\">{scope_pill}</span>\n\
+          {baseline_pill_html}\n\
+        </div>\n\
+        <div>{created_lbl}: <span class=\"ltr\">{created_at}</span></div>\n\
       </div>\n\
-      <div class=\"summary-right\">\n\
+    </header>\n\
+    {meta_strip_html}\n\
+    <section class=\"kpi-strip\">\n\
+      <div class=\"kpi kpi-primary\">\n\
+        <div class=\"kpi-lbl\">{kpi_total}</div>\n\
+        <div class=\"kpi-val\"><span class=\"ltr\">{grand_total}</span> <small>{cur_disp}</small></div>\n\
+        <div class=\"kpi-sub\">{print_short} <span class=\"ltr\">{base_tot}</span> + {addons_short} <span class=\"ltr\">{addons_tot}</span></div>\n\
+      </div>\n\
+      <div class=\"kpi\">\n\
+        <div class=\"kpi-lbl\">{kpi_build}</div>\n\
+        <div class=\"kpi-val\"><span class=\"ltr\">{mar_b}</span> <small>{cur_disp}</small></div>\n\
+        <div class=\"kpi-sub\">{kpi_build_sub} (<span class=\"ltr\">&times;{bm:.2}</span>)</div>\n\
+      </div>\n\
+      <div class=\"kpi\">\n\
+        <div class=\"kpi-lbl\">{kpi_time}</div>\n\
+        <div class=\"kpi-val\"><span class=\"ltr\">{display_hours:.1}</span> <small>{unit_hr}</small></div>\n\
+        <div class=\"kpi-sub\">{time_sub}</div>\n\
+      </div>\n\
+      <div class=\"kpi\">\n\
+        <div class=\"kpi-lbl\">{kpi_qty}</div>\n\
+        <div class=\"kpi-val\">{total_parts} <small>{parts_word}</small></div>\n\
+        <div class=\"kpi-sub\">{unique_count} {unique_word} &middot; {density_short} <span class=\"ltr\">{dens:.2}%</span> &middot; <span class=\"ltr\">{fp:.1}%</span> XY</div>\n\
+      </div>\n\
+    </section>\n\
+    <section class=\"summary-grid\">\n\
+      <div class=\"card\">\n\
+        <div class=\"card-head\"><span>{specs_title}</span><span class=\"hint\">{specs_hint}</span></div>\n\
+        <table class=\"spec-tbl\"><tbody>\n\
+          <tr class=\"spec-key\"><td class=\"lbl\">{machine_lbl}</td><td class=\"val\"><span class=\"ltr\">{machine}</span><span class=\"sub\"><span class=\"ltr\">{mx:.0} &times; {my:.0} &times; {mz:.0}</span> {unit_mm}</span></td></tr>\n\
+          <tr class=\"spec-key\"><td class=\"lbl\">{material_lbl}</td><td class=\"val\"><span class=\"ltr\">{mat_code}</span><span class=\"sub\">{mat_name}</span></td></tr>\n\
+          <tr><td class=\"lbl\">{outbox_lbl} (<span class=\"ltr\">X&times;Y&times;Z</span>)</td><td class=\"val\"><span class=\"ltr\">{ox:.1} &times; {oy:.1} &times; {oz:.1}</span> {unit_mm}</td></tr>\n\
+          <tr><td class=\"lbl\">{density_lbl}</td><td class=\"val\"><span class=\"ltr\">{dens:.2}%</span></td></tr>\n\
+          <tr><td class=\"lbl\">{weight_lbl}</td><td class=\"val\"><span class=\"ltr\">{weight:.2}</span> {unit_kg}<span class=\"sub\">{pillow_note} <span class=\"ltr\">{pillow_z:.1}</span> {unit_mm}</span></td></tr>\n\
+          <tr><td class=\"lbl\">{footprint_lbl}</td><td class=\"val\"><span class=\"ltr\">{fp:.1}%</span></td></tr>\n\
+{order_scope_row_html}        </tbody></table>\n\
+      </div>\n\
+      <div class=\"card\">\n\
+        <div class=\"card-head\"><span>{cost_title} ({cur_disp})</span><span class=\"hint\">{cost_hint}</span></div>\n\
         <table class=\"cost-tbl\">\n\
-          <thead><tr><th></th><th class=\"build-col\">Build:</th><th>Parts:</th><th></th></tr></thead>\n\
+          <thead><tr><th scope=\"col\">{col_component}</th><th scope=\"col\" class=\"col-build\">{col_build}</th><th scope=\"col\">{col_parts}</th></tr></thead>\n\
           <tbody>\n\
-            <tr><td class=\"lbl\">Handling:</td><td class=\"handling-val\" colspan=\"2\">{handling}</td><td class=\"cur\">{cur}</td></tr>\n\
-            <tr><td class=\"lbl\">Printing:</td><td class=\"num build-col\">{print_b}</td><td class=\"num\">{print_p}</td><td class=\"cur\">{cur}</td></tr>\n\
-            <tr><td class=\"lbl\">Material:</td><td class=\"num build-col\">{mat_b}</td><td class=\"num\">{mat_p}</td><td class=\"cur\">{cur}</td></tr>\n\
-            <tr><td class=\"lbl\">Total:</td><td class=\"num build-col\">{tot_b}</td><td class=\"num\">{tot_p}</td><td class=\"cur\">{cur}</td></tr>\n\
-            <tr><td class=\"lbl\">Margin:</td><td class=\"num build-col\">{mar_b}</td><td class=\"num\">{mar_p}</td><td class=\"cur\">{cur}</td></tr>\n\
-            <tr><td class=\"lbl\">Part:</td><td class=\"num build-col\">{per_part_b}</td><td class=\"num\">{per_part}</td><td class=\"cur\">{cur}</td></tr>\n\
+            <tr><td class=\"lbl\">{handling_lbl}<small>{handling_sub}</small></td><td class=\"shared\" colspan=\"2\"><span class=\"ltr\">{handling}</span></td></tr>\n\
+            <tr><td class=\"lbl\">{printing_lbl}<small><span class=\"ltr\">{bed_h:.1}</span> {unit_hr} &times; <span class=\"ltr\">{rate:.0}</span> ({col_parts}: <span class=\"ltr\">&times;{fp:.1}%</span> XY)</small></td><td class=\"num col-build\"><span class=\"ltr\">{print_b}</span></td><td class=\"num\"><span class=\"ltr\">{print_p}</span></td></tr>\n\
+            <tr><td class=\"lbl\">{material_lbl}<small>{col_build} <span class=\"ltr\">{weight:.2}</span> {unit_kg} &middot; {col_parts} <span class=\"ltr\">{pwt:.2}</span> {unit_kg}</small></td><td class=\"num col-build\"><span class=\"ltr\">{mat_b}</span></td><td class=\"num\"><span class=\"ltr\">{mat_p}</span></td></tr>\n\
+{internal_cost_rows_html}            <tr class=\"row-quoted\"><td class=\"lbl\">{quoted_print_lbl}</td><td class=\"num col-build\"><span class=\"ltr\">{mar_b}</span></td><td class=\"num\"><span class=\"ltr\">{mar_p}</span></td></tr>\n\
+            <tr class=\"row-avg\"><td class=\"lbl\">{avg_part_lbl}</td><td class=\"num col-build\"><span class=\"ltr\">{per_part_b}</span></td><td class=\"num\"><span class=\"ltr\">{per_part}</span></td></tr>\n\
           </tbody>\n\
         </table>\n\
+        <div class=\"card-foot\">{cost_foot} (<span class=\"ltr\">+{addons_tot}</span> {cur_disp})</div>\n\
       </div>\n\
     </section>\n\
     {views_html}\n\
-    {parts_appendix_html}\n\
+    <footer class=\"page-foot\">\n\
+      <span><span class=\"ltr-inline\">{company}</span> &middot; <span class=\"ltr\">{machine} / {mat_code}</span></span>\n\
+      <span>{p1_footer_label}</span>\n\
+    </footer>\n\
   </main>\n\
+  {parts_page_html}\n\
 </body>\n\
 </html>\n",
-            machine = escape_xml(&self.machine_name),
-            mat_code = escape_xml(&self.material.short_code),
-            header_brand = header_brand,
+            doc_title = escape_xml(&doc_title_num),
+            company = escape_xml(&self.config.company_name),
+            toolbar_title = l.toolbar_title,
+            print_btn = l.print_btn,
+            created_lbl = l.created_lbl,
             created_at = escape_xml(&self.created_at),
-            meta_strip_html = meta_strip_html,
+            kpi_total = l.kpi_total,
+            grand_total = format_money_1dp(recon.page2_grand_total),
+            print_short = l.print_short,
+            base_tot = format_money_1dp(recon.base_print_total),
+            addons_short = l.addons_short,
+            addons_tot = format_money_1dp(recon.addons_quoted_total),
+            kpi_build = l.kpi_build,
+            kpi_build_sub = l.kpi_build_sub,
+            kpi_time = l.kpi_time,
+            kpi_qty = l.kpi_qty,
+            parts_word = l.parts_word,
+            unique_word = l.unique_word,
+            density_short = l.density_short,
+            specs_title = l.specs_title,
+            specs_hint = l.specs_hint,
+            machine_lbl = l.machine_lbl,
+            machine = escape_xml(&self.machine_name),
+            mx = self.machine_size_mm[0],
+            my = self.machine_size_mm[1],
+            mz = self.machine_size_mm[2],
+            material_lbl = l.material_lbl,
+            mat_code = escape_xml(&self.material.short_code),
+            mat_name = escape_xml(&self.material.name),
+            outbox_lbl = l.outbox_lbl,
             ox = self.outbox_mm[0],
             oy = self.outbox_mm[1],
             oz = self.outbox_mm[2],
-            n = self.included_parts.len(),
+            density_lbl = l.density_lbl,
             dens = self.platform_density_pct,
+            weight_lbl = l.weight_lbl,
             weight = self.platform_weight_kg,
+            pwt = self.parts_bbox_weight_kg,
+            pillow_note = l.pillow_note,
+            pillow_z = self.config.pillow_z_mm,
+            footprint_lbl = l.footprint_lbl,
+            fp = self.footprint_ratio * 100.0,
+            cost_title = l.cost_title,
+            cost_hint = l.cost_hint,
+            col_component = l.col_component,
+            col_build = l.col_build,
+            col_parts = l.col_parts,
+            handling_lbl = l.handling_lbl,
+            handling_sub = format!("{} {total_parts} {}", l.handling_sub_prefix, l.parts_word),
             handling = format_money_1dp(self.handling_cost),
+            printing_lbl = l.printing_lbl,
+            bed_h = self.est_build_hours,
+            rate = self.config.machine_cost_per_hr,
             print_b = format_money_1dp(self.printing_build_cost),
             print_p = format_money_1dp(self.printing_parts_cost),
             mat_b = format_money_1dp(self.material_build_cost),
             mat_p = format_money_1dp(self.material_parts_cost),
-            tot_b = format_money_1dp(self.total_build_cost),
-            tot_p = format_money_1dp(self.total_parts_cost),
+            bm = self.config.build_margin,
+            quoted_print_lbl = l.quoted_print_lbl,
             mar_b = format_money_1dp(self.margin_build_price),
             mar_p = format_money_1dp(self.margin_parts_price),
+            avg_part_lbl = l.avg_part_lbl,
             per_part_b = format_money_1dp(self.per_part_build_price()),
             per_part = format_money_1dp(self.per_part_price),
-            cur = cur,
-            views_html = views_html,
-            parts_appendix_html = parts_appendix_html,
-            order_scope_row_html = order_scope_row_html,
+            cost_foot = if show_internal {
+                l.cost_foot
+            } else if is_he {
+                "עמוד זה מציג הדפסה בלבד. פירוט חלקים וגימורים בעמוד 2"
+            } else {
+                "Print-only summary. Itemized parts &amp; add-ons on Page 2"
+            },
+            p1_footer_label = p1_footer_label,
         )
     }
 
@@ -2519,9 +3363,11 @@ impl BuildReport {
             QuoteScope::FullOrderShared => "Full Order (Shared)",
             QuoteScope::FullOrderDedicated => "Full Order (Dedicated)",
         };
+        let pp_margin = self.config.effective_post_process_margin();
+        let recon = self.reconciliation();
         let _ = write!(
             out,
-            "Machine,{}\nMaterial,{}\nCurrency,{}\nQuote Scope,{}\nOrder Parts,{}\nEstimated Beds,{:.2}\nTotal Builds,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nEst Build Time / Bed (h),{:.2}\nEst Build Time Total (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Inserts,{}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Build Price,{:.2}\nPer Part Price,{:.2}\n\nQty,Line Type,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Line Total,Manifold\n",
+            "Machine,{}\nMaterial,{}\nCurrency,{}\nQuote Scope,{}\nOrder Parts,{}\nEstimated Beds,{:.2}\nTotal Builds,{}\nParts Inside Machine,{}\nExcluded Out-of-Bounds,{}\nOutbox X (mm),{:.2}\nOutbox Y (mm),{:.2}\nOutbox Z (mm),{:.3}\nTotal Volume (cm3),{:.3}\nPlatform Density (%),{:.2}\nPlatform Weight (kg),{:.3}\nParts BBox Weight (kg),{:.3}\nEst Build Time / Bed (h),{:.2}\nEst Build Time Total (h),{:.2}\nHandling,{:.2}\nPrinting Build,{:.2}\nPrinting Parts,{:.2}\nMaterial Build,{:.2}\nMaterial Parts,{:.2}\nFinishing Cost,{:.2}\nInserts Cost,{:.2}\nTotal Inserts,{}\nTotal Build,{:.2}\nTotal Parts,{:.2}\nBuild Markup,{:.2}\nParts Markup,{:.2}\nPost-Process Markup,{:.2}\nMargin Build,{:.2}\nMargin Parts,{:.2}\nPer Part Build Price,{:.2}\nPer Part Price,{:.2}\nQty Decay Delta,{:.2}\nMin Floor Delta,{:.2}\nMin Order Shortfall (pre-markup),{:.2}\nParts Table Grand Total,{:.2}\n\nQty,Line Type,Part,Size X (mm),Size Y (mm),Size Z (mm),Volume (cm3),Area (cm2),Finishing / Inserts,Add-ons Cost,Unit Price,Line Total,Manifold\n",
             csv_cell(&self.machine_name),
             csv_cell(&self.material.name),
             csv_cell(&self.config.currency_code),
@@ -2537,6 +3383,7 @@ impl BuildReport {
             self.total_part_volume_cm3,
             self.platform_density_pct,
             self.platform_weight_kg,
+            self.parts_bbox_weight_kg,
             self.est_build_hours,
             self.order_est_build_hours,
             self.handling_cost,
@@ -2549,10 +3396,17 @@ impl BuildReport {
             self.total_inserts,
             self.total_build_cost,
             self.total_parts_cost,
+            self.config.build_margin,
+            self.config.part_margin,
+            pp_margin,
             self.margin_build_price,
             self.margin_parts_price,
             self.per_part_build_price(),
             self.per_part_price,
+            recon.qty_decay_delta,
+            recon.min_floor_delta,
+            recon.min_order_shortfall_pre_markup,
+            recon.page2_grand_total,
         );
         for line in &self.quote_lines {
             match line.kind {
@@ -2828,6 +3682,10 @@ pub struct PentahoPricing {
     pub cake_volume_cm3: f64,
     pub parts_bbox_volume_cm3: f64,
     pub platform_weight_kg: f64,
+    pub parts_bbox_weight_kg: f64,
+    pub pillow_liters: f64,
+    pub unsintered_bed_liters: f64,
+    pub unsintered_pbb_liters: f64,
     pub platform_density_pct: f64,
     pub part_bbox_density_pct: f64,
     pub footprint_ratio: f64,
@@ -2876,9 +3734,37 @@ pub fn allocate_part_base_unit_costs_entry(
     printing_parts_cost: f64,
     material: &MaterialEntry,
 ) -> Vec<f64> {
+    let dummy_cfg = QuotingConfig {
+        part_margin: 1.0,
+        part_min_price: 0.0,
+        ..QuotingConfig::default()
+    };
+    allocate_part_cost_components_entry(
+        groups,
+        handling_cost,
+        material_parts_cost,
+        printing_parts_cost,
+        material,
+        &dummy_cfg,
+    )
+    .into_iter()
+    .map(|a| a.pre_margin_base)
+    .collect()
+}
+
+/// Compute each part group's exact pre-markup cost shares (`Handling`, `Material`, `Printing`),
+/// quantity decay multiplier, minimum floor flag, and final base print unit price.
+pub fn allocate_part_cost_components_entry(
+    groups: &[(usize, [f32; 3], f64)],
+    handling_cost: f64,
+    material_parts_cost: f64,
+    printing_parts_cost: f64,
+    material: &MaterialEntry,
+    cfg: &QuotingConfig,
+) -> Vec<PartAllocationBreakdown> {
     let total_qty: usize = groups.iter().map(|&(q, _, _)| q).sum();
     if total_qty == 0 {
-        return vec![0.0; groups.len()];
+        return vec![PartAllocationBreakdown::default(); groups.len()];
     }
     let total_qty_f = total_qty as f64;
     let handling_per_part = if handling_cost.is_finite() {
@@ -2948,7 +3834,20 @@ pub fn allocate_part_base_unit_costs_entry(
             } else {
                 safe_print_pool / total_qty_f
             };
-            handling_per_part + mat_share + print_share
+            let pre_margin_base = handling_per_part + mat_share + print_share;
+            let qty_decay_mult = cfg.part_qty_decay.multiplier_for_qty(groups[i].0);
+            let after_decay = pre_margin_base * cfg.part_margin * qty_decay_mult;
+            let min_floor_applied = after_decay + 1e-9 < cfg.part_min_price;
+            let base_unit_price = after_decay.max(cfg.part_min_price);
+            PartAllocationBreakdown {
+                handling_per_part,
+                material_per_part: mat_share,
+                printing_per_part: print_share,
+                pre_margin_base,
+                qty_decay_mult,
+                min_floor_applied,
+                base_unit_price,
+            }
         })
         .collect()
 }
@@ -3011,6 +3910,10 @@ pub fn compute_pentaho_pricing_entry(
             cake_volume_cm3: 0.0,
             parts_bbox_volume_cm3: 0.0,
             platform_weight_kg: 0.0,
+            parts_bbox_weight_kg: 0.0,
+            pillow_liters: 0.0,
+            unsintered_bed_liters: 0.0,
+            unsintered_pbb_liters: 0.0,
             platform_density_pct: 0.0,
             part_bbox_density_pct: 0.0,
             footprint_ratio: 0.0,
@@ -3083,6 +3986,10 @@ pub fn compute_pentaho_pricing_entry(
         cake_volume_cm3: m_bb_liters * 1_000.0,
         parts_bbox_volume_cm3: p_bb_liters * 1_000.0,
         platform_weight_kg,
+        parts_bbox_weight_kg: parts_weight_kg,
+        pillow_liters,
+        unsintered_bed_liters,
+        unsintered_pbb_liters,
         platform_density_pct,
         part_bbox_density_pct,
         footprint_ratio,
@@ -3153,15 +4060,364 @@ pub fn format_utc_timestamp(epoch_secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
 }
 
-fn img_or_placeholder(png: &[u8], alt: &str, class: &str) -> String {
-    if png.is_empty() {
-        String::new()
-    } else {
-        let b64 = encode_base64(png);
-        format!(
-            "<img class=\"{class}\" src=\"data:image/png;base64,{b64}\" alt=\"{}\">",
-            escape_xml(alt)
-        )
+fn html_scope_pill(rep: &BuildReport, is_he: bool) -> String {
+    match rep.quote_scope {
+        QuoteScope::OnBedOnly => {
+            if is_he { "חלקים על המגש · מגש 1".to_owned() } else { "On Build Plate · 1 Bed".to_owned() }
+        }
+        QuoteScope::FullOrderShared => {
+            if is_he {
+                format!("הזמנה מלאה (משותף) · {:.1} מגשים", rep.estimated_beds)
+            } else {
+                format!("Full Order (Shared) · {:.1} beds", rep.estimated_beds)
+            }
+        }
+        QuoteScope::FullOrderDedicated => {
+            if is_he {
+                format!("הזמנה מלאה (בלעדי) · {} מגשים", rep.total_builds)
+            } else {
+                format!("Full Order (Dedicated) · {} builds", rep.total_builds)
+            }
+        }
+    }
+}
+
+struct QuoteLabels {
+    brand_sub: &'static str,
+    toolbar_title: &'static str,
+    toggle_calc: &'static str,
+    print_btn: &'static str,
+    baseline_pill: &'static str,
+    created_lbl: &'static str,
+    meta_aria: &'static str,
+    customer: &'static str,
+    bed: &'static str,
+    prepared_by: &'static str,
+    notes: &'static str,
+    kpi_total: &'static str,
+    kpi_build: &'static str,
+    kpi_build_sub: &'static str,
+    kpi_time: &'static str,
+    kpi_qty: &'static str,
+    parts_word: &'static str,
+    unique_word: &'static str,
+    excluded_word: &'static str,
+    density_short: &'static str,
+    print_short: &'static str,
+    addons_short: &'static str,
+    specs_title: &'static str,
+    specs_hint: &'static str,
+    machine_lbl: &'static str,
+    material_lbl: &'static str,
+    outbox_lbl: &'static str,
+    density_lbl: &'static str,
+    weight_lbl: &'static str,
+    pillow_note: &'static str,
+    footprint_lbl: &'static str,
+    order_scope: &'static str,
+    cost_title: &'static str,
+    cost_hint: &'static str,
+    col_component: &'static str,
+    col_build: &'static str,
+    col_parts: &'static str,
+    handling_lbl: &'static str,
+    handling_sub_prefix: &'static str,
+    printing_lbl: &'static str,
+    direct_cost_lbl: &'static str,
+    markup_lbl: &'static str,
+    quoted_print_lbl: &'static str,
+    avg_part_lbl: &'static str,
+    cost_foot: &'static str,
+    views_title: &'static str,
+    views_hint_prefix: &'static str,
+    grid_lbl: &'static str,
+    height_lbl: &'static str,
+    util_short: &'static str,
+    view_iso: &'static str,
+    view_front: &'static str,
+    view_top: &'static str,
+    view_side: &'static str,
+    p2_title: &'static str,
+    parts_caption_prefix: &'static str,
+    col_qty: &'static str,
+    col_part: &'static str,
+    col_finish: &'static str,
+    col_unit: &'static str,
+    col_total: &'static str,
+    col_notes: &'static str,
+    short_handling: &'static str,
+    short_material: &'static str,
+    short_printing: &'static str,
+    parts_total_lbl: &'static str,
+    unit_hint: &'static str,
+    pp_title: &'static str,
+    pp_included_note: &'static str,
+    pp_col_process: &'static str,
+    pp_col_parts: &'static str,
+    pp_col_total_qty: &'static str,
+    pp_col_rule: &'static str,
+    pp_col_cost: &'static str,
+    pp_col_price: &'static str,
+    pp_total_row: &'static str,
+    calc_title: &'static str,
+    calc_sub: &'static str,
+    calc_c1_title: &'static str,
+    calc_c2_title: &'static str,
+    calc_c3_title: &'static str,
+    calc_c4_title: &'static str,
+    of_parts_cost: &'static str,
+    cap_lbl: &'static str,
+    min_floor_lbl: &'static str,
+    floor_active: &'static str,
+    floor_not_hit: &'static str,
+    raw_print_lbl: &'static str,
+    bed_area_lbl: &'static str,
+    used_area_lbl: &'static str,
+    est_beds_lbl: &'static str,
+    virgin_lbl: &'static str,
+    pillow_lbl: &'static str,
+    decay_off: &'static str,
+    pp_short: &'static str,
+    min_part_lbl: &'static str,
+    alloc_note: &'static str,
+    bridge_lbl: &'static str,
+    bridge_p1: &'static str,
+    bridge_decay: &'static str,
+    bridge_floor: &'static str,
+    bridge_addons: &'static str,
+    bridge_total: &'static str,
+    review_title: &'static str,
+    review_body: &'static str,
+    page_1_of_1: &'static str,
+    page_1_of_2: &'static str,
+    page_2_of_2: &'static str,
+}
+
+impl QuoteLabels {
+    const fn for_lang(is_he: bool) -> Self {
+        if is_he {
+            Self {
+                brand_sub: "הדפסה בתלת-ממד · SLS",
+                toolbar_title: "תצוגה מקדימה — הצעת מחיר",
+                toggle_calc: "צרף פירוט חישוב להצעה",
+                print_btn: "הדפסה / שמירה כ-PDF",
+                baseline_pill: "מחירון 2022",
+                created_lbl: "תאריך",
+                meta_aria: "פרטי הזמנה",
+                customer: "לקוח",
+                bed: "מגש",
+                prepared_by: "הוכן ע״י",
+                notes: "הערות",
+                kpi_total: "סה״כ להצעה (חלקים)",
+                kpi_build: "מחיר מגש מלא",
+                kpi_build_sub: "מגש שלם · הדפסה בלבד",
+                kpi_time: "זמן הדפסה משוער",
+                kpi_qty: "כמות וצפיפות",
+                parts_word: "חלקים",
+                unique_word: "דגמים",
+                excluded_word: "הוחרגו",
+                density_short: "צפיפות",
+                print_short: "הדפסה",
+                addons_short: "גימורים",
+                specs_title: "נתוני הדפסה",
+                specs_hint: "מידות ומשקלים",
+                machine_lbl: "מכונה",
+                material_lbl: "חומר",
+                outbox_lbl: "מידות כלליות",
+                density_lbl: "צפיפות מגש",
+                weight_lbl: "משקל אבקה כולל",
+                pillow_note: "כולל מצע",
+                footprint_lbl: "ניצולת שטח (XY)",
+                order_scope: "היקף הזמנה",
+                cost_title: "פירוט עלויות",
+                cost_hint: "מגש מלא לעומת חלקים במגש משותף",
+                col_component: "רכיב",
+                col_build: "מגש מלא",
+                col_parts: "חלקים",
+                handling_lbl: "טיפול",
+                handling_sub_prefix: "תמחור טיפול ל-",
+                printing_lbl: "הדפסה",
+                direct_cost_lbl: "עלות ישירה (לפני תוספת רווח)",
+                markup_lbl: "מקדם תמחור",
+                quoted_print_lbl: "מחיר הדפסה סופי",
+                avg_part_lbl: "מחיר ממוצע לחלק (הדפסה)",
+                cost_foot: "עמוד זה מציג הדפסה בלבד. פירוט חלקים, גימורים והסבר החישוב בעמוד 2",
+                views_title: "תצוגת המגש",
+                views_hint_prefix: "פריסה בפועל על",
+                grid_lbl: "רשת",
+                height_lbl: "גובה",
+                util_short: "ניצולת",
+                view_iso: "מבט איזומטרי",
+                view_front: "מבט חזית (XZ)",
+                view_top: "מבט על (XY)",
+                view_side: "מבט צד (YZ)",
+                p2_title: "פירוט חלקים וגימורים",
+                parts_caption_prefix: "פירוט החלקים במגש",
+                col_qty: "כמות",
+                col_part: "חלק",
+                col_finish: "גימורים ותוספות",
+                col_unit: "יחידה",
+                col_total: "סה״כ",
+                col_notes: "הערות לייצור",
+                short_handling: "טיפול",
+                short_material: "חומר",
+                short_printing: "הדפסה",
+                parts_total_lbl: "סה״כ להצעה",
+                unit_hint: "מתחת למחיר: הדפסה + גימור",
+                pp_title: "ריכוז גימורים ואינסרטים",
+                pp_included_note: "כלול בטבלת החלקים מעל — פירוט בלבד, לא מתווסף",
+                pp_col_process: "טיפול / רכיב",
+                pp_col_parts: "חלקים",
+                pp_col_total_qty: "כמות כוללת",
+                pp_col_rule: "אופן החישוב",
+                pp_col_cost: "עלות גולמית",
+                pp_col_price: "מחיר סופי",
+                pp_total_row: "סה״כ גימורים ואינסרטים",
+                calc_title: "איך המחיר מחושב (מחירון 2022 — לבדיקת מנהל)",
+                calc_sub: "כל התעריפים והנוסחאות ניתנים לעדכון במאגר התמחור",
+                calc_c1_title: "1. עלות טיפול (לפי כמות)",
+                calc_c2_title: "2. זמן עבודה ועלות הדפסה",
+                calc_c3_title: "3. חומר ואבקה",
+                calc_c4_title: "4. מקדמי רווח, מינימום וחלוקה לחלק",
+                of_parts_cost: "מעלות החלקים",
+                cap_lbl: "תקרה",
+                min_floor_lbl: "מינימום לחלק",
+                floor_active: "הופעל",
+                floor_not_hit: "לא נדרש",
+                raw_print_lbl: "הדפסה נטו",
+                bed_area_lbl: "שטח מגש",
+                used_area_lbl: "שטח בשימוש",
+                est_beds_lbl: "מגשים משוערים",
+                virgin_lbl: "אבקה חדשה",
+                pillow_lbl: "מצע תחתון",
+                decay_off: "הנחת כמות: לא פעילה",
+                pp_short: "גימורים",
+                min_part_lbl: "מינ׳ לחלק",
+                alloc_note: "חלוקה בין החלקים: טיפול שווה · חומר לפי משקל · הדפסה לפי נפח חוסם",
+                bridge_lbl: "מעבר עמ׳ 1 ← 2:",
+                bridge_p1: "הדפסה עמ׳ 1",
+                bridge_decay: "הנחת כמות",
+                bridge_floor: "השלמת מינ׳",
+                bridge_addons: "גימורים",
+                bridge_total: "סה״כ עמ׳ 2:",
+                review_title: "נתוני בסיס לבחינה מחדש (לא עודכנו מאז 2022):",
+                review_body: "עלות שעת מכונה · קצב בנייה · חימום והכנה · מצע תחתון · % אבקה חדשה · מחיר אבקה · עקומת טיפול · מקדמי הדפסה וגימורים · מינימום הזמנה.",
+                page_1_of_1: "עמוד 1 מתוך 1",
+                page_1_of_2: "עמוד 1 מתוך 2",
+                page_2_of_2: "עמוד 2 מתוך 2",
+            }
+        } else {
+            Self {
+                brand_sub: "Additive Manufacturing Quotation",
+                toolbar_title: "SLS Quote Preview",
+                toggle_calc: "Include Calculation Basis in Quote",
+                print_btn: "Print / Save PDF",
+                baseline_pill: "2022 Baseline",
+                created_lbl: "Created",
+                meta_aria: "Order metadata",
+                customer: "Customer",
+                bed: "Bed",
+                prepared_by: "Prepared by",
+                notes: "Notes",
+                kpi_total: "Quoted Parts Total",
+                kpi_build: "Full Build Quote (Solo)",
+                kpi_build_sub: "Full cake · print only",
+                kpi_time: "Est. Build Time",
+                kpi_qty: "Parts &amp; Density",
+                parts_word: "parts",
+                unique_word: "unique",
+                excluded_word: "excluded OOB",
+                density_short: "density",
+                print_short: "Print",
+                addons_short: "Add-ons",
+                specs_title: "Build Specifications",
+                specs_hint: "Platform geometry",
+                machine_lbl: "Machine",
+                material_lbl: "Material",
+                outbox_lbl: "Outbox",
+                density_lbl: "Platform Density",
+                weight_lbl: "Platform Cake Weight",
+                pillow_note: "incl. pillow",
+                footprint_lbl: "Footprint Ratio",
+                order_scope: "Order Scope",
+                cost_title: "Cost Comparison",
+                cost_hint: "Build = solo bed · Parts = shared bed",
+                col_component: "Component",
+                col_build: "Build",
+                col_parts: "Parts",
+                handling_lbl: "Handling",
+                handling_sub_prefix: "Shared curve across",
+                printing_lbl: "Printing",
+                direct_cost_lbl: "Direct Cost (pre-margin)",
+                markup_lbl: "Markup Multiplier",
+                quoted_print_lbl: "Quoted Print Price",
+                avg_part_lbl: "Avg. / Part (print only)",
+                cost_foot: "Print-only summary. Itemized parts, add-ons &amp; formula review on Page 2",
+                views_title: "Platform Layout Views",
+                views_hint_prefix: "Visible parts inside",
+                grid_lbl: "grid",
+                height_lbl: "Z height",
+                util_short: "Outbox",
+                view_iso: "Isometric View",
+                view_front: "Front (XZ)",
+                view_top: "Top (XY)",
+                view_side: "Side (YZ)",
+                p2_title: "Parts Breakdown &amp; Calculation Basis",
+                parts_caption_prefix: "Included Parts",
+                col_qty: "Qty",
+                col_part: "Part",
+                col_finish: "Finish Summary",
+                col_unit: "Unit",
+                col_total: "Total",
+                col_notes: "Notes",
+                short_handling: "Handl",
+                short_material: "Mat",
+                short_printing: "Print",
+                parts_total_lbl: "Parts &amp; Post-Processing Total",
+                unit_hint: "Subline = Print + Add-on",
+                pp_title: "Post-Processing &amp; Hardware Summary",
+                pp_included_note: "Already included in the parts table above — breakdown only, not added",
+                pp_col_process: "Process / Hardware",
+                pp_col_parts: "Parts",
+                pp_col_total_qty: "Total Qty",
+                pp_col_rule: "Active Rule (pre-markup)",
+                pp_col_cost: "Cost (pre-markup)",
+                pp_col_price: "Price",
+                pp_total_row: "Total Post-Processing &amp; Hardware",
+                calc_title: "Calculation Basis — Legacy 2022 Pentaho Model (Supervisor Review)",
+                calc_sub: "All rates &amp; formulas editable in Quoting Database",
+                calc_c1_title: "1. Handling Power-Law Curve",
+                calc_c2_title: "2. Build Time &amp; Machine Printing",
+                calc_c3_title: "3. Material &amp; Powder Cake",
+                calc_c4_title: "4. Margins, Floors &amp; Part Allocation",
+                of_parts_cost: "of Parts cost",
+                cap_lbl: "Cap",
+                min_floor_lbl: "Min floor",
+                floor_active: "active",
+                floor_not_hit: "not hit",
+                raw_print_lbl: "Raw print",
+                bed_area_lbl: "Bed area",
+                used_area_lbl: "Outbox XY",
+                est_beds_lbl: "Est. beds",
+                virgin_lbl: "virgin",
+                pillow_lbl: "Pillow",
+                decay_off: "Decay: Off",
+                pp_short: "PP",
+                min_part_lbl: "Min part",
+                alloc_note: "Alloc: Handling = 1/N equal · Material = eff. powder wt · Printing = bbox vol (dx·dy·dz)",
+                bridge_lbl: "P.1 → P.2 Reconciliation:",
+                bridge_p1: "P.1 Print (Parts)",
+                bridge_decay: "Decay",
+                bridge_floor: "Min Floor",
+                bridge_addons: "Add-ons",
+                bridge_total: "P.2 Total",
+                review_title: "Supervisor Review Levers (unchanged since 2022):",
+                review_body: "Hourly machine rate · Build speed · Setup time · Powder pillow · Virgin refresh · Powder price · Handling curve · Print markups · Post-process markup (configurable in DB) · Min order floors.",
+                page_1_of_1: "Page 1 / 1",
+                page_1_of_2: "Page 1 / 2",
+                page_2_of_2: "Page 2 / 2",
+            }
+        }
     }
 }
 
@@ -3171,6 +4427,104 @@ pub(crate) fn escape_xml(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+fn describe_breakdown_rule(
+    summary_label: &str,
+    is_insert: bool,
+    quoting: &PartQuotingParams,
+    cfg: &QuotingConfig,
+    pp_shortfalls: &HashMap<String, f64>,
+) -> (String, f64) {
+    if is_insert {
+        let key = summary_label
+            .strip_prefix("Inserts: ")
+            .unwrap_or(summary_label)
+            .trim();
+        if let Some(item) = cfg.insert_item_by_key(key) {
+            let decay = if item.qty_decay_enabled { " · decay" } else { "" };
+            return (
+                format!("{:.2} hw + {:.2} labor / insert{decay}", item.unit_hw_cost, item.unit_labor_cost),
+                0.0,
+            );
+        }
+        return ("Custom insert rate".to_owned(), 0.0);
+    }
+    if summary_label == quoting.paint_label() {
+        return ("Manual quote (excluded)".to_owned(), 0.0);
+    }
+    let id = if summary_label == "AMT BLAST" {
+        Some("amt_blast")
+    } else if summary_label == "Dye Dip" || summary_label.starts_with("Dye: ") {
+        Some("dye_dipping")
+    } else if summary_label == quoting.laser_label() {
+        Some("laser_marking")
+    } else if summary_label == "Serviceability Tag" {
+        Some("serviceability_tag")
+    } else if summary_label == "Inspections" {
+        Some("inspections")
+    } else {
+        None
+    };
+    let Some(pp_id) = id else {
+        return ("Custom rule".to_owned(), 0.0);
+    };
+    let shortfall = pp_shortfalls.get(pp_id).copied().unwrap_or(0.0);
+    let Some(pp) = cfg.post_process_by_id(pp_id) else {
+        return (String::new(), shortfall);
+    };
+    if !pp.enabled {
+        return ("Disabled in DB".to_owned(), 0.0);
+    }
+    let mut parts = Vec::new();
+    if pp.base_fee > 0.0 {
+        parts.push(format!("{:.1} flat", pp.base_fee));
+    }
+    if pp.area_rate > 0.0 {
+        parts.push(format!("{:.2}/cm2", pp.area_rate));
+    }
+    if pp.volume_rate > 0.0 {
+        parts.push(format!("{:.2}/cm3", pp.volume_rate));
+    }
+    if pp_id == "inspections" {
+        parts.push(format!("{} dims", quoting.inspection_dims.max(1)));
+    }
+    if pp_id == "dye_dipping" {
+        let c = quoting.dye_color.trim();
+        let is_black = c.is_empty()
+            || c.eq_ignore_ascii_case("black")
+            || c.eq_ignore_ascii_case("ral 9005")
+            || c.eq_ignore_ascii_case("ral9005");
+        if !is_black && cfg.dye_other_color_surcharge > 0.0 {
+            parts.push(format!("+{:.1} color", cfg.dye_other_color_surcharge));
+        }
+    }
+    let mut text = if parts.is_empty() {
+        match &pp.formula {
+            FormulaTemplate::Custom(expr) => expr.clone(),
+            other => other.label().to_owned(),
+        }
+    } else {
+        parts.join(" + ")
+    };
+    if pp.min_fee > 0.0 {
+        text.push_str(&format!(" · min {:.1}/part", pp.min_fee));
+    }
+    if pp.min_order_price > 0.0 {
+        if shortfall > 1e-6 {
+            text.push_str(&format!(
+                " · min order {:.1} (+{} shortfall)",
+                pp.min_order_price,
+                format_money_1dp(shortfall)
+            ));
+        } else {
+            text.push_str(&format!(" · min order {:.1}", pp.min_order_price));
+        }
+    }
+    if pp.qty_decay_enabled {
+        text.push_str(" · decay");
+    }
+    (text, shortfall)
 }
 
 fn post_process_enabled_on_part(id: &str, q: &PartQuotingParams) -> bool {
@@ -3324,7 +4678,7 @@ pub fn compute_sample_part_quote(
         &cfg,
     );
     let addons_cost: f64 = addon_items.iter().map(|&(_, c, _)| c).sum();
-    let addons_quoted_per_part = addons_cost * cfg.part_margin;
+    let addons_quoted_per_part = addons_cost * cfg.effective_post_process_margin();
     let unit_price = (base_print_quoted + addons_quoted_per_part).max(cfg.part_min_price);
 
     SamplePartQuotePreview {
