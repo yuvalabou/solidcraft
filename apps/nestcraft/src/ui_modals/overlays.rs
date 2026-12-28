@@ -27,9 +27,9 @@ impl NestCraftApp {
             egui::StrokeKind::Inside,
         );
         let label = if hovered == 1 {
-            "Drop STL, 3MF, or STEP file to import".to_owned()
+            "Drop STL, 3MF, STEP, or XT file to import".to_owned()
         } else {
-            format!("Drop {hovered} STL, 3MF, or STEP files to import")
+            format!("Drop {hovered} STL, 3MF, STEP, or XT files to import")
         };
         painter.text(
             rect.center(),

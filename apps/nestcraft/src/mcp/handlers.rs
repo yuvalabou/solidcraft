@@ -394,13 +394,14 @@ fn handle_import_parts(mcp: &mut NestCraftMcp, args: &Value) -> Result<Value, St
                     })
                     .collect()
             }
-            "step" | "stp" => {
+            "step" | "stp" | "x_t" | "p_t" => {
                 let file_name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("part.step");
-                let items = crate::step_import::read_step(&bytes, file_name)
-                    .map_err(|e| format!("failed to parse STEP `{}`: {e}", path.display()))?;
+                let label = if crate::step_import::is_xt_ext(&ext) { "Parasolid XT" } else { "STEP" };
+                let items = crate::step_import::read_cad(&bytes, file_name, &ext)
+                    .map_err(|e| format!("failed to parse {label} `{}`: {e}", path.display()))?;
                 items
                     .into_iter()
                     .map(|it| {
@@ -415,7 +416,7 @@ fn handle_import_parts(mcp: &mut NestCraftMcp, args: &Value) -> Result<Value, St
             }
             _ => {
                 return Err(format!(
-                    "unsupported file extension `.{ext}` for `{}` (expected `.stl`, `.3mf`, `.step`, or `.stp`)",
+                    "unsupported file extension `.{ext}` for `{}` (expected `.stl`, `.3mf`, `.step`, `.stp`, `.x_t`, or `.p_t`)",
                     path.display()
                 ));
             }
@@ -1247,9 +1248,10 @@ fn import_files_into_job(
                     })
                     .collect()
             }
-            "step" | "stp" => {
-                let items = crate::step_import::read_step(&bytes, &file_name)
-                    .map_err(|e| format!("failed to parse STEP `{}`: {e}", path.display()))?;
+            "step" | "stp" | "x_t" | "p_t" => {
+                let label = if crate::step_import::is_xt_ext(&ext) { "Parasolid XT" } else { "STEP" };
+                let items = crate::step_import::read_cad(&bytes, &file_name, &ext)
+                    .map_err(|e| format!("failed to parse {label} `{}`: {e}", path.display()))?;
                 items
                     .into_iter()
                     .map(|it| {
@@ -1264,7 +1266,7 @@ fn import_files_into_job(
             }
             _ => {
                 return Err(format!(
-                    "unsupported file extension `.{ext}` for `{}` (expected `.stl`, `.3mf`, `.step`, `.stp`, or `.nestc`)",
+                    "unsupported file extension `.{ext}` for `{}` (expected `.stl`, `.3mf`, `.step`, `.stp`, `.x_t`, `.p_t`, or `.nestc`)",
                     path.display()
                 ));
             }

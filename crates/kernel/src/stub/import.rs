@@ -409,6 +409,41 @@ pub fn with_import_store<R>(store: Arc<dyn solidcraft_kernel_api::import::Import
 pub fn wait_for_kept_imports() {}
 
 /// [`wait_for_kept_imports`] for a program about to end: nothing to wait for in the stub build.
+/// Read a Parasolid XT text transmit file (`.x_t` / `.p_t`): refused (no kernel).
+///
+/// # Errors
+/// Always: no kernel.
+pub fn xt_import(_bytes: &[u8]) -> Result<StepImport> {
+    unread("Parasolid XT import")
+}
+
+/// Unit the coordinates inside a Parasolid XT file represent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XtUnit {
+    #[default]
+    Metre,
+    Millimetre,
+}
+
+/// Read a Parasolid XT text transmit file with an explicit unit: refused (no kernel).
+///
+/// # Errors
+/// Always: no kernel.
+pub fn xt_import_with_unit(_bytes: &[u8], _unit: XtUnit) -> Result<StepImport> {
+    unread("Parasolid XT import")
+}
+
+/// Read a Parasolid XT text transmit file without post-import checks: refused (no kernel).
+///
+/// # Errors
+/// Always: no kernel.
+pub fn xt_import_unchecked(_bytes: &[u8], _unit: XtUnit) -> Result<StepImport> {
+    unread("Parasolid XT import")
+}
+
+/// Largest XT file read by default (512 MiB).
+pub const MAX_XT_BYTES: usize = 512 << 20;
+
 pub fn finish_kept_imports() {}
 
 /// The semantic PMI of `text`, the STEP file `bodies` were imported from.

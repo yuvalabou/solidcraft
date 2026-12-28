@@ -1,6 +1,8 @@
-//! STEP (`.step` / `.stp`) CAD file import powered by SolidCraft's kernel (`solidcraft-kernel`).
+//! STEP (`.step` / `.stp`) and Parasolid XT (`.x_t` / `.p_t`) CAD file import powered by
+//! SolidCraft's kernel (`solidcraft-kernel`).
 //!
-//! Parses exact B-rep solids and assemblies with `solidcraft_kernel::step_import_unchecked` and
+//! Parses exact B-rep solids and assemblies with `solidcraft_kernel::step_import_unchecked` or
+//! `solidcraft_kernel::xt_import_unchecked` (no intermediate STEP conversion for Parasolid) and
 //! tessellates each body into a NestCraft [`TriMesh`] using SolidCraft's export mesher.
 
 use std::collections::HashMap;
@@ -10,7 +12,8 @@ use std::sync::Arc;
 use nestcraft_core::io::threemf::ThreeMfLoadedItem;
 use nestcraft_core::model::{IDENTITY_TRANSFORM, TriMesh};
 use solidcraft_kernel::{
-    CurvedFaces, FaceModes, MeshSpec, MeshTolerance, PlanarFaces, step_import_unchecked,
+    CurvedFaces, FaceModes, MAX_XT_BYTES, MeshSpec, MeshTolerance, PlanarFaces, StepImport,
+    XtUnit, step_import_unchecked, xt_import_unchecked,
 };
 
 /// Largest STEP file read by default (512 MiB, matching `solidcraft_io::MAX_STEP_BYTES`).
@@ -23,7 +26,41 @@ pub(crate) fn is_step_ext(ext: &str) -> bool {
     matches!(ext, "step" | "stp")
 }
 
+/// Return `true` when `ext` (lowercased, without leading dot) is a Parasolid XT text extension.
+pub(crate) fn is_xt_ext(ext: &str) -> bool {
+    matches!(ext, "x_t" | "p_t")
+}
+
+/// Return `true` when `ext` is any supported native CAD B-rep extension (STEP or Parasolid XT).
+pub(crate) fn is_cad_ext(ext: &str) -> bool {
+    is_step_ext(ext) || is_xt_ext(ext)
+}
+
+/// Read a STEP or Parasolid XT file into one or more tessellated [`ThreeMfLoadedItem`]s.
+pub(crate) fn read_cad(
+    bytes: &[u8],
+    file_name: &str,
+    ext: &str,
+) -> Result<Vec<ThreeMfLoadedItem>, String> {
+    read_cad_with_progress(bytes, file_name, ext, &|_, _| {})
+}
+
+/// Read a STEP or Parasolid XT file while reporting progress in `0.0..=1.0`.
+pub(crate) fn read_cad_with_progress(
+    bytes: &[u8],
+    file_name: &str,
+    ext: &str,
+    on_progress: &(dyn Fn(f32, String) + Sync),
+) -> Result<Vec<ThreeMfLoadedItem>, String> {
+    if is_xt_ext(ext) {
+        read_xt_with_progress(bytes, file_name, on_progress)
+    } else {
+        read_step_with_progress(bytes, file_name, on_progress)
+    }
+}
+
 /// Read a STEP file into one or more tessellated [`ThreeMfLoadedItem`]s.
+#[cfg(test)]
 pub(crate) fn read_step(bytes: &[u8], file_name: &str) -> Result<Vec<ThreeMfLoadedItem>, String> {
     read_step_with_progress(bytes, file_name, &|_, _| {})
 }
@@ -51,13 +88,46 @@ pub(crate) fn read_step_with_progress(
     let imp = step_import_unchecked(&text)
         .map_err(|e| format!("STEP parse failed: {e}"))?;
 
+    tessellate_import(&imp, file_name, "STEP", on_progress)
+}
+
+/// Read a Parasolid XT text file (`.x_t` / `.p_t`) directly into tessellated
+/// [`ThreeMfLoadedItem`]s without converting through STEP.
+pub(crate) fn read_xt_with_progress(
+    bytes: &[u8],
+    file_name: &str,
+    on_progress: &(dyn Fn(f32, String) + Sync),
+) -> Result<Vec<ThreeMfLoadedItem>, String> {
+    if bytes.is_empty() {
+        return Err("Parasolid XT file is empty".to_owned());
+    }
+    if bytes.len() > MAX_XT_BYTES {
+        return Err(format!(
+            "Parasolid XT file exceeds maximum supported size ({} MiB)",
+            MAX_XT_BYTES >> 20
+        ));
+    }
+
+    on_progress(0.25, format!("Parsing Parasolid XT {file_name}..."));
+    let imp = xt_import_unchecked(bytes, XtUnit::Metre)
+        .map_err(|e| format!("Parasolid XT import failed: {e}"))?;
+
+    tessellate_import(&imp, file_name, "Parasolid XT", on_progress)
+}
+
+fn tessellate_import(
+    imp: &StepImport,
+    file_name: &str,
+    label: &str,
+    on_progress: &(dyn Fn(f32, String) + Sync),
+) -> Result<Vec<ThreeMfLoadedItem>, String> {
     if imp.bodies.is_empty() {
         let detail = imp
             .warnings
             .first()
             .map(|w| format!(": {w}"))
             .unwrap_or_default();
-        return Err(format!("STEP file contains no importable solid bodies{detail}"));
+        return Err(format!("{label} file contains no importable solid bodies{detail}"));
     }
 
     let stem = Path::new(file_name)
@@ -65,7 +135,7 @@ pub(crate) fn read_step_with_progress(
         .and_then(|s| s.to_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("STEP Part")
+        .unwrap_or("CAD Part")
         .to_owned();
 
     let any_visible = imp.bodies.iter().any(|b| !b.hidden);
@@ -88,7 +158,7 @@ pub(crate) fn read_step_with_progress(
         let frac = 0.35 + 0.35 * ((idx + 1) as f32 / total as f32);
         on_progress(
             frac,
-            format!("Tessellating STEP body ({file_name} {}/{total})...", idx + 1),
+            format!("Tessellating {label} body ({file_name} {}/{total})...", idx + 1),
         );
 
         let body_size = imported.body.size();
@@ -178,7 +248,7 @@ pub(crate) fn read_step_with_progress(
             .first()
             .map(|e| format!(" ({e})"))
             .unwrap_or_default();
-        return Err(format!("STEP file produced no valid meshes{detail}"));
+        return Err(format!("{label} file produced no valid meshes{detail}"));
     }
 
     Ok(items)
@@ -306,6 +376,13 @@ mod tests {
         assert!(is_step_ext("stp"));
         assert!(!is_step_ext("stl"));
         assert!(!is_step_ext("3mf"));
+        assert!(!is_step_ext("x_t"));
+        assert!(is_xt_ext("x_t"));
+        assert!(is_xt_ext("p_t"));
+        assert!(!is_xt_ext("x_b"));
+        assert!(is_cad_ext("step"));
+        assert!(is_cad_ext("x_t"));
+        assert!(!is_cad_ext("stl"));
     }
 
     #[test]
@@ -346,5 +423,49 @@ mod tests {
     fn rejects_empty_and_invalid_step() {
         assert!(read_step(b"", "empty.step").is_err());
         assert!(read_step(b"not a step file", "bad.step").is_err());
+    }
+
+    #[test]
+    fn rejects_empty_invalid_and_binary_xt() {
+        assert!(read_cad(b"", "empty.x_t", "x_t").is_err());
+        assert!(read_cad(b"not a parasolid file", "bad.x_t", "x_t").is_err());
+        let bin = b"**PART1;\nFORMAT=binary;\n**END_OF_HEADER***\n";
+        let err = read_cad(bin, "bin.x_t", "x_t").err().unwrap_or_default();
+        assert!(err.contains("binary"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn read_real_parasolid_samples_if_present() {
+        let samples = [
+            r"C:\Users\Degamim-I9\Desktop\SLS_wiki\raw\Software\CAD_converter\Part2ForConverter.x_t",
+            r"C:\Users\Degamim-I9\Desktop\SLS_wiki\raw\Software\CAD_converter\91251A420_Black-Oxide Alloy Steel Socket Head Screw.x_t",
+        ];
+        for path in samples {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let items = read_cad(&bytes, path, "x_t").expect("import real Parasolid XT");
+            assert_eq!(items.len(), 1, "{path}: expected 1 solid body");
+            let mesh = &items[0].mesh;
+            let dims = mesh.dimensions();
+            println!(
+                "XT sample OK: {} -> {} tris, dims={:.2}x{:.2}x{:.2} mm, vol={:.2} mm^3",
+                path,
+                mesh.indices.len(),
+                dims[0],
+                dims[1],
+                dims[2],
+                mesh.volume_mm3
+            );
+            assert!(!mesh.indices.is_empty(), "{path}: empty mesh");
+            let report = manifold::analyze_mesh(mesh);
+            assert!(
+                report.is_watertight_manifold(),
+                "{path}: expected watertight manifold mesh (open={}, non_manifold={})",
+                report.boundary_edge_count,
+                report.non_manifold_edge_count
+            );
+            assert!(mesh.volume_mm3 > 0.0, "{path}: expected positive volume, got {}", mesh.volume_mm3);
+        }
     }
 }

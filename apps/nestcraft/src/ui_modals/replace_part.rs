@@ -370,7 +370,7 @@ fn pick_replacement_file() -> Option<PathBuf> {
         .set_title("Select Replacement Part File")
         .add_filter(
             "3D Mesh / CAD",
-            &["stl", "STL", "3mf", "3MF", "step", "STEP", "stp", "STP"],
+            &["stl", "STL", "3mf", "3MF", "step", "STEP", "stp", "STP", "x_t", "X_T", "p_t", "P_T"],
         )
         .pick_file()
 }

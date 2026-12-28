@@ -37,10 +37,10 @@ pub(crate) fn load_external_mesh_items(path: &Path) -> Result<Vec<(String, Arc<T
         .unwrap_or("")
         .to_ascii_lowercase();
     let bytes = std::fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
-    let items: Vec<(String, Arc<TriMesh>)> = if crate::step_import::is_step_ext(&ext) {
-        let loaded = crate::step_import::read_step(&bytes, &file_stem)?;
+    let items: Vec<(String, Arc<TriMesh>)> = if crate::step_import::is_cad_ext(&ext) {
+        let loaded = crate::step_import::read_cad(&bytes, &file_stem, &ext)?;
         if loaded.is_empty() {
-            return Err("STEP file contained no solids.".to_owned());
+            return Err("CAD file contained no solids.".to_owned());
         }
         let multi = loaded.len() > 1;
         loaded
@@ -76,7 +76,7 @@ pub(crate) fn load_external_mesh_items(path: &Path) -> Result<Vec<(String, Arc<T
         vec![(file_stem, mesh)]
     } else {
         return Err(format!(
-            "Unsupported file '{}' (expected .stl, .3mf, .step, or .stp)",
+            "Unsupported file '{}' (expected .stl, .3mf, .step, .stp, .x_t, or .p_t)",
             path.display()
         ));
     };
@@ -116,16 +116,17 @@ pub(crate) fn load_single_file_outcome_with_progress(
             }
             Err(e) => BackgroundLoadOutcome::Failed(format!("Open bed error: {e}")),
         }
-    } else if ext == "3mf" || crate::step_import::is_step_ext(&ext) {
-        let is_step = crate::step_import::is_step_ext(&ext);
-        let loaded = if is_step {
-            crate::step_import::read_step_with_progress(&bytes, &file_name, on_progress)
-                .map_err(|e| format!("STEP import error: {e}"))
+    } else if ext == "3mf" || crate::step_import::is_cad_ext(&ext) {
+        let is_cad = crate::step_import::is_cad_ext(&ext);
+        let loaded = if is_cad {
+            let label = if crate::step_import::is_xt_ext(&ext) { "Parasolid XT" } else { "STEP" };
+            crate::step_import::read_cad_with_progress(&bytes, &file_name, &ext, on_progress)
+                .map_err(|e| format!("{label} import error: {e}"))
         } else {
             on_progress(0.35, format!("Parsing 3MF {file_name}..."));
             threemf::read_threemf(&bytes).map_err(|e| format!("3MF import error: {e}"))
         };
-        let norm_base = if is_step { 0.72_f32 } else { 0.55_f32 };
+        let norm_base = if is_cad { 0.72_f32 } else { 0.55_f32 };
         let norm_span = 0.95_f32 - norm_base;
         match loaded {
             Ok(items) => {

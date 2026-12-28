@@ -1003,7 +1003,7 @@ impl NestCraftApp {
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter(
                     "3D Mesh / CAD",
-                    &["stl", "STL", "3mf", "3MF", "step", "STEP", "stp", "STP"],
+                    &["stl", "STL", "3mf", "3MF", "step", "STEP", "stp", "STP", "x_t", "X_T", "p_t", "P_T"],
                 )
                 .pick_file()
         {

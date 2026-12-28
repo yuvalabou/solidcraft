@@ -1179,7 +1179,7 @@ impl NestCraftApp {
                                     if let Some(paths) = rfd::FileDialog::new()
                                         .add_filter(
                                         "3D Part / Project",
-                                        &["stl", "STL", "3mf", "3MF", "step", "STEP", "stp", "STP", "nestc"],
+                                        &["stl", "STL", "3mf", "3MF", "step", "STEP", "stp", "STP", "x_t", "X_T", "p_t", "P_T", "nestc"],
                                     )
                                         .pick_files()
                                     {
@@ -1302,7 +1302,7 @@ impl NestCraftApp {
                                     if let Some(paths) = rfd::FileDialog::new()
                                         .add_filter(
                                         "3D Part / Project",
-                                        &["stl", "STL", "3mf", "3MF", "step", "STEP", "stp", "STP", "nestc"],
+                                        &["stl", "STL", "3mf", "3MF", "step", "STEP", "stp", "STP", "x_t", "X_T", "p_t", "P_T", "nestc"],
                                     )
                                         .pick_files()
                                     {

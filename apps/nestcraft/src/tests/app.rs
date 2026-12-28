@@ -78,14 +78,15 @@ impl NestCraftApp {
         if ext == "nestc" {
             self.open_bed_file(path);
             Ok((self.job.instances.len(), format!("Opened bed {}", path.display())))
-        } else if ext == "3mf" || crate::step_import::is_step_ext(&ext) {
-            let items = if crate::step_import::is_step_ext(&ext) {
+        } else if ext == "3mf" || crate::step_import::is_cad_ext(&ext) {
+            let items = if crate::step_import::is_cad_ext(&ext) {
                 let file_name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("part.step");
-                crate::step_import::read_step(&bytes, file_name)
-                    .map_err(|e| format!("STEP import error: {e}"))?
+                let label = if crate::step_import::is_xt_ext(&ext) { "Parasolid XT" } else { "STEP" };
+                crate::step_import::read_cad(&bytes, file_name, &ext)
+                    .map_err(|e| format!("{label} import error: {e}"))?
             } else {
                 threemf::read_threemf(&bytes).map_err(|e| format!("3MF import error: {e}"))?
             };
