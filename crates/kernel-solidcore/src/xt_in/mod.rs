@@ -1050,12 +1050,25 @@ fn plan_periodic_seam(model: &Model, fc: &Node, len_scale: f64) -> Option<SeamPl
             let fe = ptr_at(Some(f_node), FIN_EDGE);
             if let Some(e_node) = node_at(model, fe) {
                 let ce = ptr_at(Some(e_node), EDGE_CURVE);
-                if let Some(c_node) = node_at(model, ce)
-                    && c_node.type_id == 31
-                    && c_node.reals.len() >= 11
-                    && let Some(co) = read_point_mm(&c_node.reals, 1, len_scale)
-                {
-                    ring_info = Some((fe, ce, co, c_node.reals[10] * len_scale));
+                let ce_use = if ce != 0 { ce } else { ptr_at(Some(f_node), FIN_CURVE) };
+                if let Some(c_node) = node_at(model, ce_use) {
+                    if c_node.type_id == 31
+                        && c_node.reals.len() >= 11
+                        && let Some(co) = read_point_mm(&c_node.reals, 1, len_scale)
+                    {
+                        ring_info = Some((fe, ce_use, co, c_node.reals[10] * len_scale));
+                    } else if th.is_empty() && matches!(c_node.type_id, 34 | 137 | 37 | 38) {
+                        let curve = match c_node.type_id {
+                            34 | 137 => convert_sp_curve(model, c_node, len_scale).ok().map(|(c, _)| c),
+                            37 | 38 => convert_intersection_polyline(model, c_node, len_scale).ok().map(|(c, _)| c),
+                            _ => None,
+                        };
+                        if let Some(BCurve::Spline { points, .. }) = curve {
+                            for p in points {
+                                th.push(theta(p));
+                            }
+                        }
+                    }
                 }
             }
             fi = ptr_at(Some(f_node), FIN_NEXT);
@@ -1340,28 +1353,68 @@ fn assemble_region(
                 (id, !along, 0.0, None)
             }
             34 | 137 => {
-                let (Some(svn), Some(evn)) = (sv_node, ev_node) else {
-                    return Err(format!("XT SP_CURVE edge #{e_idx} missing vertices"));
-                };
-                let sv = get_or_add_vtx(asm, vtx_map, svn)?;
-                let ev = get_or_add_vtx(asm, vtx_map, evn)?;
-                let (curve, _) = convert_sp_curve(model, c_node, len_scale)?;
-                let (id, along) = asm.add_edge_on(origin, curve, [sv, ev])?;
-                (id, !along, 0.0, None)
+                let (mut curve, _) = convert_sp_curve(model, c_node, len_scale)?;
+                match (sv_node, ev_node) {
+                    (None, None) => {
+                        let BCurve::Spline { ref knots, ref mut points } = curve else {
+                            return Err(format!("XT SP_CURVE ring edge #{e_idx} expected spline curve"));
+                        };
+                        let (Some(first), Some(last), Some(&t0), Some(&t1)) = (points.first().copied(), points.last().copied(), knots.first(), knots.last()) else {
+                            return Err(format!("XT SP_CURVE ring edge #{e_idx} empty spline curve"));
+                        };
+                        let gap = norm3(sub3(last, first));
+                        if gap > 0.1 {
+                            return Err(format!("XT SP_CURVE ring edge #{e_idx} curve is not closed (gap {gap:.4} mm)"));
+                        }
+                        if let Some(l) = points.last_mut() {
+                            *l = first;
+                        }
+                        let v0 = asm.add_vertex(first)?;
+                        let (id, along) = asm.add_edge(origin, curve, [t0, t1], [v0, v0])?;
+                        (id, !along, 0.0, Some(v0))
+                    }
+                    (Some(svn), Some(evn)) => {
+                        let sv = get_or_add_vtx(asm, vtx_map, svn)?;
+                        let ev = get_or_add_vtx(asm, vtx_map, evn)?;
+                        let (id, along) = asm.add_edge_on(origin, curve, [sv, ev])?;
+                        (id, !along, 0.0, None)
+                    }
+                    _ => return Err(format!("XT SP_CURVE edge #{e_idx} missing vertices")),
+                }
             }
             37 | 38 => {
-                let (Some(svn), Some(evn)) = (sv_node, ev_node) else {
-                    return Err(format!("XT INTERSECTION edge #{e_idx} missing vertices"));
-                };
-                let sv = get_or_add_vtx(asm, vtx_map, svn)?;
-                let ev = get_or_add_vtx(asm, vtx_map, evn)?;
-                let (curve, chordal_mm) = convert_intersection_polyline(model, c_node, len_scale)?;
+                let (mut curve, chordal_mm) = convert_intersection_polyline(model, c_node, len_scale)?;
                 *approx_count += 1;
                 if chordal_mm > *worst_chordal {
                     *worst_chordal = chordal_mm;
                 }
-                let (id, along) = asm.add_edge_on(origin, curve, [sv, ev])?;
-                (id, !along, chordal_mm, None)
+                match (sv_node, ev_node) {
+                    (None, None) => {
+                        let BCurve::Spline { ref knots, ref mut points } = curve else {
+                            return Err(format!("XT INTERSECTION ring edge #{e_idx} expected spline curve"));
+                        };
+                        let (Some(first), Some(last), Some(&t0), Some(&t1)) = (points.first().copied(), points.last().copied(), knots.first(), knots.last()) else {
+                            return Err(format!("XT INTERSECTION ring edge #{e_idx} empty spline curve"));
+                        };
+                        let gap = norm3(sub3(last, first));
+                        if gap > 0.1 {
+                            return Err(format!("XT INTERSECTION ring edge #{e_idx} curve is not closed (gap {gap:.4} mm)"));
+                        }
+                        if let Some(l) = points.last_mut() {
+                            *l = first;
+                        }
+                        let v0 = asm.add_vertex(first)?;
+                        let (id, along) = asm.add_edge(origin, curve, [t0, t1], [v0, v0])?;
+                        (id, !along, chordal_mm, Some(v0))
+                    }
+                    (Some(svn), Some(evn)) => {
+                        let sv = get_or_add_vtx(asm, vtx_map, svn)?;
+                        let ev = get_or_add_vtx(asm, vtx_map, evn)?;
+                        let (id, along) = asm.add_edge_on(origin, curve, [sv, ev])?;
+                        (id, !along, chordal_mm, None)
+                    }
+                    _ => return Err(format!("XT INTERSECTION edge #{e_idx} missing vertices")),
+                }
             }
             other => return Err(format!("unsupported XT curve type {other}")),
         };

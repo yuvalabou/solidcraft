@@ -20,6 +20,8 @@ use solidcraft_kernel::{
 const MAX_STEP_BYTES: usize = 512 << 20;
 /// Minimum chord tolerance in mm (1 µm, matching `solidcraft_io::MIN_CHORD`).
 const MIN_CHORD_MM: f64 = 1e-3;
+/// Maximum chord tolerance in mm (20 µm): keeps fillets and holes smooth for SLS printing on large parts.
+const MAX_CHORD_MM: f64 = 0.02;
 
 /// Return `true` when `ext` (lowercased, without leading dot) is a STEP file extension.
 pub(crate) fn is_step_ext(ext: &str) -> bool {
@@ -145,9 +147,13 @@ fn tessellate_import(
         .filter(|b| !any_visible || !b.hidden)
         .collect();
 
-    let face_modes = FaceModes {
+    let chord_modes = FaceModes {
         planar: PlanarFaces::Compact,
-        curved: CurvedFaces::default(),
+        curved: CurvedFaces::Chord,
+    };
+    let shaped_modes = FaceModes {
+        planar: PlanarFaces::Compact,
+        curved: CurvedFaces::Shaped,
     };
 
     let total = selected_bodies.len().max(1);
@@ -162,9 +168,9 @@ fn tessellate_import(
         );
 
         let body_size = imported.body.size();
-        let chord = (body_size * 2e-4).max(MIN_CHORD_MM);
+        let chord = (body_size * 2e-4).clamp(MIN_CHORD_MM, MAX_CHORD_MM);
         let spec = MeshSpec::chord(chord);
-        let sc_mesh = match imported.body.export_mesh_with(&spec, face_modes) {
+        let sc_mesh = match imported.body.export_mesh_with(&spec, chord_modes) {
             Ok((m, _)) if !m.triangles.is_empty() => m,
             Ok(_) | Err(_) => match imported.body.mesh(&MeshTolerance::export_of(body_size)) {
                 Ok(m) if !m.triangles.is_empty() => m,
@@ -179,61 +185,30 @@ fn tessellate_import(
             },
         };
 
-        let tri_mesh = match (|| -> Result<TriMesh, String> {
-            // SolidCraft's mesher splits vertices across B-rep face seams (for sharp display normals).
-            // Weld coincident quantized f32 vertices so closed STEP solids import as watertight manifolds.
-            let raw_positions = &sc_mesh.positions;
-            let triangles = &sc_mesh.triangles;
-            let mut positions: Vec<[f32; 3]> = Vec::with_capacity(raw_positions.len());
-            let mut intern: HashMap<[u32; 3], u32> = HashMap::with_capacity(raw_positions.len());
-            let mut remap: Vec<u32> = Vec::with_capacity(raw_positions.len());
-
-            for p in raw_positions {
-                if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
-                    return Err("tessellated STEP mesh contains non-finite vertex".to_owned());
-                }
-                let v = [
-                    if p.x as f32 == 0.0 { 0.0 } else { p.x as f32 },
-                    if p.y as f32 == 0.0 { 0.0 } else { p.y as f32 },
-                    if p.z as f32 == 0.0 { 0.0 } else { p.z as f32 },
-                ];
-                let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
-                let idx = if let Some(&existing) = intern.get(&key) {
-                    existing
-                } else {
-                    let next = u32::try_from(positions.len())
-                        .map_err(|_| "tessellated STEP mesh exceeds u32 vertex limit".to_owned())?;
-                    positions.push(v);
-                    intern.insert(key, next);
-                    next
-                };
-                remap.push(idx);
-            }
-
-            let mut indices = Vec::with_capacity(triangles.len());
-            for tri in triangles {
-                let Some(&i0) = remap.get(tri[0] as usize) else {
-                    return Err("tessellated STEP triangle index out of bounds".to_owned());
-                };
-                let Some(&i1) = remap.get(tri[1] as usize) else {
-                    return Err("tessellated STEP triangle index out of bounds".to_owned());
-                };
-                let Some(&i2) = remap.get(tri[2] as usize) else {
-                    return Err("tessellated STEP triangle index out of bounds".to_owned());
-                };
-                if i0 != i1 && i1 != i2 && i2 != i0 {
-                    indices.push([i0, i1, i2]);
-                }
-            }
-
-            TriMesh::from_indexed(positions, indices).map_err(|e| e.to_string())
-        })() {
+        let mut tri_mesh = match weld_sc_mesh(&sc_mesh.positions, &sc_mesh.triangles) {
             Ok(tm) => tm,
             Err(e) => {
                 errors.push(format!("body {} mesh conversion failed: {e}", idx + 1));
                 continue;
             }
         };
+
+        // Keep clean strip meshes from `CurvedFaces::Chord`, but fall back to `Shaped` when
+        // a tricky curved/threaded face produces open or non-manifold edges.
+        let report = nestcraft_core::manifold::analyze_mesh(&tri_mesh);
+        if !report.is_watertight_manifold()
+            && let Ok((shaped, _)) = imported.body.export_mesh_with(&spec, shaped_modes)
+            && !shaped.triangles.is_empty()
+            && let Ok(shaped_tm) = weld_sc_mesh(&shaped.positions, &shaped.triangles)
+        {
+            let shaped_report = nestcraft_core::manifold::analyze_mesh(&shaped_tm);
+            let chord_defects = report.boundary_edge_count + report.non_manifold_edge_count;
+            let shaped_defects =
+                shaped_report.boundary_edge_count + shaped_report.non_manifold_edge_count;
+            if shaped_report.is_watertight_manifold() || shaped_defects < chord_defects {
+                tri_mesh = shaped_tm;
+            }
+        }
 
         let name = choose_body_name(imported, &stem);
         items.push(ThreeMfLoadedItem {
@@ -252,6 +227,54 @@ fn tessellate_import(
     }
 
     Ok(items)
+}
+
+fn weld_sc_mesh(raw_positions: &[cad_values::Vec3], triangles: &[[u32; 3]]) -> Result<TriMesh, String> {
+    // SolidCraft's mesher splits vertices across B-rep face seams (for sharp display normals).
+    // Weld coincident quantized f32 vertices so closed solids import as watertight manifolds.
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(raw_positions.len());
+    let mut intern: HashMap<[u32; 3], u32> = HashMap::with_capacity(raw_positions.len());
+    let mut remap: Vec<u32> = Vec::with_capacity(raw_positions.len());
+
+    for p in raw_positions {
+        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+            return Err("tessellated CAD mesh contains non-finite vertex".to_owned());
+        }
+        let v = [
+            if p.x as f32 == 0.0 { 0.0 } else { p.x as f32 },
+            if p.y as f32 == 0.0 { 0.0 } else { p.y as f32 },
+            if p.z as f32 == 0.0 { 0.0 } else { p.z as f32 },
+        ];
+        let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
+        let idx = if let Some(&existing) = intern.get(&key) {
+            existing
+        } else {
+            let next = u32::try_from(positions.len())
+                .map_err(|_| "tessellated CAD mesh exceeds u32 vertex limit".to_owned())?;
+            positions.push(v);
+            intern.insert(key, next);
+            next
+        };
+        remap.push(idx);
+    }
+
+    let mut indices = Vec::with_capacity(triangles.len());
+    for tri in triangles {
+        let Some(&i0) = remap.get(tri[0] as usize) else {
+            return Err("tessellated CAD triangle index out of bounds".to_owned());
+        };
+        let Some(&i1) = remap.get(tri[1] as usize) else {
+            return Err("tessellated CAD triangle index out of bounds".to_owned());
+        };
+        let Some(&i2) = remap.get(tri[2] as usize) else {
+            return Err("tessellated CAD triangle index out of bounds".to_owned());
+        };
+        if i0 != i1 && i1 != i2 && i2 != i0 {
+            indices.push([i0, i1, i2]);
+        }
+    }
+
+    TriMesh::from_indexed(positions, indices).map_err(|e| e.to_string())
 }
 
 fn choose_body_name(body: &solidcraft_kernel::ImportedBody, fallback_stem: &str) -> String {

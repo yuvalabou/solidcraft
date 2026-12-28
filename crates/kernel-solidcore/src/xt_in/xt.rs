@@ -218,8 +218,18 @@ impl TextLexer {
         let Some(tok) = self.read_num_tok()? else {
             return Ok(Self::NULL_INT);
         };
-        let s = std::str::from_utf8(tok).map_err(|_| format!("XT parse error at byte {pos}: non-UTF-8 integer token"))?;
-        s.parse::<i64>().map_err(|_| format!("XT parse error at byte {pos}: bad integer '{s}'"))
+        let Ok(s) = std::str::from_utf8(tok) else {
+            self.p = pos;
+            return self.fail("non-UTF-8 integer token");
+        };
+        match s.parse::<i64>() {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let msg = format!("bad integer '{s}'");
+                self.p = pos;
+                self.fail(msg)
+            }
+        }
     }
 
     pub fn read_double(&mut self) -> Result<f64, String> {
@@ -227,10 +237,20 @@ impl TextLexer {
         let Some(tok) = self.read_num_tok()? else {
             return Ok(Self::NULL_DOUBLE);
         };
-        let s = std::str::from_utf8(tok).map_err(|_| format!("XT parse error at byte {pos}: non-UTF-8 double token"))?;
+        let Ok(s) = std::str::from_utf8(tok) else {
+            self.p = pos;
+            return self.fail("non-UTF-8 double token");
+        };
         // Parasolid writes mantissas with the point removed and exponent
         // compensated (e.g. 1224646799147348e-31); Rust's f64 parser accepts it.
-        s.parse::<f64>().map_err(|_| format!("XT parse error at byte {pos}: bad double '{s}'"))
+        match s.parse::<f64>() {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let msg = format!("bad double '{s}'");
+                self.p = pos;
+                self.fail(msg)
+            }
+        }
     }
 
     /// Reads a short string: length as a number, then exactly that many bytes.
@@ -280,9 +300,10 @@ fn make_schema() -> BTreeMap<i32, NodeDef> {
     };
 
     // ---- topology ----
-    add(10, "ASSEMBLY", "dppppppp", false, Ft::F);
-    add(11, "INSTANCE", "dppppp", false, Ft::F);
+    add(10, "ASSEMBLY", concat!("dpu", "pppppppp", "ff", "pppppppp"), false, Ft::F);
+    add(11, "INSTANCE", "dppppppppp", false, Ft::F);
     add(12, "BODY", concat!("dpu", "ppppppp", "ff", "pppppppppppppppppppppppp"), false, Ft::F);
+    add(100, "TRANSFORM", "dpppvvvvfuvp", false, Ft::F);
     add(13, "SHELL", "dpppppppp", false, Ft::F);
     add(14, "FACE", "dpfpppppcppppp", false, Ft::F);
     add(15, "LOOP", "dpppp", false, Ft::F);
@@ -763,6 +784,23 @@ mod tests {
         let es = read_embedded_schema(&mut lx2);
         assert!(es.is_ok(), "unexpected error: {:?}", es.err());
         assert!(lx2.eof());
+
+        // Regression: assembly (10), instance (11), and transform (100) layouts from Parasolid 36.1.
+        let body = concat!(
+            "**PART1;\nFORMAT=text;\nSCH=SCH_3601228_36001;\n**END_OF_HEADER***\n",
+            "T1 :1 s0 ",
+            "10 255 1 7 2 3 0 0 0 0 0 0 0 0 1e3 1e-8 0 0 0 1 0 1 4 0 ",
+            "11 255 4 5 0 1 7 8 1 9 0 0 0 ",
+            "100 255 8 6 4 0 0 1 0 0 0 1 0 0 0 1 0 0 0 1 0 ?0 ",
+            "1 0"
+        );
+        let m = read_text_transmit(body.as_bytes());
+        assert!(m.is_ok(), "unexpected parse error: {:?}", m.err());
+        if let Ok(m) = m {
+            assert!(m.error.is_none(), "unexpected model error: {:?}", m.error);
+            assert!(m.reached_terminator);
+            assert_eq!(m.nodes.len(), 3);
+        }
     }
 
     #[test]
