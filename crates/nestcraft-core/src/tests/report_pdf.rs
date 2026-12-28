@@ -126,12 +126,13 @@ fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
             pdf_ref: Ref::new(99),
         },
     );
-    let parts_pages = build_parts_pages(&rep, &thumbs);
+    let mut parts_pages = build_parts_pages(&rep, &thumbs);
     assert_eq!(parts_pages.len(), 1);
-    let (ref page2_bytes, ref page2_xobjs) = parts_pages[0];
+    let (page2_content, page2_xobjs) = parts_pages.remove(0);
+    let page2_bytes = page2_content.finish().to_vec();
     assert_eq!(page2_xobjs.len(), 1);
     assert_eq!(page2_xobjs[0].0, "ImPart0");
-    let page2_text = String::from_utf8_lossy(page2_bytes);
+    let page2_text = String::from_utf8_lossy(&page2_bytes);
     assert!(page2_text.contains("Parts Breakdown & Calculation Basis"));
     assert!(page2_text.contains("Finish Summary"));
     assert!(page2_text.contains("Notes"));
@@ -148,7 +149,6 @@ fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
     assert!(page2_text.contains("Inserts: M3"));
     assert!(page2_text.contains("Inserts: M4"));
     assert!(page2_text.contains("CALCULATION BASIS - LEGACY 2022 PENTAHO MODEL"));
-    assert!(page2_text.contains("Page 2 / 2"));
 
     let pdf_bytes = rep.to_pdf().expect("pdf");
     assert!(pdf_bytes.starts_with(b"%PDF-"));
@@ -159,9 +159,11 @@ fn pdf_export_includes_parts_table_and_post_process_breakdown_pages() {
     let mut cust_cfg = rep.config.clone();
     cust_cfg.include_calculation_sheet = false;
     let rep_cust = BuildReport::generate_with_config(&job, &cust_cfg);
-    let cust_pages = build_parts_pages(&rep_cust, &thumbs);
+    let mut cust_pages = build_parts_pages(&rep_cust, &thumbs);
     assert_eq!(cust_pages.len(), 1);
-    let cust_p2 = String::from_utf8_lossy(&cust_pages[0].0);
+    let (cust_p2_content, _) = cust_pages.remove(0);
+    let cust_p2_bytes = cust_p2_content.finish().to_vec();
+    let cust_p2 = String::from_utf8_lossy(&cust_p2_bytes);
     assert!(!cust_p2.contains("CALCULATION BASIS"));
     assert!(!cust_p2.contains("Cost \\(pre-markup\\)"));
 }
@@ -219,5 +221,49 @@ fn pdf_transliterates_symbols_and_flags_non_ascii_text() {
     job.metadata.customer = "Acme € Ltd".to_owned();
     assert!(!BuildReport::generate(&job).has_non_ascii_pdf_text());
     job.metadata.customer = "דגמים".to_owned();
+    assert!(BuildReport::generate(&job).has_non_ascii_pdf_text());
+}
+
+#[test]
+fn quote_html_and_pdf_render_dedicated_third_page_for_detail_images() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Nozzle", unit_cube_mesh());
+    job.add_instance(
+        pid,
+        [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]],
+    )
+    .expect("place");
+    let png = tiny_png(24, 16);
+    job.add_part_detail_image(pid, png.clone(), "Check chamfer <0.2 mm>".to_owned())
+        .expect("add d1");
+    job.add_part_detail_image(pid, b"not a valid png".to_vec(), "Corrupt image skipped".to_owned())
+        .expect("add corrupt");
+
+    let rep = BuildReport::generate(&job);
+    assert_eq!(rep.part_detail_images.get(&pid.0).map(Vec::len), Some(2));
+    assert!(!rep.has_non_ascii_pdf_text());
+
+    let html = rep.to_html();
+    assert!(html.contains("detail-appendix"));
+    assert!(html.contains("Part Detail Images"));
+    assert!(html.contains("Check chamfer &lt;0.2 mm&gt;"));
+    assert!(html.contains("Page 1 / 3"));
+    assert!(html.contains("Page 2 / 3"));
+    assert!(html.contains("Page 3 / 3"));
+
+    let pdf_bytes = rep.to_pdf().expect("pdf with detail page");
+    assert!(pdf_bytes.starts_with(b"%PDF-"));
+    assert!(pdf_bytes.windows(8).any(|w| w == b"/Count 3"));
+    assert!(pdf_bytes.windows(9).any(|w| w == b"ImDetail0"));
+
+    // Verify decode_png_rgba round-trips valid PNG and rejects corrupt bytes.
+    let (w, h, rgba) = decode_png_rgba(&png).expect("decode rgba");
+    assert_eq!((w, h), (24, 16));
+    assert_eq!(rgba.len(), 24 * 16 * 4);
+    assert!(decode_png_rgba(b"corrupt").is_none());
+
+    // Non-ASCII detail image note triggers PDF warning flag.
+    job.add_part_detail_image(pid, png, "לבדוק הברגה".to_owned())
+        .expect("add hebrew note");
     assert!(BuildReport::generate(&job).has_non_ascii_pdf_text());
 }

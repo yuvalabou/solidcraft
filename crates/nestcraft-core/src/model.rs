@@ -703,6 +703,17 @@ impl PartQuotingParams {
     }
 }
 
+/// A captured screen-region detail image and note attached to a [`PartPrototype`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartDetailImage {
+    /// Identifier unique within the owning [`PartPrototype`].
+    pub id: u32,
+    /// Lossless PNG bytes of the captured region (`Arc` keeps `BuildJob` clones O(1)).
+    pub png_bytes: Arc<[u8]>,
+    /// Optional note / caption rendered alongside the image in quotes and cleaning sheets.
+    pub note: String,
+}
+
 /// A unique imported part mesh shared across one or more placed instances.
 #[derive(Debug, Clone)]
 pub struct PartPrototype {
@@ -716,6 +727,8 @@ pub struct PartPrototype {
     pub default_constraint: RotationConstraint,
     /// Per-part post-processing, threaded inserts, and shop-floor instructions.
     pub quoting: PartQuotingParams,
+    /// Captured detail images & notes nested under this part prototype.
+    pub detail_images: Vec<PartDetailImage>,
 }
 
 /// One placed instance of a [`PartPrototype`] in the build chamber.
@@ -1094,8 +1107,69 @@ impl BuildJob {
             mesh,
             default_constraint: RotationConstraint::Free,
             quoting: PartQuotingParams::default(),
+            detail_images: Vec::new(),
         });
         id
+    }
+
+    /// Add a detail image and optional note under `part_id`, returning its new per-part detail ID.
+    pub fn add_part_detail_image(
+        &mut self,
+        part_id: PartId,
+        png_bytes: Vec<u8>,
+        note: String,
+    ) -> Option<u32> {
+        if png_bytes.is_empty() {
+            return None;
+        }
+        let proto = self.part_mut(part_id)?;
+        let next_id = proto
+            .detail_images
+            .iter()
+            .map(|d| d.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
+        proto.detail_images.push(PartDetailImage {
+            id: next_id,
+            png_bytes: Arc::from(png_bytes),
+            note: note.trim().to_owned(),
+        });
+        Some(next_id)
+    }
+
+    /// Update the note and/or PNG image of an existing detail image under `part_id`.
+    pub fn update_part_detail_image(
+        &mut self,
+        part_id: PartId,
+        detail_id: u32,
+        png_bytes: Option<Vec<u8>>,
+        note: String,
+    ) -> bool {
+        let Some(proto) = self.part_mut(part_id) else {
+            return false;
+        };
+        let Some(item) = proto.detail_images.iter_mut().find(|d| d.id == detail_id) else {
+            return false;
+        };
+        if let Some(bytes) = png_bytes
+            && !bytes.is_empty()
+        {
+            item.png_bytes = Arc::from(bytes);
+        }
+        item.note = note.trim().to_owned();
+        true
+    }
+
+    /// Remove a detail image by `detail_id` under `part_id`.
+    pub fn remove_part_detail_image(&mut self, part_id: PartId, detail_id: u32) -> bool {
+        let Some(proto) = self.part_mut(part_id) else {
+            return false;
+        };
+        let before = proto.detail_images.len();
+        proto.detail_images.retain(|d| d.id != detail_id);
+        proto.detail_images.len() != before
     }
 
     /// Look up a mutable [`PartPrototype`] by [`PartId`].
@@ -1203,6 +1277,7 @@ impl BuildJob {
             if let Some(new_proto) = self.part_mut(new_pid) {
                 new_proto.default_constraint = src_proto.default_constraint;
                 new_proto.quoting = src_proto.quoting.clone();
+                new_proto.detail_images = src_proto.detail_images.clone();
             }
             (new_pid, true)
         };

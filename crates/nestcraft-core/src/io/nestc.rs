@@ -17,9 +17,9 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::model::{
-    BedMetadata, BedOrigin, BuildJob, GroupId, InstanceId, MachineProfile, NoBuildZone, PartGroup,
-    PartId,
-    PartInstance, PartPrototype, PartQuotingParams, RotationConstraint, Transform3x4, TriMesh,
+    BedMetadata, BedOrigin, BuildJob, GroupId, InstanceId, MachineProfile, NoBuildZone,
+    PartDetailImage, PartGroup, PartId, PartInstance, PartPrototype, PartQuotingParams,
+    RotationConstraint, Transform3x4, TriMesh,
 };
 use crate::{NestCraftError, Result};
 
@@ -28,6 +28,8 @@ const NESTC_FORMAT_VERSION: u32 = 2;
 const MAX_NESTC_JSON_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_NESTC_MESH_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_NESTC_TOTAL_MESH_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_NESTC_DETAIL_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_NESTC_TOTAL_DETAIL_BYTES: u64 = 128 * 1024 * 1024;
 
 const NMESH_MAGIC: [u8; 4] = *b"NME1";
 const NMESH_VERSION: u16 = 1;
@@ -57,6 +59,14 @@ fn default_material_id() -> String {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct NestcDetailImage {
+    id: u32,
+    image_ref: String,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct NestcPart {
     id: u32,
     name: String,
@@ -69,6 +79,8 @@ struct NestcPart {
     default_constraint: RotationConstraint,
     #[serde(default, skip_serializing_if = "PartQuotingParams::is_empty")]
     quoting: PartQuotingParams,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    detail_images: Vec<NestcDetailImage>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -338,6 +350,19 @@ fn validate_mesh_ref(path: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_detail_image_ref(path: &str) -> Result<()> {
+    if !path.starts_with("details/")
+        || !path.ends_with(".png")
+        || path.contains("..")
+        || path.contains('\\')
+    {
+        return Err(NestCraftError::InvalidInput(format!(
+            "invalid .nestc detail image_ref '{path}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Serialize a [`BuildJob`] into a compressed `.nestc` v2 project archive.
 pub fn write_nestc(job: &BuildJob) -> Result<Vec<u8>> {
     write_nestc_with_progress(job, None)
@@ -395,6 +420,7 @@ pub fn write_nestc_with_progress(
     let machine = job.machine.clone();
     let bed_origin = job.bed_origin;
 
+    let mut detail_blobs_by_ref: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut parts = Vec::with_capacity(active_parts.len());
     for p in active_parts {
         let ptr = Arc::as_ptr(&p.mesh) as usize;
@@ -402,6 +428,21 @@ pub fn write_nestc_with_progress(
             .get(&ptr)
             .cloned()
             .ok_or_else(|| NestCraftError::InvalidInput("missing encoded mesh ref".to_owned()))?;
+        let mut detail_images = Vec::with_capacity(p.detail_images.len());
+        for d in &p.detail_images {
+            if d.png_bytes.is_empty() {
+                continue;
+            }
+            let image_ref = format!("details/{}.png", sha256_hex(&d.png_bytes));
+            detail_blobs_by_ref
+                .entry(image_ref.clone())
+                .or_insert_with(|| d.png_bytes.to_vec());
+            detail_images.push(NestcDetailImage {
+                id: d.id,
+                image_ref,
+                note: d.note.clone(),
+            });
+        }
         parts.push(NestcPart {
             id: p.id.0,
             name: p.name.clone(),
@@ -410,6 +451,7 @@ pub fn write_nestc_with_progress(
             mesh_ref: Some(mesh_ref),
             default_constraint: p.default_constraint,
             quoting: p.quoting.clone(),
+            detail_images,
         });
     }
     let groups = job
@@ -482,7 +524,9 @@ pub fn write_nestc_with_progress(
         cb(450, TOTAL, "Compressing archive...");
     }
 
-    let total_bytes: usize = json.len() + blobs_by_ref.values().map(Vec::len).sum::<usize>();
+    let total_bytes: usize = json.len()
+        + blobs_by_ref.values().map(Vec::len).sum::<usize>()
+        + detail_blobs_by_ref.values().map(Vec::len).sum::<usize>();
     let total_bytes = total_bytes.max(1);
     let mut written = 0usize;
 
@@ -492,6 +536,8 @@ pub fn write_nestc_with_progress(
         let opts = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
             .compression_level(Some(3));
+        let stored_opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored);
 
         write_zip_entry_chunked(
             &mut zip,
@@ -508,6 +554,17 @@ pub fn write_nestc_with_progress(
                 mesh_ref,
                 blob,
                 opts,
+                &mut written,
+                total_bytes,
+                progress,
+            )?;
+        }
+        for (image_ref, blob) in &detail_blobs_by_ref {
+            write_zip_entry_chunked(
+                &mut zip,
+                image_ref,
+                blob,
+                stored_opts,
                 &mut written,
                 total_bytes,
                 progress,
@@ -589,10 +646,15 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
     }
 
     let mut unique_refs_set: HashSet<String> = HashSet::new();
+    let mut unique_detail_refs: HashSet<String> = HashSet::new();
     for p in &project.parts {
         if let Some(ref path) = p.mesh_ref {
             validate_mesh_ref(path)?;
             unique_refs_set.insert(path.clone());
+        }
+        for d in &p.detail_images {
+            validate_detail_image_ref(&d.image_ref)?;
+            unique_detail_refs.insert(d.image_ref.clone());
         }
     }
     if let Some(ref z) = project.no_build_zone
@@ -603,6 +665,31 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
     }
     let unique_refs: Vec<String> = unique_refs_set.into_iter().collect();
     let decoded_meshes = decode_unique_mesh_refs(bytes, &mut archive, &unique_refs)?;
+
+    let mut decoded_detail_images: HashMap<String, Arc<[u8]>> =
+        HashMap::with_capacity(unique_detail_refs.len());
+    let mut total_detail_bytes = 0_u64;
+    for path in &unique_detail_refs {
+        let mut entry = archive.by_name(path).map_err(|e| {
+            NestCraftError::InvalidInput(format!(
+                "missing detail image entry '{path}' in .nestc: {e}"
+            ))
+        })?;
+        let buf = read_zip_entry_capped(
+            &mut entry,
+            MAX_NESTC_DETAIL_IMAGE_BYTES,
+            &format!("detail image entry '{path}'"),
+        )?;
+        total_detail_bytes = total_detail_bytes
+            .checked_add(buf.len() as u64)
+            .filter(|&n| n <= MAX_NESTC_TOTAL_DETAIL_BYTES)
+            .ok_or_else(|| {
+                NestCraftError::InvalidInput(format!(
+                    ".nestc total detail image size exceeds limit ({MAX_NESTC_TOTAL_DETAIL_BYTES} bytes)"
+                ))
+            })?;
+        decoded_detail_images.insert(path.clone(), Arc::from(buf));
+    }
 
     let machine = match project.machine {
         MachineProfile::Custom { name, size_mm } => {
@@ -638,12 +725,37 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
         part_ids.insert(pid).then_some(()).ok_or_else(|| {
             NestCraftError::InvalidInput(format!("duplicate part id {} in .nestc", p.id))
         })?;
+        let mut seen_detail_ids = HashSet::with_capacity(p.detail_images.len());
+        let mut detail_images = Vec::with_capacity(p.detail_images.len());
+        for d in p.detail_images {
+            if !seen_detail_ids.insert(d.id) {
+                return Err(NestCraftError::InvalidInput(format!(
+                    "duplicate detail image id {} for part {} in .nestc",
+                    d.id, p.id
+                )));
+            }
+            let png_bytes = decoded_detail_images
+                .get(&d.image_ref)
+                .cloned()
+                .ok_or_else(|| {
+                    NestCraftError::InvalidInput(format!(
+                        "missing decoded detail image '{}'",
+                        d.image_ref
+                    ))
+                })?;
+            detail_images.push(PartDetailImage {
+                id: d.id,
+                png_bytes,
+                note: d.note,
+            });
+        }
         job.parts.push(PartPrototype {
             id: pid,
             name: p.name,
             mesh,
             default_constraint: p.default_constraint,
             quoting: p.quoting,
+            detail_images,
         });
     }
 

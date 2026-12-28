@@ -29,6 +29,8 @@ impl NestCraftApp {
         let mut reset_qty_overrides = false;
         let mut qty_edit: Option<(u32, usize, usize)> = None;
         let mut note_edit: Option<(usize, Vec<u32>, String)> = None;
+        let mut capture_detail_for: Option<nestcraft_core::model::PartId> = None;
+        let mut edit_detail_for: Option<(nestcraft_core::model::PartId, u32)> = None;
         let t = Tokens::get();
 
         if let Some(rep) = self.report_preview.clone() {
@@ -641,19 +643,53 @@ impl NestCraftApp {
                                             egui::RichText::new(format_money_1dp(row.line_total))
                                                 .strong(),
                                         );
-                                        let mut note_buf = row.notes.clone();
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut note_buf)
-                                                    .id_salt(("quote_part_note", row_idx))
-                                                    .hint_text("Add note...")
-                                                    .desired_width(150.0),
-                                            )
-                                            .changed()
-                                        {
-                                            note_edit =
-                                                Some((row_idx, row.instance_ids.clone(), note_buf));
-                                        }
+                                        ui.vertical(|ui| {
+                                            let mut note_buf = row.notes.clone();
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut note_buf)
+                                                        .id_salt(("quote_part_note", row_idx))
+                                                        .hint_text("Add note...")
+                                                        .desired_width(150.0),
+                                                )
+                                                .changed()
+                                            {
+                                                note_edit = Some((
+                                                    row_idx,
+                                                    row.instance_ids.clone(),
+                                                    note_buf,
+                                                ));
+                                            }
+                                            ui.horizontal_wrapped(|ui| {
+                                                let pid =
+                                                    nestcraft_core::model::PartId(row.part_id);
+                                                if button(ui, "+ Detail", Button::Small)
+                                                    .on_hover_text(
+                                                        "Capture a screen region as a detail image & note for this part (Quote Page 3 & Cleaning Sheet)",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    capture_detail_for = Some(pid);
+                                                }
+                                                if let Some(imgs) =
+                                                    rep.part_detail_images.get(&row.part_id)
+                                                {
+                                                    for d in imgs {
+                                                        let lbl = format!("#{}", d.id);
+                                                        if button(ui, &lbl, Button::Small)
+                                                            .on_hover_text(if d.note.trim().is_empty() {
+                                                                "View/edit detail image"
+                                                            } else {
+                                                                d.note.trim()
+                                                            })
+                                                            .clicked()
+                                                        {
+                                                            edit_detail_for = Some((pid, d.id));
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        });
                                         ui.end_row();
                                     }
 
@@ -968,6 +1004,15 @@ impl NestCraftApp {
                 Ok(()) => self.status = format!("Opened A4 HTML quote {}", path.display()),
                 Err(e) => self.status = format!("Failed to open HTML quote: {e}"),
             }
+        }
+
+        if let Some(pid) = capture_detail_for {
+            self.start_detail_image_capture(pid, true);
+            return;
+        }
+        if let Some((pid, did)) = edit_detail_for {
+            self.open_edit_detail_image_modal(ctx, pid, did, true);
+            return;
         }
 
         if close_now || !open {

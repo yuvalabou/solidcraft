@@ -90,6 +90,7 @@ pub(crate) enum InstanceContextAction {
     OpenAmtHanger(InstanceId),
     ExportParts(InstanceId),
     CleaningSheet(InstanceId),
+    CaptureDetailImage(PartId),
     Delete(InstanceId),
 }
 
@@ -288,6 +289,9 @@ pub(crate) fn draw_shared_instance_context_menu(
             if ui.button("Cleaning Sheet (Selected)...").clicked() {
                 emit(ui, InstanceContextAction::CleaningSheet(info.id));
             }
+            if ui.button("Capture Detail Image...").clicked() {
+                emit(ui, InstanceContextAction::CaptureDetailImage(info.part_id));
+            }
         });
 
         ui.separator();
@@ -349,10 +353,38 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn ensure_detail_thumbnails(&mut self, ctx: &egui::Context) {
+        let mut generated = 0usize;
+        for proto in &self.job.parts {
+            for detail in &proto.detail_images {
+                let key = (proto.id, detail.id);
+                if self.detail_thumbs.contains_key(&key) {
+                    continue;
+                }
+                if let Some(img) =
+                    crate::ui_modals::detail_image::png_bytes_to_color_image(&detail.png_bytes)
+                {
+                    let tex = ctx.load_texture(
+                        format!("detail_thumb_{}_{}", proto.id.0, detail.id),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.detail_thumbs.insert(key, tex);
+                    generated += 1;
+                    if generated >= 8 {
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn draw_parts_browser(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
         // Pre-populate manifold reports (budgeted) and part thumbnails so the render pass reads them cleanly.
         self.ensure_manifold_reports(ctx);
         self.ensure_part_thumbnails(ctx);
+        self.ensure_detail_thumbnails(ctx);
 
         let cache_id = egui::Id::unique("sls_parts_tree_cache");
         let mut cache = ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<PartsPanelCache>(cache_id)));
@@ -427,6 +459,7 @@ impl NestCraftApp {
                     t,
                     selected_set: &self.selected_set,
                     part_thumbs: &self.part_thumbs,
+                    detail_thumbs: &self.detail_thumbs,
                     groups: &self.job.groups,
                     scroll_to_id,
                 };
@@ -438,7 +471,7 @@ impl NestCraftApp {
                     self.expanded_parts.insert(pid);
                 }
 
-                self.apply_tree_actions(actions, &cache.tree_order);
+                self.apply_tree_actions(ctx, actions, &cache.tree_order);
 
                 ui.add_space(t.space_6);
                 ui.separator();
@@ -693,6 +726,9 @@ impl NestCraftApp {
                 self.ensure_instance_selected(id);
                 self.open_cleaning_sheet_dialog(true);
             }
+            InstanceContextAction::CaptureDetailImage(pid) => {
+                self.start_detail_image_capture(pid, false);
+            }
             InstanceContextAction::Delete(id) => {
                 if self.selected_set.contains(&id) {
                     self.delete_selected();
@@ -709,7 +745,12 @@ impl NestCraftApp {
         }
     }
 
-    fn apply_tree_actions(&mut self, actions: Vec<TreeAction>, tree_order: &[InstanceId]) {
+    fn apply_tree_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: Vec<TreeAction>,
+        tree_order: &[InstanceId],
+    ) {
         for action in actions {
             match action {
                 TreeAction::Select(id) => self.select_instance(Some(id)),
@@ -846,6 +887,22 @@ impl NestCraftApp {
                         } else {
                             self.undo_stack.pop();
                         }
+                    }
+                }
+                TreeAction::EditDetailImage(pid, did) => {
+                    self.open_edit_detail_image_modal(ctx, pid, did, false);
+                }
+                TreeAction::DeleteDetailImage(pid, did) => {
+                    self.push_undo();
+                    if self.job.remove_part_detail_image(pid, did) {
+                        self.detail_thumbs.remove(&(pid, did));
+                        self.mark_dirty();
+                        if self.report_preview.is_some() {
+                            self.regenerate_report_preview();
+                        }
+                        self.status = format!("Deleted detail image #{did} from part #{}", pid.0);
+                    } else {
+                        self.undo_stack.pop();
                     }
                 }
             }

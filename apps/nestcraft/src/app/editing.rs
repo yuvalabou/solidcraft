@@ -1738,6 +1738,11 @@ impl NestCraftApp {
         self.scene_cache.parts.retain(|pid, _| active.contains(pid));
         self.manifold_cache.retain(|pid, _| active.contains(pid));
         self.part_thumbs.retain(|pid, _| active.contains(pid));
+        self.detail_thumbs.retain(|(pid, did), _| {
+            self.job
+                .part(*pid)
+                .is_some_and(|p| p.detail_images.iter().any(|d| d.id == *did))
+        });
         self.expanded_parts.retain(|pid| active.contains(pid));
     }
 

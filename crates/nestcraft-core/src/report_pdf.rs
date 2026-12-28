@@ -41,6 +41,15 @@ struct PartThumbXObj {
     pdf_ref: Ref,
 }
 
+struct DetailImageCardXObj {
+    part_name: String,
+    detail_id: u32,
+    note: String,
+    name: String,
+    image: DecodedRgbImage,
+    pdf_ref: Ref,
+}
+
 impl BuildReport {
     /// Export this quote report as a native A4 portrait PDF document (page 1 quote summary +
     /// 4 views; page 2+ parts table & post-processing breakdown when parts are present).
@@ -124,9 +133,64 @@ impl BuildReport {
             }
         }
 
-        // Build page 2+ (Parts & Post-Processing Breakdown) when parts exist.
-        let parts_pages = build_parts_pages(self, &part_thumbs);
-        let total_pages = 1 + parts_pages.len();
+        // Decode unique detail images for dedicated Page 3+ (gracefully skipping corrupt PNGs).
+        let mut detail_cards: Vec<DetailImageCardXObj> = Vec::new();
+        if self.config.include_parts_table {
+            let mut seen_parts = std::collections::HashSet::new();
+            for row in &self.part_rows {
+                if !seen_parts.insert(row.part_id) {
+                    continue;
+                }
+                if let Some(images) = self.part_detail_images.get(&row.part_id) {
+                    for d in images {
+                        if !d.png_bytes.is_empty()
+                            && let Some(img) = decode_png_to_opaque_rgb(&d.png_bytes)
+                        {
+                            let idx = detail_cards.len();
+                            let pdf_ref = alloc();
+                            detail_cards.push(DetailImageCardXObj {
+                                part_name: row.name.clone(),
+                                detail_id: d.id,
+                                note: d.note.clone(),
+                                name: format!("ImDetail{idx}"),
+                                image: img,
+                                pdf_ref,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build page 2+ (Parts & Post-Processing Breakdown) and dedicated page 3+ (Detail Images).
+        let parts_pages_raw = build_parts_pages(self, &part_thumbs);
+        let detail_pages_raw = build_detail_images_pages(self, &detail_cards);
+        let total_pages = 1 + parts_pages_raw.len() + detail_pages_raw.len();
+
+        let stamp_page_number = |page_num: usize, (mut c, xobjs): (Content, Vec<(String, Ref)>)| {
+            c.set_fill_rgb(0.45, 0.47, 0.52);
+            draw_text_right(
+                &mut c,
+                b"F1",
+                8.0,
+                559.0,
+                28.0,
+                &format!("Page {page_num} / {total_pages}"),
+            );
+            (c.finish().to_vec(), xobjs)
+        };
+
+        let mut all_extra_pages: Vec<(Vec<u8>, Vec<(String, Ref)>)> =
+            Vec::with_capacity(parts_pages_raw.len() + detail_pages_raw.len());
+        let mut next_page_num = 2usize;
+        for raw in parts_pages_raw {
+            all_extra_pages.push(stamp_page_number(next_page_num, raw));
+            next_page_num += 1;
+        }
+        for raw in detail_pages_raw {
+            all_extra_pages.push(stamp_page_number(next_page_num, raw));
+            next_page_num += 1;
+        }
 
         let page1_id = alloc();
         let page1_content_id = alloc();
@@ -134,8 +198,8 @@ impl BuildReport {
         all_page_ids.push(page1_id);
 
         let mut extra_page_pairs: Vec<(Ref, Ref, Vec<u8>, Vec<(String, Ref)>)> =
-            Vec::with_capacity(parts_pages.len());
-        for (content, xobjs) in parts_pages {
+            Vec::with_capacity(all_extra_pages.len());
+        for (content, xobjs) in all_extra_pages {
             let pid = alloc();
             let cid = alloc();
             all_page_ids.push(pid);
@@ -186,6 +250,15 @@ impl BuildReport {
                 xobj.bits_per_component(8);
                 xobj.finish();
             }
+        }
+        for card in &detail_cards {
+            let mut xobj = pdf.image_xobject(card.pdf_ref, &card.image.rgb_deflated);
+            xobj.filter(Filter::FlateDecode);
+            xobj.width(card.image.width as i32);
+            xobj.height(card.image.height as i32);
+            xobj.color_space().device_rgb();
+            xobj.bits_per_component(8);
+            xobj.finish();
         }
 
         let content_bytes = build_page_content(self, has_logo, &placed, total_pages);
@@ -793,7 +866,7 @@ fn build_page_content(
 fn build_parts_pages(
     rep: &BuildReport,
     part_thumbs: &HashMap<u32, PartThumbXObj>,
-) -> Vec<(Vec<u8>, Vec<(String, Ref)>)> {
+) -> Vec<(Content, Vec<(String, Ref)>)> {
     if !rep.config.include_parts_table || rep.part_rows.is_empty() {
         return Vec::new();
     }
@@ -1531,25 +1604,175 @@ fn build_parts_pages(
     }
 
     finished_pages.push((c, page_xobjs));
-
-    // Stamp page numbers ("Page 2 / N", ...) onto every generated parts page.
-    let total_pages = 1 + finished_pages.len();
     finished_pages
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (mut page_c, xobjs))| {
-            page_c.set_fill_rgb(0.45, 0.47, 0.52);
-            draw_text_right(
-                &mut page_c,
-                b"F1",
-                8.0,
-                RIGHT,
-                28.0,
-                &format!("Page {} / {total_pages}", idx + 2),
+}
+
+/// Build dedicated Page 3+ PDF content streams rendering a 2-column grid of captured
+/// part detail images and notes.
+fn build_detail_images_pages(
+    rep: &BuildReport,
+    cards: &[DetailImageCardXObj],
+) -> Vec<(Content, Vec<(String, Ref)>)> {
+    if cards.is_empty() {
+        return Vec::new();
+    }
+
+    const LEFT: f32 = 36.0;
+    const RIGHT: f32 = 559.0;
+    const TABLE_W: f32 = RIGHT - LEFT;
+    const GAP_X: f32 = 11.0;
+    const GAP_Y: f32 = 12.0;
+    const CARD_W: f32 = (TABLE_W - GAP_X) * 0.5;
+    const HEAD_H: f32 = 18.0;
+    const IMG_BOX_H: f32 = 152.0;
+    const BOTTOM_Y: f32 = 46.0;
+    const FS_HEAD: f32 = 7.6;
+    const FS_NOTE: f32 = 7.0;
+    const LINE_H: f32 = 9.5;
+
+    let meta_right = format!(
+        "{}  |  {}  |  {}",
+        rep.machine_name, rep.material.short_code, rep.created_at
+    );
+
+    let start_page = |is_continuation: bool| -> (Content, Vec<(String, Ref)>, f32) {
+        let mut c = Content::new();
+        c.set_fill_rgb(0.06, 0.09, 0.16);
+        let title = if is_continuation {
+            "Part Detail Images (cont.)"
+        } else {
+            "Part Detail Images"
+        };
+        draw_text_left(&mut c, b"F2", 11.5, LEFT, 796.0, title);
+        c.set_fill_rgb(0.39, 0.45, 0.55);
+        draw_text_right(&mut c, b"F1", 7.5, RIGHT, 797.0, &meta_right);
+        c.set_stroke_rgb(0.06, 0.09, 0.16);
+        c.set_line_width(1.2);
+        draw_line(&mut c, LEFT, 787.0, RIGHT, 787.0);
+        c.set_fill_rgb(0.39, 0.45, 0.55);
+        draw_text_left(
+            &mut c,
+            b"F1",
+            7.4,
+            LEFT,
+            775.0,
+            "Captured callouts and notes attached to quoted parts",
+        );
+        (c, Vec::new(), 760.0)
+    };
+
+    let mut finished_pages: Vec<(Content, Vec<(String, Ref)>)> = Vec::new();
+    let (mut c, mut page_xobjs, mut y) = start_page(false);
+
+    for pair in cards.chunks(2) {
+        let pair_notes: Vec<Vec<String>> = pair
+            .iter()
+            .map(|card| {
+                let trimmed = card.note.trim();
+                if trimmed.is_empty() {
+                    Vec::new()
+                } else {
+                    wrap_text_to_width(trimmed, FS_NOTE, CARD_W - 14.0, 5)
+                }
+            })
+            .collect();
+        let max_note_lines = pair_notes.iter().map(Vec::len).max().unwrap_or(0);
+        let note_h = if max_note_lines == 0 {
+            0.0
+        } else {
+            (max_note_lines as f32) * LINE_H + 10.0
+        };
+        let row_h = HEAD_H + IMG_BOX_H + note_h;
+
+        if y - row_h < BOTTOM_Y {
+            finished_pages.push((c, page_xobjs));
+            let (new_c, new_xobjs, new_y) = start_page(true);
+            c = new_c;
+            page_xobjs = new_xobjs;
+            y = new_y;
+        }
+
+        let card_bot = y - row_h;
+        for (col, (card, note_lines)) in pair.iter().zip(&pair_notes).enumerate() {
+            let cx = LEFT + (col as f32) * (CARD_W + GAP_X);
+            draw_filled_rect(&mut c, cx, card_bot, CARD_W, row_h, (1.0, 1.0, 1.0));
+            draw_filled_rect(
+                &mut c,
+                cx,
+                y - HEAD_H,
+                CARD_W,
+                HEAD_H,
+                (0.96, 0.97, 0.985),
             );
-            (page_c.finish().to_vec(), xobjs)
-        })
-        .collect()
+            c.set_stroke_rgb(0.82, 0.85, 0.89);
+            c.set_line_width(0.5);
+            draw_line(&mut c, cx, y - HEAD_H, cx + CARD_W, y - HEAD_H);
+
+            c.set_fill_rgb(0.06, 0.09, 0.16);
+            draw_text_left(
+                &mut c,
+                b"F2",
+                FS_HEAD,
+                cx + 6.0,
+                y - 11.8,
+                &truncate_to_width(&card.part_name, FS_HEAD, CARD_W - 38.0),
+            );
+            c.set_fill_rgb(0.39, 0.45, 0.55);
+            draw_text_right(
+                &mut c,
+                b"F1",
+                6.5,
+                cx + CARD_W - 6.0,
+                y - 11.5,
+                &format!("#{}", card.detail_id),
+            );
+
+            let img_box_y = card_bot + note_h;
+            let (ix, iy, iw, ih) = fit_box(
+                card.image.width,
+                card.image.height,
+                cx + 6.0,
+                img_box_y + 6.0,
+                CARD_W - 12.0,
+                IMG_BOX_H - 12.0,
+                true,
+            );
+            c.save_state();
+            c.transform([iw, 0.0, 0.0, ih, ix, iy]);
+            c.x_object(Name(card.name.as_bytes()));
+            c.restore_state();
+            if !page_xobjs.iter().any(|(n, _)| n == &card.name) {
+                page_xobjs.push((card.name.clone(), card.pdf_ref));
+            }
+
+            if !note_lines.is_empty() {
+                c.set_stroke_rgb(0.88, 0.90, 0.93);
+                c.set_line_width(0.45);
+                draw_line(&mut c, cx, img_box_y, cx + CARD_W, img_box_y);
+                c.set_fill_rgb(0.18, 0.22, 0.30);
+                let mut ny = img_box_y - 11.0;
+                for line in note_lines {
+                    draw_text_left(&mut c, b"F1", FS_NOTE, cx + 7.0, ny, line);
+                    ny -= LINE_H;
+                }
+            }
+
+            draw_stroked_rect(
+                &mut c,
+                cx,
+                card_bot,
+                CARD_W,
+                row_h,
+                (0.76, 0.79, 0.84),
+                0.55,
+            );
+        }
+
+        y = card_bot - GAP_Y;
+    }
+
+    finished_pages.push((c, page_xobjs));
+    finished_pages
 }
 
 fn draw_filled_rect(c: &mut Content, x: f32, y: f32, w: f32, h: f32, rgb: (f32, f32, f32)) {
@@ -1744,6 +1967,11 @@ impl BuildReport {
             .post_process_breakdown
             .iter()
             .any(|p| loses_chars(&p.label))
+            || self
+                .part_detail_images
+                .values()
+                .flatten()
+                .any(|d| loses_chars(&d.note))
     }
 }
 
@@ -1764,6 +1992,60 @@ fn fit_box(
     let x = if centered { box_x + (box_w - w) * 0.5 } else { box_x };
     let y = box_y + (box_h - h) * 0.5;
     (x, y, w, h)
+}
+
+/// Decode a PNG byte slice into straight RGBA8 pixel bytes (`(width, height, rgba)`).
+/// Returns `None` on malformed/corrupt PNGs or images exceeding safety limits.
+pub fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    if buf_size > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut raw = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut raw).ok()?;
+    let samples = &raw[..info.buffer_size()];
+    let pixel_count = (info.width as usize).checked_mul(info.height as usize)?;
+    if pixel_count == 0 {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(pixel_count.checked_mul(4)?);
+    match info.color_type {
+        png::ColorType::Rgba => {
+            if samples.len() < pixel_count * 4 {
+                return None;
+            }
+            rgba.extend_from_slice(&samples[..pixel_count * 4]);
+        }
+        png::ColorType::Rgb => {
+            if samples.len() < pixel_count * 3 {
+                return None;
+            }
+            for px in samples[..pixel_count * 3].as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            if samples.len() < pixel_count {
+                return None;
+            }
+            for &g in &samples[..pixel_count] {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if samples.len() < pixel_count * 2 {
+                return None;
+            }
+            for px in samples[..pixel_count * 2].as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+    Some((info.width, info.height, rgba))
 }
 
 /// Decode a PNG byte slice into opaque RGB (composited over white) and Flate-compress it.

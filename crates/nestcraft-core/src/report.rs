@@ -1341,6 +1341,8 @@ pub struct BuildReport {
     pub views: ReportViews,
     /// Optional per-part isometric PNG thumbnails keyed by `part_id` for the Page 2 table.
     pub part_thumbnails: HashMap<u32, Vec<u8>>,
+    /// Captured detail images and notes keyed by `part_id` for the dedicated Page 3 appendix.
+    pub part_detail_images: HashMap<u32, Vec<crate::model::PartDetailImage>>,
     /// Optional raw PNG bytes for the top-left header logo.
     pub logo_png: Option<Vec<u8>>,
 }
@@ -2087,6 +2089,18 @@ impl BuildReport {
         };
         let t_build_rounded_hrs = (t_build_raw_hrs * 10.0).round() / 10.0;
 
+        let mut part_detail_images: HashMap<u32, Vec<crate::model::PartDetailImage>> = HashMap::new();
+        for row in &part_rows {
+            if part_detail_images.contains_key(&row.part_id) {
+                continue;
+            }
+            if let Some(proto) = job.part(crate::model::PartId(row.part_id))
+                && !proto.detail_images.is_empty()
+            {
+                part_detail_images.insert(row.part_id, proto.detail_images.clone());
+            }
+        }
+
         Self {
             created_at: current_timestamp_string(),
             metadata: job.metadata.clone(),
@@ -2147,6 +2161,7 @@ impl BuildReport {
             per_part_price,
             views: ReportViews::default(),
             part_thumbnails: HashMap::new(),
+            part_detail_images,
             logo_png: None,
         }
     }
@@ -2899,7 +2914,94 @@ impl BuildReport {
             String::new()
         };
 
-        let parts_page_html = if !self.config.include_parts_table || self.part_rows.is_empty() {
+        let mut detail_entries: Vec<(u32, &str, &crate::model::PartDetailImage)> = Vec::new();
+        if self.config.include_parts_table && !self.part_rows.is_empty() {
+            let mut seen_parts = std::collections::HashSet::new();
+            for row in &self.part_rows {
+                if !seen_parts.insert(row.part_id) {
+                    continue;
+                }
+                if let Some(images) = self.part_detail_images.get(&row.part_id) {
+                    for img in images {
+                        if !img.png_bytes.is_empty() {
+                            detail_entries.push((row.part_id, row.name.as_str(), img));
+                        }
+                    }
+                }
+            }
+        }
+        let has_parts_page = self.config.include_parts_table && !self.part_rows.is_empty();
+        let has_detail_page = has_parts_page && !detail_entries.is_empty();
+        let total_html_pages = 1 + usize::from(has_parts_page) + usize::from(has_detail_page);
+        let format_page_label = |n: usize| -> String {
+            if is_he {
+                format!("עמוד {n} מתוך {total_html_pages}")
+            } else {
+                format!("Page {n} / {total_html_pages}")
+            }
+        };
+        let p2_footer_label = format_page_label(2);
+        let p3_footer_label = format_page_label(3);
+        let detail_page_html = if has_detail_page {
+            let meta_right = format!(
+                "{} | {} | {} | {}",
+                if self.metadata.quote_number.trim().is_empty() {
+                    "SLS Quote"
+                } else {
+                    self.metadata.quote_number.trim()
+                },
+                self.machine_name,
+                self.material.short_code,
+                self.created_at
+            );
+            let mut cards_html = String::new();
+            for (_pid, part_name, img) in &detail_entries {
+                let b64 = encode_base64(&img.png_bytes);
+                let note_html = if img.note.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<div class=\"detail-note\">{}</div>",
+                        escape_xml(img.note.trim())
+                    )
+                };
+                let _ = writeln!(
+                    cards_html,
+                    "<figure class=\"detail-card\">\
+                       <figcaption class=\"detail-head\"><span class=\"detail-part\">{}</span><span class=\"detail-id\">#{}</span></figcaption>\
+                       <div class=\"detail-img-wrap\"><img src=\"data:image/png;base64,{b64}\" alt=\"{}\"></div>\
+                       {note_html}\
+                     </figure>",
+                    escape_xml(part_name),
+                    img.id,
+                    escape_xml(part_name),
+                );
+            }
+            format!(
+                "<section class=\"sheet sheet-flow detail-appendix\" aria-label=\"{}\">\n\
+                   <header class=\"p2-head\">\n\
+                     <h1>{}</h1>\n\
+                     <div class=\"p2-meta\"><span class=\"ltr\">{}</span></div>\n\
+                   </header>\n\
+                   <div class=\"detail-sub\">{}</div>\n\
+                   <div class=\"detail-grid\">{cards_html}</div>\n\
+                   <footer class=\"page-foot\">\n\
+                     <span><span class=\"ltr-inline\">{}</span> &middot; <span class=\"ltr\">{}</span></span>\n\
+                     <span>{p3_footer_label}</span>\n\
+                   </footer>\n\
+                 </section>",
+                l.detail_images_title,
+                l.detail_images_title,
+                escape_xml(&meta_right),
+                l.detail_images_hint,
+                escape_xml(&self.config.company_name),
+                escape_xml(self.metadata.quote_number.trim()),
+            )
+        } else {
+            String::new()
+        };
+
+        let parts_page_html = if !has_parts_page {
             String::new()
         } else {
             let caption = if self.is_multi_bed_order() {
@@ -2991,15 +3093,11 @@ impl BuildReport {
                 l.unit_hint,
                 escape_xml(&self.config.company_name),
                 escape_xml(self.metadata.quote_number.trim()),
-                l.page_2_of_2,
+                p2_footer_label,
             )
         };
 
-        let p1_footer_label = if parts_page_html.is_empty() {
-            l.page_1_of_1
-        } else {
-            l.page_1_of_2
-        };
+        let p1_footer_label = format_page_label(1);
         let doc_title_num = if self.metadata.quote_number.trim().is_empty() {
             self.machine_name.clone()
         } else {
@@ -3185,7 +3283,16 @@ impl BuildReport {
   .b-chip.b-total {{ border-color: var(--accent-border); background: var(--paper); color: var(--accent); font-weight: 700; }}\n\
   .b-op {{ color: var(--muted); font-weight: 600; }}\n\
   .review-foot {{ padding: 4px 8px; background: #fff; font-size: 7.6pt; color: var(--ink-2); line-height: 1.3; }}\n\
-  .page-foot {{ margin-top: auto; padding-top: 5px; border-top: 1px solid var(--line-soft); display: flex; justify-content: space-between; font-size: 7.8pt; color: var(--muted); }}\n\\
+  .page-foot {{ margin-top: auto; padding-top: 5px; border-top: 1px solid var(--line-soft); display: flex; justify-content: space-between; font-size: 7.8pt; color: var(--muted); }}\n\
+  .detail-sub {{ font-size: 8.3pt; color: var(--muted); margin-bottom: 8px; }}\n\
+  .detail-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: start; }}\n\
+  .detail-card {{ margin: 0; border: 1px solid var(--line); border-radius: 4px; background: var(--paper); overflow: hidden; break-inside: avoid; page-break-inside: avoid; }}\n\
+  .detail-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 8px; background: var(--surface); border-bottom: 1px solid var(--line-soft); font-size: 8.4pt; }}\n\
+  .detail-part {{ font-weight: 600; color: var(--ink); word-break: break-word; }}\n\
+  .detail-id {{ font-size: 7.6pt; color: var(--muted); flex-shrink: 0; }}\n\
+  .detail-img-wrap {{ background: #fff; padding: 6px; display: flex; align-items: center; justify-content: center; min-height: 44mm; }}\n\
+  .detail-img-wrap img {{ max-width: 100%; max-height: 76mm; width: auto; height: auto; object-fit: contain; display: block; }}\n\
+  .detail-note {{ border-top: 1px solid var(--line-soft); padding: 6px 8px; font-size: 8.2pt; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; line-height: 1.35; }}\n\
   body.hide-internal .internal-only {{ display: none !important; }}\n\
   body.hide-internal .unit-hmp {{ display: none !important; }}\n\
   @media print {{\n\
@@ -3272,6 +3379,7 @@ impl BuildReport {
     </footer>\n\
   </main>\n\
   {parts_page_html}\n\
+  {detail_page_html}\n\
 </body>\n\
 </html>\n",
             doc_title = escape_xml(&doc_title_num),
@@ -4207,9 +4315,8 @@ struct QuoteLabels {
     bridge_total: &'static str,
     review_title: &'static str,
     review_body: &'static str,
-    page_1_of_1: &'static str,
-    page_1_of_2: &'static str,
-    page_2_of_2: &'static str,
+    detail_images_title: &'static str,
+    detail_images_hint: &'static str,
 }
 
 impl QuoteLabels {
@@ -4321,9 +4428,8 @@ impl QuoteLabels {
                 bridge_total: "סה״כ עמ׳ 2:",
                 review_title: "נתוני בסיס לבחינה מחדש (לא עודכנו מאז 2022):",
                 review_body: "עלות שעת מכונה · קצב בנייה · חימום והכנה · מצע תחתון · % אבקה חדשה · מחיר אבקה · עקומת טיפול · מקדמי הדפסה וגימורים · מינימום הזמנה.",
-                page_1_of_1: "עמוד 1 מתוך 1",
-                page_1_of_2: "עמוד 1 מתוך 2",
-                page_2_of_2: "עמוד 2 מתוך 2",
+                detail_images_title: "תמונות פרטים לחלקים",
+                detail_images_hint: "צילומי תקריב והערות המצורפים לחלקים בהצעה",
             }
         } else {
             Self {
@@ -4432,9 +4538,8 @@ impl QuoteLabels {
                 bridge_total: "P.2 Total",
                 review_title: "Supervisor Review Levers (unchanged since 2022):",
                 review_body: "Hourly machine rate · Build speed · Setup time · Powder pillow · Virgin refresh · Powder price · Handling curve · Print markups · Post-process markup (configurable in DB) · Min order floors.",
-                page_1_of_1: "Page 1 / 1",
-                page_1_of_2: "Page 1 / 2",
-                page_2_of_2: "Page 2 / 2",
+                detail_images_title: "Part Detail Images",
+                detail_images_hint: "Captured callouts and notes attached to quoted parts",
             }
         }
     }

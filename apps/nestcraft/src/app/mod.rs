@@ -79,6 +79,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) report_dialog_open: bool,
     pub(crate) report_preview: Option<nestcraft_core::report::BuildReport>,
     pub(crate) report_quote_options: nestcraft_core::report::QuoteOptions,
+    pub(crate) detail_image_ui: crate::ui_modals::detail_image::DetailImageUiState,
     pub(crate) quoting_db_dialog_open: bool,
     pub(crate) quoting_db_ui: crate::ui_modals::quoting_db::QuotingDbUiState,
     pub(crate) quoting_config: nestcraft_core::report::QuotingConfig,
@@ -146,6 +147,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) library: crate::library::LibraryState,
     pub(crate) manifold_cache: HashMap<PartId, ManifoldReport>,
     pub(crate) part_thumbs: HashMap<PartId, egui::TextureHandle>,
+    pub(crate) detail_thumbs: HashMap<(PartId, u32), egui::TextureHandle>,
     pub(crate) expanded_parts: HashSet<PartId>,
     pub(crate) scroll_tree_to_selection: Option<InstanceId>,
     pub(crate) active_machine_slot: usize,
@@ -257,6 +259,7 @@ impl NestCraftApp {
             report_dialog_open: false,
             report_preview: None,
             report_quote_options: nestcraft_core::report::QuoteOptions::default(),
+            detail_image_ui: crate::ui_modals::detail_image::DetailImageUiState::default(),
             quoting_db_dialog_open: false,
             quoting_db_ui: crate::ui_modals::quoting_db::QuotingDbUiState::default(),
             quoting_config,
@@ -328,6 +331,7 @@ impl NestCraftApp {
             library: crate::library::LibraryState::default(),
             manifold_cache: HashMap::new(),
             part_thumbs: HashMap::new(),
+            detail_thumbs: HashMap::new(),
             expanded_parts: HashSet::new(),
             scroll_tree_to_selection: None,
             active_machine_slot: 0,
@@ -836,6 +840,36 @@ impl NestCraftApp {
     }
 
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.detail_image_ui.is_capturing() {
+            if ctx.input(|i| !i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::Escape)) {
+                self.cancel_detail_image_capture();
+            }
+            return;
+        }
+        if !ctx.text_edit_focused()
+            && !ctx.any_popup_open()
+            && !self.detail_image_ui.modal_open
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::PrintScreen)
+                    || i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::P,
+                    )
+            })
+        {
+            let target_pid = self
+                .selected
+                .and_then(|sel| self.job.instance(sel))
+                .map(|inst| inst.part_id)
+                .or_else(|| self.job.parts.first().map(|p| p.id));
+            if let Some(pid) = target_pid {
+                let from_report = self.report_dialog_open;
+                self.start_detail_image_capture(pid, from_report);
+            } else {
+                self.status = "Import a part before capturing a detail image.".to_owned();
+            }
+            return;
+        }
         if ctx.text_edit_focused() || ctx.any_popup_open() || self.any_blocking_modal_open() {
             return;
         }

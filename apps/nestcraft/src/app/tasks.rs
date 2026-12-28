@@ -1642,6 +1642,7 @@ impl NestCraftApp {
         self.manifold_cache.clear();
         self.post_import_check_task = None;
         self.part_thumbs.clear();
+        self.detail_thumbs.clear();
         self.expanded_parts.clear();
         self.collision_cache.clear();
         self.collision_report = None;

@@ -4464,3 +4464,115 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
             "Update to 99.0.0 button must stay visible inside an 800px window, got {rect:?}"
         );
     }
+
+    #[test]
+    fn detail_image_crop_scales_with_dpi_and_rejects_tiny_regions() {
+        let img = egui::ColorImage::filled([100, 80], egui::Color32::from_rgb(20, 120, 220));
+        let rect_pts = egui::Rect::from_min_max(egui::pos2(10.0, 5.0), egui::pos2(30.0, 20.0));
+        let (w, h, png) =
+            crate::ui_modals::detail_image::crop_color_image_to_png(&img, rect_pts, 2.0)
+                .expect("crop at 2x dpi");
+        assert_eq!((w, h), (40, 30));
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let decoded = crate::ui_modals::detail_image::png_bytes_to_color_image(&png)
+            .expect("decode cropped png");
+        assert_eq!(decoded.resolution(), [40, 30]);
+        assert_eq!(decoded.pixels()[0], egui::Color32::from_rgb(20, 120, 220));
+
+        // Out-of-bounds rect clamps safely to image dimensions.
+        let oob = egui::Rect::from_min_max(egui::pos2(-50.0, -50.0), egui::pos2(200.0, 200.0));
+        let (cw, ch, _) =
+            crate::ui_modals::detail_image::crop_color_image_to_png(&img, oob, 1.0)
+                .expect("clamped crop");
+        assert_eq!((cw, ch), (100, 80));
+
+        // Tiny (< 4px) crop is rejected.
+        let tiny = egui::Rect::from_min_max(egui::pos2(1.0, 1.0), egui::pos2(2.0, 2.0));
+        assert!(
+            crate::ui_modals::detail_image::crop_color_image_to_png(&img, tiny, 1.0).is_err()
+        );
+    }
+
+    #[test]
+    fn detail_image_save_undo_redo_and_cache_purge() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let pid = app.job.parts[0].id;
+        let png = solidcraft_viewport::png(4, 4, vec![255; 4 * 4 * 4]).expect("encode png");
+
+        app.push_undo();
+        let did = app
+            .job
+            .add_part_detail_image(pid, png.clone(), "Check rib thickness".to_owned())
+            .expect("add detail");
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture(
+            "detail_test",
+            crate::ui_modals::detail_image::png_bytes_to_color_image(&png).expect("ci"),
+            egui::TextureOptions::LINEAR,
+        );
+        app.detail_thumbs.insert((pid, did), tex);
+        assert_eq!(app.job.part(pid).expect("part").detail_images.len(), 1);
+
+        // Undo removes detail image; redo restores it.
+        app.undo();
+        assert!(app.job.part(pid).expect("part").detail_images.is_empty());
+        app.redo();
+        assert_eq!(app.job.part(pid).expect("part").detail_images.len(), 1);
+
+        // Removing the detail image and purging clears its cached texture.
+        assert!(app.job.remove_part_detail_image(pid, did));
+        app.purge_unused_part_caches();
+        assert!(!app.detail_thumbs.contains_key(&(pid, did)));
+    }
+
+    #[test]
+    fn print_screen_and_ctrl_shift_p_trigger_and_esc_cancels_detail_capture() {
+        let mut app = NestCraftApp::new();
+        app.add_sample_part();
+        let pid = app.job.parts[0].id;
+        let ctx = egui::Context::default();
+
+        let press = |app: &mut NestCraftApp, key: egui::Key, modifiers: egui::Modifiers| {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            let mut out = ctx.run_ui(input, |ui| {
+                let c = ui.ctx().clone();
+                app.handle_shortcuts(&c);
+            });
+            out.textures_delta.clear();
+        };
+
+        // PrintScreen starts capture even when the Quote modal is open, hiding it.
+        app.report_dialog_open = true;
+        press(&mut app, egui::Key::PrintScreen, egui::Modifiers::NONE);
+        assert!(app.detail_image_ui.is_capturing());
+        assert_eq!(app.detail_image_ui.target_part_id, Some(pid));
+        assert!(!app.report_dialog_open);
+
+        // Escape cancels capture and restores the Quote modal.
+        press(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.detail_image_ui.is_capturing());
+        assert!(app.report_dialog_open);
+
+        // Ctrl+Shift+P starts capture as the reliable fallback shortcut.
+        app.report_dialog_open = false;
+        let cmd_shift = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        press(&mut app, egui::Key::P, cmd_shift);
+        assert!(app.detail_image_ui.is_capturing());
+        assert_eq!(app.detail_image_ui.target_part_id, Some(pid));
+        press(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.detail_image_ui.is_capturing());
+    }

@@ -666,6 +666,96 @@ impl NestCraftApp {
                         self.regenerate_report_preview();
                     }
                 }
+
+                let detail_items: Vec<(u32, String)> = self
+                    .job
+                    .part(part_id)
+                    .map(|p| {
+                        p.detail_images
+                            .iter()
+                            .map(|d| (d.id, d.note.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut capture_detail = false;
+                let mut edit_detail: Option<u32> = None;
+                let mut delete_detail: Option<u32> = None;
+                ui.add_space(t.space_4);
+                egui::CollapsingHeader::new(format!("Detail Images ({})", detail_items.len()))
+                    .id_salt("part_detail_images_sec")
+                    .default_open(!detail_items.is_empty())
+                    .show(ui, |ui| {
+                        if button(ui, "+ Capture Detail...", Button::Small)
+                            .backing_on_hover_text(
+                                "Drag a rectangle on screen to save a detail image & note under this part (PrintScreen / Ctrl+Shift+P)",
+                            )
+                            .clicked()
+                        {
+                            capture_detail = true;
+                        }
+                        for (did, note) in &detail_items {
+                            ui.horizontal(|ui| {
+                                if let Some(tex) = self.detail_thumbs.get(&(part_id, *did)) {
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .fit_to_exact_size(egui::vec2(28.0, 28.0)),
+                                    );
+                                }
+                                let snippet = if note.trim().is_empty() {
+                                    format!("Detail #{did}")
+                                } else {
+                                    format!("#{did}: {}", note.trim())
+                                };
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new(snippet).size(t.font_small),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .backing_on_hover_text(if note.trim().is_empty() {
+                                        "Click to view/edit note"
+                                    } else {
+                                        note.trim()
+                                    })
+                                    .clicked()
+                                {
+                                    edit_detail = Some(*did);
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if button(ui, "×", Button::Small).clicked() {
+                                            delete_detail = Some(*did);
+                                        }
+                                        if button(ui, "Edit", Button::Small).clicked() {
+                                            edit_detail = Some(*did);
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
+                if capture_detail {
+                    self.start_detail_image_capture(part_id, false);
+                } else if let Some(did) = edit_detail {
+                    let ctx = ui.ctx().clone();
+                    self.open_edit_detail_image_modal(&ctx, part_id, did, false);
+                } else if let Some(did) = delete_detail {
+                    self.push_undo();
+                    if self.job.remove_part_detail_image(part_id, did) {
+                        self.detail_thumbs.remove(&(part_id, did));
+                        self.mark_dirty();
+                        if self.report_preview.is_some() {
+                            self.regenerate_report_preview();
+                        }
+                        self.status =
+                            format!("Deleted detail image #{did} from part #{}", part_id.0);
+                    } else {
+                        self.undo_stack.pop();
+                    }
+                }
             }
         });
     }

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::model::{BedMetadata, BuildJob, GroupId, InstanceId, PartId, Transform3x4};
+use crate::model::{BedMetadata, BuildJob, GroupId, InstanceId, PartDetailImage, PartId, Transform3x4};
 use crate::report::{escape_xml, is_bounds_inside_machine, material_by_id};
 
 /// Which instances from the build job to include on the cleaning sheet.
@@ -114,6 +114,8 @@ pub struct CleaningSheetItem {
     pub inside_sinterbox: bool,
     /// Optional shop-floor instructions for cleaning/finishing operators.
     pub shop_notes: String,
+    /// Captured detail images & notes attached to this part prototype.
+    pub detail_images: Vec<PartDetailImage>,
     pub thumb_primary_png: Vec<u8>,
     pub thumb_secondary_png: Option<Vec<u8>>,
 }
@@ -241,6 +243,7 @@ impl CleaningSheet {
                 finishing_badges: eff_quoting.badges(),
                 inside_sinterbox,
                 shop_notes: eff_quoting.shop_notes.trim().to_owned(),
+                detail_images: proto.detail_images.clone(),
                 thumb_primary_png: Vec::new(),
                 thumb_secondary_png: None,
             });
@@ -362,6 +365,14 @@ impl CleaningSheet {
             } else {
                 ""
             };
+            let detail_pill_html = if item.detail_images.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<span class=\"pill detail-pill\">Detail &times;{}</span>",
+                    item.detail_images.len()
+                )
+            };
             let notes_html = if item.shop_notes.is_empty() {
                 String::new()
             } else {
@@ -412,7 +423,7 @@ impl CleaningSheet {
                  <td class=\"thumb-cell{}\">{thumb_html}</td>\
                  <td class=\"name-cell\">\
                    <div class=\"part-title\">{color_dot}{name_esc} {id_hint}</div>\
-                   <div class=\"meta-row\">{group_html}{sinterbox_html}{small_part_html}{finish_pills_html}{vol_html}</div>\
+                   <div class=\"meta-row\">{group_html}{sinterbox_html}{small_part_html}{detail_pill_html}{finish_pills_html}{vol_html}</div>\
                    {notes_html}\
                  </td>\
                  {dims_td}\
@@ -449,7 +460,7 @@ impl CleaningSheet {
                    <div class=\"card-thumb{}\">{thumb_html}</div>\
                    <div class=\"card-body\">\
                      <div class=\"card-name\">{color_dot}{name_esc} {id_hint}</div>\
-                     <div class=\"meta-row\">{group_html}{sinterbox_html}{small_part_html}{finish_pills_html}</div>\
+                     <div class=\"meta-row\">{group_html}{sinterbox_html}{small_part_html}{detail_pill_html}{finish_pills_html}</div>\
                      {card_dims}\
                      {card_vol}\
                      {notes_html}\
@@ -468,6 +479,52 @@ impl CleaningSheet {
             format!("{} parts ({} unique)", self.total_instances, self.items.len())
         } else {
             format!("{} parts", self.total_instances)
+        };
+
+        let mut detail_cards = String::new();
+        let mut seen_detail_parts: HashSet<PartId> = HashSet::new();
+        for item in &self.items {
+            if !seen_detail_parts.insert(item.part_id) || item.detail_images.is_empty() {
+                continue;
+            }
+            for img in &item.detail_images {
+                if img.png_bytes.is_empty() {
+                    continue;
+                }
+                let b64 = encode_base64(&img.png_bytes);
+                let note_html = if img.note.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<div class=\"detail-note\">{}</div>",
+                        escape_xml(img.note.trim())
+                    )
+                };
+                let _ = writeln!(
+                    detail_cards,
+                    "<figure class=\"detail-card\">\
+                       <figcaption class=\"detail-head\"><span>{}</span><span class=\"detail-id\">#{}</span></figcaption>\
+                       <div class=\"detail-img-wrap\"><img src=\"data:image/png;base64,{b64}\" alt=\"{}\"></div>\
+                       {note_html}\
+                     </figure>",
+                    escape_xml(&item.name),
+                    img.id,
+                    escape_xml(&item.name),
+                );
+            }
+        }
+        let detail_section_html = if detail_cards.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<section class=\"detail-sheet\" aria-label=\"Part Detail Images\">\n\
+                   <header class=\"detail-sheet-head\">\n\
+                     <h2>Part Detail Images</h2>\n\
+                     <span class=\"sheet-meta\">Captured callouts &amp; notes attached to parts</span>\n\
+                   </header>\n\
+                   <div class=\"detail-grid\">{detail_cards}</div>\n\
+                 </section>"
+            )
         };
 
         let empty_notice = if self.items.is_empty() {
@@ -831,6 +888,18 @@ impl CleaningSheet {
     --thumb-card: 56mm; --thumb-card-dual: 38mm;\n\
   }}\n\
   .empty-msg {{ color: #6b7280; font-style: italic; padding: 16px 0; }}\n\
+  .empty-msg {{ color: #6b7280; font-style: italic; padding: 16px 0; }}\n\
+  .detail-pill {{ background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }}\n\
+  .detail-sheet {{ margin-top: 8mm; page-break-before: always; break-before: page; }}\n\
+  .detail-sheet-head {{ display: flex; justify-content: space-between; align-items: baseline; border-bottom: 2px solid #111827; padding-bottom: 2.5mm; margin-bottom: 4mm; }}\n\
+  .detail-sheet-head h2 {{ margin: 0; font-size: 13pt; font-weight: 700; }}\n\
+  .detail-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4mm; align-items: start; }}\n\
+  .detail-card {{ margin: 0; border: 1px solid #cbd5e1; border-radius: 4px; background: #fff; overflow: hidden; break-inside: avoid; page-break-inside: avoid; }}\n\
+  .detail-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 8px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; font-size: 9pt; font-weight: 600; }}\n\
+  .detail-id {{ font-size: 8pt; font-weight: 500; color: #64748b; flex-shrink: 0; }}\n\
+  .detail-img-wrap {{ padding: 6px; display: flex; align-items: center; justify-content: center; background: #fff; }}\n\
+  .detail-img-wrap img {{ max-width: 100%; max-height: 76mm; width: auto; height: auto; object-fit: contain; display: block; }}\n\
+  .detail-note {{ border-top: 1px solid #e2e8f0; padding: 6px 8px; font-size: 8.5pt; color: #334155; white-space: pre-wrap; word-break: break-word; }}\n\
   @media print {{\n\
     .no-print {{ display: none !important; }}\n\
     .sheet {{ max-width: none; padding: 0; margin: 0; }}\n\
@@ -917,6 +986,7 @@ impl CleaningSheet {
     <section class=\"card-grid\">\n\
       {grid_cards}\n\
     </section>\n\
+    {detail_section_html}\n\
   </main>\n\
 <script>\n\
 (function() {{\n\
@@ -973,6 +1043,7 @@ impl CleaningSheet {
             check_th = check_th,
             table_rows = table_rows,
             grid_cards = grid_cards,
+            detail_section_html = detail_section_html,
         )
     }
 }

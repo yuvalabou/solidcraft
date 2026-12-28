@@ -32,6 +32,8 @@ pub(super) enum TreeAction {
     OpenSinterboxGroup(GroupId),
     CleaningSheetGroup(GroupId),
     SelectGroup(GroupId),
+    EditDetailImage(PartId, u32),
+    DeleteDetailImage(PartId, u32),
 }
 
 #[derive(Clone)]
@@ -129,6 +131,11 @@ pub(super) enum TreeRow {
         tooltip: String,
     },
     ProtoInstance(CachedInstanceRow),
+    DetailImage {
+        part_id: PartId,
+        detail_id: u32,
+        note: String,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -260,6 +267,13 @@ impl PartsPanelCache {
                     true,
                     Some(tooltip),
                 )));
+                for d in &proto.detail_images {
+                    self.rows.push(TreeRow::DetailImage {
+                        part_id: proto.id,
+                        detail_id: d.id,
+                        note: d.note.clone(),
+                    });
+                }
                 continue;
             }
 
@@ -293,6 +307,13 @@ impl PartsPanelCache {
                         None,
                     )));
                 }
+                for d in &proto.detail_images {
+                    self.rows.push(TreeRow::DetailImage {
+                        part_id: proto.id,
+                        detail_id: d.id,
+                        note: d.note.clone(),
+                    });
+                }
             }
         }
     }
@@ -319,6 +340,12 @@ fn compute_tree_fingerprint(
         p.mesh.indices.len().hash(&mut hasher);
         p.mesh.volume_mm3.to_bits().hash(&mut hasher);
         expanded_parts.contains(&p.id).hash(&mut hasher);
+        p.detail_images.len().hash(&mut hasher);
+        for d in &p.detail_images {
+            d.id.hash(&mut hasher);
+            d.note.hash(&mut hasher);
+            std::sync::Arc::as_ptr(&d.png_bytes).hash(&mut hasher);
+        }
         if let Some(r) = manifold_cache.get(&p.id) {
             true.hash(&mut hasher);
             r.is_watertight_manifold().hash(&mut hasher);
@@ -358,6 +385,7 @@ pub(super) struct TreeRenderCtx<'a> {
     pub t: &'a Tokens,
     pub selected_set: &'a HashSet<InstanceId>,
     pub part_thumbs: &'a HashMap<PartId, egui::TextureHandle>,
+    pub detail_thumbs: &'a HashMap<(PartId, u32), egui::TextureHandle>,
     pub groups: &'a [PartGroup],
     pub scroll_to_id: Option<InstanceId>,
 }
@@ -622,6 +650,12 @@ pub(super) fn draw_parts_tree(
                                     actions.push(TreeAction::ReplacePart(*part_id));
                                     ui.close();
                                 }
+                                if ui.button("Capture Detail Image...").clicked() {
+                                    actions.push(TreeAction::Instance(
+                                        InstanceContextAction::CaptureDetailImage(*part_id),
+                                    ));
+                                    ui.close();
+                                }
                                 ui.separator();
                                 if ui
                                     .button(if *all_hidden { "Show All" } else { "Hide All" })
@@ -684,6 +718,62 @@ pub(super) fn draw_parts_tree(
                         }
                         handle_instance_click(&resp, ui, inst.id, actions);
                         draw_instance_context_menu(&resp, rc, inst, is_sel, actions);
+                    }
+                    TreeRow::DetailImage {
+                        part_id,
+                        detail_id,
+                        note,
+                    } => {
+                        let snippet: String = note.trim().chars().take(26).collect();
+                        let label = if snippet.is_empty() {
+                            format!("Detail #{detail_id}")
+                        } else if note.trim().chars().count() > 26 {
+                            format!("Detail #{detail_id}: {snippet}...")
+                        } else {
+                            format!("Detail #{detail_id}: {snippet}")
+                        };
+                        let resp = ui
+                            .horizontal(|ui| {
+                                ui.add_space(ui.spacing().indent);
+                                let thumb_resp = rc.detail_thumbs.get(&(*part_id, *detail_id)).map(|tex| {
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .fit_to_exact_size(egui::vec2(TREE_THUMB_SIZE - 4.0, TREE_THUMB_SIZE - 4.0))
+                                            .sense(egui::Sense::click()),
+                                    )
+                                });
+                                let lbl = ui.selectable_label(
+                                    false,
+                                    egui::RichText::new(label)
+                                        .size(rc.t.font_small)
+                                        .color(rc.t.accent),
+                                );
+                                match thumb_resp {
+                                    Some(tr) => lbl.union(tr),
+                                    None => lbl,
+                                }
+                            })
+                            .inner;
+                        let resp = if note.trim().is_empty() {
+                            resp.backing_on_hover_text("Click to view/annotate detail image")
+                        } else {
+                            resp.backing_on_hover_text(note.trim())
+                        };
+                        if resp.clicked() {
+                            actions.push(TreeAction::EditDetailImage(*part_id, *detail_id));
+                        }
+                        Container::new(rc.ctx, Surface::Popup)
+                            .context_menu(&resp)
+                            .show(|ui| {
+                                if ui.button("View / Edit Note...").clicked() {
+                                    actions.push(TreeAction::EditDetailImage(*part_id, *detail_id));
+                                    ui.close();
+                                }
+                                if ui.button("Delete Detail Image").clicked() {
+                                    actions.push(TreeAction::DeleteDetailImage(*part_id, *detail_id));
+                                    ui.close();
+                                }
+                            });
                     }
                 }
             }

@@ -17,6 +17,7 @@ fn write_legacy_v1_nestc(job: &BuildJob) -> Vec<u8> {
             mesh_ref: None,
             default_constraint: p.default_constraint,
             quoting: p.quoting.clone(),
+            detail_images: Vec::new(),
         })
         .collect();
     let groups = job
@@ -483,4 +484,89 @@ fn rejects_duplicate_part_group_and_instance_ids() {
     assert!(read_nestc(&zip_project_json(&dup_group)).is_err());
     let dup_inst = project(part, "", &format!("{},{}", inst(1), inst(1)));
     assert!(read_nestc(&zip_project_json(&dup_inst)).is_err());
+}
+
+#[test]
+fn nestc_round_trips_and_validates_part_detail_images() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let mesh = Arc::new(
+        TriMesh::from_indexed(
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+            vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+        )
+        .expect("tetra"),
+    );
+    let p1 = job.add_part("Bracket", Arc::clone(&mesh));
+    let p2 = job.add_part("BracketCopy", mesh);
+    job.add_instance(p1, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
+        .expect("place p1");
+    job.add_instance(p2, [[1.0, 0.0, 0.0, 20.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
+        .expect("place p2");
+
+    let fake_png = b"\x89PNG\r\n\x1a\ndetail-bytes-v1".to_vec();
+    let d1 = job
+        .add_part_detail_image(p1, fake_png.clone(), " Check bore tolerance ".to_owned())
+        .expect("add d1");
+    let d2 = job
+        .add_part_detail_image(p1, b"\x89PNG\r\n\x1a\ndetail-bytes-v2".to_vec(), String::new())
+        .expect("add d2");
+    // Same PNG bytes on p2 must be deduplicated into one details/<sha256>.png ZIP entry.
+    let _ = job
+        .add_part_detail_image(p2, fake_png.clone(), "Shared blob".to_owned())
+        .expect("add p2 d1");
+
+    let bytes = write_nestc(&job).expect("write nestc");
+    let zip = ZipArchive::new(Cursor::new(&bytes)).expect("open zip");
+    let detail_entries: Vec<String> = zip
+        .file_names()
+        .filter_map(|r| r.ok())
+        .filter(|n| n.starts_with("details/"))
+        .map(|n| n.into_owned())
+        .collect();
+    assert_eq!(detail_entries.len(), 2, "identical detail PNGs must deduplicate");
+
+    let loaded = read_nestc(&bytes).expect("read nestc");
+    let lp1 = loaded.part(p1).expect("loaded p1");
+    assert_eq!(lp1.detail_images.len(), 2);
+    assert_eq!(lp1.detail_images[0].id, d1);
+    assert_eq!(lp1.detail_images[0].note, "Check bore tolerance");
+    assert_eq!(&*lp1.detail_images[0].png_bytes, fake_png.as_slice());
+    assert_eq!(lp1.detail_images[1].id, d2);
+
+    // Reject path traversal in detail image_ref.
+    let bad_ref = r#"{"version": 2, "machine": "FormigaP110", "clearance_mm": 2.5,
+        "wall_margin_mm": 5.0, "min_z_mm": 0.0, "bed_origin": "FrontLeft",
+        "material_id": "pa2200",
+        "parts": [{"id": 1, "name": "T",
+            "positions": [[0.0,0.0,0.0],[10.0,0.0,0.0],[0.0,10.0,0.0],[0.0,0.0,10.0]],
+            "indices": [[0,2,1],[0,1,3],[1,2,3],[0,3,2]],
+            "default_constraint": "Free",
+            "detail_images": [{"id": 1, "image_ref": "../evil.png", "note": "bad"}]}],
+        "groups": [],
+        "instances": [{"id": 1, "part_id": 1,
+            "transform": [[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0]],
+            "constraint": "Free", "locked": false, "hidden": false,
+            "transparent": false, "color": null, "group_id": null}],
+        "no_build_zone": null}"#;
+    assert!(read_nestc(&zip_project_json(bad_ref)).is_err());
+
+    // Reject duplicate detail image id on the same part.
+    let dup_detail = r#"{"version": 2, "machine": "FormigaP110", "clearance_mm": 2.5,
+        "wall_margin_mm": 5.0, "min_z_mm": 0.0, "bed_origin": "FrontLeft",
+        "material_id": "pa2200",
+        "parts": [{"id": 1, "name": "T",
+            "positions": [[0.0,0.0,0.0],[10.0,0.0,0.0],[0.0,10.0,0.0],[0.0,0.0,10.0]],
+            "indices": [[0,2,1],[0,1,3],[1,2,3],[0,3,2]],
+            "default_constraint": "Free",
+            "detail_images": [
+                {"id": 1, "image_ref": "details/a.png", "note": "x"},
+                {"id": 1, "image_ref": "details/a.png", "note": "y"}
+            ]}],
+        "groups": [],
+        "instances": [{"id": 1, "part_id": 1,
+            "transform": [[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0]],
+            "constraint": "Free", "locked": false, "hidden": false,
+            "transparent": false, "color": null, "group_id": null}],
+        "no_build_zone": null}"#;
+    assert!(read_nestc(&zip_project_json(dup_detail)).is_err());
 }

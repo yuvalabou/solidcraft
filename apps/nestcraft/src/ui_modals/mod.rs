@@ -4,6 +4,7 @@ pub(crate) mod boolean;
 mod cleaning_sheet;
 pub(crate) mod compare;
 pub(crate) mod compensate;
+pub(crate) mod detail_image;
 pub(crate) mod edit_mesh;
 mod failed_print;
 pub(crate) mod firewall;

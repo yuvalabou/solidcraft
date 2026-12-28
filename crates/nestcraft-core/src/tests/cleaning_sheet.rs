@@ -210,3 +210,30 @@ fn to_html_renders_large_job_info_banner_with_machine_material_order_and_custome
     assert!(blank_html.contains("Order #"));
     assert!(blank_html.contains("Customer"));
 }
+
+#[test]
+fn cleaning_sheet_includes_part_detail_images_and_notes() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("Manifold", box_mesh(50.0, 40.0, 20.0));
+    let tr = [[1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 10.0], [0.0, 0.0, 1.0, 0.0]];
+    let id = job.add_instance(pid, tr).expect("id");
+    job.add_part_detail_image(
+        pid,
+        b"\x89PNG\r\n\x1a\ndetail".to_vec(),
+        "Blow out internal channel <A>".to_owned(),
+    )
+    .expect("add detail");
+
+    let html = CleaningSheet::collect(
+        &job,
+        &HashSet::from([id]),
+        "Detail Bed".to_owned(),
+        CleaningSheetConfig::default(),
+    )
+    .to_html();
+    assert!(html.contains("Detail &times;1"));
+    assert!(html.contains("detail-sheet"));
+    assert!(html.contains("Part Detail Images"));
+    assert!(html.contains("Blow out internal channel &lt;A&gt;"));
+    assert!(html.contains("data:image/png;base64,"));
+}

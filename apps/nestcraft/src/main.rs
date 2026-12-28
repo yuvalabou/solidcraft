@@ -164,6 +164,7 @@ impl eframe::App for NestCraftApp {
         self.poll_nest3d_task(&ctx);
         self.tick_workflow(&ctx);
         self.poll_machine_pings(&ctx);
+        self.tick_detail_image_capture(&ctx);
         self.updater.tick(&ctx);
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
@@ -204,6 +205,8 @@ impl eframe::App for NestCraftApp {
         self.draw_replace_part_modal(&ctx);
         self.draw_export_stl_modal(&ctx);
         self.draw_report_modal(&ctx);
+        self.draw_detail_image_modal(&ctx);
+        self.draw_detail_image_capture_overlay(&ctx);
         self.draw_quoting_db_modal(&ctx);
         self.draw_quote_search_modal(&ctx);
         self.draw_cleaning_sheet_modal(&ctx);
