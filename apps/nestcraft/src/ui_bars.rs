@@ -175,7 +175,57 @@ impl NestCraftApp {
 
     pub(crate) fn draw_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: &Tokens) {
         let running_3d = self.is_nest3d_running();
-        draw_toolbar_strip(ui, t, "sls_top_bar", "sls_top_scroll", 44.0, "NestCraft", |ui| {
+        show_edge_panel(
+            ui,
+            Surface::Chrome,
+            "sls_top_bar",
+            Edge::Top,
+            t.toolbar,
+            |p, f| (p.exact_size(44.0).resizable(false), f),
+            |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Always-visible update button pinned to the right edge of the top banner.
+                    let current_ver = crate::update::current_version();
+                    if let Some(rel) = self.updater.offered() {
+                        let label = format!("Update to {}", rel.version);
+                        if button(ui, &label, Button::Primary)
+                            .backing_on_hover_text(format!(
+                                "NestCraft {} is available (installed: v{current_ver}) — click to view release notes and update",
+                                rel.version
+                            ))
+                            .clicked()
+                        {
+                            self.updater.open = !self.updater.open;
+                        }
+                    } else if matches!(self.updater.status, crate::update::Status::Checking) {
+                        if button(ui, "Checking...", Button::Small)
+                            .backing_on_hover_text(format!(
+                                "Checking for NestCraft updates (installed: v{current_ver})"
+                            ))
+                            .clicked()
+                        {
+                            self.updater.open = true;
+                        }
+                    } else if button(ui, "Check for Updates", Button::Small)
+                        .backing_on_hover_text(format!(
+                            "Check for NestCraft updates and configure update settings (installed: v{current_ver})"
+                        ))
+                        .clicked()
+                    {
+                        self.updater.check_now(ctx);
+                    }
+                    StageBar::separator(ui);
+
+                    let avail_w = ui.available_width().max(0.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("sls_top_scroll")
+                            .max_width(avail_w)
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    ui.label(egui::RichText::new("NestCraft").strong().color(t.text));
+                                    StageBar::separator(ui);
                             let (selected_slot, refresh_ping) = self.draw_machine_selector(ui, t, running_3d);
                             if refresh_ping {
                                 self.machine_ping.force_refresh();
@@ -381,21 +431,12 @@ impl NestCraftApp {
                                  Arrows / PgUp/PgDn: Nudge 1 mm (Shift: 10 mm, Ctrl: 0.1 mm)\n\
                                  1 / 3 / 7 / 0 / F: Front / Right / Top / Iso / Fit View",
                             );
-                            if let Some(rel) = self.updater.offered() {
-                                let label = format!("Update to {}", rel.version);
-                                if button(ui, &label, Button::Primary)
-                                    .backing_on_hover_text("A new NestCraft version is available — click to view release notes and update")
-                                    .clicked()
-                                {
-                                    self.updater.open = !self.updater.open;
-                                }
-                            } else if button(ui, "Updates", Button::Small)
-                                .backing_on_hover_text("Check for NestCraft updates and configure update settings")
-                                .clicked()
-                            {
-                                self.updater.check_now(ctx);
-                            }
-        });
+                                });
+                            });
+                    });
+                });
+            },
+        );
     }
 
     pub(crate) fn add_aabb_to_bounds(bounds: &mut Bounds, aabb: [[f32; 3]; 2]) {

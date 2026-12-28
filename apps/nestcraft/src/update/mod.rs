@@ -289,6 +289,7 @@ impl Release {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Memo {
+    pub check_on_startup: bool,
     pub auto_check: bool,
     pub last_checked: f64,
     pub rate_limited_until: f64,
@@ -300,6 +301,7 @@ pub struct Memo {
 impl Default for Memo {
     fn default() -> Self {
         Self {
+            check_on_startup: true,
             auto_check: true,
             last_checked: 0.0,
             rate_limited_until: 0.0,
@@ -323,13 +325,13 @@ impl Memo {
     }
 
     pub fn due(&self, now: f64, at_launch: bool) -> bool {
-        if !self.auto_check || now < self.rate_limited_until {
+        if now < self.rate_limited_until {
             return false;
         }
         if at_launch {
-            return true;
+            return self.check_on_startup;
         }
-        now - self.last_checked >= CHECK_INTERVAL_S
+        self.auto_check && now - self.last_checked >= CHECK_INTERVAL_S
     }
 
     pub fn recorded(&mut self, now: f64, result: &Result<Option<Release>, FetchError>) {
@@ -484,12 +486,22 @@ impl Updater {
         self.poll_check();
         let now = unix_now();
         let at_launch = !self.launch_checked;
+        if at_launch {
+            self.launch_checked = true;
+            if self.job.is_none()
+                && self.rx.is_none()
+                && self.memo.due(now, true)
+                && self.available()
+            {
+                self.start_check(ctx, false);
+                return;
+            }
+        }
         if self.job.is_none()
             && self.rx.is_none()
-            && self.memo.due(now, at_launch)
+            && self.memo.due(now, false)
             && self.available()
         {
-            self.launch_checked = true;
             self.start_check(ctx, false);
         }
     }

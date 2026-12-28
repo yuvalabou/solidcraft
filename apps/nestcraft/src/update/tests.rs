@@ -187,3 +187,26 @@ fn custom_feed_rejects_remote_http_but_allows_https_and_loopback() {
         Err(FetchError::Failed(msg)) if msg.contains("https://")
     ));
 }
+
+#[test]
+fn check_on_startup_and_daily_auto_check_are_independent() {
+    let mut memo = Memo::default();
+    assert!(memo.check_on_startup);
+    assert!(memo.auto_check);
+    assert!(memo.due(100.0, true));
+
+    // Disabling startup check suppresses launch check but preserves daily check.
+    memo.check_on_startup = false;
+    assert!(!memo.due(100.0, true));
+    assert!(memo.due(CHECK_INTERVAL_S + 10.0, false));
+
+    // Disabling daily auto_check still allows startup check when enabled.
+    memo.check_on_startup = true;
+    memo.auto_check = false;
+    assert!(memo.due(100.0, true));
+    assert!(!memo.due(CHECK_INTERVAL_S + 10.0, false));
+
+    // Rate limit suppresses both.
+    memo.rate_limited_until = 500.0;
+    assert!(!memo.due(100.0, true));
+}

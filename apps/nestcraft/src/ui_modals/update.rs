@@ -149,38 +149,49 @@ impl NestCraftApp {
 
                 ui.add_space(8.0);
                 ui.separator();
-                ui.collapsing("Update Settings", |ui| {
-                    let mut auto_check = self.updater.memo.auto_check;
-                    if checkbox_row(
-                        ui,
-                        "nestcraft_auto_update",
-                        "Automatically check for updates",
-                        auto_check,
-                    ) {
-                        auto_check = !auto_check;
-                        self.updater.memo.auto_check = auto_check;
-                        self.updater.save_memo();
-                    }
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("Custom Feed URL (optional, for local shop-floor server):")
-                            .size(t.font_small)
-                            .color(t.text_dim),
-                    );
-                    ui.horizontal(|ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.updater.feed_input)
-                                .hint_text("https://... or leave empty for GitHub Releases")
-                                .desired_width(290.0),
-                        );
-                        if resp.lost_focus() || button(ui, "Save", Button::Small).clicked() {
-                            let trimmed = self.updater.feed_input.trim().to_owned();
-                            self.updater.memo.custom_feed_url =
-                                (!trimmed.is_empty()).then_some(trimmed);
+                egui::CollapsingHeader::new("Update Settings")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let check_on_startup = self.updater.memo.check_on_startup;
+                        if checkbox_row(
+                            ui,
+                            "nestcraft_check_on_startup",
+                            "Check for updates on start-up",
+                            check_on_startup,
+                        ) {
+                            self.updater.memo.check_on_startup = !check_on_startup;
                             self.updater.save_memo();
                         }
+                        let auto_check = self.updater.memo.auto_check;
+                        if checkbox_row(
+                            ui,
+                            "nestcraft_auto_update",
+                            "Automatically check for updates daily",
+                            auto_check,
+                        ) {
+                            self.updater.memo.auto_check = !auto_check;
+                            self.updater.save_memo();
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Custom Feed URL (optional, for local shop-floor server):")
+                                .size(t.font_small)
+                                .color(t.text_dim),
+                        );
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.updater.feed_input)
+                                    .hint_text("https://... or leave empty for GitHub Releases")
+                                    .desired_width(290.0),
+                            );
+                            if resp.lost_focus() || button(ui, "Save", Button::Small).clicked() {
+                                let trimmed = self.updater.feed_input.trim().to_owned();
+                                self.updater.memo.custom_feed_url =
+                                    (!trimmed.is_empty()).then_some(trimmed);
+                                self.updater.save_memo();
+                            }
+                        });
                     });
-                });
             });
 
         self.updater.open &= open;

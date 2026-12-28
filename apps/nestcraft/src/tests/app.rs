@@ -4400,3 +4400,67 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
             assert_eq!(app.job.instance(id).and_then(|i| i.color), same);
         }
     }
+
+    #[test]
+    fn top_banner_update_button_stays_visible_on_narrow_windows() {
+        let mut app = NestCraftApp::new();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+
+        let find_text_rect = |shapes: &[egui::epaint::ClippedShape], needle: &str| {
+            fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|child| walk(child, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        };
+
+        let render = |app: &mut NestCraftApp| {
+            let t = solidcraft_theme::Tokens::get();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let c = ui.ctx().clone();
+                    app.draw_top_bar(ui, &c, &t);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        // Run two frames so egui settles layout widths.
+        let _ = render(&mut app);
+        let out = render(&mut app);
+        let rect = find_text_rect(&out.shapes, "Check for Updates")
+            .expect("Check for Updates button must be rendered on the top banner");
+        assert!(
+            rect.left() >= 0.0 && rect.right() <= screen.right(),
+            "Check for Updates button must stay visible inside an 800px window, got {rect:?}"
+        );
+
+        // When a newer release is offered, the pinned button switches to "Update to X.Y.Z"
+        // and stays visible inside the narrow window.
+        app.updater.release = Some(crate::update::Release {
+            tag: "nestcraft-v99.0.0".into(),
+            version: "99.0.0".into(),
+            notes: "Test release".into(),
+            html_url: crate::update::RELEASES_PAGE.into(),
+            assets: Vec::new(),
+        });
+        let _ = render(&mut app);
+        let out = render(&mut app);
+        let rect = find_text_rect(&out.shapes, "Update to 99.0.0")
+            .expect("Update to 99.0.0 button must be rendered on the top banner");
+        assert!(
+            rect.left() >= 0.0 && rect.right() <= screen.right(),
+            "Update to 99.0.0 button must stay visible inside an 800px window, got {rect:?}"
+        );
+    }
