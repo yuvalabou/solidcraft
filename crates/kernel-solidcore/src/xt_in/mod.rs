@@ -590,7 +590,9 @@ fn unwrap_trimmed_curve<'a>(model: &'a Model, mut c: &'a Node) -> (&'a Node, boo
         if c.type_id != 35 && c.type_id != 133 {
             break;
         }
-        if c.chars.first() == Some(&b'+') {
+        // Per XT Format Reference p. 47, a TRIMMED_CURVE's sense is positive when
+        // aligned with its basis curve; only '-' flips the orientation.
+        if c.chars.first() == Some(&b'-') {
             flip = !flip;
         }
         let Some(inner) = node_at(model, ptr_at(Some(c), 5)) else {
@@ -714,8 +716,8 @@ fn convert_blended_edge_surface(
     if s.reals.len() < 3 {
         return Err("XT BLENDED_EDGE record truncated".into());
     }
-    let r1 = s.reals[1] * len_scale;
-    let r2 = s.reals[2] * len_scale;
+    let r1 = (s.reals[1] * len_scale).abs();
+    let r2 = (s.reals[2] * len_scale).abs();
     if !(r1.is_finite() && r2.is_finite() && r1 > 0.0 && (r1 - r2).abs() <= 1e-6 * r1.max(1.0)) {
         return Err("XT BLENDED_EDGE variable or invalid radius unsupported".into());
     }
@@ -1053,7 +1055,79 @@ struct SeamPlan {
     seam_dir: [f64; 3],
 }
 
-fn plan_periodic_seam(model: &Model, fc: &Node, len_scale: f64) -> Option<SeamPlan> {
+/// Add a wrapped angular interval `[lo, hi]` to `covered` (normalized into `[0, TAU)`).
+fn push_wrapped_angle_interval(lo: f64, hi: f64, covered: &mut Vec<(f64, f64)>) {
+    if !(lo.is_finite() && hi.is_finite()) {
+        return;
+    }
+    let span = hi - lo;
+    if span >= TAU {
+        covered.push((0.0, TAU));
+        return;
+    }
+    let a = lo.rem_euclid(TAU);
+    let b = a + span.max(0.0);
+    if b <= TAU {
+        covered.push((a, b));
+    } else {
+        covered.push((a, TAU));
+        covered.push((0.0, b - TAU));
+    }
+}
+
+/// Record short angular sub-intervals connecting consecutive sampled 3D points on a periodic axis.
+fn cover_polyline_angles(pts: &[[f64; 3]], theta: &dyn Fn([f64; 3]) -> f64, covered: &mut Vec<(f64, f64)>) {
+    let half = 0.5 * TAU;
+    for w in pts.windows(2) {
+        let ta = theta(w[0]);
+        let tb = theta(w[1]);
+        if !(ta.is_finite() && tb.is_finite()) {
+            continue;
+        }
+        let mut d = (tb - ta).rem_euclid(TAU);
+        if d > half {
+            d -= TAU;
+        }
+        let (lo, hi) = if d >= 0.0 { (ta, ta + d) } else { (ta + d, ta) };
+        push_wrapped_angle_interval(lo, hi, covered);
+    }
+}
+
+/// Find the midpoint of the largest uncovered gap in `[0, TAU)` outside `covered`.
+fn largest_uncovered_angle(covered: &mut [(f64, f64)]) -> Option<f64> {
+    if covered.is_empty() {
+        return None;
+    }
+    covered.sort_by(|p, q| p.0.total_cmp(&q.0).then_with(|| p.1.total_cmp(&q.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(covered.len());
+    for &(lo, hi) in covered.iter() {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    let mut best = -1.0f64;
+    let mut seam = 0.0f64;
+    for k in 0..merged.len() {
+        let end = merged[k].1;
+        let next = if k + 1 < merged.len() { merged[k + 1].0 } else { merged[0].0 + TAU };
+        if next - end > best {
+            best = next - end;
+            seam = 0.5 * (end + next);
+        }
+    }
+    (best > 0.0).then_some(seam.rem_euclid(TAU))
+}
+
+fn plan_periodic_seam(
+    model: &Model,
+    fc: &Node,
+    fins_of_edge: &BTreeMap<i32, Vec<&Node>>,
+    len_scale: f64,
+) -> Option<SeamPlan> {
     let s = node_at(model, ptr_at(Some(fc), FACE_SURF))?;
     if s.type_id != 51 && s.type_id != 52 {
         return None;
@@ -1081,6 +1155,7 @@ fn plan_periodic_seam(model: &Model, fc: &Node, len_scale: f64) -> Option<SeamPl
     }
     let mut rims = Vec::new();
     let mut holes: Vec<(f64, f64)> = Vec::new();
+    let mut covered: Vec<(f64, f64)> = Vec::new();
     let mut seen_loops = BTreeSet::new();
     let mut lp_idx = ptr_at(Some(fc), FACE_LOOPS);
     while lp_idx != 0 && seen_loops.insert(lp_idx) && seen_loops.len() <= MAX_BOUNDS {
@@ -1089,6 +1164,7 @@ fn plan_periodic_seam(model: &Model, fc: &Node, len_scale: f64) -> Option<SeamPl
             break;
         }
         let mut th = Vec::new();
+        let mut loop_covered = Vec::new();
         let mut nf = 0usize;
         let mut ring_info: Option<(i32, i32, [f64; 3], f64)> = None;
         let mut seen_fins = BTreeSet::new();
@@ -1107,24 +1183,118 @@ fn plan_periodic_seam(model: &Model, fc: &Node, len_scale: f64) -> Option<SeamPl
             let fe = ptr_at(Some(f_node), FIN_EDGE);
             if let Some(e_node) = node_at(model, fe) {
                 let ce = ptr_at(Some(e_node), EDGE_CURVE);
-                let ce_use = if ce != 0 { ce } else { ptr_at(Some(f_node), FIN_CURVE) };
-                if let Some(c_node) = node_at(model, ce_use) {
+                let mut fin_curve_flip = false;
+                let raw_c = if ce != 0 {
+                    node_at(model, ce)
+                } else {
+                    fin_curve_flip = f_node.chars.first() == Some(&b'-');
+                    node_at(model, ptr_at(Some(f_node), FIN_CURVE))
+                };
+                if let Some(raw_c) = raw_c {
+                    let (c_node, trim_flip) = unwrap_trimmed_curve(model, raw_c);
+                    let curve_flip = trim_flip != fin_curve_flip;
                     if c_node.type_id == 31
                         && c_node.reals.len() >= 11
                         && let Some(co) = read_point_mm(&c_node.reals, 1, len_scale)
                     {
-                        ring_info = Some((fe, ce_use, co, c_node.reals[10] * len_scale));
-                    } else if th.is_empty() && matches!(c_node.type_id, 34 | 137 | 37 | 38) {
-                        let curve = match c_node.type_id {
-                            34 | 137 => convert_sp_curve(model, c_node, len_scale).ok().map(|(c, _)| c),
-                            37 | 38 => convert_intersection_polyline(model, c_node, len_scale).ok().map(|(c, _)| c),
-                            _ => None,
-                        };
-                        if let Some(BCurve::Spline { points, .. }) = curve {
-                            for p in points {
-                                th.push(theta(p));
+                        ring_info = Some((fe, c_node.index, co, c_node.reals[10] * len_scale));
+                    }
+                    // Sample the actual edge curve so wide arcs spanning > 180 deg or crossing
+                    // the default seam mark the true angular footprint of the hole loop.
+                    let mut edge_pts: Vec<[f64; 3]> = Vec::new();
+                    match c_node.type_id {
+                        31 | 32 => {
+                            let is_circle = c_node.type_id == 31;
+                            let min_len = if is_circle { 11 } else { 12 };
+                            if c_node.reals.len() >= min_len
+                                && let Some(co) = read_point_mm(&c_node.reals, 1, len_scale)
+                                && let Some(cz) = read_vec3(&c_node.reals, 4)
+                                && let Ok(cf) = make_frame(co, cz, read_vec3(&c_node.reals, 7).unwrap_or_else(|| any_perp(cz)), "seam arc")
+                            {
+                                let rx = c_node.reals[10] * len_scale;
+                                let ry = if is_circle { rx } else { c_node.reals[11] * len_scale };
+                                if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
+                                    let (mut sv, mut ev) = (None, None);
+                                    if let Some(fins) = fins_of_edge.get(&fe) {
+                                        for &ef in fins {
+                                            let Some(vtx) = node_at(model, ptr_at(Some(ef), FIN_VERTEX)) else { continue };
+                                            if ef.chars.first() == Some(&b'+') {
+                                                sv = Some(vtx);
+                                            } else {
+                                                ev = Some(vtx);
+                                            }
+                                        }
+                                    }
+                                    if let (Some(svn), Some(evn)) = (sv, ev)
+                                        && svn.index != evn.index
+                                        && let (Some(ps), Some(pe)) = (vertex_point_mm(model, svn, len_scale), vertex_point_mm(model, evn, len_scale))
+                                    {
+                                        let t_s = curve_angle(&cf, rx, ry, ps);
+                                        let t_e = curve_angle(&cf, rx, ry, pe);
+                                        let with_curve = (c_node.chars.first() == Some(&b'-')) != curve_flip;
+                                        let (t0, mut t1) = if with_curve { (t_s, t_e) } else { (t_e, t_s) };
+                                        while t1 <= t0 {
+                                            t1 += TAU;
+                                        }
+                                        let n_seg = (((t1 - t0) / (std::f64::consts::PI / 16.0)).ceil() as usize).clamp(2, 64);
+                                        edge_pts.reserve(n_seg + 1);
+                                        for k in 0..=n_seg {
+                                            let t = t0 + (t1 - t0) * (k as f64 / n_seg as f64);
+                                            let (st, ct) = t.sin_cos();
+                                            edge_pts.push([
+                                                cf.origin[0] + rx * ct * cf.x_axis[0] + ry * st * cf.y_axis[0],
+                                                cf.origin[1] + rx * ct * cf.x_axis[1] + ry * st * cf.y_axis[1],
+                                                cf.origin[2] + rx * ct * cf.x_axis[2] + ry * st * cf.y_axis[2],
+                                            ]);
+                                        }
+                                    }
+                                }
                             }
                         }
+                        30 => {
+                            if let Some(fins) = fins_of_edge.get(&fe) {
+                                let (mut sv, mut ev) = (None, None);
+                                for &ef in fins {
+                                    let Some(vtx) = node_at(model, ptr_at(Some(ef), FIN_VERTEX)) else { continue };
+                                    if ef.chars.first() == Some(&b'+') {
+                                        sv = Some(vtx);
+                                    } else {
+                                        ev = Some(vtx);
+                                    }
+                                }
+                                if let (Some(svn), Some(evn)) = (sv, ev)
+                                    && let (Some(ps), Some(pe)) = (vertex_point_mm(model, svn, len_scale), vertex_point_mm(model, evn, len_scale))
+                                {
+                                    for k in 0..=4 {
+                                        let u = k as f64 / 4.0;
+                                        edge_pts.push([
+                                            ps[0] + (pe[0] - ps[0]) * u,
+                                            ps[1] + (pe[1] - ps[1]) * u,
+                                            ps[2] + (pe[2] - ps[2]) * u,
+                                        ]);
+                                    }
+                                }
+                            }
+                        }
+                        34 | 137 | 37 | 38 => {
+                            let curve = match c_node.type_id {
+                                34 | 137 => convert_sp_curve(model, c_node, len_scale).ok().map(|(c, _)| c),
+                                37 | 38 => convert_intersection_polyline(model, c_node, len_scale).ok().map(|(c, _)| c),
+                                _ => None,
+                            };
+                            if let Some(BCurve::Spline { points, .. }) = curve {
+                                if th.is_empty() {
+                                    for &p in &points {
+                                        th.push(theta(p));
+                                    }
+                                }
+                                edge_pts = points;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if edge_pts.len() >= 2 {
+                        cover_polyline_angles(&edge_pts, &theta, &mut loop_covered);
                     }
                 }
             }
@@ -1135,6 +1305,8 @@ fn plan_periodic_seam(model: &Model, fc: &Node, len_scale: f64) -> Option<SeamPl
             if let Some((edge, curve, center, radius)) = ring_info {
                 rims.push(Rim { edge, curve, center, radius, h: height(center) });
             }
+        } else if !loop_covered.is_empty() {
+            covered.extend(loop_covered);
         } else if th.len() >= 2 {
             th.sort_by(f64::total_cmp);
             let Some(&last) = th.last() else { continue };
@@ -1156,23 +1328,13 @@ fn plan_periodic_seam(model: &Model, fc: &Node, len_scale: f64) -> Option<SeamPl
         lp_idx = ptr_at(Some(l_node), LOOP_NEXT);
     }
 
-    if rims.len() != 2 || holes.is_empty() {
+    if rims.len() != 2 || (holes.is_empty() && covered.is_empty()) {
         return None;
     }
-    holes.sort_by(|p, q| p.0.total_cmp(&q.0).then_with(|| p.1.total_cmp(&q.1)));
-    let mut best = -1.0f64;
-    let mut seam = 0.0f64;
-    for k in 0..holes.len() {
-        let end = holes[k].1;
-        let next = if k + 1 < holes.len() { holes[k + 1].0 } else { holes[0].0 + TAU };
-        if next - end > best {
-            best = next - end;
-            seam = 0.5 * (end + next);
-        }
+    for (lo, hi) in holes {
+        push_wrapped_angle_interval(lo, hi, &mut covered);
     }
-    if !(best > 0.0) {
-        return None;
-    }
+    let seam = largest_uncovered_angle(&mut covered)?;
     let seam_dir = [
         seam.cos() * frame.x_axis[0] + seam.sin() * frame.y_axis[0],
         seam.cos() * frame.x_axis[1] + seam.sin() * frame.y_axis[1],
@@ -1234,7 +1396,7 @@ fn assemble_region(
     let mut circle_ref_override: HashMap<i32, [f64; 3]> = HashMap::new();
     let mut ring_point_override: HashMap<i32, [f64; 3]> = HashMap::new();
     for &fc in faces_in_region {
-        if let Some(plan) = plan_periodic_seam(model, fc, len_scale) {
+        if let Some(plan) = plan_periodic_seam(model, fc, fins_of_edge, len_scale) {
             circle_ref_override.insert(plan.bottom_curve, plan.seam_dir);
             circle_ref_override.insert(plan.top_curve, plan.seam_dir);
             ring_point_override.entry(plan.bottom_edge).or_insert(plan.pb);
@@ -1957,6 +2119,36 @@ mod tests {
         let bin = b"**PART1;\nFORMAT=binary;\n**END_OF_HEADER***\n";
         let err = xt_import(bin).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(err.contains("binary"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn largest_uncovered_angle_handles_wide_arc_crossing_zero() {
+        // Simulate a 253 deg hole spanning [294.7 deg, 188.1 deg] across 0 deg:
+        // the only uncovered gap is [188.1 deg, 294.7 deg], midpoint ~241.4 deg.
+        let mut covered = Vec::new();
+        push_wrapped_angle_interval(294.7_f64.to_radians(), (360.0_f64 + 188.1_f64).to_radians(), &mut covered);
+        let seam = largest_uncovered_angle(&mut covered).expect("expected uncovered gap");
+        let deg = seam.to_degrees();
+        assert!((deg - 241.4).abs() < 0.2, "expected ~241.4 deg, got {deg}");
+    }
+
+    #[test]
+    fn unwrap_trimmed_curve_only_flips_on_negative_sense() {
+        let mut model = Model::default();
+        model.nodes.push(Node { type_id: 31, index: 1, chars: vec![b'+'], ..Node::default() });
+        model.by_index.insert(1, 0);
+        model.nodes.push(Node { type_id: 133, index: 2, chars: vec![b'+'], ptrs: vec![0, 0, 0, 0, 0, 1], ..Node::default() });
+        model.by_index.insert(2, 1);
+        model.nodes.push(Node { type_id: 133, index: 3, chars: vec![b'-'], ptrs: vec![0, 0, 0, 0, 0, 2], ..Node::default() });
+        model.by_index.insert(3, 2);
+
+        let (inner_pos, flip_pos) = unwrap_trimmed_curve(&model, &model.nodes[1]);
+        assert_eq!(inner_pos.index, 1);
+        assert!(!flip_pos, "positive TRIMMED_CURVE must not flip its basis curve");
+
+        let (inner_neg, flip_neg) = unwrap_trimmed_curve(&model, &model.nodes[2]);
+        assert_eq!(inner_neg.index, 1);
+        assert!(flip_neg, "negative TRIMMED_CURVE must flip its basis curve");
     }
 
     #[test]

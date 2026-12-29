@@ -478,6 +478,27 @@ pub fn base_schema() -> &'static BTreeMap<i32, NodeDef> {
     SCHEMA.get_or_init(make_schema)
 }
 
+/// Base schema overrides for Parasolid `SCH_13006` (the V13 base referenced by
+/// `SCH_<ver>_<sch>_13006` embedded-schema files from V14 through V36+).
+fn apply_base_13006_overrides(schema: &mut BTreeMap<i32, NodeDef>) {
+    let mut set = |type_id: i32, fields: &str, variable: bool, var_elem: Ft| {
+        schema.insert(
+            type_id,
+            NodeDef {
+                fields: parse_fields(fields),
+                variable,
+                var_elem,
+            },
+        );
+    };
+    set(10, "dpppppppffpppupup", false, Ft::F);
+    set(12, "dppppppffpppupuuppppppp", false, Ft::F);
+    set(19, "dpppppc", false, Ft::F);
+    set(70, "dpppddddp", false, Ft::F);
+    set(74, "dp", true, Ft::P);
+    set(100, "dpppvvvvfuv", false, Ft::F);
+}
+
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -802,6 +823,9 @@ pub fn read_text_transmit(raw: &[u8]) -> Result<Model, String> {
     }
 
     let mut schema = base_schema().clone();
+    if sch.ends_with("_13006") {
+        apply_base_13006_overrides(&mut schema);
+    }
     let mut seen = BTreeSet::new();
     let mut total_values = 0usize;
 
@@ -1070,5 +1094,27 @@ mod tests {
         } else {
             panic!("missing POINT base schema or failed to parse edit script");
         }
+    }
+
+    #[test]
+    fn parses_v30_13006_embedded_schema_body_list_region() {
+        let body = concat!(
+            "**PART1;\nFORMAT=text;\nSCH=SCH_3000310_30000;\n**END_OF_HEADER***\n",
+            "T51 : TRANSMIT FILE created by modeller version 300031023 SCH_3000310_30000_1300\n",
+            "6205 0 12 33 CCCCCCI4 mesh1006 0 I8 polyline1008 0 CCCCCCCDI5 owner1040 0 CCCCCC\n",
+            "I13 boundary_mesh1006 0 I17 boundary_polyline1008 0 CCCA16 index_map_offset0 0 1\n",
+            " dA9 index_map82 0 A17 node_id_index_map82 0 A20 schema_embedding_map82 0 A5 chi\n",
+            "ld12 0 A14 lowest_node_id0 0 1 dZ1 17918 2 3 0 0 0 0 0 0 1e3 1e-8 0 4 0 1 0 1 1\n",
+            " 5 6 7 8 0 0 9 10 11 0 0 0 0 0 0 ",
+            "70 11 CI9 list_type0 0 1 uI10 notransmit0 0 1 lCCCDCCDI12 finger_index0 0 1 dI12 finger_block1012 0 CZ",
+            "3 0 4 T1 0 0 4 20 1 15 15 ",
+            "19 8 CCCCCCCA5 owner12 0 Z9 3533 0 1 17 0 25 V0 ",
+            "1 0"
+        );
+        let m = read_text_transmit(body.as_bytes()).expect("read V30 XT");
+        assert!(m.error.is_none(), "unexpected error: {:?}", m.error);
+        assert!(m.schema_mismatch.is_empty(), "unexpected schema mismatch: {:?}", m.schema_mismatch);
+        assert!(m.reached_terminator);
+        assert_eq!(m.nodes.len(), 3);
     }
 }
