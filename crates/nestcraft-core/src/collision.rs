@@ -76,7 +76,6 @@ struct InstanceSnapshot {
     mesh: Arc<TriMesh>,
     transform_bits: [[u32; 4]; 3],
     group_id: Option<GroupId>,
-    is_sinterbox_cage: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -152,17 +151,11 @@ impl CollisionCache {
             return CollisionDiff::FullRebuild;
         }
 
-        let sinterbox_cages: HashSet<InstanceId> = job
-            .sinterbox_group_summaries()
-            .values()
-            .map(|s| s.cage_instance_id)
-            .collect();
         let mut seen = HashSet::with_capacity(job.instances.len());
         let mut dirty_ids = HashSet::new();
         for (inst, mesh, _) in active_in_machine_instances(job) {
             seen.insert(inst.id);
             let tf_bits = transform_bits(&inst.transform);
-            let is_cage = sinterbox_cages.contains(&inst.id);
             let changed = match self.snapshots.get(&inst.id) {
                 None => true,
                 Some(prev) => {
@@ -170,7 +163,6 @@ impl CollisionCache {
                         || !Arc::ptr_eq(&prev.mesh, mesh)
                         || prev.transform_bits != tf_bits
                         || prev.group_id != inst.group_id
-                        || prev.is_sinterbox_cage != is_cage
                 }
             };
             if changed {
@@ -203,7 +195,13 @@ impl CollisionCache {
             return 0;
         }
         let bounds = build_broadphase_bounds(job, job.clearance_mm.max(0.0));
-        let pairs = collect_candidate_pairs(&bounds, Some(dirty_ids), |(id, _)| *id, |(_, wb)| *wb);
+        let pairs = collect_candidate_pairs(
+            &bounds,
+            Some(dirty_ids),
+            |(id, _, _)| *id,
+            |(_, gid, _)| *gid,
+            |(_, _, wb)| *wb,
+        );
         pairs.len()
     }
 
@@ -267,7 +265,6 @@ impl CollisionCache {
                                 mesh: Arc::clone(entry.mesh_arc),
                                 transform_bits: transform_bits(&entry.tf),
                                 group_id: entry.group_id,
-                                is_sinterbox_cage: entry.is_sinterbox_cage,
                             },
                         );
                     }
@@ -300,7 +297,6 @@ impl CollisionCache {
                             mesh: Arc::clone(entry.mesh_arc),
                             transform_bits: transform_bits(&entry.tf),
                             group_id: entry.group_id,
-                            is_sinterbox_cage: entry.is_sinterbox_cage,
                         },
                     );
                 }
@@ -316,6 +312,8 @@ impl CollisionCache {
 ///
 /// When `active_ids` is `Some(moving)`, only pairs involving at least one instance in `moving`
 /// are tested (for fast live drag highlighting).
+///
+/// Members of the same group (`group_id.is_some()`) are never checked against each other.
 pub fn detect_collisions(
     job: &BuildJob,
     active_ids: Option<&HashSet<InstanceId>>,
@@ -344,7 +342,7 @@ pub fn detect_collisions(
 /// Unlike [`detect_collisions`], this skips clearance-distance queries and overlap
 /// voxel/quad extraction, making it suitable as a fast pre-export safety gate.
 /// When `subset_ids` is `Some(ids)`, only visible on-bed instances in `ids` are tested
-/// against each other.
+/// against each other. Members of the same group are never checked against each other.
 pub fn detect_exact_bvh_bed_collisions(
     job: &BuildJob,
     subset_ids: Option<&HashSet<InstanceId>>,
@@ -356,7 +354,8 @@ pub fn detect_exact_bvh_bed_collisions(
     if let Some(allowed) = subset_ids {
         entries.retain(|e| allowed.contains(&e.id));
     }
-    let candidate_pairs = collect_candidate_pairs(&entries, None, |e| e.id, |e| e.wb_pad);
+    let candidate_pairs =
+        collect_candidate_pairs(&entries, None, |e| e.id, |e| e.group_id, |e| e.wb_pad);
     if candidate_pairs.is_empty() {
         return Vec::new();
     }
@@ -394,7 +393,6 @@ struct Entry<'a> {
     id: InstanceId,
     part_id: PartId,
     group_id: Option<GroupId>,
-    is_sinterbox_cage: bool,
     mesh: &'a TriMesh,
     mesh_arc: &'a Arc<TriMesh>,
     bvh: Arc<MeshBvh>,
@@ -487,18 +485,21 @@ fn active_in_machine_instances(
     })
 }
 
-fn build_broadphase_bounds(job: &BuildJob, clearance: f32) -> Vec<(InstanceId, Aabb)> {
+fn build_broadphase_bounds(
+    job: &BuildJob,
+    clearance: f32,
+) -> Vec<(InstanceId, Option<GroupId>, Aabb)> {
     let pad = clearance * 0.5;
-    let mut bounds: Vec<(InstanceId, Aabb)> = active_in_machine_instances(job)
+    let mut bounds: Vec<(InstanceId, Option<GroupId>, Aabb)> = active_in_machine_instances(job)
         .map(|(inst, _, wb)| {
             let wb_pad = [
                 [wb[0][0] - pad, wb[0][1] - pad, wb[0][2] - pad],
                 [wb[1][0] + pad, wb[1][1] + pad, wb[1][2] + pad],
             ];
-            (inst.id, wb_pad)
+            (inst.id, inst.group_id, wb_pad)
         })
         .collect();
-    bounds.sort_by(|a, b| a.1[0][0].total_cmp(&b.1[0][0]));
+    bounds.sort_by(|a, b| a.2[0][0].total_cmp(&b.2[0][0]));
     bounds
 }
 
@@ -508,11 +509,6 @@ fn build_entries<'a>(
     part_accel: &mut HashMap<PartId, PartAccel>,
 ) -> Vec<Entry<'a>> {
     let pad = clearance * 0.5;
-    let sinterbox_cages: HashSet<InstanceId> = job
-        .sinterbox_group_summaries()
-        .values()
-        .map(|s| s.cage_instance_id)
-        .collect();
     let mut entries = Vec::with_capacity(job.instances.len());
     for (inst, mesh_arc, wb) in active_in_machine_instances(job) {
         let needs_rebuild = match part_accel.get(&inst.part_id) {
@@ -540,7 +536,6 @@ fn build_entries<'a>(
             id: inst.id,
             part_id: inst.part_id,
             group_id: inst.group_id,
-            is_sinterbox_cage: sinterbox_cages.contains(&inst.id),
             mesh: mesh_arc.as_ref(),
             mesh_arc,
             bvh: Arc::clone(&accel.bvh),
@@ -554,11 +549,16 @@ fn build_entries<'a>(
     entries
 }
 
-/// X-axis sweep-and-prune broadphase on `wb_pad`-sorted entries.
+fn in_same_group(a: Option<GroupId>, b: Option<GroupId>) -> bool {
+    a.is_some() && a == b
+}
+
+/// X-axis sweep-and-prune broadphase on `wb_pad`-sorted entries, skipping same-group pairs.
 fn collect_candidate_pairs<T>(
     sorted: &[T],
     active_ids: Option<&HashSet<InstanceId>>,
     get_id: impl Fn(&T) -> InstanceId,
+    get_group: impl Fn(&T) -> Option<GroupId>,
     get_wb: impl Fn(&T) -> Aabb,
 ) -> Vec<(usize, usize)> {
     let n = sorted.len();
@@ -580,13 +580,14 @@ fn collect_candidate_pairs<T>(
             if !active {
                 continue;
             }
+            let gi = get_group(&sorted[i]);
             let wb_i = get_wb(&sorted[i]);
             for (j, item_j) in sorted.iter().enumerate().skip(i + 1) {
                 let wb_j = get_wb(item_j);
                 if wb_j[0][0] > wb_i[1][0] {
                     break;
                 }
-                if aabbs_overlap(wb_i, wb_j) {
+                if !in_same_group(gi, get_group(item_j)) && aabbs_overlap(wb_i, wb_j) {
                     pairs.push((i, j));
                 }
             }
@@ -598,20 +599,21 @@ fn collect_candidate_pairs<T>(
                     continue;
                 }
                 let wb_j = get_wb(&sorted[j]);
-                if aabbs_overlap(wb_i, wb_j) {
+                if !in_same_group(gi, get_group(&sorted[j])) && aabbs_overlap(wb_i, wb_j) {
                     pairs.push((i, j));
                 }
             }
         }
     } else {
         for (i, item_i) in sorted.iter().enumerate() {
+            let gi = get_group(item_i);
             let wb_i = get_wb(item_i);
             for (j, item_j) in sorted.iter().enumerate().skip(i + 1) {
                 let wb_j = get_wb(item_j);
                 if wb_j[0][0] > wb_i[1][0] {
                     break;
                 }
-                if aabbs_overlap(wb_i, wb_j) {
+                if !in_same_group(gi, get_group(item_j)) && aabbs_overlap(wb_i, wb_j) {
                     pairs.push((i, j));
                 }
             }
@@ -637,7 +639,8 @@ fn test_pairs_into(
         n * n.saturating_sub(1) / 2
     };
 
-    let candidate_pairs = collect_candidate_pairs(entries, active_ids, |e| e.id, |e| e.wb_pad);
+    let candidate_pairs =
+        collect_candidate_pairs(entries, active_ids, |e| e.id, |e| e.group_id, |e| e.wb_pad);
     let total_steps = candidate_pairs.len().max(1);
     if let Some(cb) = progress {
         cb(0, total_steps);
@@ -723,12 +726,6 @@ fn any_component_strictly_inside(inner: &Entry<'_>, outer: &Entry<'_>) -> bool {
     false
 }
 
-fn is_sinterbox_cage_and_member(a: &Entry<'_>, b: &Entry<'_>) -> bool {
-    a.group_id.is_some()
-        && a.group_id == b.group_id
-        && (a.is_sinterbox_cage ^ b.is_sinterbox_cage)
-}
-
 fn test_single_pair(
     a: &Entry<'_>,
     b: &Entry<'_>,
@@ -738,24 +735,9 @@ fn test_single_pair(
     voxel_budget: usize,
     scratch: &mut CollisionScratch,
 ) -> Option<PairCollision> {
-    if !aabbs_overlap(a.wb_pad, b.wb_pad) {
+    if in_same_group(a.group_id, b.group_id) || !aabbs_overlap(a.wb_pad, b.wb_pad) {
         return None;
     }
-
-    // A Sinterbox cage is intentionally generated tightly around its enclosed parts
-    // (at inner_clearance <= job.clearance_mm). Do not flag clearance violations
-    // between the cage and parts in the same Sinterbox group; still report actual
-    // hard mesh intersections if a part pierces the cage bars.
-    let effective_clearance = if is_sinterbox_cage_and_member(a, b) {
-        0.0
-    } else {
-        clearance
-    };
-    let effective_clearance_sq = if is_sinterbox_cage_and_member(a, b) {
-        0.0
-    } else {
-        clearance_sq
-    };
 
     let mut is_hard = false;
     let mut segments = Vec::new();
@@ -779,7 +761,7 @@ fn test_single_pair(
         }
     }
 
-    if !is_hard && effective_clearance > 0.0 {
+    if !is_hard && clearance > 0.0 {
         let (pa, pb, dist) = MeshBvh::min_distance_between(
             &a.bvh,
             a.mesh,
@@ -787,10 +769,10 @@ fn test_single_pair(
             &b.bvh,
             b.mesh,
             &b.tf,
-            effective_clearance + 1e-3,
+            clearance + 1e-3,
         )?;
         let min_d2 = dist * dist;
-        if min_d2 > effective_clearance_sq + 1e-5 {
+        if min_d2 > clearance_sq + 1e-5 {
             return None;
         }
         is_hard = min_d2 <= 1e-4;
@@ -801,7 +783,7 @@ fn test_single_pair(
         });
     }
 
-    if !is_hard && effective_clearance == 0.0 {
+    if !is_hard && clearance == 0.0 {
         return None;
     }
 

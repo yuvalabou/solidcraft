@@ -573,7 +573,52 @@ fn exact_bvh_bed_collisions_detects_intersections_and_containment_only() {
 }
 
 #[test]
-fn sinterbox_cage_does_not_flag_clearance_against_enclosed_parts() {
+fn group_members_are_not_collision_checked_against_each_other() {
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    job.clearance_mm = 3.0;
+    let pid = job.add_part("Cube20", cube_mesh(20.0));
+    let a = job.add_instance(pid, translated(10.0, 10.0, 0.0)).expect("a");
+    let b = job.add_instance(pid, translated(15.0, 10.0, 0.0)).expect("b");
+    let c = job.add_instance(pid, translated(15.0, 10.0, 0.0)).expect("c");
+
+    let mut cache = CollisionCache::new();
+    let initial = cache.sync(&job, 2.0);
+    assert_eq!(initial.pairs.len(), 3);
+
+    // Grouping `a` and `b` skips checking `(a, b)` while still checking both against `c`.
+    let gid = job.create_group("Assembly A");
+    assert!(job.set_instance_group(a, Some(gid)));
+    assert!(job.set_instance_group(b, Some(gid)));
+
+    assert!(detect_collisions(&job, Some(&HashSet::from([a])), 2.0).pairs.len() == 1);
+    let grouped = cache.sync(&job, 2.0);
+    assert_eq!(grouped.pairs.len(), 2);
+    assert!(grouped.pairs.iter().all(|p| !(p.a == a && p.b == b)));
+    assert_eq!(detect_exact_bvh_bed_collisions(&job, None).len(), 2);
+
+    // Putting `c` in a different group still checks collisions across groups.
+    let gid_b = job.create_group("Assembly B");
+    assert!(job.set_instance_group(c, Some(gid_b)));
+    assert_eq!(detect_collisions(&job, None, 2.0).pairs.len(), 2);
+    assert_eq!(detect_exact_bvh_bed_collisions(&job, None).len(), 2);
+
+    // Putting all three in the same group skips every pair and leaves zero candidates.
+    assert!(job.set_instance_group(c, Some(gid)));
+    assert_eq!(cache.count_candidate_pairs(&job, &HashSet::from([a, b, c])), 0);
+    let all_grouped = cache.sync(&job, 2.0);
+    assert!(all_grouped.pairs.is_empty());
+    assert!(all_grouped.colliding_ids.is_empty());
+    assert!(detect_exact_bvh_bed_collisions(&job, None).is_empty());
+
+    // Ungrouping `b` restores collision checks against `a` and `c`.
+    assert!(job.set_instance_group(b, None));
+    let ungrouped = cache.sync(&job, 2.0);
+    assert_eq!(ungrouped.pairs.len(), 2);
+    assert_eq!(detect_exact_bvh_bed_collisions(&job, None).len(), 2);
+}
+
+#[test]
+fn sinterbox_group_members_skip_internal_collision_checks() {
     use crate::sinterbox::{CageShape, SinterboxConfig, create_sinterbox};
 
     for shape in [CageShape::Box, CageShape::TightFit] {
@@ -598,36 +643,39 @@ fn sinterbox_cage_does_not_flag_clearance_against_enclosed_parts() {
         let rep = detect_collisions(&job, None, 2.0);
         assert!(
             rep.pairs.is_empty(),
-            "Sinterbox ({shape:?}) cage must not flag clearance violations against its own enclosed parts: {:?}",
+            "Sinterbox ({shape:?}) members must not collide with each other: {:?}",
             rep.pairs
         );
         assert!(
             detect_exact_bvh_bed_collisions(&job, None).is_empty(),
-            "Sinterbox ({shape:?}) must not trigger hard BVH collision against its enclosed parts"
+            "Sinterbox ({shape:?}) must not trigger hard BVH collision within its group"
         );
 
-        // Moving one enclosed part so it violates clearance with the OTHER enclosed part MUST still be caught.
+        // Moving enclosed parts together or into the cage wall is ignored because they share a group.
         let mut job_inner = job.clone();
         if let Some(inst) = job_inner.instances.iter_mut().find(|i| i.id == p2) {
-            inst.transform[0][3] = 33.5; // 1.5 mm gap from p1 (< 3.0 mm clearance)
+            inst.transform[0][3] = 33.5;
         }
-        let inner_rep = detect_collisions(&job_inner, None, 2.0);
-        assert_eq!(inner_rep.pairs.len(), 1, "enclosed part-to-part violation must still be reported");
-        assert_eq!((inner_rep.pairs[0].a, inner_rep.pairs[0].b), (p1, p2));
+        assert!(detect_collisions(&job_inner, None, 2.0).pairs.is_empty());
 
-        // Moving one enclosed part so it physically pierces the cage wall MUST still be reported as hard collision.
         let mut job_pierce = job.clone();
         if let Some(inst) = job_pierce.instances.iter_mut().find(|i| i.id == p1) {
-            inst.transform[0][3] -= 3.0; // pierce -X cage wall
+            inst.transform[0][3] -= 3.0;
         }
-        let pierce_rep = detect_collisions(&job_pierce, None, 2.0);
+        assert!(detect_collisions(&job_pierce, None, 2.0).pairs.is_empty());
+        assert!(detect_exact_bvh_bed_collisions(&job_pierce, None).is_empty());
+
+        // An external ungrouped part colliding with the cage is still reported.
+        let mut job_ext = job.clone();
+        let ext = job_ext.add_instance(pid, translated(20.0, 20.0, 10.0)).expect("ext");
+        let ext_rep = detect_collisions(&job_ext, None, 2.0);
         assert!(
-            pierce_rep
+            ext_rep
                 .pairs
                 .iter()
-                .any(|pair| pair.is_hard_intersection && (pair.a == p1 || pair.b == p1) && (pair.a == sb.cage_instance_id || pair.b == sb.cage_instance_id)),
-            "hard intersection with cage wall must still be reported: {:?}",
-            pierce_rep.pairs
+                .any(|pair| (pair.a == ext || pair.b == ext) && (pair.a == p1 || pair.b == p1 || pair.a == sb.cage_instance_id || pair.b == sb.cage_instance_id)),
+            "external part colliding with group must still be reported: {:?}",
+            ext_rep.pairs
         );
     }
 }
