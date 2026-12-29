@@ -1412,6 +1412,7 @@ impl NestCraftApp {
             self.undo_stack.drain(..excess);
         }
         self.redo_stack.clear();
+        self.edit_revision = self.edit_revision.wrapping_add(1);
     }
 
     pub(crate) fn push_undo(&mut self) {

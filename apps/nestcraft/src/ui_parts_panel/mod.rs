@@ -37,6 +37,7 @@ pub(super) fn hash_no_build_zone(job: &BuildJob, hasher: &mut impl Hasher) {
 /// Metadata describing the target instance when rendering the shared context menu.
 #[derive(Clone, Copy)]
 pub(crate) struct InstanceContextMenuInfo {
+    pub(crate) studio: nestcraft_core::studio::ProcessStudio,
     pub(crate) id: InstanceId,
     pub(crate) part_id: PartId,
     pub(crate) hidden: bool,
@@ -267,17 +268,20 @@ pub(crate) fn draw_shared_instance_context_menu(
             }
         });
 
+        let caps = info.studio.capabilities();
         show_submenu(ui, "Prepare & Export", |ui| {
-            if ui.button("Create Sinterbox...").clicked() {
+            if caps.sinterbox && ui.button("Create Sinterbox...").clicked() {
                 emit(ui, InstanceContextAction::OpenSinterbox(info.id));
             }
-            if ui.button("Create Sprue Tree...").clicked() {
+            if caps.sprue_tree && ui.button("Create Sprue Tree...").clicked() {
                 emit(ui, InstanceContextAction::OpenSprue(info.id));
             }
-            if ui.button("AMT Blast Hanger...").clicked() {
+            if caps.amt_hanger && ui.button("AMT Blast Hanger...").clicked() {
                 emit(ui, InstanceContextAction::OpenAmtHanger(info.id));
             }
-            ui.separator();
+            if caps.sinterbox || caps.sprue_tree || caps.amt_hanger {
+                ui.separator();
+            }
             let export_count = if info.is_selected {
                 info.selected_count
             } else {
@@ -457,6 +461,7 @@ impl NestCraftApp {
                 let rc = TreeRenderCtx {
                     ctx,
                     t,
+                    studio: self.active_studio,
                     selected_set: &self.selected_set,
                     part_thumbs: &self.part_thumbs,
                     detail_thumbs: &self.detail_thumbs,

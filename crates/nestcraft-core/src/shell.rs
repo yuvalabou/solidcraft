@@ -314,12 +314,14 @@ fn point_inside(mesh: &TriMesh, p: [f32; 3]) -> bool {
     hits % 2 == 1
 }
 
-/// Keep only the external geometry: drop every sealed internal cavity shell (a shell wound
-/// opposite to the dominant outer shell) and any solid shell lying inside another solid shell.
+/// Split `part` into connected shells and classify external kept shells vs. sealed internal cavity shells.
 ///
-/// Mesh based and lossless: the surviving triangles are copied unchanged. Cavities open to
-/// the outside are part of the outer surface and are left alone.
-pub fn fill_cavities(part: &TriMesh) -> Result<TriMesh> {
+/// Returns `(shells, keep_indices, cavity_indices)`. Cavities include both inward-wound voids
+/// (opposite sign to the dominant outer shell) and nested shells fully enclosed inside a larger
+/// outer shell.
+pub(crate) fn classify_internal_cavity_shells(
+    part: &TriMesh,
+) -> Result<(Vec<TriMesh>, Vec<usize>, Vec<usize>)> {
     let shells = crate::manifold::split_shells(part)?;
     let vols: Vec<f64> = shells.iter().map(signed_volume).collect();
     let Some((dominant, _)) = vols
@@ -345,7 +347,20 @@ pub fn fill_cavities(part: &TriMesh) -> Result<TriMesh> {
             })
         })
         .collect();
-    if keep.len() == shells.len() {
+    let cavities: Vec<usize> = (0..shells.len())
+        .filter(|i| !keep.contains(i))
+        .collect();
+    Ok((shells, keep, cavities))
+}
+
+/// Keep only the external geometry: drop every sealed internal cavity shell (a shell wound
+/// opposite to the dominant outer shell) and any solid shell lying inside another solid shell.
+///
+/// Mesh based and lossless: the surviving triangles are copied unchanged. Cavities open to
+/// the outside are part of the outer surface and are left alone.
+pub fn fill_cavities(part: &TriMesh) -> Result<TriMesh> {
+    let (shells, keep, cavities) = classify_internal_cavity_shells(part)?;
+    if cavities.is_empty() {
         return Err(invalid("No sealed internal cavities found"));
     }
     let mut positions: Vec<[f32; 3]> = Vec::new();

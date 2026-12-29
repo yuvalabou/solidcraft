@@ -21,6 +21,7 @@ use crate::model::{
     PartDetailImage, PartGroup, PartId, PartInstance, PartPrototype, PartQuotingParams,
     RotationConstraint, Transform3x4, TriMesh,
 };
+use crate::studio::ProcessStudio;
 use crate::{NestCraftError, Result};
 
 const PROJECT_ENTRY: &str = "project.json";
@@ -39,6 +40,8 @@ const NMESH_HEADER_BYTES: usize = 16;
 #[derive(Debug, Serialize, Deserialize)]
 struct NestcProject {
     version: u32,
+    #[serde(default)]
+    studio: ProcessStudio,
     machine: MachineProfile,
     clearance_mm: f32,
     wall_margin_mm: f32,
@@ -504,6 +507,7 @@ pub fn write_nestc_with_progress(
 
     let project = NestcProject {
         version: NESTC_FORMAT_VERSION,
+        studio: job.studio,
         machine,
         clearance_mm: job.clearance_mm,
         wall_margin_mm: job.wall_margin_mm,
@@ -702,7 +706,7 @@ pub fn read_nestc(bytes: &[u8]) -> Result<BuildJob> {
         }
         other => other,
     };
-    let mut job = BuildJob::new(machine);
+    let mut job = BuildJob::new_in_studio(project.studio, machine);
     job.clearance_mm = project.clearance_mm;
     job.wall_margin_mm = project.wall_margin_mm;
     job.min_z_mm = project.min_z_mm;

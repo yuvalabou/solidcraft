@@ -59,6 +59,7 @@ fn write_legacy_v1_nestc(job: &BuildJob) -> Vec<u8> {
     });
     let project = NestcProject {
         version: 1,
+        studio: ProcessStudio::Sls,
         machine,
         clearance_mm: job.clearance_mm,
         wall_margin_mm: job.wall_margin_mm,
@@ -569,4 +570,42 @@ fn nestc_round_trips_and_validates_part_detail_images() {
             "transparent": false, "color": null, "group_id": null}],
         "no_build_zone": null}"#;
     assert!(read_nestc(&zip_project_json(dup_detail)).is_err());
+}
+
+#[test]
+fn nestc_roundtrip_preserves_sla_studio_and_legacy_defaults_to_sls() {
+    use crate::studio::ProcessStudio;
+
+    let mut sla_job = BuildJob::new_in_studio(
+        ProcessStudio::Sla,
+        MachineProfile::custom("NEO E", [450.0, 450.0, 410.0]),
+    );
+    sla_job.material_id = "sla_taurus".to_owned();
+    let tetra = TriMesh::from_indexed(
+        vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+        vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+    )
+    .expect("valid tetra");
+    let pid = sla_job.add_part("SlaPart", Arc::new(tetra));
+    if let Some(proto) = sla_job.part_mut(pid) {
+        proto.quoting.support_removal = true;
+        proto.quoting.warn_hollow_part = true;
+    }
+    let _ = sla_job.add_instance(pid, crate::model::IDENTITY_TRANSFORM);
+
+    let bytes = write_nestc(&sla_job).expect("write sla nestc");
+    let loaded = read_nestc(&bytes).expect("read sla nestc");
+    assert_eq!(loaded.studio, ProcessStudio::Sla);
+    assert_eq!(loaded.material_id, "sla_taurus");
+    assert_eq!(loaded.clearance_mm, 7.0);
+    assert!(loaded.parts[0].quoting.support_removal);
+    assert!(loaded.parts[0].quoting.warn_hollow_part);
+
+    // Legacy JSON without `studio` field defaults cleanly to SLS.
+    let legacy = r#"{"version": 2, "machine": "FormigaP110", "clearance_mm": 2.5,
+        "wall_margin_mm": 5.0, "min_z_mm": 0.0, "bed_origin": "FrontLeft",
+        "material_id": "pa2200", "parts": [], "groups": [], "instances": [],
+        "no_build_zone": null}"#;
+    let legacy_job = read_nestc(&zip_project_json(legacy)).expect("read legacy");
+    assert_eq!(legacy_job.studio, ProcessStudio::Sls);
 }

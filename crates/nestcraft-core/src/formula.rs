@@ -87,6 +87,12 @@ pub struct FormulaContext {
     pub labor: f64,
     /// Number of dimensions to inspect (inspection formulas).
     pub dims: f64,
+    /// SLA overhang surface area needing supports (cm²).
+    pub support_area: f64,
+    /// SLA estimated support resin volume (cm³).
+    pub support_vol: f64,
+    /// SLA projected support shadow footprint area on the build plate (cm²).
+    pub shadow_area: f64,
 }
 
 impl FormulaContext {
@@ -106,6 +112,9 @@ impl FormulaContext {
             "hw" => Some(self.hw),
             "labor" => Some(self.labor),
             "dims" | "dim" => Some(self.dims),
+            "support_area" => Some(self.support_area),
+            "support_vol" => Some(self.support_vol),
+            "shadow_area" => Some(self.shadow_area),
             _ => None,
         }
     }
@@ -132,6 +141,9 @@ pub fn validate_formula(expr: &str) -> std::result::Result<(), String> {
         hw: 1.0,
         labor: 2.0,
         dims: 3.0,
+        support_area: 12.0,
+        support_vol: 4.5,
+        shadow_area: 10.0,
     };
     let val = eval_formula(trimmed, &test_ctx)?;
     if !val.is_finite() {

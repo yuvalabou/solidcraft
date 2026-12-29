@@ -18,6 +18,8 @@ use crate::model::{
     Aabb, BedMetadata, BuildJob, InsertCatalogItem, MachineProfile, PartQuotingParams,
     default_insert_catalog,
 };
+use crate::sla_analysis::SlaPartQuoteMetrics;
+use crate::studio::ProcessStudio;
 
 /// SLS powder material properties (sourced from `quoting_editor/data/materials.js`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -390,6 +392,353 @@ pub fn default_post_processes() -> Vec<PostProcessOptionConfig> {
     ]
 }
 
+/// Editable SLA resin material entry stored in [`QuotingConfig`] (seeded from `SLA DEP MACHINES.xlsx`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlaMaterialEntry {
+    pub id: String,
+    pub short_code: String,
+    pub name: String,
+    pub enabled: bool,
+    pub density_g_cm3: f64,
+    /// Resin purchase price per unit (`price_unit`: `"L"` or `"kg"`, TBD placeholder).
+    pub resin_price_per_unit: f64,
+    /// Pricing unit: `"L"` (per liter) or `"kg"` (per kilogram).
+    pub price_unit: String,
+    /// Rinse / drainage / vat waste multiplier (e.g. `1.10`).
+    pub waste_factor: f64,
+    /// Default layer height in millimetres (e.g. `0.10`).
+    pub layer_height_mm: f32,
+}
+
+impl Default for SlaMaterialEntry {
+    fn default() -> Self {
+        Self {
+            id: "sla_custom".to_owned(),
+            short_code: "RESIN".to_owned(),
+            name: "Custom SLA Resin".to_owned(),
+            enabled: true,
+            density_g_cm3: 1.13,
+            resin_price_per_unit: 450.0,
+            price_unit: "L".to_owned(),
+            waste_factor: 1.10,
+            layer_height_mm: 0.10,
+        }
+    }
+}
+
+impl SlaMaterialEntry {
+    /// Convert resin price to cost per cm³ of cured part/support volume (including `waste_factor`).
+    pub fn cost_per_cm3(&self) -> f64 {
+        let price = if self.resin_price_per_unit.is_finite() {
+            self.resin_price_per_unit.max(0.0)
+        } else {
+            0.0
+        };
+        let waste = if self.waste_factor.is_finite() {
+            self.waste_factor.clamp(1.0, 5.0)
+        } else {
+            1.10
+        };
+        let density = if self.density_g_cm3.is_finite() {
+            self.density_g_cm3.clamp(0.2, 5.0)
+        } else {
+            1.13
+        };
+        if self.price_unit.trim().eq_ignore_ascii_case("kg") {
+            // 1 cm³ = density grams = density / 1000 kg.
+            (density / 1_000.0) * price * waste
+        } else {
+            // 1 L = 1000 cm³.
+            (price / 1_000.0) * waste
+        }
+    }
+
+    /// Convert to a [`MaterialEntry`] view for unified report metadata display.
+    pub fn to_material_entry(&self) -> MaterialEntry {
+        MaterialEntry {
+            id: self.id.clone(),
+            short_code: self.short_code.clone(),
+            name: self.name.clone(),
+            bulk_density_g_cm3: self.density_g_cm3,
+            sintered_density_g_cm3: self.density_g_cm3,
+            powder_price_per_kg: self.resin_price_per_unit,
+            recovery_rate: self.waste_factor,
+            enabled: self.enabled,
+        }
+    }
+}
+
+/// Default SLA department resins seeded from `SLA DEP MACHINES.xlsx` (prices remain editable placeholders).
+pub fn default_sla_materials() -> Vec<SlaMaterialEntry> {
+    vec![
+        SlaMaterialEntry {
+            id: "sla_9120".to_owned(),
+            short_code: "9120".to_owned(),
+            name: "9120".to_owned(),
+            enabled: true,
+            density_g_cm3: 1.13,
+            resin_price_per_unit: 450.0,
+            price_unit: "L".to_owned(),
+            waste_factor: 1.10,
+            layer_height_mm: 0.10,
+        },
+        SlaMaterialEntry {
+            id: "sla_18420".to_owned(),
+            short_code: "18420".to_owned(),
+            name: "18420".to_owned(),
+            enabled: true,
+            density_g_cm3: 1.16,
+            resin_price_per_unit: 480.0,
+            price_unit: "L".to_owned(),
+            waste_factor: 1.10,
+            layer_height_mm: 0.10,
+        },
+        SlaMaterialEntry {
+            id: "sla_xmen".to_owned(),
+            short_code: "XMEN".to_owned(),
+            name: "XMEN".to_owned(),
+            enabled: true,
+            density_g_cm3: 1.13,
+            resin_price_per_unit: 500.0,
+            price_unit: "L".to_owned(),
+            waste_factor: 1.10,
+            layer_height_mm: 0.10,
+        },
+        SlaMaterialEntry {
+            id: "sla_taurus".to_owned(),
+            short_code: "TAURUS".to_owned(),
+            name: "TAURUS".to_owned(),
+            enabled: true,
+            density_g_cm3: 1.13,
+            resin_price_per_unit: 550.0,
+            price_unit: "L".to_owned(),
+            waste_factor: 1.10,
+            layer_height_mm: 0.10,
+        },
+        SlaMaterialEntry {
+            id: "sla_evolve".to_owned(),
+            short_code: "EVOLVE".to_owned(),
+            name: "EVOLVE".to_owned(),
+            enabled: true,
+            density_g_cm3: 1.12,
+            resin_price_per_unit: 520.0,
+            price_unit: "L".to_owned(),
+            waste_factor: 1.10,
+            layer_height_mm: 0.10,
+        },
+        SlaMaterialEntry {
+            id: "sla_bio_clear".to_owned(),
+            short_code: "BIO CLEAR".to_owned(),
+            name: "BIO CLEAR".to_owned(),
+            enabled: true,
+            density_g_cm3: 1.12,
+            resin_price_per_unit: 600.0,
+            price_unit: "L".to_owned(),
+            waste_factor: 1.10,
+            layer_height_mm: 0.10,
+        },
+    ]
+}
+
+/// Editable per-machine SLA pricing entry stored in [`QuotingConfig`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlaMachinePricingEntry {
+    pub name: String,
+    pub machine_cost_per_hr: f64,
+    pub build_rate_mm_per_hr: f64,
+    pub setup_hrs: f64,
+    pub base_raft_z_mm: f64,
+    pub support_fill_fraction: f64,
+    pub build_margin: f64,
+    pub part_margin: f64,
+    pub part_min_price: f64,
+}
+
+impl Default for SlaMachinePricingEntry {
+    fn default() -> Self {
+        Self {
+            name: "VIPER 1".to_owned(),
+            machine_cost_per_hr: 180.0,
+            build_rate_mm_per_hr: 14.0,
+            setup_hrs: 0.5,
+            base_raft_z_mm: 1.5,
+            support_fill_fraction: 0.15,
+            build_margin: 1.25,
+            part_margin: 1.35,
+            part_min_price: 35.0,
+        }
+    }
+}
+
+/// Default SLA machine pricing entries seeded for the 6 shop printers (rates remain editable TBD placeholders).
+pub fn default_sla_machine_pricings() -> Vec<SlaMachinePricingEntry> {
+    let mk = |name: &str, rate_hr: f64, build_mm_hr: f64| SlaMachinePricingEntry {
+        name: name.to_owned(),
+        machine_cost_per_hr: rate_hr,
+        build_rate_mm_per_hr: build_mm_hr,
+        setup_hrs: 0.5,
+        base_raft_z_mm: 1.5,
+        support_fill_fraction: 0.15,
+        build_margin: 1.25,
+        part_margin: 1.35,
+        part_min_price: 35.0,
+    };
+    vec![
+        mk("VIPER 1", 180.0, 14.0),
+        mk("VIPER 2", 180.0, 14.0),
+        mk("VIPER 3", 180.0, 14.0),
+        mk("NEO E", 240.0, 18.0),
+        mk("NEO S", 240.0, 18.0),
+        mk("RAPLASS 700", 300.0, 20.0),
+    ]
+}
+
+/// Editable formula templates driving SLA quoting (formulas remain TBD / editable in Quoting DB).
+///
+/// Hollowed parts carry no extra quoting fee (flagged only via the `"Hollow Part"` warning pill).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlaQuoteTemplates {
+    /// Part resin cost formula (context: `volume` cm³, `rate` = resin cost/cm³, `area` cm²).
+    pub part_resin_formula: FormulaTemplate,
+    /// Support resin cost formula (context: `support_vol` cm³, `shadow_area` cm², `rate` = resin cost/cm³).
+    pub support_resin_formula: FormulaTemplate,
+    /// Fallback build-time formula when RL estimate override is disabled.
+    pub build_time_formula: FormulaTemplate,
+    /// Per-part base quote formula override (empty / default uses standard allocation).
+    pub part_price_formula: FormulaTemplate,
+    /// Free-text estimator notes (e.g. TBD pricing notes).
+    pub unit_notes: String,
+}
+
+impl Default for SlaQuoteTemplates {
+    fn default() -> Self {
+        Self {
+            part_resin_formula: FormulaTemplate::Custom("volume * rate".to_owned()),
+            support_resin_formula: FormulaTemplate::Custom("support_vol * rate".to_owned()),
+            build_time_formula: FormulaTemplate::Custom("base + z / max(rate, 0.5)".to_owned()),
+            part_price_formula: FormulaTemplate::Standard,
+            unit_notes: "SLA quoting formulas are editable templates (pricing TBD). No extra fee for hollowed parts.".to_owned(),
+        }
+    }
+}
+
+/// Default SLA post-processing options (includes Laser Marking; excludes AMT BLAST & Dye Dipping).
+pub fn default_sla_post_processes() -> Vec<PostProcessOptionConfig> {
+    vec![
+        PostProcessOptionConfig {
+            id: "support_removal".to_owned(),
+            label: "Support Removal".to_owned(),
+            enabled: true,
+            base_fee: 15.0,
+            area_rate: 0.35,
+            volume_rate: 0.0,
+            min_fee: 0.0,
+            min_order_price: 0.0,
+            formula: FormulaTemplate::Custom("base + shadow_area * rate".to_owned()),
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "wash_and_cure".to_owned(),
+            label: "IPA Wash & UV Cure".to_owned(),
+            enabled: true,
+            base_fee: 10.0,
+            area_rate: 0.0,
+            volume_rate: 0.05,
+            min_fee: 0.0,
+            min_order_price: 0.0,
+            formula: FormulaTemplate::VolumeBased,
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "wet_sand_polish".to_owned(),
+            label: "Wet Sand / Polish".to_owned(),
+            enabled: true,
+            base_fee: 30.0,
+            area_rate: 0.25,
+            volume_rate: 0.0,
+            min_fee: 0.0,
+            min_order_price: 0.0,
+            formula: FormulaTemplate::Standard,
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "clear_coat".to_owned(),
+            label: "Clear Coat".to_owned(),
+            enabled: true,
+            base_fee: 25.0,
+            area_rate: 0.20,
+            volume_rate: 0.0,
+            min_fee: 0.0,
+            min_order_price: 0.0,
+            formula: FormulaTemplate::Standard,
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "laser_marking".to_owned(),
+            label: "Laser Marking".to_owned(),
+            enabled: true,
+            base_fee: 15.0,
+            area_rate: 0.0,
+            volume_rate: 0.0,
+            min_fee: 0.0,
+            min_order_price: 0.0,
+            formula: FormulaTemplate::FlatPerPart,
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "paint_coating".to_owned(),
+            label: "Spray Paint / UV Coat".to_owned(),
+            enabled: true,
+            base_fee: 35.0,
+            area_rate: 0.25,
+            volume_rate: 0.0,
+            min_fee: 0.0,
+            min_order_price: 0.0,
+            formula: FormulaTemplate::Standard,
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "serviceability_tag".to_owned(),
+            label: "Serviceability Tag".to_owned(),
+            enabled: true,
+            base_fee: 0.0,
+            area_rate: 0.0,
+            volume_rate: 0.0,
+            min_fee: 0.0,
+            min_order_price: 0.0,
+            formula: FormulaTemplate::FlatPerPart,
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "inspections".to_owned(),
+            label: "Inspections".to_owned(),
+            enabled: true,
+            base_fee: 0.0,
+            area_rate: 0.0,
+            volume_rate: 0.0,
+            min_fee: 0.0,
+            min_order_price: 0.0,
+            formula: FormulaTemplate::Custom("base + dims * rate".to_owned()),
+            qty_decay_enabled: false,
+        },
+        PostProcessOptionConfig {
+            id: "cut_and_glued".to_owned(),
+            label: "Cut & Glued".to_owned(),
+            enabled: true,
+            base_fee: 0.0,
+            area_rate: 0.0,
+            volume_rate: 0.0,
+            min_fee: 0.0,
+            min_order_price: 0.0,
+            formula: FormulaTemplate::FlatPerPart,
+            qty_decay_enabled: false,
+        },
+    ]
+}
+
 /// Optional per-finish surcharge multipliers or flat fees for paint finishes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -650,6 +999,18 @@ pub struct QuotingConfig {
     pub part_qty_decay: QtyDecayConfig,
     /// Gradual quantity price decay applied to post-processing / inserts when enabled per option.
     pub addon_qty_decay: QtyDecayConfig,
+    /// Editable SLA resin catalog (seeded from `SLA DEP MACHINES.xlsx`).
+    #[serde(default = "default_sla_materials")]
+    pub sla_materials: Vec<SlaMaterialEntry>,
+    /// Editable SLA machine pricing presets (seeded for shop SLA printers).
+    #[serde(default = "default_sla_machine_pricings")]
+    pub sla_machines: Vec<SlaMachinePricingEntry>,
+    /// Editable SLA post-processing rules & formula templates (excludes AMT BLAST & Dye Dipping).
+    #[serde(default = "default_sla_post_processes")]
+    pub sla_post_processes: Vec<PostProcessOptionConfig>,
+    /// Editable SLA quoting formula templates (pricing TBD).
+    #[serde(default)]
+    pub sla_quote_templates: SlaQuoteTemplates,
 }
 
 impl Default for QuotingConfig {
@@ -702,15 +1063,19 @@ impl Default for QuotingConfig {
             ],
             part_qty_decay: QtyDecayConfig::default(),
             addon_qty_decay: QtyDecayConfig::default(),
+            sla_materials: default_sla_materials(),
+            sla_machines: default_sla_machine_pricings(),
+            sla_post_processes: default_sla_post_processes(),
+            sla_quote_templates: SlaQuoteTemplates::default(),
         }
     }
 }
 
 impl QuotingConfig {
-    /// Construct a config initialized from `job`'s active machine preset.
+    /// Construct a config initialized from `job`'s active studio and machine preset.
     pub fn for_job(job: &BuildJob) -> Self {
         let mut cfg = Self::default();
-        cfg.apply_machine_defaults(&job.machine);
+        cfg.apply_machine_defaults_for_studio(job.studio, &job.machine);
         cfg
     }
 
@@ -738,9 +1103,95 @@ impl QuotingConfig {
         MaterialEntry::from_static(material_by_id(id))
     }
 
-    /// Look up a post-processing option config by `id`.
+    /// Look up a post-processing option config by `id` (SLS catalog).
     pub fn post_process_by_id(&self, id: &str) -> Option<&PostProcessOptionConfig> {
         self.post_processes.iter().find(|p| p.id == id)
+    }
+
+    /// Look up an SLA resin material by `id` from `self.sla_materials`, falling back to `9120`.
+    pub fn sla_material_by_id(&self, id: &str) -> SlaMaterialEntry {
+        if let Some(m) = self
+            .sla_materials
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(id) || m.short_code.eq_ignore_ascii_case(id))
+        {
+            return m.clone();
+        }
+        if let Some(m) = self.sla_materials.first() {
+            return m.clone();
+        }
+        default_sla_materials()
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+    }
+
+    /// Look up an SLA post-processing option config by `id`.
+    pub fn sla_post_process_by_id(&self, id: &str) -> Option<&PostProcessOptionConfig> {
+        self.sla_post_processes.iter().find(|p| p.id == id)
+    }
+
+    /// Studio-aware post-processing lookup.
+    pub fn post_process_for_studio(
+        &self,
+        studio: ProcessStudio,
+        id: &str,
+    ) -> Option<&PostProcessOptionConfig> {
+        match studio {
+            ProcessStudio::Sls => self.post_process_by_id(id),
+            ProcessStudio::Sla => self.sla_post_process_by_id(id),
+        }
+    }
+
+    /// Studio-aware material display name lookup.
+    pub fn material_name_for_studio(&self, studio: ProcessStudio, id: &str) -> String {
+        match studio {
+            ProcessStudio::Sls => self.material_entry_by_id(id).name,
+            ProcessStudio::Sla => self.sla_material_by_id(id).name,
+        }
+    }
+
+    /// Overwrite machine-dependent rate/margin fields for `studio` and `machine`.
+    pub fn apply_machine_defaults_for_studio(
+        &mut self,
+        studio: ProcessStudio,
+        machine: &MachineProfile,
+    ) {
+        match studio {
+            ProcessStudio::Sls => self.apply_machine_defaults(machine),
+            ProcessStudio::Sla => {
+                let m_name = machine.name();
+                let m_lower = m_name.to_ascii_lowercase();
+                if let Some(entry) = self
+                    .sla_machines
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(m_name))
+                    .or_else(|| {
+                        self.sla_machines.iter().find(|e| {
+                            let en = e.name.to_ascii_lowercase();
+                            (!en.is_empty() && m_lower.contains(&en)) || en.contains(&m_lower)
+                        })
+                    })
+                {
+                    self.machine_cost_per_hr = entry.machine_cost_per_hr;
+                    self.build_rate_mm_per_hr = entry.build_rate_mm_per_hr;
+                    self.setup_hrs = entry.setup_hrs;
+                    self.pillow_z_mm = entry.base_raft_z_mm;
+                    self.build_margin = entry.build_margin;
+                    self.part_margin = entry.part_margin;
+                    self.part_min_price = entry.part_min_price;
+                    return;
+                }
+                let def = SlaMachinePricingEntry::default();
+                self.machine_cost_per_hr = def.machine_cost_per_hr;
+                self.build_rate_mm_per_hr = def.build_rate_mm_per_hr;
+                self.setup_hrs = def.setup_hrs;
+                self.pillow_z_mm = def.base_raft_z_mm;
+                self.build_margin = def.build_margin;
+                self.part_margin = def.part_margin;
+                self.part_min_price = def.part_min_price;
+            }
+        }
     }
 
     /// Look up an insert catalog item by `id` or `thread`.
@@ -965,6 +1416,79 @@ impl QuotingConfig {
             list
         };
 
+        let sla_materials = if self.sla_materials.is_empty() {
+            default_sla_materials()
+        } else {
+            self.sla_materials
+                .iter()
+                .map(|m| SlaMaterialEntry {
+                    id: m.id.trim().to_owned(),
+                    short_code: m.short_code.trim().to_owned(),
+                    name: m.name.trim().to_owned(),
+                    enabled: m.enabled,
+                    density_g_cm3: clamp(m.density_g_cm3, 1.13, 0.2, 5.0),
+                    resin_price_per_unit: clamp(m.resin_price_per_unit, 450.0, 0.0, 100_000.0),
+                    price_unit: if m.price_unit.trim().eq_ignore_ascii_case("kg") {
+                        "kg".to_owned()
+                    } else {
+                        "L".to_owned()
+                    },
+                    waste_factor: clamp(m.waste_factor, 1.10, 1.0, 5.0),
+                    layer_height_mm: if m.layer_height_mm.is_finite() {
+                        m.layer_height_mm.clamp(0.02, 0.5)
+                    } else {
+                        0.10
+                    },
+                })
+                .collect()
+        };
+        let sla_machines = if self.sla_machines.is_empty() {
+            default_sla_machine_pricings()
+        } else {
+            self.sla_machines
+                .iter()
+                .map(|m| SlaMachinePricingEntry {
+                    name: m.name.trim().to_owned(),
+                    machine_cost_per_hr: clamp(m.machine_cost_per_hr, 180.0, 0.0, 100_000.0),
+                    build_rate_mm_per_hr: clamp(m.build_rate_mm_per_hr, 14.0, 0.5, 500.0),
+                    setup_hrs: clamp(m.setup_hrs, 0.5, 0.0, 100.0),
+                    base_raft_z_mm: clamp(m.base_raft_z_mm, 1.5, 0.0, 50.0),
+                    support_fill_fraction: clamp(m.support_fill_fraction, 0.15, 0.01, 1.0),
+                    build_margin: clamp(m.build_margin, 1.25, 1.0, 20.0),
+                    part_margin: clamp(m.part_margin, 1.35, 1.0, 20.0),
+                    part_min_price: clamp(m.part_min_price, 35.0, 0.0, 100_000.0),
+                })
+                .collect()
+        };
+        let sla_post_processes = if self.sla_post_processes.is_empty() {
+            default_sla_post_processes()
+        } else {
+            let mut list: Vec<PostProcessOptionConfig> = self
+                .sla_post_processes
+                .iter()
+                // Never include SLS-only AMT BLAST or Dye Dipping in SLA post-processing.
+                .filter(|p| p.id != "amt_blast" && p.id != "dye_dipping")
+                .map(|p| PostProcessOptionConfig {
+                    id: p.id.trim().to_owned(),
+                    label: p.label.trim().to_owned(),
+                    enabled: p.enabled,
+                    base_fee: clamp(p.base_fee, 0.0, 0.0, 10_000.0),
+                    area_rate: clamp(p.area_rate, 0.0, 0.0, 1_000.0),
+                    volume_rate: clamp(p.volume_rate, 0.0, 0.0, 1_000.0),
+                    min_fee: clamp(p.min_fee, 0.0, 0.0, 10_000.0),
+                    min_order_price: clamp(p.min_order_price, 0.0, 0.0, 100_000.0),
+                    formula: p.formula.clone(),
+                    qty_decay_enabled: p.qty_decay_enabled,
+                })
+                .collect();
+            for def in default_sla_post_processes() {
+                if !list.iter().any(|p| p.id == def.id) {
+                    list.push(def);
+                }
+            }
+            list
+        };
+
         Self {
             currency_code: if currency.is_empty() {
                 "ILS".to_owned()
@@ -1022,6 +1546,10 @@ impl QuotingConfig {
             paint_presets: self.paint_presets.clone(),
             part_qty_decay: self.part_qty_decay.clone(),
             addon_qty_decay: self.addon_qty_decay.clone(),
+            sla_materials,
+            sla_machines,
+            sla_post_processes,
+            sla_quote_templates: self.sla_quote_templates.clone(),
         }
     }
 }
@@ -1140,9 +1668,9 @@ pub enum QuoteScope {
     FullOrderDedicated,
 }
 
-/// Optional quoting scope, per-row order quantity overrides, and pre-computed manifold flags
-/// passed to [`BuildReport::generate_with_options`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Optional quoting scope, per-row order quantity overrides, pre-computed manifold flags,
+/// SLA support metrics, and RL build-time override passed to [`BuildReport::generate_with_options`].
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct QuoteOptions {
     /// How overflow parts and multi-bed quantities are priced.
     pub scope: QuoteScope,
@@ -1151,6 +1679,10 @@ pub struct QuoteOptions {
     /// Optional pre-computed watertight-manifold flags keyed by `PartId.0`, avoiding repeated
     /// full-mesh manifold analysis during interactive UI refreshes.
     pub manifold_by_part: HashMap<u32, bool>,
+    /// Optional per-part SLA support metrics keyed by `PartId.0` (`support_area`, `support_vol`, `shadow_area`).
+    pub sla_summary_by_part: HashMap<u32, SlaPartQuoteMetrics>,
+    /// Optional learned build-time override (hours) from [`crate::time_model::AdaptiveTimeModel`].
+    pub estimated_build_hours_override: Option<f64>,
 }
 
 /// Per-part pre-markup cost allocation breakdown (single source of truth for Page 2 audit).
@@ -1234,9 +1766,10 @@ pub struct PostProcessBreakdownRow {
     pub shortfall_pre_markup: f64,
 }
 
-/// Complete SLS build report and Pentaho-compatible quotation generated from a `BuildJob`.
+/// Complete SLS/SLA build report and quotation generated from a `BuildJob`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildReport {
+    pub studio: ProcessStudio,
     pub created_at: String,
     pub metadata: BedMetadata,
     pub machine_name: String,
@@ -1366,7 +1899,16 @@ impl BuildReport {
         options: &QuoteOptions,
     ) -> Self {
         let config = raw_config.sanitized();
-        let material = config.material_entry_by_id(&job.material_id);
+        let studio = job.studio;
+        let sla_material_opt = if studio == ProcessStudio::Sla {
+            Some(config.sla_material_by_id(&job.material_id))
+        } else {
+            None
+        };
+        let material = match &sla_material_opt {
+            Some(sla_m) => sla_m.to_material_entry(),
+            None => config.material_entry_by_id(&job.material_id),
+        };
         let machine_size_mm = job.machine.size_mm();
         let scope = options.scope;
 
@@ -1405,7 +1947,11 @@ impl BuildReport {
             ins_cost_per_part: f64,
         }
 
-        let sinterbox_groups = job.sinterbox_group_summaries();
+        let sinterbox_groups = if studio.capabilities().sinterbox {
+            job.sinterbox_group_summaries()
+        } else {
+            HashMap::new()
+        };
         let group_names: HashMap<crate::model::GroupId, String> = job
             .groups
             .iter()
@@ -1542,7 +2088,7 @@ impl BuildReport {
                     volume_cm3: vol_cm3,
                     area_cm2,
                     is_manifold,
-                    finishing_badges: eff_quoting.badges(),
+                    finishing_badges: eff_quoting.badges_for_studio(studio),
                     sinterbox_enclosed_badge: None,
                     quoting: eff_quoting.clone(),
                     addon_items: Vec::new(),
@@ -1634,7 +2180,13 @@ impl BuildReport {
         let n_bed = included_parts.len();
         let order_part_count: usize = part_groups.iter().map(|g| g.qty).sum();
         for group in &mut part_groups {
-            let addon_items = compute_part_addon_items_with_context(
+            let sla_metrics = options
+                .sla_summary_by_part
+                .get(&group.part_id)
+                .copied()
+                .unwrap_or_default();
+            let addon_items = compute_part_addon_items_for_studio(
+                studio,
                 group.area_cm2,
                 group.volume_cm3,
                 group.size_mm,
@@ -1642,6 +2194,7 @@ impl BuildReport {
                 order_part_count,
                 &group.quoting,
                 &config,
+                sla_metrics,
             );
             let mut fin_cost_per_part = 0.0_f64;
             let mut ins_cost_per_part = 0.0_f64;
@@ -1662,7 +2215,11 @@ impl BuildReport {
         // Enforce batch-level minimum order price for every enabled post-process that sets one.
         let mut pp_shortfalls: HashMap<String, f64> = HashMap::new();
         let mut min_order_shortfall_pre_markup = 0.0_f64;
-        for pp in &config.post_processes {
+        let active_pp_list = match studio {
+            ProcessStudio::Sls => &config.post_processes,
+            ProcessStudio::Sla => &config.sla_post_processes,
+        };
+        for pp in active_pp_list {
             if !pp.enabled || pp.min_order_price <= 0.0 {
                 continue;
             }
@@ -1727,7 +2284,7 @@ impl BuildReport {
         } else {
             oob_part_volume_cm3
         };
-        let bed_pricing = compute_pentaho_pricing_entry(
+        let mut bed_pricing = compute_pentaho_pricing_entry(
             if n_bed > 0 { n_bed } else { order_part_count },
             outbox_mm,
             bed_vol_cm3,
@@ -1735,6 +2292,62 @@ impl BuildReport {
             &material,
             &config,
         );
+        // Apply optional RL build-time override when provided.
+        if let Some(override_hrs) = options
+            .estimated_build_hours_override
+            .filter(|h| h.is_finite() && *h > 0.0)
+            && (n_bed > 0 || order_part_count > 0)
+        {
+            bed_pricing.est_build_hours = override_hrs;
+            bed_pricing.printing_build_cost = override_hrs * config.machine_cost_per_hr;
+            bed_pricing.printing_parts_cost =
+                bed_pricing.printing_build_cost * bed_pricing.footprint_ratio;
+        }
+        // In SLA Studio, evaluate editable resin & support formula templates (pricing TBD).
+        if let Some(sla_mat) = &sla_material_opt
+            && (n_bed > 0 || order_part_count > 0)
+        {
+            let rate = sla_mat.cost_per_cm3();
+            let mut total_part_resin_cost = 0.0_f64;
+            let mut total_support_resin_cost = 0.0_f64;
+            for g in &part_groups {
+                let m = options
+                    .sla_summary_by_part
+                    .get(&g.part_id)
+                    .copied()
+                    .unwrap_or_default();
+                let ctx = FormulaContext {
+                    base: 0.0,
+                    rate,
+                    min_fee: 0.0,
+                    area: g.area_cm2,
+                    volume: g.volume_cm3,
+                    bbox_vol: (f64::from(g.size_mm[0])
+                        * f64::from(g.size_mm[1])
+                        * f64::from(g.size_mm[2]))
+                        / 1_000.0,
+                    x: f64::from(g.size_mm[0]),
+                    y: f64::from(g.size_mm[1]),
+                    z: f64::from(g.size_mm[2]),
+                    qty: g.qty.max(1) as f64,
+                    build_qty: order_part_count.max(1) as f64,
+                    hw: 0.0,
+                    labor: 0.0,
+                    dims: 0.0,
+                    support_area: m.support_area_cm2,
+                    support_vol: m.support_vol_cm3,
+                    shadow_area: m.shadow_area_cm2,
+                };
+                let on_bed_q = if n_bed > 0 { g.on_bed_qty } else { g.qty } as f64;
+                total_part_resin_cost +=
+                    config.sla_quote_templates.part_resin_formula.evaluate(&ctx) * on_bed_q;
+                total_support_resin_cost +=
+                    config.sla_quote_templates.support_resin_formula.evaluate(&ctx) * on_bed_q;
+            }
+            let sla_mat_cost = total_part_resin_cost + total_support_resin_cost;
+            bed_pricing.material_build_cost = sla_mat_cost;
+            bed_pricing.material_parts_cost = sla_mat_cost;
+        }
 
         // Compute bed multiplier from order vs. on-bed bounding-box volume (falls back to count ratio).
         let estimated_beds = if order_part_count == 0 {
@@ -2102,6 +2715,7 @@ impl BuildReport {
         }
 
         Self {
+            studio,
             created_at: current_timestamp_string(),
             metadata: job.metadata.clone(),
             machine_name: job.machine.name().to_owned(),
@@ -3625,7 +4239,7 @@ pub fn compute_part_addon_items(
 }
 
 /// Enumerate individual pre-margin finishing & insert add-on items `(label, cost_per_part, is_insert)`
-/// with full part geometry, quantity, formula evaluation, and quantity decay support.
+/// with full part geometry, quantity, formula evaluation, and quantity decay support (SLS).
 pub fn compute_part_addon_items_with_context(
     area_cm2: f64,
     volume_cm3: f64,
@@ -3635,6 +4249,34 @@ pub fn compute_part_addon_items_with_context(
     quoting: &PartQuotingParams,
     cfg: &QuotingConfig,
 ) -> Vec<(String, f64, bool)> {
+    compute_part_addon_items_for_studio(
+        ProcessStudio::Sls,
+        area_cm2,
+        volume_cm3,
+        size_mm,
+        part_qty,
+        build_qty,
+        quoting,
+        cfg,
+        SlaPartQuoteMetrics::default(),
+    )
+}
+
+/// Studio-aware add-on item evaluation supporting SLA finishing & support metrics (`support_area`,
+/// `support_vol`, `shadow_area`). Hollowed parts carry no extra quoting fee.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_part_addon_items_for_studio(
+    studio: ProcessStudio,
+    area_cm2: f64,
+    volume_cm3: f64,
+    size_mm: [f32; 3],
+    part_qty: usize,
+    build_qty: usize,
+    quoting: &PartQuotingParams,
+    cfg: &QuotingConfig,
+    sla_metrics: SlaPartQuoteMetrics,
+) -> Vec<(String, f64, bool)> {
+    let caps = studio.capabilities();
     let area = if area_cm2.is_finite() { area_cm2.max(0.0) } else { 0.0 };
     let vol = if volume_cm3.is_finite() { volume_cm3.max(0.0) } else { 0.0 };
     let dx = f64::from(size_mm[0]).max(0.0);
@@ -3646,7 +4288,7 @@ pub fn compute_part_addon_items_with_context(
     let addon_decay = cfg.addon_qty_decay.multiplier_for_qty(part_qty.max(1));
 
     let eval_pp = |id: &str, def_base: f64, def_rate: f64| -> f64 {
-        if let Some(pp) = cfg.post_process_by_id(id) {
+        if let Some(pp) = cfg.post_process_for_studio(studio, id) {
             if !pp.enabled {
                 return 0.0;
             }
@@ -3679,6 +4321,9 @@ pub fn compute_part_addon_items_with_context(
                 } else {
                     0.0
                 },
+                support_area: sla_metrics.support_area_cm2.max(0.0),
+                support_vol: sla_metrics.support_vol_cm3.max(0.0),
+                shadow_area: sla_metrics.shadow_area_cm2.max(0.0),
             };
             let raw = if uses_volume {
                 pp.formula.evaluate(&ctx)
@@ -3701,14 +4346,14 @@ pub fn compute_part_addon_items_with_context(
     };
 
     let mut items = Vec::new();
-    if quoting.amt_blast {
+    if caps.amt_blast && quoting.amt_blast {
         items.push((
             "AMT BLAST".to_owned(),
             eval_pp("amt_blast", cfg.amt_base_fee, cfg.amt_area_rate),
             false,
         ));
     }
-    if quoting.dye_dipping {
+    if caps.dye_dipping && quoting.dye_dipping {
         let color = quoting.dye_color.trim();
         let is_black = color.is_empty()
             || color.eq_ignore_ascii_case("black")
@@ -3726,11 +4371,41 @@ pub fn compute_part_addon_items_with_context(
         }
         items.push((label, cost, false));
     }
+    if caps.sla_finishing {
+        if quoting.support_removal {
+            items.push((
+                "Support Removal".to_owned(),
+                eval_pp("support_removal", 15.0, 0.35),
+                false,
+            ));
+        }
+        if quoting.wash_and_cure {
+            items.push((
+                "Wash & Cure".to_owned(),
+                eval_pp("wash_and_cure", 10.0, 0.0),
+                false,
+            ));
+        }
+        if quoting.wet_sand_polish {
+            items.push((
+                "Wet Sand / Polish".to_owned(),
+                eval_pp("wet_sand_polish", 30.0, 0.25),
+                false,
+            ));
+        }
+        if quoting.clear_coat {
+            items.push((
+                "Clear Coat".to_owned(),
+                eval_pp("clear_coat", 25.0, 0.20),
+                false,
+            ));
+        }
+    }
     if quoting.paint_coating {
         // List paint color/finish in the breakdown, but exclude it from automated price calculations.
         items.push((quoting.paint_label(), 0.0, false));
     }
-    if quoting.laser_marking {
+    if caps.laser_marking && quoting.laser_marking {
         items.push((
             quoting.laser_label(),
             eval_pp("laser_marking", cfg.laser_base_fee, 0.0),
@@ -4665,6 +5340,10 @@ fn post_process_enabled_on_part(id: &str, q: &PartQuotingParams) -> bool {
     match id {
         "amt_blast" => q.amt_blast,
         "dye_dipping" => q.dye_dipping,
+        "support_removal" => q.support_removal,
+        "wash_and_cure" => q.wash_and_cure,
+        "wet_sand_polish" => q.wet_sand_polish,
+        "clear_coat" => q.clear_coat,
         "paint_coating" => q.paint_coating,
         "laser_marking" => q.laser_marking,
         "serviceability_tag" => q.serviceability_tag,
@@ -4678,6 +5357,10 @@ fn post_process_label_matches(id: &str, label: &str, q: &PartQuotingParams) -> b
     match id {
         "amt_blast" => label == "AMT BLAST",
         "dye_dipping" => label == "Dye Dip" || label.starts_with("Dye: "),
+        "support_removal" => label == "Support Removal",
+        "wash_and_cure" => label == "Wash & Cure",
+        "wet_sand_polish" => label == "Wet Sand / Polish",
+        "clear_coat" => label == "Clear Coat",
         "paint_coating" => label == q.paint_label(),
         "laser_marking" => label == q.laser_label(),
         "serviceability_tag" => label == "Serviceability Tag",

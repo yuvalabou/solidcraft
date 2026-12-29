@@ -48,7 +48,12 @@ impl NestCraftApp {
         let mut apply = false;
         let mut reset_default = false;
         let mut cancel = false;
-        let slot = self.active_machine_slot.min(MACHINE_SLOT_COUNT - 1);
+        if self.machine_presets.is_empty() {
+            return;
+        }
+        let custom_slot = self.custom_machine_slot();
+        let slot = self.active_machine_slot.min(custom_slot);
+        let studio = self.active_studio;
         centered_modal_window(ctx, "Configure Machine Platform", &mut open).show(ctx, |ui| {
             row(ui, "Profile Name", |ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.custom_machine.name).desired_width(180.0));
@@ -117,39 +122,59 @@ impl NestCraftApp {
                     )
                 });
             });
-            if let Some(fixed_id) = slot_fixed_material_id(slot) {
-                let cur = self.quoting_config.material_entry_by_id(fixed_id);
-                value_row(ui, "Material", &cur.name)
+            if let Some(fixed_id) = slot_fixed_material_id_for_studio(studio, slot) {
+                let cur = self.quoting_config.material_name_for_studio(studio, fixed_id);
+                value_row(ui, "Material", &cur)
                     .backing_on_hover_text("Fixed material for this machine");
             } else {
-                row(ui, "Default Material", |ui| {
-                    let cur = self.quoting_config.material_entry_by_id(&self.custom_machine.material_id);
-                    egui::ComboBox::from_id_salt("cfg_material_combo")
-                        .selected_text(&cur.name)
+                let mat_lbl = match studio {
+                    nestcraft_core::studio::ProcessStudio::Sls => "Default Material",
+                    nestcraft_core::studio::ProcessStudio::Sla => "Default Resin",
+                };
+                row(ui, mat_lbl, |ui| {
+                    let cur_name = self
+                        .quoting_config
+                        .material_name_for_studio(studio, &self.custom_machine.material_id);
+                    egui::ComboBox::from_id_salt(("cfg_material_combo", studio))
+                        .selected_text(&cur_name)
                         .width(180.0)
-                        .show_ui(ui, |ui| {
-                            for mat in self.quoting_config.materials.iter().filter(|m| m.enabled) {
-                                if ui
-                                    .selectable_label(self.custom_machine.material_id == mat.id, &mat.name)
-                                    .clicked()
-                                {
-                                    self.custom_machine.material_id = mat.id.clone();
+                        .show_ui(ui, |ui| match studio {
+                            nestcraft_core::studio::ProcessStudio::Sls => {
+                                for mat in self.quoting_config.materials.iter().filter(|m| m.enabled) {
+                                    if ui
+                                        .selectable_label(self.custom_machine.material_id == mat.id, &mat.name)
+                                        .clicked()
+                                    {
+                                        self.custom_machine.material_id = mat.id.clone();
+                                    }
+                                }
+                            }
+                            nestcraft_core::studio::ProcessStudio::Sla => {
+                                for mat in self.quoting_config.sla_materials.iter().filter(|m| m.enabled) {
+                                    if ui
+                                        .selectable_label(self.custom_machine.material_id == mat.id, &mat.name)
+                                        .clicked()
+                                    {
+                                        self.custom_machine.material_id = mat.id.clone();
+                                    }
                                 }
                             }
                         });
                 });
             }
-            row(ui, "Z Risk Warning", |ui| {
-                ui.checkbox(&mut self.custom_machine.z_warning_enabled, "Enabled");
-                if self.custom_machine.z_warning_enabled {
-                    ui.add(
-                        egui::DragValue::new(&mut self.custom_machine.z_warning_threshold_mm)
-                            .range(10.0..=2000.0)
-                            .speed(1.0)
-                            .suffix(" mm"),
-                    );
-                }
-            });
+            if studio.capabilities().z_risk_zone {
+                row(ui, "Z Risk Warning", |ui| {
+                    ui.checkbox(&mut self.custom_machine.z_warning_enabled, "Enabled");
+                    if self.custom_machine.z_warning_enabled {
+                        ui.add(
+                            egui::DragValue::new(&mut self.custom_machine.z_warning_threshold_mm)
+                                .range(10.0..=2000.0)
+                                .speed(1.0)
+                                .suffix(" mm"),
+                        );
+                    }
+                });
+            }
             let trimmed_ip = self.custom_machine.ip_address.trim();
             let ip_valid = trimmed_ip.is_empty() || crate::machine_status::validate_ip(trimmed_ip).is_some();
             row(ui, "IP Address", |ui| {
@@ -171,7 +196,7 @@ impl NestCraftApp {
                 {
                     apply = true;
                 }
-                if slot < CUSTOM_MACHINE_SLOT && button(ui, "Reset Default", Button::Small).clicked() {
+                if slot < custom_slot && button(ui, "Reset Default", Button::Small).clicked() {
                     reset_default = true;
                 }
                 if button(ui, "Cancel", Button::Small).clicked() {
@@ -180,18 +205,19 @@ impl NestCraftApp {
             });
         });
         if reset_default {
-            let defaults = default_machine_presets();
-            let d = &defaults[slot];
-            self.custom_machine.name = d.name.clone();
-            self.custom_machine.size_mm = d.size_mm;
-            self.custom_machine.wall_margin = d.wall_margin_mm;
-            self.custom_machine.min_z = d.min_z_mm;
-            self.custom_machine.clearance = d.clearance_mm;
-            self.custom_machine.bed_origin = d.bed_origin;
-            self.custom_machine.material_id = d.material_id.clone();
-            self.custom_machine.z_warning_enabled = d.z_warning_threshold_mm.is_some();
-            self.custom_machine.z_warning_threshold_mm = d.z_warning_threshold_mm.unwrap_or(520.0);
-            self.custom_machine.ip_address = d.ip_address.clone().unwrap_or_default();
+            let defaults = default_machine_presets_for_studio(studio);
+            if let Some(d) = defaults.get(slot) {
+                self.custom_machine.name = d.name.clone();
+                self.custom_machine.size_mm = d.size_mm;
+                self.custom_machine.wall_margin = d.wall_margin_mm;
+                self.custom_machine.min_z = d.min_z_mm;
+                self.custom_machine.clearance = d.clearance_mm;
+                self.custom_machine.bed_origin = d.bed_origin;
+                self.custom_machine.material_id = d.material_id.clone();
+                self.custom_machine.z_warning_enabled = d.z_warning_threshold_mm.is_some();
+                self.custom_machine.z_warning_threshold_mm = d.z_warning_threshold_mm.unwrap_or(520.0);
+                self.custom_machine.ip_address = d.ip_address.clone().unwrap_or_default();
+            }
         } else if apply {
             let clean_machine = MachineProfile::custom(&self.custom_machine.name, self.custom_machine.size_mm);
             let trimmed_ip = self.custom_machine.ip_address.trim();
@@ -200,6 +226,7 @@ impl NestCraftApp {
             } else {
                 crate::machine_status::validate_ip(trimmed_ip).map(|addr| addr.to_string())
             };
+            let prev = self.machine_presets[slot].clone();
             self.machine_presets[slot] = MachinePresetConfig {
                 name: clean_machine.name().to_owned(),
                 size_mm: clean_machine.size_mm(),
@@ -207,7 +234,7 @@ impl NestCraftApp {
                 min_z_mm: self.custom_machine.min_z,
                 clearance_mm: self.custom_machine.clearance,
                 bed_origin: self.custom_machine.bed_origin,
-                material_id: slot_fixed_material_id(slot)
+                material_id: slot_fixed_material_id_for_studio(studio, slot)
                     .map(str::to_owned)
                     .unwrap_or_else(|| self.custom_machine.material_id.clone()),
                 z_warning_threshold_mm: self
@@ -215,10 +242,15 @@ impl NestCraftApp {
                     .z_warning_enabled
                     .then_some(self.custom_machine.z_warning_threshold_mm),
                 ip_address,
-                version: CURRENT_MACHINE_PRESET_VERSION,
+                layer_height_mm: prev.layer_height_mm,
+                supported_layer_heights_mm: prev.supported_layer_heights_mm,
+                version: match studio {
+                    nestcraft_core::studio::ProcessStudio::Sls => CURRENT_MACHINE_PRESET_VERSION,
+                    nestcraft_core::studio::ProcessStudio::Sla => CURRENT_SLA_MACHINE_PRESET_VERSION,
+                },
             };
             if let Some(dir) = nestcraft_data_dir()
-                && let Err(e) = save_machine_presets_to_dir(&dir, &self.machine_presets)
+                && let Err(e) = save_machine_presets_for_studio(&dir, studio, &self.machine_presets)
             {
                 self.status = e;
             }

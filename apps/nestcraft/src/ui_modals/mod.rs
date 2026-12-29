@@ -28,6 +28,7 @@ pub(crate) mod shell;
 mod sinterbox;
 pub(crate) mod split;
 pub(crate) mod sprue;
+pub(crate) mod time_learning;
 mod transform;
 mod update;
 

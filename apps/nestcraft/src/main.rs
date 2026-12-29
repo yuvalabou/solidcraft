@@ -27,6 +27,7 @@ mod ui_bars;
 mod ui_build_panel;
 mod ui_modals;
 mod ui_parts_panel;
+mod ui_ribbon;
 mod ui_viewport;
 mod update;
 mod viewport;
@@ -86,10 +87,12 @@ fn main() -> eframe::Result<()> {
         .map(|s| format!("NestCraft — {}", s.quote_name))
         .unwrap_or_else(|| "NestCraft".to_owned());
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(window_title.clone())
-        .with_inner_size([1280.0, 820.0])
-        .with_drag_and_drop(true);
+    let mut viewport = solidcraft_ui_kit::window_chrome::viewport(
+        &window_title,
+        "com.solidcraft.nestcraft",
+        true,
+    )
+    .with_inner_size([1280.0, 820.0]);
     if let Some(icon) = app_icon::window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -150,6 +153,11 @@ fn main() -> eframe::Result<()> {
 }
 
 impl eframe::App for NestCraftApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        solidcraft_ui_kit::window_chrome::release_press_taken_by_os(ctx, raw);
+        solidcraft_ui_kit::window_chrome::release_stale_input(ctx, raw);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let window_rect = ui.max_rect();
@@ -161,6 +169,7 @@ impl eframe::App for NestCraftApp {
         self.poll_export_stl_task(&ctx);
         self.poll_save_task(&ctx);
         self.poll_calc_task(&ctx);
+        self.poll_sla_auto_analysis(&ctx);
         self.poll_nest3d_task(&ctx);
         self.tick_workflow(&ctx);
         self.poll_machine_pings(&ctx);
@@ -168,16 +177,15 @@ impl eframe::App for NestCraftApp {
         self.updater.tick(&ctx);
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
-        self.draw_top_bar(ui, &ctx, &t);
-        self.draw_edit_bar(ui, &ctx, &t);
-        self.draw_nest_bar(ui, &ctx, &t);
-        self.draw_analyze_bar(ui, &ctx, &t);
+        self.draw_app_bar(ui, &ctx, &t);
+        self.draw_workspace_and_ribbon(ui, &ctx, &t);
         self.draw_bottom_bar(ui, &ctx, &t);
         self.draw_nest3d_progress_bar(ui, &ctx, &t);
         self.draw_parts_browser(ui, &ctx, &t);
         self.draw_inspector(ui, &ctx, &t);
         self.draw_thermal_map_panel(ui, &ctx, &t);
         self.draw_stair_highlight_panel(ui, &ctx, &t);
+        self.draw_sla_analysis_panel(ui, &t);
         self.draw_slice_distribution_panel(ui, &ctx, &t);
         self.draw_nest3d_profiler_panel(ui, &ctx, &t);
         self.draw_viewport(ui, &ctx, &t);
@@ -208,6 +216,7 @@ impl eframe::App for NestCraftApp {
         self.draw_detail_image_modal(&ctx);
         self.draw_detail_image_capture_overlay(&ctx);
         self.draw_quoting_db_modal(&ctx);
+        self.draw_log_time_modal(&ctx, &t);
         self.draw_quote_search_modal(&ctx);
         self.draw_cleaning_sheet_modal(&ctx);
         self.draw_failed_print_modal(&ctx);
@@ -223,6 +232,7 @@ impl eframe::App for NestCraftApp {
         self.draw_calc_progress_modal(&ctx);
         self.draw_update_modal(&ctx);
         self.draw_drop_overlay(&ctx, window_rect, &t);
+        solidcraft_ui_kit::window_chrome::resize_zones(ui);
     }
 
     fn on_exit(&mut self) {

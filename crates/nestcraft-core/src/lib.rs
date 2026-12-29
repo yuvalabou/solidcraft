@@ -35,11 +35,14 @@ pub mod report;
 pub mod report_pdf;
 pub mod shell;
 pub mod sinterbox;
+pub mod sla_analysis;
 pub mod slice;
 pub mod sprue;
 pub mod stair;
+pub mod studio;
 pub mod text_mesh;
 pub mod thermal;
+pub mod time_model;
 pub mod voxel;
 
 /// Top-level error type for `nestcraft-core`.

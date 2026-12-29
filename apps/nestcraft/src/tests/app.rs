@@ -1700,7 +1700,7 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(presets[4].material_id, "fs3300");
 
         let mut app = NestCraftApp::new();
-        app.machine_presets = presets;
+        app.machine_presets = presets.to_vec();
         app.apply_machine_slot(0);
         assert_eq!(app.job.material_id, "pa2200");
         app.apply_machine_slot(1);
@@ -4448,7 +4448,8 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
                 },
                 |ui| {
                     let c = ui.ctx().clone();
-                    app.draw_top_bar(ui, &c, &t);
+                    app.draw_app_bar(ui, &c, &t);
+                    app.draw_workspace_and_ribbon(ui, &c, &t);
                 },
             );
             out.textures_delta.clear();
@@ -4458,11 +4459,16 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         // Run two frames so egui settles layout widths.
         let _ = render(&mut app);
         let out = render(&mut app);
+        let caption_w = if cfg!(target_os = "macos") {
+            0.0
+        } else {
+            solidcraft_ui_kit::window_chrome::WIDTH
+        };
         let rect = find_text_rect(&out.shapes, "Check for Updates")
             .expect("Check for Updates button must be rendered on the top banner");
         assert!(
-            rect.left() >= 0.0 && rect.right() <= screen.right(),
-            "Check for Updates button must stay visible inside an 800px window, got {rect:?}"
+            rect.left() >= 0.0 && rect.right() <= screen.right() - caption_w,
+            "Check for Updates button must stay visible left of caption buttons inside an 800px window, got {rect:?}"
         );
 
         // When a newer release is offered, the pinned button switches to "Update to X.Y.Z"
@@ -4479,9 +4485,19 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         let rect = find_text_rect(&out.shapes, "Update to 99.0.0")
             .expect("Update to 99.0.0 button must be rendered on the top banner");
         assert!(
-            rect.left() >= 0.0 && rect.right() <= screen.right(),
-            "Update to 99.0.0 button must stay visible inside an 800px window, got {rect:?}"
+            rect.left() >= 0.0 && rect.right() <= screen.right() - caption_w,
+            "Update to 99.0.0 button must stay visible left of caption buttons inside an 800px window, got {rect:?}"
         );
+
+        // Verify both Light and Dark themes render cleanly with the themed app bar.
+        let prev_dark = solidcraft_theme::is_dark();
+        for dark in [false, true] {
+            solidcraft_theme::set_dark(dark);
+            solidcraft_theme::apply(&ctx);
+            let _ = render(&mut app);
+        }
+        solidcraft_theme::set_dark(prev_dark);
+        solidcraft_theme::apply(&ctx);
     }
 
     #[test]
@@ -4594,4 +4610,116 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
         assert_eq!(app.detail_image_ui.target_part_id, Some(pid));
         press(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(!app.detail_image_ui.is_capturing());
+    }
+
+    #[test]
+    fn studio_switch_preserves_independent_beds_and_sla_presets() {
+        use nestcraft_core::model::{BuildJob, MachineProfile};
+        use nestcraft_core::studio::ProcessStudio;
+
+        let sla_presets = default_sla_machine_presets();
+        assert_eq!(sla_presets.len(), 7, "6 shop SLA machines + Custom SLA");
+        assert_eq!(sla_presets[0].name, "VIPER 1");
+        assert_eq!(sla_presets[0].size_mm, [250.0, 250.0, 130.0]);
+        assert_eq!(sla_presets[0].clearance_mm, 7.0);
+        assert_eq!(sla_presets[5].name, "RAPLASS 700");
+        assert_eq!(sla_presets[5].size_mm, [700.0, 700.0, 410.0]);
+        assert_eq!(sla_presets[5].supported_layer_heights_mm, vec![0.05, 0.10, 0.15, 0.20]);
+
+        let mut app = NestCraftApp::new();
+        assert_eq!(app.active_studio, ProcessStudio::Sls);
+        app.add_sample_part();
+        let sls_count = app.job.instances.len();
+        assert_eq!(sls_count, 1);
+
+        // Switch to SLA Studio: fresh empty SLA bed with 7 machine slots.
+        app.switch_studio(ProcessStudio::Sla);
+        assert_eq!(app.active_studio, ProcessStudio::Sla);
+        assert_eq!(app.job.studio, ProcessStudio::Sla);
+        assert_eq!(app.machine_presets.len(), 7);
+        assert_eq!(app.job.instances.len(), 0);
+        app.add_sample_part();
+        app.add_sample_part();
+        assert_eq!(app.job.instances.len(), 2);
+
+        // Switch back to SLS: original 1-part SLS bed is completely intact.
+        app.switch_studio(ProcessStudio::Sls);
+        assert_eq!(app.active_studio, ProcessStudio::Sls);
+        assert_eq!(app.job.instances.len(), 1);
+
+        // Loading an SLA `.nestc` while in SLS auto-switches to SLA without disturbing SLS bed.
+        let mut loaded_sla = BuildJob::new_in_studio(
+            ProcessStudio::Sla,
+            MachineProfile::custom("NEO S", [450.0, 450.0, 210.0]),
+        );
+        loaded_sla.material_id = "sla_evolve".to_owned();
+        app.apply_loaded_bed(loaded_sla, "test_sla.nestc", None);
+        assert_eq!(app.active_studio, ProcessStudio::Sla);
+        assert_eq!(app.job.machine.name(), "NEO S");
+        assert_eq!(app.active_machine_slot, 4);
+
+        app.switch_studio(ProcessStudio::Sls);
+        assert_eq!(app.job.instances.len(), 1);
+    }
+
+    #[test]
+    fn ribbon_tabs_commands_dirty_tracking_and_responsive_layout() {
+        use crate::app::NestCraftRibbonTab;
+        use nestcraft_core::studio::ProcessStudio;
+
+        // SLS exposes 5 tabs including Prepare; SLA exposes 4 tabs without Prepare.
+        assert_eq!(NestCraftRibbonTab::visible_for(ProcessStudio::Sls).len(), 5);
+        assert!(NestCraftRibbonTab::visible_for(ProcessStudio::Sls).contains(&NestCraftRibbonTab::Prepare));
+        assert_eq!(NestCraftRibbonTab::visible_for(ProcessStudio::Sla).len(), 4);
+        assert!(!NestCraftRibbonTab::visible_for(ProcessStudio::Sla).contains(&NestCraftRibbonTab::Prepare));
+
+        let mut app = NestCraftApp::new();
+        assert!(!app.is_bed_dirty());
+        app.add_sample_part();
+        // Empty edit_revision == saved_revision until an undoable edit occurs.
+        app.push_undo();
+        assert!(app.is_bed_dirty());
+        app.saved_revision = app.edit_revision;
+        assert!(!app.is_bed_dirty());
+
+        // SLS command catalog includes SLS-only tools.
+        let sls_ids = app.visible_ribbon_command_ids();
+        for expected in ["nest_3d", "gravity_settle", "sinterbox", "sprue_tree", "amt_hanger", "thermal_map", "interlock_check", "z_risk_zone", "firewall", "z_comp", "cleaning_sheet", "export_stls"] {
+            assert!(sls_ids.contains(&expected), "SLS ribbon missing {expected}");
+        }
+
+        // Switching to SLA while on Prepare clamps active_tab to Edit and gates commands.
+        app.ribbon.active_tab = NestCraftRibbonTab::Prepare;
+        app.switch_studio(ProcessStudio::Sla);
+        // Fresh SLA session starts on Edit.
+        assert_eq!(app.ribbon.active_tab, NestCraftRibbonTab::Edit);
+        let sla_ids = app.visible_ribbon_command_ids();
+        for forbidden in ["nest_3d", "gravity_settle", "sinterbox", "sprue_tree", "amt_hanger", "thermal_map", "interlock_check", "z_risk_zone", "firewall"] {
+            assert!(!sla_ids.contains(&forbidden), "SLA ribbon must exclude SLS-only {forbidden}");
+        }
+        for kept in ["z_comp", "sla_analysis", "sla_cavities", "sla_overhangs", "sla_shadow", "cleaning_sheet", "export_stls", "log_time"] {
+            assert!(sla_ids.contains(&kept), "SLA ribbon missing {kept}");
+        }
+
+        // Render both studios at narrow (800x600) and wide (1920x1080) viewports without panicking.
+        let ctx = egui::Context::default();
+        for studio in [ProcessStudio::Sls, ProcessStudio::Sla] {
+            app.switch_studio(studio);
+            for (w, h) in [(800.0_f32, 600.0_f32), (1920.0_f32, 1080.0_f32)] {
+                let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+                let t = solidcraft_theme::Tokens::get();
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let c = ui.ctx().clone();
+                        app.draw_app_bar(ui, &c, &t);
+                        app.draw_workspace_and_ribbon(ui, &c, &t);
+                    },
+                );
+                out.textures_delta.clear();
+            }
+        }
     }

@@ -70,6 +70,7 @@ impl NestCraftApp {
             let over_view_bar = resp.hover_pos().is_some_and(|p| {
                 self.view_bar_rect.is_some_and(|r| r.contains(p))
                     || self.repair_badge_rect.is_some_and(|r| r.contains(p))
+                    || self.sla_badge_rect.is_some_and(|r| r.contains(p))
             }) || over_studio_hud;
 
             if self.selected_set.is_empty() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1047,6 +1048,7 @@ impl NestCraftApp {
                             });
                         if let Some(inst) = target_inst {
                             let info = InstanceContextMenuInfo {
+                                studio: self.active_studio,
                                 id: inst.id,
                                 part_id: inst.part_id,
                                 hidden: inst.hidden,
@@ -1887,6 +1889,129 @@ impl NestCraftApp {
                 self.repair_badge_rect = Some(badge_resp.inner.rect);
             } else {
                 self.repair_badge_rect = None;
+            }
+
+            // Default-raised SLA printability alert badges (stacked above repair badge, bottom-right).
+            self.sla_badge_rect = None;
+            if self.active_studio == nestcraft_core::studio::ProcessStudio::Sla
+                && !self.sla_analysis.badges_dismissed
+                && !isolated_view
+                && let Some(rep) = self.sla_analysis.report.clone()
+                && rep.summary.has_alerts()
+            {
+                let s = rep.summary;
+                let anchor_y = self
+                    .repair_badge_rect
+                    .map_or(rect.bottom() - 12.0, |r| r.top() - 8.0);
+                let mut open_sla_panel = false;
+                let mut dismiss_sla_badges = false;
+                let mut select_ids: Option<Vec<InstanceId>> = None;
+
+                let badge_resp = ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(
+                        egui::pos2(rect.right() - 340.0, (anchor_y - 120.0).max(rect.top() + 12.0)),
+                        egui::pos2(rect.right() - 12.0, anchor_y),
+                    )),
+                    |ui| {
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+                            let frame_resp = egui::Frame::new()
+                                .fill(t.panel.gamma_multiply(0.95))
+                                .stroke(egui::Stroke::new(1.2, t.warning))
+                                .corner_radius(t.radius_sm)
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("SLA Printability Alerts")
+                                                    .small()
+                                                    .strong()
+                                                    .color(t.warning),
+                                            );
+                                            if ui
+                                                .small_button("×")
+                                                .on_hover_text("Dismiss until next geometry/orientation change")
+                                                .clicked()
+                                            {
+                                                dismiss_sla_badges = true;
+                                            }
+                                        });
+                                        if s.total_cavities > 0
+                                            && ui
+                                                .link(
+                                                    egui::RichText::new(format!(
+                                                        "● {} sealed cavity(ies) ({:.1} cm³)",
+                                                        s.total_cavities, s.total_cavity_volume_cm3
+                                                    ))
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(32, 210, 245)),
+                                                )
+                                                .clicked()
+                                        {
+                                            select_ids = Some(
+                                                rep.parts
+                                                    .iter()
+                                                    .filter(|p| p.cavity_count > 0)
+                                                    .map(|p| p.instance_id)
+                                                    .collect(),
+                                            );
+                                            open_sla_panel = true;
+                                        }
+                                        if s.inside_overhang_part_count > 0
+                                            && ui
+                                                .link(
+                                                    egui::RichText::new(format!(
+                                                        "● {} part(s) with inside overhangs (<= {:.0}°)",
+                                                        s.inside_overhang_part_count,
+                                                        rep.config.overhang_angle_deg
+                                                    ))
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(235, 64, 145)),
+                                                )
+                                                .clicked()
+                                        {
+                                            select_ids = Some(
+                                                rep.parts
+                                                    .iter()
+                                                    .filter(|p| p.inside_overhang_tris > 0)
+                                                    .map(|p| p.instance_id)
+                                                    .collect(),
+                                            );
+                                            open_sla_panel = true;
+                                        }
+                                        if s.total_shadow_area_cm2 > 0.05
+                                            && ui
+                                                .link(
+                                                    egui::RichText::new(format!(
+                                                        "● Shadow: {:.1} cm² (~{:.1} cm³ support)",
+                                                        s.total_shadow_area_cm2, s.total_support_volume_cm3
+                                                    ))
+                                                    .small()
+                                                    .color(t.text),
+                                                )
+                                                .clicked()
+                                        {
+                                            open_sla_panel = true;
+                                        }
+                                    });
+                                });
+                            frame_resp.response
+                        })
+                        .inner
+                    },
+                );
+                self.sla_badge_rect = Some(badge_resp.inner.rect);
+                if dismiss_sla_badges {
+                    self.sla_analysis.badges_dismissed = true;
+                }
+                if let Some(ids) = select_ids
+                    && !ids.is_empty()
+                {
+                    self.select_instances(&ids);
+                }
+                if open_sla_panel {
+                    self.sla_analysis.open = true;
+                }
             }
 
             self.studio_hud_rect = None;

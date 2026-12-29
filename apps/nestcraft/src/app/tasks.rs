@@ -259,6 +259,22 @@ impl NestCraftApp {
             add_mode: self.firewall_ui.hovered_add_mode,
             hovered_voxels: &self.firewall_ui.hovered_voxels,
         });
+        let sla_ov = if self.active_studio == nestcraft_core::studio::ProcessStudio::Sla
+            && (self.sla_analysis.show_cavities
+                || self.sla_analysis.show_overhangs
+                || self.sla_analysis.show_shadow)
+        {
+            self.sla_analysis.report.as_ref().map(|report| {
+                viewport::SlaOverlayOptions {
+                    report,
+                    show_cavities: self.sla_analysis.show_cavities,
+                    show_overhangs: self.sla_analysis.show_overhangs,
+                    show_shadow: self.sla_analysis.show_shadow,
+                }
+            })
+        } else {
+            None
+        };
         let col_empty = col.is_none_or(|rep| {
             rep.colliding_ids.is_empty()
                 && rep.overlap_voxels.is_empty()
@@ -271,7 +287,13 @@ impl NestCraftApp {
         let fw_empty = firewall_preview
             .as_ref()
             .is_none_or(|ov| ov.candidates.is_empty() && (!ov.voxel_brush_mode || ov.hovered_voxels.is_empty()));
-        let is_empty = col_empty && il_empty && st_empty && split_preview.is_none() && fw_empty;
+        let sla_empty = sla_ov.as_ref().is_none_or(|ov| {
+            (!ov.show_cavities || ov.report.cavities.is_empty())
+                && (!ov.show_overhangs || ov.report.overhang_faces.is_empty())
+                && (!ov.show_shadow || ov.report.shadow_quads.is_empty())
+        });
+        let is_empty =
+            col_empty && il_empty && st_empty && split_preview.is_none() && fw_empty && sla_empty;
         if is_empty && !self.collision_overlay_nonempty {
             return;
         }
@@ -282,6 +304,7 @@ impl NestCraftApp {
             st,
             split_preview.as_ref(),
             firewall_preview,
+            sla_ov,
         );
         if let Ok(mut guard) = self.hl_slot.lock() {
             *guard = Some(hl);
@@ -1032,6 +1055,25 @@ impl NestCraftApp {
                         self.scene_dirty = true;
                         self.status = "Thermal Map updated (volumetric 3D cloud + 20×20×20 mm density)".to_owned();
                     }
+                    CalcOutcome::SlaAnalysis(rep) => {
+                        if self.active_studio == nestcraft_core::studio::ProcessStudio::Sla {
+                            let s = rep.summary;
+                            self.sla_analysis.report = Some(rep);
+                            self.sla_analysis.dirty = false;
+                            self.sla_analysis.dirty_since = None;
+                            self.rebuild_analysis_overlay();
+                            if self.report_dialog_open {
+                                self.regenerate_report_preview();
+                            }
+                            self.status = format!(
+                                "SLA Analysis: {} cavity(ies), {} inside overhang part(s), shadow {:.1} cm² (~{:.1} cm³ support)",
+                                s.total_cavities,
+                                s.inside_overhang_part_count,
+                                s.total_shadow_area_cm2,
+                                s.total_support_volume_cm3,
+                            );
+                        }
+                    }
                     CalcOutcome::Slice(dist) => {
                         self.slice_dist.cache = Some(dist);
                         self.slice_dist.dirty = false;
@@ -1402,8 +1444,55 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn start_sla_analysis(&mut self, show_progress: bool) {
+        if self.active_studio != nestcraft_core::studio::ProcessStudio::Sla {
+            return;
+        }
+        if self.job.instances.is_empty() {
+            self.sla_analysis.report = None;
+            self.sla_analysis.dirty = false;
+            self.sla_analysis.dirty_since = None;
+            self.rebuild_analysis_overlay();
+            return;
+        }
+        if self.calc_task.is_some() {
+            self.sla_analysis.dirty = true;
+            return;
+        }
+        self.sla_analysis.dirty = false;
+        self.sla_analysis.dirty_since = None;
+        let job = self.job.clone();
+        let cfg = self.sla_analysis.config.sanitized();
+        self.spawn_calc_task("Analyzing SLA Printability", show_progress, move |_c, _t| {
+            let rep = nestcraft_core::sla_analysis::analyze_sla_job(&job, cfg);
+            CalcOutcome::SlaAnalysis(rep)
+        });
+    }
+
+    pub(crate) fn poll_sla_auto_analysis(&mut self, ctx: &egui::Context) {
+        if self.active_studio != nestcraft_core::studio::ProcessStudio::Sla
+            || !self.sla_analysis.dirty
+            || self.job.instances.is_empty()
+            || self.calc_task.is_some()
+            || self.load_task.is_some()
+            || self.drag_state.is_some()
+            || self.rotate_drag.is_some()
+        {
+            return;
+        }
+        const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(220);
+        if let Some(since) = self.sla_analysis.dirty_since {
+            let elapsed = since.elapsed();
+            if elapsed < DEBOUNCE {
+                ctx.request_repaint_after(DEBOUNCE.saturating_sub(elapsed));
+                return;
+            }
+        }
+        self.start_sla_analysis(false);
+    }
+
     pub(crate) fn import_no_build_zone_stl(&mut self, path: &Path) {
-        if !slot_supports_no_build_zone(self.active_machine_slot) {
+        if !slot_supports_no_build_zone_for_studio(self.active_studio, self.active_machine_slot) {
             self.status = "Selected machine does not use a No-Build Zone".to_owned();
             return;
         }
@@ -1427,7 +1516,7 @@ impl NestCraftApp {
             .unwrap_or("No-Build Zone")
             .to_owned();
         let zone = NoBuildZone::new(name.clone(), mesh);
-        if let Some(dir) = no_build_zone_dir_for_slot(self.active_machine_slot) {
+        if let Some(dir) = no_build_zone_dir_for_studio_slot(self.active_studio, self.active_machine_slot) {
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 self.status = format!("Failed to create {}: {e}", dir.display());
                 return;
@@ -1447,8 +1536,10 @@ impl NestCraftApp {
     }
 
     pub(crate) fn persist_no_build_zone(&mut self) {
-        if let (Some(dir), Some(zone)) = (no_build_zone_dir_for_slot(self.active_machine_slot), &self.job.no_build_zone)
-            && let Err(e) = save_no_build_zone_config_to_dir(&dir, zone)
+        if let (Some(dir), Some(zone)) = (
+            no_build_zone_dir_for_studio_slot(self.active_studio, self.active_machine_slot),
+            &self.job.no_build_zone,
+        ) && let Err(e) = save_no_build_zone_config_to_dir(&dir, zone)
         {
             self.status = e;
         }
@@ -1583,6 +1674,7 @@ impl NestCraftApp {
                 self.record_recent_job(&path);
                 self.current_bed_path = Some(path);
                 self.last_saved_config = Some(saved_config);
+                self.saved_revision = self.edit_revision;
                 self.status = format!("Saved bed to {path_display}");
                 self.save_hint = Some((format!("Saved {file_name}"), false, std::time::Instant::now()));
             }
@@ -1617,7 +1709,11 @@ impl NestCraftApp {
     }
 
     pub(crate) fn apply_loaded_bed(&mut self, job: BuildJob, path_display: &str, source_path: Option<PathBuf>) {
+        if job.studio != self.active_studio {
+            self.switch_studio(job.studio);
+        }
         self.job = job;
+        self.job.studio = self.active_studio;
         self.sync_active_machine_slot_from_job();
         match source_path {
             Some(path) => {
@@ -1640,6 +1736,8 @@ impl NestCraftApp {
         self.clear_align_face_mode();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.edit_revision = 0;
+        self.saved_revision = 0;
         self.manifold_cache.clear();
         self.post_import_check_task = None;
         self.part_thumbs.clear();
@@ -1655,6 +1753,8 @@ impl NestCraftApp {
         self.scene_cache.thermal_cloud = None;
         self.thermal_report = None;
         self.stair.report = None;
+        self.sla_analysis.report = None;
+        self.sla_analysis.badges_dismissed = false;
         self.camera = self.default_camera_for_job();
         self.mark_dirty();
         if self.report_dialog_open {
@@ -1901,6 +2001,7 @@ impl NestCraftApp {
             return;
         }
         let already_cached: HashSet<PartId> = self.manifold_cache.keys().copied().collect();
+        let thin_threshold_mm = self.active_studio.thin_wall_threshold_mm();
         let (tx, rx) = mpsc::channel();
         let ctx_bg = ctx.clone();
         self.post_import_check_task = Some(ActivePostImportCheckTask { rx });
@@ -1932,7 +2033,7 @@ impl NestCraftApp {
                     nestcraft_core::measure::detect_thin_walls_below(
                         &mesh,
                         &tf,
-                        nestcraft_core::measure::IMPORT_THIN_WALL_THRESHOLD_MM,
+                        thin_threshold_mm,
                     )
                 });
                 if let Some(min_mm) = thin_mm {
@@ -2261,7 +2362,7 @@ impl NestCraftApp {
 
     pub(crate) fn clear_no_build_zone(&mut self) {
         self.job.no_build_zone = None;
-        if let Some(dir) = no_build_zone_dir_for_slot(self.active_machine_slot) {
+        if let Some(dir) = no_build_zone_dir_for_studio_slot(self.active_studio, self.active_machine_slot) {
             let _ = std::fs::remove_file(dir.join("zone.stl"));
             let _ = std::fs::remove_file(dir.join("config.json"));
         }

@@ -4,9 +4,12 @@ use nestcraft_core::formula::{FormulaTemplate, validate_formula};
 use nestcraft_core::model::{InsertCatalogItem, PartQuotingParams, ThreadedInsertSpec, default_insert_catalog};
 use nestcraft_core::report::{
     MachinePricingEntry, MaterialEntry, QtyDecayConfig, QtyDecayMode, QtyDecayTier,
-    SamplePartQuoteInput, compute_sample_part_quote, default_machine_pricings, default_materials,
-    default_post_processes, format_money_1dp,
+    SamplePartQuoteInput, SlaMachinePricingEntry, SlaMaterialEntry, compute_sample_part_quote,
+    default_machine_pricings, default_materials, default_post_processes,
+    default_sla_machine_pricings, default_sla_materials, default_sla_post_processes,
+    format_money_1dp,
 };
+use nestcraft_core::studio::ProcessStudio;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::{Button, Segments, StatusTone, button, segmented, status_line};
 
@@ -18,16 +21,18 @@ pub(crate) enum QuotingDbTab {
     Materials,
     Machines,
     DecayAndFormulas,
+    TimeModel,
     General,
 }
 
 impl QuotingDbTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::PostProcessing,
         Self::Inserts,
         Self::Materials,
         Self::Machines,
         Self::DecayAndFormulas,
+        Self::TimeModel,
         Self::General,
     ];
 
@@ -38,6 +43,7 @@ impl QuotingDbTab {
             Self::Materials => "Materials",
             Self::Machines => "Machines",
             Self::DecayAndFormulas => "Qty Decay & Formulas",
+            Self::TimeModel => "Time Model (RL)",
             Self::General => "General",
         }
     }
@@ -45,6 +51,7 @@ impl QuotingDbTab {
 
 #[derive(Debug, Clone)]
 pub(crate) struct QuotingDbUiState {
+    pub studio_scope: ProcessStudio,
     pub tab: QuotingDbTab,
     pub insert_filter: String,
     pub sample_part_id: Option<u32>,
@@ -57,6 +64,7 @@ pub(crate) struct QuotingDbUiState {
 impl Default for QuotingDbUiState {
     fn default() -> Self {
         Self {
+            studio_scope: ProcessStudio::Sls,
             tab: QuotingDbTab::PostProcessing,
             insert_filter: String::new(),
             sample_part_id: None,
@@ -89,6 +97,7 @@ fn remove_if_set<T>(items: &mut Vec<T>, remove_idx: Option<usize>) -> bool {
 
 impl NestCraftApp {
     pub(crate) fn open_quoting_db_dialog(&mut self) {
+        self.quoting_db_ui.studio_scope = self.active_studio;
         // Sync sample preview to currently selected part if available.
         if let Some(sel_id) = self.selected
             && let Some(inst) = self.job.instance(sel_id)
@@ -133,17 +142,36 @@ impl NestCraftApp {
             .resizable(false)
             .fixed_size([1100.0, 640.0])
             .show(ctx, |ui| {
-                // Top tab bar
-                let mut tab_idx = QuotingDbTab::ALL
-                    .iter()
-                    .position(|&x| x == self.quoting_db_ui.tab)
-                    .unwrap_or(0);
-                let tab_labels: Vec<&str> = QuotingDbTab::ALL.iter().map(|t| t.label()).collect();
-                if segmented(ui, &mut tab_idx, &tab_labels, Segments::default())
-                    && let Some(&next) = QuotingDbTab::ALL.get(tab_idx)
-                {
-                    self.quoting_db_ui.tab = next;
-                }
+                // Top tab bar + SLS | SLA scope switcher
+                ui.horizontal(|ui| {
+                    let mut scope_idx = usize::from(self.quoting_db_ui.studio_scope == ProcessStudio::Sla);
+                    if segmented(
+                        ui,
+                        &mut scope_idx,
+                        &["SLS", "SLA"],
+                        Segments {
+                            dense: true,
+                            ..Default::default()
+                        },
+                    ) {
+                        self.quoting_db_ui.studio_scope = if scope_idx == 1 {
+                            ProcessStudio::Sla
+                        } else {
+                            ProcessStudio::Sls
+                        };
+                    }
+                    ui.separator();
+                    let mut tab_idx = QuotingDbTab::ALL
+                        .iter()
+                        .position(|&x| x == self.quoting_db_ui.tab)
+                        .unwrap_or(0);
+                    let tab_labels: Vec<&str> = QuotingDbTab::ALL.iter().map(|t| t.label()).collect();
+                    if segmented(ui, &mut tab_idx, &tab_labels, Segments::default())
+                        && let Some(&next) = QuotingDbTab::ALL.get(tab_idx)
+                    {
+                        self.quoting_db_ui.tab = next;
+                    }
+                });
                 ui.add_space(6.0);
                 ui.separator();
 
@@ -173,6 +201,9 @@ impl NestCraftApp {
                                         }
                                         QuotingDbTab::DecayAndFormulas => {
                                             changed |= self.draw_quoting_db_decay(ui, &cur);
+                                        }
+                                        QuotingDbTab::TimeModel => {
+                                            self.draw_quoting_db_time_model(ui);
                                         }
                                         QuotingDbTab::General => {
                                             changed |= self.draw_quoting_db_general(ui);
@@ -236,10 +267,13 @@ impl NestCraftApp {
     }
 
     fn draw_quoting_db_post_processing(&mut self, ui: &mut egui::Ui, cur: &str) -> bool {
+        if self.quoting_db_ui.studio_scope == ProcessStudio::Sla {
+            return self.draw_quoting_db_sla_post_processing(ui, cur);
+        }
         let mut changed = false;
         let t = Tokens::get();
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Post-Processing & Finishing Options").strong());
+            ui.label(egui::RichText::new("SLS Post-Processing & Finishing Options").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if button(ui, "Reset Defaults", Button::Small).clicked() {
                     let defaults = nestcraft_core::report::QuotingConfig::default();
@@ -596,6 +630,9 @@ impl NestCraftApp {
     }
 
     fn draw_quoting_db_materials(&mut self, ui: &mut egui::Ui, cur: &str) -> bool {
+        if self.quoting_db_ui.studio_scope == ProcessStudio::Sla {
+            return self.draw_quoting_db_sla_materials(ui, cur);
+        }
         let mut changed = false;
         let t = Tokens::get();
         ui.horizontal(|ui| {
@@ -712,6 +749,9 @@ impl NestCraftApp {
     }
 
     fn draw_quoting_db_machines(&mut self, ui: &mut egui::Ui, cur: &str) -> bool {
+        if self.quoting_db_ui.studio_scope == ProcessStudio::Sla {
+            return self.draw_quoting_db_sla_machines(ui, cur);
+        }
         let mut changed = false;
         let t = Tokens::get();
         ui.horizontal(|ui| {
@@ -898,14 +938,391 @@ impl NestCraftApp {
         ui.label(egui::RichText::new("Custom Formula Variables & Functions").strong());
         ui.label(
             egui::RichText::new(
-                "Variables: base, rate, min_fee, area (cm²), volume (cm³), bbox_vol (cm³), x, y, z (mm), qty, build_qty, hw, labor\n\
+                "Variables: base, rate, min_fee, area (cm²), volume (cm³), bbox_vol (cm³), x, y, z (mm), qty, build_qty, hw, labor, dims, support_area (cm²), support_vol (cm³), shadow_area (cm²)\n\
                  Functions: min(a,b), max(a,b), round(x), ceil(x), floor(x), abs(x), clamp(x,lo,hi)",
             )
             .small()
             .color(t.text_dim),
         );
 
+        if self.quoting_db_ui.studio_scope == ProcessStudio::Sla {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(
+                egui::RichText::new("SLA Quoting Formula Templates (Editable — Pricing TBD)")
+                    .strong(),
+            );
+            status_line(
+                ui,
+                "Hollowed parts incur no extra quoting fee (flagged via 'Hollow Part' warning pill).",
+                StatusTone::Dim,
+            );
+            let tpl = &mut self.quoting_config.sla_quote_templates;
+            let mut draw_expr_row = |ui: &mut egui::Ui, label: &str, f: &mut FormulaTemplate| {
+                let mut expr = match f {
+                    FormulaTemplate::Custom(s) => s.clone(),
+                    _ => "volume * rate".to_owned(),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut expr).desired_width(280.0))
+                        .changed()
+                    {
+                        *f = FormulaTemplate::Custom(expr.clone());
+                        changed = true;
+                    }
+                    match validate_formula(&expr) {
+                        Ok(()) => {
+                            ui.label(egui::RichText::new("OK").small().color(t.agent_ok));
+                        }
+                        Err(err) => {
+                            ui.label(egui::RichText::new(err).small().color(t.error));
+                        }
+                    }
+                });
+            };
+            draw_expr_row(ui, "Part Resin:", &mut tpl.part_resin_formula);
+            draw_expr_row(ui, "Support Resin:", &mut tpl.support_resin_formula);
+            draw_expr_row(ui, "Build Time (fallback):", &mut tpl.build_time_formula);
+            ui.horizontal(|ui| {
+                ui.label("Notes:");
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut tpl.unit_notes).desired_width(480.0))
+                    .changed();
+            });
+        }
+
         changed
+    }
+
+    fn draw_quoting_db_sla_post_processing(&mut self, ui: &mut egui::Ui, cur: &str) -> bool {
+        let mut changed = false;
+        let t = Tokens::get();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("SLA Post-Processing & Finishing Options (Pricing TBD)").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button(ui, "Reset SLA Defaults", Button::Small).clicked() {
+                    self.quoting_config.sla_post_processes = default_sla_post_processes();
+                    changed = true;
+                }
+            });
+        });
+        status_line(
+            ui,
+            "SLA includes Support Removal, IPA Wash & UV Cure, Wet Sand / Polish, Clear Coat & Laser Marking (no AMT BLAST or Dye Dipping).",
+            StatusTone::Dim,
+        );
+        ui.add_space(4.0);
+        egui::Grid::new("quoting_db_sla_pp_grid")
+            .striped(true)
+            .num_columns(7)
+            .spacing([8.0, 5.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("On").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Process").small().color(t.text_dim));
+                ui.label(egui::RichText::new(format!("Base ({cur})")).small().color(t.text_dim));
+                ui.label(egui::RichText::new("Rate (/cm²)").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Vol (/cm³)").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Formula").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Decay").small().color(t.text_dim));
+                ui.end_row();
+
+                for pp in &mut self.quoting_config.sla_post_processes {
+                    changed |= ui.checkbox(&mut pp.enabled, "").changed();
+                    ui.label(&pp.label);
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut pp.base_fee).speed(0.5).range(0.0..=10_000.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut pp.area_rate).speed(0.01).range(0.0..=1_000.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut pp.volume_rate).speed(0.01).range(0.0..=1_000.0))
+                        .changed();
+                    let mut expr = match &pp.formula {
+                        FormulaTemplate::Custom(s) => s.clone(),
+                        other => other.label().to_owned(),
+                    };
+                    if matches!(pp.formula, FormulaTemplate::Custom(_)) {
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut expr).desired_width(175.0))
+                            .changed()
+                        {
+                            pp.formula = FormulaTemplate::Custom(expr);
+                            changed = true;
+                        }
+                    } else {
+                        ui.label(egui::RichText::new(pp.formula.label()).small().color(t.text_dim));
+                    }
+                    changed |= ui.checkbox(&mut pp.qty_decay_enabled, "").changed();
+                    ui.end_row();
+                }
+            });
+        changed
+    }
+
+    fn draw_quoting_db_sla_materials(&mut self, ui: &mut egui::Ui, cur: &str) -> bool {
+        let mut changed = false;
+        let t = Tokens::get();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("SLA Department Resins (from SLA DEP MACHINES.xlsx)").strong());
+            if button(ui, "+ Add Resin", Button::Small).clicked() {
+                let n = self.quoting_config.sla_materials.len() + 1;
+                self.quoting_config.sla_materials.push(SlaMaterialEntry {
+                    id: format!("sla_resin_{n}"),
+                    short_code: format!("RESIN{n}"),
+                    name: format!("Custom Resin {n}"),
+                    ..Default::default()
+                });
+                changed = true;
+            }
+            if button(ui, "Reset Defaults", Button::Small).clicked() {
+                self.quoting_config.sla_materials = default_sla_materials();
+                changed = true;
+            }
+        });
+        ui.add_space(4.0);
+        let can_remove = self.quoting_config.sla_materials.len() > 1;
+        let mut remove_idx: Option<usize> = None;
+        egui::Grid::new("quoting_db_sla_materials_grid")
+            .striped(true)
+            .num_columns(8)
+            .spacing([8.0, 5.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("On").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Name").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Density g/cm³").small().color(t.text_dim));
+                ui.label(egui::RichText::new(format!("Price ({cur})")).small().color(t.text_dim));
+                ui.label(egui::RichText::new("Unit").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Waste ×").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Layer mm").small().color(t.text_dim));
+                ui.label("");
+                ui.end_row();
+
+                for (idx, mat) in self.quoting_config.sla_materials.iter_mut().enumerate() {
+                    changed |= ui.checkbox(&mut mat.enabled, "").changed();
+                    changed |= ui
+                        .add(egui::TextEdit::singleline(&mut mat.name).desired_width(130.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut mat.density_g_cm3).speed(0.01).range(0.5..=3.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut mat.resin_price_per_unit).speed(5.0).range(0.0..=50_000.0))
+                        .changed();
+                    let is_kg = mat.price_unit.eq_ignore_ascii_case("kg");
+                    let mut u_idx = usize::from(is_kg);
+                    if ui.push_id(("sla_unit", idx), |ui| {
+                        segmented(ui, &mut u_idx, &["L", "kg"], Segments { dense: true, ..Default::default() })
+                    }).inner {
+                        mat.price_unit = if u_idx == 1 { "kg".to_owned() } else { "L".to_owned() };
+                        changed = true;
+                    }
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut mat.waste_factor).speed(0.01).range(1.0..=3.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut mat.layer_height_mm).speed(0.01).range(0.02..=0.30))
+                        .changed();
+                    remove_row_button(ui, can_remove, idx, &mut remove_idx);
+                    ui.end_row();
+                }
+            });
+        changed |= remove_if_set(&mut self.quoting_config.sla_materials, remove_idx);
+        changed
+    }
+
+    fn draw_quoting_db_sla_machines(&mut self, ui: &mut egui::Ui, cur: &str) -> bool {
+        let mut changed = false;
+        let t = Tokens::get();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("SLA Machine Rate & Support Presets (Pricing TBD)").strong());
+            if button(ui, "+ Add Machine", Button::Small).clicked() {
+                let n = self.quoting_config.sla_machines.len() + 1;
+                self.quoting_config.sla_machines.push(SlaMachinePricingEntry {
+                    name: format!("Custom SLA {n}"),
+                    ..Default::default()
+                });
+                changed = true;
+            }
+            if button(ui, "Reset Defaults", Button::Small).clicked() {
+                self.quoting_config.sla_machines = default_sla_machine_pricings();
+                changed = true;
+            }
+        });
+        ui.add_space(4.0);
+        let can_remove = self.quoting_config.sla_machines.len() > 1;
+        let mut remove_idx: Option<usize> = None;
+        egui::Grid::new("quoting_db_sla_machines_grid")
+            .striped(true)
+            .num_columns(8)
+            .spacing([8.0, 5.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("Machine").small().color(t.text_dim));
+                ui.label(egui::RichText::new(format!("{cur}/h")).small().color(t.text_dim));
+                ui.label(egui::RichText::new("mm/h").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Setup h").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Support Fill").small().color(t.text_dim));
+                ui.label(egui::RichText::new("Part Margin").small().color(t.text_dim));
+                ui.label(egui::RichText::new(format!("Min ({cur})")).small().color(t.text_dim));
+                ui.label("");
+                ui.end_row();
+
+                for (idx, m) in self.quoting_config.sla_machines.iter_mut().enumerate() {
+                    changed |= ui
+                        .add(egui::TextEdit::singleline(&mut m.name).desired_width(115.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut m.machine_cost_per_hr).speed(5.0).range(0.0..=50_000.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut m.build_rate_mm_per_hr).speed(0.5).range(0.5..=500.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut m.setup_hrs).speed(0.1).range(0.0..=24.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut m.support_fill_fraction).speed(0.01).range(0.01..=1.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut m.part_margin).speed(0.05).range(1.0..=20.0))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut m.part_min_price).speed(1.0).range(0.0..=10_000.0))
+                        .changed();
+                    remove_row_button(ui, can_remove, idx, &mut remove_idx);
+                    ui.end_row();
+                }
+            });
+        changed |= remove_if_set(&mut self.quoting_config.sla_machines, remove_idx);
+        changed
+    }
+
+    fn draw_quoting_db_time_model(&mut self, ui: &mut egui::Ui) {
+        let key = nestcraft_core::time_model::TimeModelKey::new(
+            self.quoting_db_ui.studio_scope,
+            self.job.machine.name(),
+            &self.job.material_id,
+        );
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Laser Build-Time Priors & Online RL ({} · {})",
+                    self.quoting_db_ui.studio_scope.full_name(),
+                    key.machine_name
+                ))
+                .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button(ui, "Open Log Actual Time...", Button::Primary).clicked() {
+                    self.open_log_time_dialog();
+                }
+            });
+        });
+        status_line(
+            ui,
+            "Edit physical laser scan, contour, hatch & minimum layer time priors. Logging actual print durations trains per-machine RL weights automatically.",
+            StatusTone::Dim,
+        );
+        ui.add_space(6.0);
+
+        let mut priors = self.time_store.priors_for(&key);
+        let mut use_learned = self
+            .time_store
+            .models
+            .get(&key.storage_id())
+            .map_or(true, |m| m.use_learned_weights);
+        let (samples, mae, mape, reward) = self
+            .time_store
+            .models
+            .get(&key.storage_id())
+            .map_or((0, 0.0, 0.0, 0.0), |m| {
+                (m.sample_count, m.mae_hours, m.mape_pct, m.cumulative_reward)
+            });
+
+        let mut priors_changed = false;
+        let mut toggle_changed = false;
+        egui::Grid::new("quoting_db_time_priors_grid")
+            .num_columns(4)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Setup / Warm-up:");
+                priors_changed |= ui
+                    .add(egui::DragValue::new(&mut priors.setup_hrs).speed(0.1).range(0.0..=24.0).suffix(" h"))
+                    .changed();
+                ui.label("Min Layer Time:");
+                priors_changed |= ui
+                    .add(egui::DragValue::new(&mut priors.min_layer_time_s).speed(0.5).range(0.0..=600.0).suffix(" s"))
+                    .changed();
+                ui.end_row();
+
+                ui.label("Contour Speed:");
+                priors_changed |= ui
+                    .add(egui::DragValue::new(&mut priors.contour_speed_mm_s).speed(25.0).range(10.0..=50_000.0).suffix(" mm/s"))
+                    .changed();
+                ui.label("Hatch Speed:");
+                priors_changed |= ui
+                    .add(egui::DragValue::new(&mut priors.hatch_speed_mm_s).speed(50.0).range(10.0..=50_000.0).suffix(" mm/s"))
+                    .changed();
+                ui.end_row();
+
+                ui.label("Hatch Spacing:");
+                priors_changed |= ui
+                    .add(egui::DragValue::new(&mut priors.hatch_spacing_mm).speed(0.005).range(0.01..=5.0).suffix(" mm"))
+                    .changed();
+                ui.label("Recoat / Layer:");
+                priors_changed |= ui
+                    .add(egui::DragValue::new(&mut priors.recoat_time_s).speed(0.5).range(0.0..=600.0).suffix(" s"))
+                    .changed();
+                ui.end_row();
+
+                ui.label("Scan Jump / Part:");
+                priors_changed |= ui
+                    .add(egui::DragValue::new(&mut priors.jump_overhead_s_per_part).speed(0.01).range(0.0..=30.0).suffix(" s"))
+                    .changed();
+                toggle_changed = ui
+                    .checkbox(&mut use_learned, "Use Learned RL Weights")
+                    .changed();
+                ui.label("");
+                ui.end_row();
+            });
+
+        if priors_changed || toggle_changed {
+            let model = self.time_store.model_mut(&key);
+            if priors_changed {
+                model.apply_priors(priors);
+            }
+            model.use_learned_weights = use_learned;
+            self.persist_time_store();
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "Logged runs: {samples}   |   MAE: {:.2} h   |   MAPE: {:.1}%   |   Cumulative Reward: {:.2}",
+                mae, mape, reward
+            ));
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if button(ui, "Retrain from History", Button::Small).clicked() {
+                self.time_store.retrain_from_history(&key);
+                self.persist_time_store();
+            }
+            if button(ui, "Reset to Prior", Button::Small).clicked() {
+                self.time_store.reset_model(&key);
+                self.persist_time_store();
+            }
+            if button(ui, "Restore Studio Default Priors", Button::Small).clicked() {
+                let def = nestcraft_core::time_model::LaserTimePriors::for_studio(
+                    self.quoting_db_ui.studio_scope,
+                );
+                self.time_store.model_mut(&key).apply_priors(def);
+                self.persist_time_store();
+            }
+        });
     }
 
     fn draw_quoting_db_general(&mut self, ui: &mut egui::Ui) -> bool {

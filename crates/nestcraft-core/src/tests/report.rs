@@ -646,6 +646,9 @@ fn formula_template_and_custom_expression_eval_and_fallback() {
         hw: 1.0,
         labor: 2.0,
         dims: 4.0,
+        support_area: 15.0,
+        support_vol: 6.0,
+        shadow_area: 12.0,
     };
 
     assert!((FormulaTemplate::Standard.evaluate(&ctx) - 70.0).abs() < 1e-9);
@@ -1565,4 +1568,172 @@ fn cut_and_glued_post_process_flows_to_english_and_hebrew_quotes() {
     he_cfg.quote_language = QuoteLanguage::Hebrew;
     let html_he = BuildReport::generate_with_config(&job, &he_cfg).to_html();
     assert!(html_he.contains("חתוך ומודבק"));
+}
+
+#[test]
+fn sla_studio_capabilities_cleaning_sheet_and_quoting_templates() {
+    use crate::cleaning_sheet::{CleaningSheet, CleaningSheetConfig, CleaningSheetScope};
+    use crate::formula::{FormulaContext, eval_formula};
+    use crate::sla_analysis::{SlaAnalysisConfig, analyze_sla_job};
+    use crate::studio::ProcessStudio;
+
+    let sls = ProcessStudio::Sls.capabilities();
+    let sla = ProcessStudio::Sla.capabilities();
+    assert!(sls.z_comp && sla.z_comp, "Z-Comp must be enabled in both studios");
+    assert!(sls.cleaning_sheet && sla.cleaning_sheet);
+    assert!(sls.laser_marking && sla.laser_marking);
+    assert!(sls.amt_blast && !sla.amt_blast);
+    assert!(sls.dye_dipping && !sla.dye_dipping, "Dye Dipping is SLS-only");
+    assert!(!sls.sla_warning_pills && sla.sla_warning_pills);
+    assert!(!sla.nest_3d && !sla.sinterbox && !sla.firewall);
+
+    // FormulaContext supports SLA variables.
+    let ctx = FormulaContext {
+        base: 15.0,
+        rate: 0.5,
+        shadow_area: 20.0,
+        support_vol: 8.0,
+        support_area: 30.0,
+        ..Default::default()
+    };
+    let val = eval_formula("base + shadow_area * rate + support_vol", &ctx).expect("sla expr");
+    assert!((val - 33.0).abs() < 1e-9);
+
+    // Floating cube above Z=0 triggers external overhang & shadow area at 60 deg default.
+    let mut job = BuildJob::new_in_studio(
+        ProcessStudio::Sla,
+        MachineProfile::custom("VIPER 1", [250.0, 250.0, 130.0]),
+    );
+    let pid = job.add_part("FloatingBox", unit_cube_mesh());
+    if let Some(proto) = job.part_mut(pid) {
+        proto.quoting.support_removal = true;
+        proto.quoting.wash_and_cure = true;
+        proto.quoting.laser_marking = true;
+        proto.quoting.dye_dipping = true; // must be suppressed in SLA
+        proto.quoting.warn_delicate = true;
+        proto.quoting.warn_hollow_part = true;
+    }
+    let _ = job.add_instance(
+        pid,
+        [
+            [1.0, 0.0, 0.0, 20.0],
+            [0.0, 1.0, 0.0, 20.0],
+            [0.0, 0.0, 1.0, 10.0],
+        ],
+    );
+
+    let sla_cfg = SlaAnalysisConfig::default();
+    assert!((sla_cfg.overhang_angle_deg - 60.0).abs() < 1e-6);
+    let sla_rep = analyze_sla_job(&job, sla_cfg);
+    assert!(sla_rep.summary.external_overhang_part_count == 1);
+    // 10x10 mm = 1.0 cm² shadow area
+    assert!((sla_rep.summary.total_shadow_area_cm2 - 1.0).abs() < 0.25);
+    assert!(sla_rep.summary.total_support_volume_cm3 > 0.0);
+
+    // SLA Cleaning Sheet includes SLA badges + warning pills and suppresses Dye/AMT.
+    let mut cs_cfg = CleaningSheetConfig::default();
+    cs_cfg.scope = CleaningSheetScope::AllVisible;
+    let sheet = CleaningSheet::collect_with_sla_report(
+        &job,
+        &std::collections::HashSet::new(),
+        "SLA Bed".to_owned(),
+        cs_cfg,
+        Some("9120"),
+        Some(&sla_rep),
+    );
+    assert_eq!(sheet.studio, ProcessStudio::Sla);
+    assert_eq!(sheet.items.len(), 1);
+    let item = &sheet.items[0];
+    assert!(item.finishing_badges.iter().any(|b| b == "Support Removal"));
+    assert!(item.finishing_badges.iter().any(|b| b == "Wash & Cure"));
+    assert!(item.finishing_badges.iter().any(|b| b.contains("Laser")));
+    assert!(!item.finishing_badges.iter().any(|b| b.contains("Dye")));
+    assert!(item.warning_pills.iter().any(|p| p == "Delicate"));
+    assert!(item.warning_pills.iter().any(|p| p == "Hollow Part"));
+    let html = sheet.to_html();
+    assert!(html.contains("SLA Wash &amp; Cleaning Sheet"));
+    assert!(html.contains("Hollow Part"));
+
+    // SLA quoting uses seeded 9120 resin and excludes Dye Dipping & hollow surcharge.
+    let q_cfg = QuotingConfig::for_job(&job);
+    let opts = QuoteOptions {
+        sla_summary_by_part: sla_rep.quote_metrics_by_part(),
+        ..Default::default()
+    };
+    let rep = BuildReport::generate_with_options(&job, &q_cfg, &opts);
+    assert_eq!(rep.studio, ProcessStudio::Sla);
+    assert_eq!(rep.material.short_code, "9120");
+    assert!(rep.post_process_breakdown.iter().any(|r| r.label == "Support Removal"));
+    assert!(!rep.post_process_breakdown.iter().any(|r| r.label.contains("Dye")));
+}
+
+#[test]
+fn time_model_laser_features_rl_convergence_and_hostile_safety() {
+    use crate::studio::ProcessStudio;
+    use crate::time_model::{
+        BuildTimeFeatures, LaserTimePriors, TimeConfidence, TimeModelKey, TimeModelStore,
+    };
+
+    let mut job = BuildJob::new_in_studio(
+        ProcessStudio::Sla,
+        MachineProfile::custom("VIPER 1", [250.0, 250.0, 130.0]),
+    );
+    let pid = job.add_part("TallPillar", unit_cube_mesh());
+    let _ = job.add_instance(
+        pid,
+        [
+            [1.0, 0.0, 0.0, 20.0],
+            [0.0, 1.0, 0.0, 20.0],
+            [0.0, 0.0, 5.0, 0.0], // 50 mm tall thin pillar -> activates min_layer_time_hr
+        ],
+    );
+
+    let key = TimeModelKey::new(ProcessStudio::Sla, "VIPER 1", "sla_9120");
+    let priors = LaserTimePriors::for_studio(ProcessStudio::Sla);
+    let feats = BuildTimeFeatures::extract(&job, 0.10, priors, None, None);
+    assert!(feats.contour_time_hr > 0.0, "contour time must be positive");
+    assert!(feats.hatch_time_hr > 0.0, "hatch time must be positive");
+    assert!(feats.scan_time_hr > 0.0, "scan/jump time must be positive");
+    assert!(
+        feats.min_layer_time_hr > 0.0,
+        "thin pillar should engage min_layer_time_hr floor"
+    );
+
+    let mut store = TimeModelStore::default();
+    let est0 = store.predict(&key, &feats);
+    assert_eq!(est0.confidence, TimeConfidence::Prior);
+    assert!(est0.hours > priors.setup_hrs);
+
+    // Hostile inputs must be safely rejected without panicking.
+    assert!(store.record_actual(&key, feats, f64::NAN, "bad".to_owned(), "2026".to_owned()).is_none());
+    assert!(store.record_actual(&key, feats, -3.0, "bad".to_owned(), "2026".to_owned()).is_none());
+
+    // Log biased actual print times (+1.5h higher than prior) and verify RL adapts toward truth.
+    let target_actual = est0.hours + 1.5;
+    let mut prev_err = (target_actual - est0.hours).abs();
+    for i in 0..8 {
+        let upd = store
+            .record_actual(&key, feats, target_actual, format!("Run {i}"), "20261229".to_owned())
+            .expect("valid update");
+        assert!(upd.error_after_hr.abs() <= upd.error_before_hr.abs() + 1e-6);
+        prev_err = upd.error_after_hr.abs();
+    }
+    let est_learned = store.predict(&key, &feats);
+    assert!(matches!(est_learned.confidence, TimeConfidence::Calibrated(8)));
+    assert!(prev_err < 1.0, "RL updates should reduce prediction error substantially");
+
+    // Fallback hierarchy resolves unseen resin on same machine.
+    let unseen_resin = TimeModelKey::new(ProcessStudio::Sla, "VIPER 1", "sla_new");
+    let est_fallback = store.predict(&unseen_resin, &feats);
+    assert!(est_fallback.hours > est0.hours);
+
+    // Outlier deletion + retrain stays clean and finite.
+    let bad_rec = store
+        .record_actual(&key, feats, 50.0, "Outlier".to_owned(), "20261229".to_owned())
+        .expect("outlier logged");
+    assert!(bad_rec.sample_count == 9);
+    let outlier_id = store.history.last().expect("outlier").id;
+    assert!(store.delete_record(outlier_id));
+    let est_clean = store.predict(&key, &feats);
+    assert!((est_clean.hours - est_learned.hours).abs() < 1e-6);
 }

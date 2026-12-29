@@ -35,12 +35,21 @@ impl From<&NoBuildZone> for NoBuildZoneConfig {
 
 pub(crate) const MACHINE_SLOT_COUNT: usize = 6;
 pub(crate) const P100_MACHINE_SLOT: usize = 2;
+#[cfg(test)]
 pub(crate) const CUSTOM_MACHINE_SLOT: usize = 5;
+pub(crate) const MACHINE_PRESETS_SLS_FILE: &str = "machines_sls.json";
+pub(crate) const MACHINE_PRESETS_SLA_FILE: &str = "machines_sla.json";
+pub(crate) const LEGACY_MACHINE_PRESETS_FILE: &str = "machines.json";
+pub(crate) const TIME_MODELS_FILE: &str = "time_models.json";
+pub(crate) const TIME_HISTORY_FILE: &str = "time_history.json";
 /// Effective Formiga P110 / P110 Velocis / P100 build envelope after scaling (`mm`).
 pub(crate) const FORMIGA_EFFECTIVE_SIZE_MM: [f32; 3] = [195.0, 240.0, 300.0];
 pub(crate) const FORMIGA_WALL_MARGIN_MM: f32 = 10.0;
 pub(crate) const FARSOON_WALL_MARGIN_MM: f32 = 19.0;
+pub(crate) const SLA_DEFAULT_WALL_MARGIN_MM: f32 = 5.0;
+pub(crate) const SLA_DEFAULT_CLEARANCE_MM: f32 = 7.0;
 pub(crate) const CURRENT_MACHINE_PRESET_VERSION: u32 = 6;
+pub(crate) const CURRENT_SLA_MACHINE_PRESET_VERSION: u32 = 1;
 
 /// Default network IP address for each built-in machine slot (from shop wiki).
 pub(crate) fn default_ip_for_slot(slot: usize) -> Option<&'static str> {
@@ -58,7 +67,17 @@ pub(crate) fn slot_supports_no_build_zone(slot: usize) -> bool {
     slot != P100_MACHINE_SLOT
 }
 
-/// Fixed material ID for machines locked to a single powder, or `None` when selectable.
+pub(crate) fn slot_supports_no_build_zone_for_studio(
+    studio: nestcraft_core::studio::ProcessStudio,
+    slot: usize,
+) -> bool {
+    match studio {
+        nestcraft_core::studio::ProcessStudio::Sls => slot_supports_no_build_zone(slot),
+        nestcraft_core::studio::ProcessStudio::Sla => true,
+    }
+}
+
+/// Fixed material ID for machines locked to a single powder (SLS), or `None` when selectable.
 pub(crate) fn slot_fixed_material_id(slot: usize) -> Option<&'static str> {
     match slot {
         0 | 1 => Some("pa2200"),
@@ -67,7 +86,18 @@ pub(crate) fn slot_fixed_material_id(slot: usize) -> Option<&'static str> {
     }
 }
 
-fn normalize_machine_presets(presets: &mut [MachinePresetConfig; MACHINE_SLOT_COUNT]) {
+/// Studio-aware fixed material ID. SLA presets default to their vat resin but remain selectable.
+pub(crate) fn slot_fixed_material_id_for_studio(
+    studio: nestcraft_core::studio::ProcessStudio,
+    slot: usize,
+) -> Option<&'static str> {
+    match studio {
+        nestcraft_core::studio::ProcessStudio::Sls => slot_fixed_material_id(slot),
+        nestcraft_core::studio::ProcessStudio::Sla => None,
+    }
+}
+
+fn normalize_sls_presets_slice(presets: &mut [MachinePresetConfig]) {
     for (slot, preset) in presets.iter_mut().enumerate() {
         if let Some(fixed) = slot_fixed_material_id(slot) {
             preset.material_id = fixed.to_owned();
@@ -91,7 +121,39 @@ fn normalize_machine_presets(presets: &mut [MachinePresetConfig; MACHINE_SLOT_CO
         if preset.version < 6 && matches!(slot, 3 | 4) && (preset.wall_margin_mm - 17.0).abs() < 1e-3 {
             preset.wall_margin_mm = FARSOON_WALL_MARGIN_MM;
         }
+        if preset.layer_height_mm.is_none() {
+            preset.layer_height_mm = Some(0.10);
+        }
         preset.version = CURRENT_MACHINE_PRESET_VERSION;
+    }
+}
+
+#[cfg(test)]
+fn normalize_machine_presets(presets: &mut [MachinePresetConfig; MACHINE_SLOT_COUNT]) {
+    normalize_sls_presets_slice(presets);
+}
+
+fn normalize_sla_presets_vec(presets: &mut Vec<MachinePresetConfig>) {
+    let defaults = default_sla_machine_presets();
+    if presets.len() < defaults.len() {
+        for missing in defaults.into_iter().skip(presets.len()) {
+            presets.push(missing);
+        }
+    }
+    let defaults = default_sla_machine_presets();
+    for (slot, preset) in presets.iter_mut().enumerate() {
+        if preset.supported_layer_heights_mm.is_empty()
+            && let Some(def) = defaults.get(slot)
+        {
+            preset.supported_layer_heights_mm = def.supported_layer_heights_mm.clone();
+        }
+        let lh = preset
+            .layer_height_mm
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.10)
+            .clamp(0.02, 0.50);
+        preset.layer_height_mm = Some(lh);
+        preset.version = CURRENT_SLA_MACHINE_PRESET_VERSION;
     }
 }
 
@@ -115,7 +177,43 @@ pub(crate) struct MachinePresetConfig {
     #[serde(default)]
     pub(crate) ip_address: Option<String>,
     #[serde(default)]
+    pub(crate) layer_height_mm: Option<f32>,
+    #[serde(default)]
+    pub(crate) supported_layer_heights_mm: Vec<f32>,
+    #[serde(default)]
     pub(crate) version: u32,
+}
+
+impl MachinePresetConfig {
+    /// Active layer height in millimetres (clamped to a safe finite range).
+    pub(crate) fn effective_layer_height_mm(
+        &self,
+        studio: nestcraft_core::studio::ProcessStudio,
+    ) -> f32 {
+        self.layer_height_mm
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| studio.default_layer_mm())
+            .clamp(0.02, 0.50)
+    }
+
+    /// Short display label for the top-bar segmented machine selector.
+    pub(crate) fn short_label(&self, is_custom_slot: bool) -> String {
+        if is_custom_slot {
+            return "Custom".to_owned();
+        }
+        let n = self.name.trim();
+        if let Some(rest) = n.strip_prefix("EOS Formiga ") {
+            return rest.to_owned();
+        }
+        if let Some(rest) = n.strip_prefix("Farsoon ") {
+            return rest.to_owned();
+        }
+        if n.is_empty() {
+            "Machine".to_owned()
+        } else {
+            n.to_owned()
+        }
+    }
 }
 
 pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_COUNT] {
@@ -130,6 +228,8 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             material_id: "pa2200".to_owned(),
             z_warning_threshold_mm: None,
             ip_address: default_ip_for_slot(0).map(str::to_owned),
+            layer_height_mm: Some(0.10),
+            supported_layer_heights_mm: vec![0.10],
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -142,6 +242,8 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             material_id: "pa2200".to_owned(),
             z_warning_threshold_mm: None,
             ip_address: default_ip_for_slot(1).map(str::to_owned),
+            layer_height_mm: Some(0.10),
+            supported_layer_heights_mm: vec![0.10],
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -154,6 +256,8 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             material_id: "pa3200gb".to_owned(),
             z_warning_threshold_mm: None,
             ip_address: default_ip_for_slot(2).map(str::to_owned),
+            layer_height_mm: Some(0.10),
+            supported_layer_heights_mm: vec![0.10],
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -166,6 +270,8 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             material_id: "pa2200".to_owned(),
             z_warning_threshold_mm: Some(520.0),
             ip_address: default_ip_for_slot(3).map(str::to_owned),
+            layer_height_mm: Some(0.10),
+            supported_layer_heights_mm: vec![0.10],
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -178,6 +284,8 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             material_id: "fs3300".to_owned(),
             z_warning_threshold_mm: Some(520.0),
             ip_address: default_ip_for_slot(4).map(str::to_owned),
+            layer_height_mm: Some(0.10),
+            supported_layer_heights_mm: vec![0.10],
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
         MachinePresetConfig {
@@ -190,9 +298,63 @@ pub(crate) fn default_machine_presets() -> [MachinePresetConfig; MACHINE_SLOT_CO
             material_id: "pa2200".to_owned(),
             z_warning_threshold_mm: None,
             ip_address: None,
+            layer_height_mm: Some(0.10),
+            supported_layer_heights_mm: vec![0.06, 0.10, 0.12, 0.15],
             version: CURRENT_MACHINE_PRESET_VERSION,
         },
     ]
+}
+
+/// Default SLA department machine presets imported from `SLA DEP MACHINES.xlsx` (6 printers + Custom SLA).
+pub(crate) fn default_sla_machine_presets() -> Vec<MachinePresetConfig> {
+    let mk = |name: &str,
+              size_mm: [f32; 3],
+              material_id: &str,
+              layers: Vec<f32>|
+     -> MachinePresetConfig {
+        MachinePresetConfig {
+            name: name.to_owned(),
+            size_mm,
+            wall_margin_mm: SLA_DEFAULT_WALL_MARGIN_MM,
+            min_z_mm: 0.0,
+            clearance_mm: SLA_DEFAULT_CLEARANCE_MM,
+            bed_origin: BedOrigin::FrontLeft,
+            material_id: material_id.to_owned(),
+            z_warning_threshold_mm: None,
+            ip_address: None,
+            layer_height_mm: Some(0.10),
+            supported_layer_heights_mm: layers,
+            version: CURRENT_SLA_MACHINE_PRESET_VERSION,
+        }
+    };
+    vec![
+        mk("VIPER 1", [250.0, 250.0, 130.0], "sla_9120", vec![0.10]),
+        mk("VIPER 2", [250.0, 250.0, 60.0], "sla_18420", vec![0.10]),
+        mk("VIPER 3", [250.0, 250.0, 290.0], "sla_xmen", vec![0.10]),
+        mk("NEO E", [450.0, 450.0, 410.0], "sla_taurus", vec![0.05, 0.10, 0.15]),
+        mk("NEO S", [450.0, 450.0, 210.0], "sla_evolve", vec![0.05, 0.10, 0.15, 0.20]),
+        mk(
+            "RAPLASS 700",
+            [700.0, 700.0, 410.0],
+            "sla_bio_clear",
+            vec![0.05, 0.10, 0.15, 0.20],
+        ),
+        mk(
+            "Custom SLA",
+            [250.0, 250.0, 250.0],
+            "sla_9120",
+            vec![0.05, 0.10, 0.15, 0.20],
+        ),
+    ]
+}
+
+pub(crate) fn default_machine_presets_for_studio(
+    studio: nestcraft_core::studio::ProcessStudio,
+) -> Vec<MachinePresetConfig> {
+    match studio {
+        nestcraft_core::studio::ProcessStudio::Sls => default_machine_presets().to_vec(),
+        nestcraft_core::studio::ProcessStudio::Sla => default_sla_machine_presets(),
+    }
 }
 
 pub(crate) const RECENT_JOBS_FILE: &str = "recent_jobs.json";
@@ -296,11 +458,24 @@ pub(crate) fn nestcraft_data_dir() -> Option<PathBuf> {
     base.map(|b| PathBuf::from(b).join("NestCraft"))
 }
 
+#[cfg(test)]
 pub(crate) fn save_machine_presets_to_dir(
     dir: &Path,
     presets: &[MachinePresetConfig; MACHINE_SLOT_COUNT],
 ) -> Result<(), String> {
-    save_json_atomic(dir, "machines.json", presets)
+    save_json_atomic(dir, LEGACY_MACHINE_PRESETS_FILE, presets)
+}
+
+pub(crate) fn save_machine_presets_for_studio(
+    dir: &Path,
+    studio: nestcraft_core::studio::ProcessStudio,
+    presets: &[MachinePresetConfig],
+) -> Result<(), String> {
+    let filename = match studio {
+        nestcraft_core::studio::ProcessStudio::Sls => MACHINE_PRESETS_SLS_FILE,
+        nestcraft_core::studio::ProcessStudio::Sla => MACHINE_PRESETS_SLA_FILE,
+    };
+    save_json_atomic(dir, filename, presets)
 }
 
 pub(crate) fn save_quoting_config_to_dir(
@@ -317,31 +492,124 @@ pub(crate) fn load_quoting_config_from_dir(
         .map(|c| c.sanitized())
 }
 
+#[cfg(test)]
 pub(crate) fn load_machine_presets_from_dir(
     dir: &Path,
 ) -> Option<[MachinePresetConfig; MACHINE_SLOT_COUNT]> {
-    let mut presets =
-        load_json_from_dir::<[MachinePresetConfig; MACHINE_SLOT_COUNT]>(dir, "machines.json")?;
+    let mut presets = load_json_from_dir::<[MachinePresetConfig; MACHINE_SLOT_COUNT]>(
+        dir,
+        MACHINE_PRESETS_SLS_FILE,
+    )
+    .or_else(|| {
+        load_json_from_dir::<[MachinePresetConfig; MACHINE_SLOT_COUNT]>(
+            dir,
+            LEGACY_MACHINE_PRESETS_FILE,
+        )
+    })?;
     normalize_machine_presets(&mut presets);
     Some(presets)
 }
 
-pub(crate) fn no_build_zone_dir_for_slot(slot: usize) -> Option<PathBuf> {
-    let subdir = match slot {
-        0 | 1 => "p110",
-        2 => return None,
-        3 => "ht403p",
-        4 => "ss403p",
-        _ => "custom",
-    };
-    nestcraft_data_dir().map(|d| d.join("no_build_zone").join(subdir))
+pub(crate) fn load_machine_presets_for_studio(
+    dir: &Path,
+    studio: nestcraft_core::studio::ProcessStudio,
+) -> Option<Vec<MachinePresetConfig>> {
+    match studio {
+        nestcraft_core::studio::ProcessStudio::Sls => {
+            let mut presets = load_json_from_dir::<Vec<MachinePresetConfig>>(
+                dir,
+                MACHINE_PRESETS_SLS_FILE,
+            )
+            .or_else(|| {
+                load_json_from_dir::<Vec<MachinePresetConfig>>(dir, LEGACY_MACHINE_PRESETS_FILE)
+            })?;
+            let defs = default_machine_presets();
+            if presets.len() < MACHINE_SLOT_COUNT {
+                for missing in defs.into_iter().skip(presets.len()) {
+                    presets.push(missing);
+                }
+            }
+            normalize_sls_presets_slice(&mut presets);
+            Some(presets)
+        }
+        nestcraft_core::studio::ProcessStudio::Sla => {
+            let mut presets =
+                load_json_from_dir::<Vec<MachinePresetConfig>>(dir, MACHINE_PRESETS_SLA_FILE)?;
+            normalize_sla_presets_vec(&mut presets);
+            Some(presets)
+        }
+    }
 }
 
-pub(crate) fn load_no_build_zone_for_slot(slot: usize) -> Option<NoBuildZone> {
-    if !slot_supports_no_build_zone(slot) {
+pub(crate) fn load_time_store_from_dir(dir: &Path) -> nestcraft_core::time_model::TimeModelStore {
+    let mut store = nestcraft_core::time_model::TimeModelStore::default();
+    if let Some(models) = load_json_from_dir::<
+        std::collections::BTreeMap<String, nestcraft_core::time_model::AdaptiveTimeModel>,
+    >(dir, TIME_MODELS_FILE)
+    {
+        store.models = models;
+    }
+    if let Some(history) =
+        load_json_from_dir::<Vec<nestcraft_core::time_model::BuildTimeRecord>>(dir, TIME_HISTORY_FILE)
+    {
+        store.history = history;
+    }
+    store.sanitize();
+    store
+}
+
+pub(crate) fn save_time_store_to_dir(
+    dir: &Path,
+    store: &nestcraft_core::time_model::TimeModelStore,
+) -> Result<(), String> {
+    save_json_atomic(dir, TIME_MODELS_FILE, &store.models)?;
+    save_json_atomic(dir, TIME_HISTORY_FILE, &store.history)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn no_build_zone_dir_for_slot(slot: usize) -> Option<PathBuf> {
+    no_build_zone_dir_for_studio_slot(nestcraft_core::studio::ProcessStudio::Sls, slot)
+}
+
+pub(crate) fn no_build_zone_dir_for_studio_slot(
+    studio: nestcraft_core::studio::ProcessStudio,
+    slot: usize,
+) -> Option<PathBuf> {
+    match studio {
+        nestcraft_core::studio::ProcessStudio::Sls => {
+            let subdir = match slot {
+                0 | 1 => "p110",
+                2 => return None,
+                3 => "ht403p",
+                4 => "ss403p",
+                _ => "custom",
+            };
+            nestcraft_data_dir().map(|d| d.join("no_build_zone").join(subdir))
+        }
+        nestcraft_core::studio::ProcessStudio::Sla => {
+            let subdir = match slot {
+                0 => "viper_1",
+                1 => "viper_2",
+                2 => "viper_3",
+                3 => "neo_e",
+                4 => "neo_s",
+                5 => "raplass_700",
+                _ => "custom",
+            };
+            nestcraft_data_dir().map(|d| d.join("no_build_zone_sla").join(subdir))
+        }
+    }
+}
+
+pub(crate) fn load_no_build_zone_for_studio_slot(
+    studio: nestcraft_core::studio::ProcessStudio,
+    slot: usize,
+) -> Option<NoBuildZone> {
+    if !slot_supports_no_build_zone_for_studio(studio, slot) {
         return None;
     }
-    let dir = no_build_zone_dir_for_slot(slot)?;
+    let dir = no_build_zone_dir_for_studio_slot(studio, slot)?;
     load_no_build_zone_from_dir(&dir)
 }
 

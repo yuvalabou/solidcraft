@@ -270,46 +270,148 @@ impl NestCraftApp {
                                 self.start_collision_check(false);
                             }
                         });
-                        if let Some(fixed_id) = slot_fixed_material_id(self.active_machine_slot) {
-                            let cur = self.quoting_config.material_entry_by_id(fixed_id);
-                            value_row(ui, "Material", &cur.name)
+                        if let Some(fixed_id) = slot_fixed_material_id_for_studio(
+                            self.active_studio,
+                            self.active_machine_slot,
+                        ) {
+                            let cur = self
+                                .quoting_config
+                                .material_name_for_studio(self.active_studio, fixed_id);
+                            value_row(ui, "Material", &cur)
                                 .backing_on_hover_text("Fixed material for this machine");
                         } else {
-                            row(ui, "Material", |ui| {
-                                let cur = self.quoting_config.material_entry_by_id(&self.job.material_id);
+                            let mat_label = match self.active_studio {
+                                nestcraft_core::studio::ProcessStudio::Sls => "Material",
+                                nestcraft_core::studio::ProcessStudio::Sla => "Resin",
+                            };
+                            row(ui, mat_label, |ui| {
+                                let cur_name = self
+                                    .quoting_config
+                                    .material_name_for_studio(self.active_studio, &self.job.material_id);
                                 let mut picked_mat: Option<(String, String)> = None;
-                                egui::ComboBox::from_id_salt("sls_material_combo")
-                                    .selected_text(&cur.name)
+                                egui::ComboBox::from_id_salt(("studio_material_combo", self.active_studio))
+                                    .selected_text(&cur_name)
                                     .width(150.0)
-                                    .show_ui(ui, |ui| {
-                                        for mat in self.quoting_config.materials.iter().filter(|m| m.enabled) {
-                                            if ui
-                                                .selectable_label(self.job.material_id == mat.id, &mat.name)
-                                                .clicked()
-                                            {
-                                                picked_mat = Some((mat.id.clone(), mat.name.clone()));
+                                    .show_ui(ui, |ui| match self.active_studio {
+                                        nestcraft_core::studio::ProcessStudio::Sls => {
+                                            for mat in self.quoting_config.materials.iter().filter(|m| m.enabled) {
+                                                if ui
+                                                    .selectable_label(self.job.material_id == mat.id, &mat.name)
+                                                    .clicked()
+                                                {
+                                                    picked_mat = Some((mat.id.clone(), mat.name.clone()));
+                                                }
+                                            }
+                                        }
+                                        nestcraft_core::studio::ProcessStudio::Sla => {
+                                            for mat in self.quoting_config.sla_materials.iter().filter(|m| m.enabled) {
+                                                let lbl = format!("{} ({:.2} g/cm³)", mat.name, mat.density_g_cm3);
+                                                if ui
+                                                    .selectable_label(self.job.material_id == mat.id, lbl)
+                                                    .clicked()
+                                                {
+                                                    picked_mat = Some((mat.id.clone(), mat.name.clone()));
+                                                }
                                             }
                                         }
                                     });
                                 if let Some((mat_id, mat_name)) = picked_mat {
                                     self.job.material_id = mat_id.clone();
-                                    let slot = self.active_machine_slot.min(MACHINE_SLOT_COUNT - 1);
-                                    self.machine_presets[slot].material_id = mat_id;
+                                    let slot = self
+                                        .active_machine_slot
+                                        .min(self.machine_presets.len().saturating_sub(1));
+                                    if let Some(p) = self.machine_presets.get_mut(slot) {
+                                        p.material_id = mat_id;
+                                    }
                                     if let Some(dir) = nestcraft_data_dir() {
-                                        let _ = save_machine_presets_to_dir(&dir, &self.machine_presets);
+                                        let _ = save_machine_presets_for_studio(
+                                            &dir,
+                                            self.active_studio,
+                                            &self.machine_presets,
+                                        );
                                     }
                                     if self.report_dialog_open {
                                         self.regenerate_report_preview();
                                     }
-                                    self.status = format!("Material: {mat_name}");
+                                    self.status = format!("{mat_label}: {mat_name}");
                                 }
                             });
                         }
+
+                        // Per-machine Layer Height selector (fixed on VIPER 1–3, selectable on NEO E/S & RAPLASS 700).
+                        if self.active_studio == nestcraft_core::studio::ProcessStudio::Sla {
+                            let cur_lh = self.active_layer_height_mm();
+                            let supported: Vec<f32> = self
+                                .active_preset()
+                                .map(|p| p.supported_layer_heights_mm.clone())
+                                .unwrap_or_else(|| vec![0.10]);
+                            if supported.len() <= 1 {
+                                value_row(ui, "Layer Height", &format!("{cur_lh:.2} mm"))
+                                    .backing_on_hover_text("Fixed layer height for this SLA machine");
+                            } else {
+                                row(ui, "Layer Height", |ui| {
+                                    let mut picked_lh: Option<f32> = None;
+                                    egui::ComboBox::from_id_salt(("sla_layer_combo", self.active_machine_slot))
+                                        .selected_text(format!("{cur_lh:.2} mm"))
+                                        .width(100.0)
+                                        .show_ui(ui, |ui| {
+                                            for &h in &supported {
+                                                let sel = (cur_lh - h).abs() < 1e-4;
+                                                if ui
+                                                    .selectable_label(sel, format!("{h:.2} mm"))
+                                                    .clicked()
+                                                {
+                                                    picked_lh = Some(h);
+                                                }
+                                            }
+                                        });
+                                    if let Some(new_lh) = picked_lh {
+                                        let slot = self
+                                            .active_machine_slot
+                                            .min(self.machine_presets.len().saturating_sub(1));
+                                        if let Some(p) = self.machine_presets.get_mut(slot) {
+                                            p.layer_height_mm = Some(new_lh);
+                                        }
+                                        if let Some(dir) = nestcraft_data_dir() {
+                                            let _ = save_machine_presets_for_studio(
+                                                &dir,
+                                                self.active_studio,
+                                                &self.machine_presets,
+                                            );
+                                        }
+                                        self.status = format!("Layer height: {new_lh:.2} mm");
+                                    }
+                                });
+                            }
+                        }
+
+                        // Learned RL build-time readout + quick Log Actual button.
+                        let time_est = self.estimate_current_build_time();
+                        let time_str = if time_est.hours <= 0.0 {
+                            "—".to_owned()
+                        } else {
+                            let m = (time_est.hours * 60.0).round() as u32;
+                            format!("~{}h {:02}m [{}]", m / 60, m % 60, time_est.confidence.badge())
+                        };
+                        row(ui, "Est. Time", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&time_str).small().color(t.text));
+                                if button(ui, "Log...", Button::Small)
+                                    .backing_on_hover_text("Log actual completed print duration to train the RL estimator")
+                                    .clicked()
+                                {
+                                    self.open_log_time_dialog();
+                                }
+                            });
+                        });
                     });
 
                     ui.add_space(t.space_12);
                     section(ui, "nbz_sec", "No-Build Zone", false, |ui| {
-                        if !slot_supports_no_build_zone(self.active_machine_slot) {
+                        if !slot_supports_no_build_zone_for_studio(
+                            self.active_studio,
+                            self.active_machine_slot,
+                        ) {
                             status_line(ui, "This machine (P100) has no No-Build Zone.", StatusTone::Dim);
                             return;
                         }
@@ -919,6 +1021,208 @@ impl NestCraftApp {
             if self.stair.selected_only {
                 self.refresh_stair_highlight();
             }
+        }
+    }
+
+    pub(crate) fn draw_sla_analysis_panel(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        if self.active_studio != nestcraft_core::studio::ProcessStudio::Sla || !self.sla_analysis.open {
+            return;
+        }
+        let mut close_now = false;
+        let mut config_changed = false;
+        let mut overlay_changed = false;
+        let mut re_run_now = false;
+        let mut select_part: Option<nestcraft_core::model::InstanceId> = None;
+
+        show_edge_panel(
+            ui,
+            Surface::Panel,
+            "sla_analysis_panel",
+            Edge::Right,
+            t.panel,
+            |p, f| (p.default_size(305.0).size_range(260.0..=440.0).resizable(true), f),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("SLA Printability Analysis").strong().color(t.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if button(ui, "×", Button::Small).clicked() {
+                            close_now = true;
+                        }
+                        if button(ui, "Refresh", Button::Small)
+                            .backing_on_hover_text("Re-run SLA cavity, overhang, and shadow analysis")
+                            .clicked()
+                        {
+                            re_run_now = true;
+                        }
+                    });
+                });
+                ui.separator();
+
+                row(ui, "Overhang Angle", |ui| {
+                    config_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.sla_analysis.config.overhang_angle_deg, 15.0..=80.0)
+                                .step_by(1.0)
+                                .suffix("°"),
+                        )
+                        .backing_on_hover_text("Downward faces shallower than this angle from horizontal (default 60°)")
+                        .changed();
+                });
+                row(ui, "Min Cavity Vol", |ui| {
+                    config_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.sla_analysis.config.min_cavity_volume_mm3)
+                                .range(0.5..=10_000.0)
+                                .speed(1.0)
+                                .suffix(" mm³"),
+                        )
+                        .changed();
+                });
+                row(ui, "Shadow Grid", |ui| {
+                    config_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.sla_analysis.config.shadow_grid_pitch_mm)
+                                .range(0.5..=5.0)
+                                .speed(0.25)
+                                .suffix(" mm"),
+                        )
+                        .changed();
+                });
+                row(ui, "Support Fill", |ui| {
+                    let mut pct = self.sla_analysis.config.support_fill_fraction * 100.0;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut pct)
+                                .range(2.0..=80.0)
+                                .speed(1.0)
+                                .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        self.sla_analysis.config.support_fill_fraction = pct / 100.0;
+                        config_changed = true;
+                    }
+                });
+
+                ui.separator();
+                if checkbox_row(
+                    ui,
+                    "sla_ov_cavities",
+                    "Highlight Sealed Cavities (Cyan)",
+                    self.sla_analysis.show_cavities,
+                ) {
+                    self.sla_analysis.show_cavities = !self.sla_analysis.show_cavities;
+                    overlay_changed = true;
+                }
+                if checkbox_row(
+                    ui,
+                    "sla_ov_overhangs",
+                    "Highlight Overhangs (Amber / Crimson)",
+                    self.sla_analysis.show_overhangs,
+                ) {
+                    self.sla_analysis.show_overhangs = !self.sla_analysis.show_overhangs;
+                    overlay_changed = true;
+                }
+                if checkbox_row(
+                    ui,
+                    "sla_ov_shadow",
+                    "Show Support Shadow Footprint",
+                    self.sla_analysis.show_shadow,
+                ) {
+                    self.sla_analysis.show_shadow = !self.sla_analysis.show_shadow;
+                    overlay_changed = true;
+                }
+
+                ui.separator();
+                if let Some(rep) = &self.sla_analysis.report {
+                    let s = rep.summary;
+                    value_row(
+                        ui,
+                        "Sealed Cavities",
+                        &format!("{} ({:.2} cm³)", s.total_cavities, s.total_cavity_volume_cm3),
+                    );
+                    value_row(
+                        ui,
+                        "External Overhangs",
+                        &format!(
+                            "{} part(s) · {:.1} cm²",
+                            s.external_overhang_part_count, s.total_external_overhang_area_cm2
+                        ),
+                    );
+                    value_row(
+                        ui,
+                        "Inside Overhangs",
+                        &format!(
+                            "{} part(s) · {:.1} cm²",
+                            s.inside_overhang_part_count, s.total_inside_overhang_area_cm2
+                        ),
+                    );
+                    value_row(
+                        ui,
+                        "Support Shadow",
+                        &format!(
+                            "{:.1} cm² (~{:.1} cm³)",
+                            s.total_shadow_area_cm2, s.total_support_volume_cm3
+                        ),
+                    );
+
+                    ui.separator();
+                    if rep.parts.is_empty() {
+                        status_line(ui, "No visible parts on the build plate.", StatusTone::Dim);
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sla_parts_scroll")
+                            .show(ui, |ui| {
+                                for p in &rep.parts {
+                                    let is_sel = self.selected_set.contains(&p.instance_id);
+                                    let swatch = if p.cavity_count > 0 {
+                                        egui::Color32::from_rgb(32, 210, 245)
+                                    } else if p.inside_overhang_tris > 0 {
+                                        egui::Color32::from_rgb(232, 32, 128)
+                                    } else if p.external_overhang_tris > 0 {
+                                        egui::Color32::from_rgb(255, 160, 35)
+                                    } else {
+                                        t.text_dim
+                                    };
+                                    let resp = ui.horizontal(|ui| {
+                                        color_swatch(ui, swatch);
+                                        let detail = if !p.has_any_issue() {
+                                            format!("{} — clean", p.name)
+                                        } else {
+                                            format!(
+                                                "{} — cav:{} in:{} sh:{:.1}cm²",
+                                                p.name,
+                                                p.cavity_count,
+                                                p.inside_overhang_tris,
+                                                p.shadow.total_shadow_area_mm2 / 100.0
+                                            )
+                                        };
+                                        ui.selectable_label(is_sel, detail)
+                                    });
+                                    if resp.inner.clicked() {
+                                        select_part = Some(p.instance_id);
+                                    }
+                                }
+                            });
+                    }
+                } else {
+                    status_line(ui, "Import parts to run SLA printability analysis.", StatusTone::Dim);
+                }
+            },
+        );
+
+        if close_now {
+            self.sla_analysis.open = false;
+        } else if re_run_now {
+            self.start_sla_analysis(false);
+        } else if config_changed {
+            self.sla_analysis.config = self.sla_analysis.config.sanitized();
+            self.mark_sla_dirty();
+        } else if overlay_changed {
+            self.rebuild_analysis_overlay();
+        }
+        if let Some(iid) = select_part {
+            self.select_instance(Some(iid));
         }
     }
 }

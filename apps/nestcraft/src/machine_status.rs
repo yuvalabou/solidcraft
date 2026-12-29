@@ -4,7 +4,6 @@ use std::net::IpAddr;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use crate::app::MACHINE_SLOT_COUNT;
 
 /// Interval between automatic ping sweeps (`60` seconds).
 pub(crate) const PING_INTERVAL_S: f64 = 60.0;
@@ -135,29 +134,18 @@ pub(crate) fn tooltip_text(machine_name: &str, ip: Option<&str>, state: &PingSta
 }
 
 struct SweepResult {
-    ips: [Option<String>; MACHINE_SLOT_COUNT],
-    states: [PingState; MACHINE_SLOT_COUNT],
+    ips: Vec<Option<String>>,
+    states: Vec<PingState>,
 }
 
-/// Periodic, non-blocking ping monitor for all machine slots.
+/// Periodic, non-blocking ping monitor for all machine slots (dynamic per studio).
+#[derive(Default)]
 pub(crate) struct MachinePingMonitor {
-    states: [PingState; MACHINE_SLOT_COUNT],
-    last_ips: [Option<String>; MACHINE_SLOT_COUNT],
+    states: Vec<PingState>,
+    last_ips: Vec<Option<String>>,
     last_sweep: Option<Instant>,
     in_flight: Option<Receiver<SweepResult>>,
     initialized: bool,
-}
-
-impl Default for MachinePingMonitor {
-    fn default() -> Self {
-        Self {
-            states: std::array::from_fn(|_| PingState::Unconfigured),
-            last_ips: std::array::from_fn(|_| None),
-            last_sweep: None,
-            in_flight: None,
-            initialized: false,
-        }
-    }
 }
 
 impl MachinePingMonitor {
@@ -172,7 +160,12 @@ impl MachinePingMonitor {
     }
 
     /// Poll any completed background sweep and schedule the next periodic sweep.
-    pub(crate) fn tick(&mut self, ctx: &egui::Context, ips: &[Option<String>; MACHINE_SLOT_COUNT]) {
+    pub(crate) fn tick(&mut self, ctx: &egui::Context, ips: &[Option<String>]) {
+        if self.states.len() != ips.len() {
+            self.states.resize(ips.len(), PingState::Unconfigured);
+            self.last_ips.clear();
+            self.initialized = false;
+        }
         // 1. Collect finished background sweep if ready.
         if let Some(rx) = &self.in_flight {
             match rx.try_recv() {
@@ -200,23 +193,21 @@ impl MachinePingMonitor {
             }
         }
 
-        // 2. Detect first run or IP edits in Configure modal.
-        let ips_changed = !self.initialized || self.last_ips != *ips;
+        // 2. Detect first run, studio switch, or IP edits in Configure modal.
+        let ips_changed = !self.initialized || self.last_ips.as_slice() != ips;
         if ips_changed {
-            for ((state, last_ip), cur_ip) in self
-                .states
-                .iter_mut()
-                .zip(self.last_ips.iter())
-                .zip(ips.iter())
-            {
-                if !self.initialized || last_ip != cur_ip {
+            for (i, cur_ip) in ips.iter().enumerate() {
+                let last_ip = self.last_ips.get(i);
+                if (!self.initialized || last_ip != Some(cur_ip))
+                    && let Some(state) = self.states.get_mut(i)
+                {
                     *state = match cur_ip.as_deref().and_then(validate_ip) {
                         Some(_) => PingState::Checking,
                         None => PingState::Unconfigured,
                     };
                 }
             }
-            self.last_ips = ips.clone();
+            self.last_ips = ips.to_vec();
             self.initialized = true;
             self.last_sweep = None;
         }
@@ -242,19 +233,21 @@ impl MachinePingMonitor {
         };
 
         if due {
-            self.start_sweep(ctx.clone(), ips.clone());
+            self.start_sweep(ctx.clone(), ips.to_vec());
         }
     }
 
-    fn start_sweep(&mut self, ctx: egui::Context, ips: [Option<String>; MACHINE_SLOT_COUNT]) {
+    fn start_sweep(&mut self, ctx: egui::Context, ips: Vec<Option<String>>) {
         let (tx, rx) = mpsc::channel();
         self.in_flight = Some(rx);
         let _ = std::thread::Builder::new()
             .name("nestcraft-machine-ping".to_owned())
             .spawn(move || {
-                let parsed: [Option<IpAddr>; MACHINE_SLOT_COUNT] =
-                    std::array::from_fn(|i| ips[i].as_deref().and_then(validate_ip));
-                let states: [PingState; MACHINE_SLOT_COUNT] = std::thread::scope(|s| {
+                let parsed: Vec<Option<IpAddr>> = ips
+                    .iter()
+                    .map(|ip| ip.as_deref().and_then(validate_ip))
+                    .collect();
+                let states: Vec<PingState> = std::thread::scope(|s| {
                     let handles: Vec<_> = parsed
                         .iter()
                         .map(|&maybe_ip| {
@@ -267,14 +260,10 @@ impl MachinePingMonitor {
                             })
                         })
                         .collect();
-                    let mut out: [PingState; MACHINE_SLOT_COUNT] =
-                        std::array::from_fn(|_| PingState::Unconfigured);
-                    for (slot, handle) in handles.into_iter().enumerate() {
-                        if let Ok(state) = handle.join() {
-                            out[slot] = state;
-                        }
-                    }
-                    out
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or(PingState::Unconfigured))
+                        .collect()
                 });
                 let _ = tx.send(SweepResult { ips, states });
                 ctx.request_repaint();

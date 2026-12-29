@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::studio::ProcessStudio;
 use crate::{NestCraftError, Result};
 
 /// Clamp `v` into `[lo, hi]`, returning `default` if `v` is non-finite (`NaN` or `±inf`).
@@ -606,6 +607,30 @@ pub struct PartQuotingParams {
     /// Part is cut/split and glued back together in post-processing ("חתוך ומודבק").
     #[serde(default)]
     pub cut_and_glued: bool,
+    /// SLA: manual support removal required.
+    #[serde(default)]
+    pub support_removal: bool,
+    /// SLA: IPA wash & UV post-cure required.
+    #[serde(default)]
+    pub wash_and_cure: bool,
+    /// SLA: wet sand / polish finishing required.
+    #[serde(default)]
+    pub wet_sand_polish: bool,
+    /// SLA: clear coat finishing required.
+    #[serde(default)]
+    pub clear_coat: bool,
+    /// SLA Cleaning Sheet warning pill: handle delicately.
+    #[serde(default)]
+    pub warn_delicate: bool,
+    /// SLA Cleaning Sheet warning pill: inspect/flush drain holes.
+    #[serde(default)]
+    pub warn_drain_holes: bool,
+    /// SLA Cleaning Sheet warning pill: part contains internal supports.
+    #[serde(default)]
+    pub warn_internal_supports: bool,
+    /// SLA Cleaning Sheet warning pill: part is hollow (no extra quoting fee).
+    #[serde(default)]
+    pub warn_hollow_part: bool,
     /// Heat-set threaded inserts installed on each part.
     pub inserts: Vec<ThreadedInsertSpec>,
     /// Optional shop-floor / finishing notes printed on the cleaning sheet.
@@ -613,7 +638,7 @@ pub struct PartQuotingParams {
 }
 
 impl PartQuotingParams {
-    /// Return `true` when no finishing, hardware, or shop notes are configured.
+    /// Return `true` when no finishing, hardware, warning pills, or shop notes are configured.
     pub fn is_empty(&self) -> bool {
         !self.amt_blast
             && !self.dye_dipping
@@ -622,6 +647,14 @@ impl PartQuotingParams {
             && !self.serviceability_tag
             && !self.inspections
             && !self.cut_and_glued
+            && !self.support_removal
+            && !self.wash_and_cure
+            && !self.wet_sand_polish
+            && !self.clear_coat
+            && !self.warn_delicate
+            && !self.warn_drain_holes
+            && !self.warn_internal_supports
+            && !self.warn_hollow_part
             && self.inserts.iter().all(|ins| ins.qty_per_part == 0)
             && self.shop_notes.trim().is_empty()
     }
@@ -663,13 +696,19 @@ impl PartQuotingParams {
         }
     }
 
-    /// Human-readable summary badges for quote tables and A4 cleaning sheets.
+    /// Human-readable summary badges for quote tables and A4 cleaning sheets (SLS default).
     pub fn badges(&self) -> Vec<String> {
+        self.badges_for_studio(ProcessStudio::Sls)
+    }
+
+    /// Studio-aware summary badges for quote tables and A4 cleaning sheets.
+    pub fn badges_for_studio(&self, studio: ProcessStudio) -> Vec<String> {
+        let caps = studio.capabilities();
         let mut out = Vec::new();
-        if self.amt_blast {
+        if caps.amt_blast && self.amt_blast {
             out.push("AMT BLAST".to_owned());
         }
-        if self.dye_dipping {
+        if caps.dye_dipping && self.dye_dipping {
             let color = self.dye_color.trim();
             if color.is_empty() {
                 out.push("Dye Dip".to_owned());
@@ -677,10 +716,24 @@ impl PartQuotingParams {
                 out.push(format!("Dye: {color}"));
             }
         }
+        if caps.sla_finishing {
+            if self.support_removal {
+                out.push("Support Removal".to_owned());
+            }
+            if self.wash_and_cure {
+                out.push("Wash & Cure".to_owned());
+            }
+            if self.wet_sand_polish {
+                out.push("Wet Sand / Polish".to_owned());
+            }
+            if self.clear_coat {
+                out.push("Clear Coat".to_owned());
+            }
+        }
         if self.paint_coating {
             out.push(self.paint_label());
         }
-        if self.laser_marking {
+        if caps.laser_marking && self.laser_marking {
             out.push(self.laser_label());
         }
         if self.serviceability_tag {
@@ -698,6 +751,24 @@ impl PartQuotingParams {
                 let label = if thread.is_empty() { "Insert" } else { thread };
                 out.push(format!("{}x {label}", ins.qty_per_part));
             }
+        }
+        out
+    }
+
+    /// High-visibility SLA Cleaning Sheet warning pills configured on this part.
+    pub fn warning_pills(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.warn_delicate {
+            out.push("Delicate".to_owned());
+        }
+        if self.warn_drain_holes {
+            out.push("Drain Holes".to_owned());
+        }
+        if self.warn_internal_supports {
+            out.push("Internal Supports".to_owned());
+        }
+        if self.warn_hollow_part {
+            out.push("Hollow Part".to_owned());
         }
         out
     }
@@ -1006,6 +1077,8 @@ impl BedMetadata {
 /// Complete NestCraft build job state.
 #[derive(Debug, Clone)]
 pub struct BuildJob {
+    /// Active manufacturing process studio (`Sls` or `Sla`).
+    pub studio: ProcessStudio,
     /// Target machine build volume.
     pub machine: MachineProfile,
     /// Minimum required part-to-part clearance in millimetres.
@@ -1016,7 +1089,7 @@ pub struct BuildJob {
     pub min_z_mm: f32,
     /// Where world `(0, 0, 0)` sits on the machine bed.
     pub bed_origin: BedOrigin,
-    /// Selected SLS material identifier (see `report::SLS_MATERIALS`).
+    /// Selected material identifier (SLS powder or SLA resin).
     pub material_id: String,
     /// Per-bed / per-quote metadata (bed name, quote number, customer, notes).
     pub metadata: BedMetadata,
@@ -1040,19 +1113,25 @@ impl Default for BuildJob {
 }
 
 impl BuildJob {
-    /// Create an empty build job for `machine` with `2.5 mm` clearance and `5.0 mm` wall margin.
+    /// Create an empty SLS build job for `machine` with `2.5 mm` clearance and `5.0 mm` wall margin.
     pub fn new(machine: MachineProfile) -> Self {
-        let bed_origin = match machine {
-            MachineProfile::FarsoonHT403P => BedOrigin::Center,
+        Self::new_in_studio(ProcessStudio::Sls, machine)
+    }
+
+    /// Create an empty build job initialized with defaults for `studio` and `machine`.
+    pub fn new_in_studio(studio: ProcessStudio, machine: MachineProfile) -> Self {
+        let bed_origin = match (studio, &machine) {
+            (ProcessStudio::Sls, MachineProfile::FarsoonHT403P) => BedOrigin::Center,
             _ => BedOrigin::FrontLeft,
         };
         Self {
+            studio,
             machine,
-            clearance_mm: 2.5,
+            clearance_mm: studio.default_clearance_mm(),
             wall_margin_mm: 5.0,
             min_z_mm: 0.0,
             bed_origin,
-            material_id: "pa2200".to_owned(),
+            material_id: studio.default_material_id().to_owned(),
             metadata: BedMetadata::default(),
             parts: Vec::new(),
             instances: Vec::new(),

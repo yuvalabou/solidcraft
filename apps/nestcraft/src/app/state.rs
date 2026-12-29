@@ -235,6 +235,7 @@ pub(crate) enum CalcOutcome {
     Nest2dFailed(String),
     Thermal(nestcraft_core::thermal::ThermalMapReport),
     Slice(nestcraft_core::slice::SliceDistribution),
+    SlaAnalysis(nestcraft_core::sla_analysis::SlaAnalysisReport),
     CleaningSheetReady {
         html: String,
         save_path: Option<PathBuf>,
@@ -537,6 +538,60 @@ pub(crate) struct StairPanelState {
     pub(crate) report: Option<nestcraft_core::stair::StairReport>,
 }
 
+/// SLA printability analysis sidebar & automatic overlay state.
+pub(crate) struct SlaAnalysisPanelState {
+    pub(crate) open: bool,
+    pub(crate) config: nestcraft_core::sla_analysis::SlaAnalysisConfig,
+    pub(crate) show_cavities: bool,
+    pub(crate) show_overhangs: bool,
+    pub(crate) show_shadow: bool,
+    pub(crate) badges_dismissed: bool,
+    pub(crate) report: Option<nestcraft_core::sla_analysis::SlaAnalysisReport>,
+    pub(crate) dirty: bool,
+    pub(crate) dirty_since: Option<std::time::Instant>,
+}
+
+impl Default for SlaAnalysisPanelState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            config: nestcraft_core::sla_analysis::SlaAnalysisConfig::default(),
+            show_cavities: true,
+            show_overhangs: true,
+            show_shadow: true,
+            badges_dismissed: false,
+            report: None,
+            dirty: false,
+            dirty_since: None,
+        }
+    }
+}
+
+/// Dialog state for logging completed print durations to train the online RL time estimator.
+pub(crate) struct LogActualTimeDialogState {
+    pub(crate) open: bool,
+    pub(crate) actual_hours_int: u32,
+    pub(crate) actual_minutes_int: u32,
+    pub(crate) job_label: String,
+    pub(crate) use_rl_in_report: bool,
+    pub(crate) last_update: Option<nestcraft_core::time_model::TimeUpdateSummary>,
+    pub(crate) error_msg: Option<String>,
+}
+
+impl Default for LogActualTimeDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            actual_hours_int: 4,
+            actual_minutes_int: 0,
+            job_label: String::new(),
+            use_rl_in_report: true,
+            last_update: None,
+            error_msg: None,
+        }
+    }
+}
+
 pub(crate) struct ExportStlDialogState {
     pub(crate) open: bool,
     pub(crate) selected_only: bool,
@@ -609,5 +664,99 @@ pub(crate) struct MeshErrorInspection {
     pub(crate) transform: nestcraft_core::model::Transform3x4,
     pub(crate) errors: manifold::MeshErrors,
     pub(crate) xray_edges: bool,
+}
+
+/// Top-level ribbon tabs for NestCraft's SolidCraft-style shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum NestCraftRibbonTab {
+    #[default]
+    Edit,
+    Nest,
+    Prepare,
+    Analyze,
+    Shop,
+}
+
+impl NestCraftRibbonTab {
+    pub(crate) const SLS_TABS: &'static [Self] = &[
+        Self::Edit,
+        Self::Nest,
+        Self::Prepare,
+        Self::Analyze,
+        Self::Shop,
+    ];
+    pub(crate) const SLA_TABS: &'static [Self] = &[
+        Self::Edit,
+        Self::Nest,
+        Self::Analyze,
+        Self::Shop,
+    ];
+
+    pub(crate) fn visible_for(studio: nestcraft_core::studio::ProcessStudio) -> &'static [Self] {
+        match studio {
+            nestcraft_core::studio::ProcessStudio::Sls => Self::SLS_TABS,
+            nestcraft_core::studio::ProcessStudio::Sla => Self::SLA_TABS,
+        }
+    }
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Nest => "nest",
+            Self::Prepare => "prepare",
+            Self::Analyze => "analyze",
+            Self::Shop => "shop",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Edit => "Edit",
+            Self::Nest => "Nest",
+            Self::Prepare => "Prepare",
+            Self::Analyze => "Analyze",
+            Self::Shop => "Shop & Export",
+        }
+    }
+}
+
+/// Transient UI state for NestCraft's App Bar, Workspace Switcher, and Ribbon.
+#[derive(Default)]
+pub(crate) struct RibbonUiState {
+    pub(crate) active_tab: NestCraftRibbonTab,
+    pub(crate) folded: bool,
+    pub(crate) open_group: Option<(&'static str, egui::Rect)>,
+    pub(crate) workspace_menu: Option<egui::Rect>,
+    pub(crate) file_menu: Option<egui::Rect>,
+    pub(crate) machine_menu: Option<egui::Rect>,
+    pub(crate) help_menu: Option<egui::Rect>,
+    pub(crate) search_query: String,
+    pub(crate) search_focused: bool,
+    pub(crate) search_rect: Option<egui::Rect>,
+    pub(crate) popup_opened_pass: u64,
+    pub(crate) brand_tex: Option<egui::TextureHandle>,
+}
+
+impl RibbonUiState {
+    pub(crate) fn any_popup_open(&self) -> bool {
+        self.open_group.is_some()
+            || self.workspace_menu.is_some()
+            || self.file_menu.is_some()
+            || self.machine_menu.is_some()
+            || self.help_menu.is_some()
+    }
+
+    pub(crate) fn close_all_popups(&mut self) {
+        self.open_group = None;
+        self.workspace_menu = None;
+        self.file_menu = None;
+        self.machine_menu = None;
+        self.help_menu = None;
+    }
+
+    pub(crate) fn clear_search(&mut self) {
+        self.search_query.clear();
+        self.search_focused = false;
+    }
 }
 

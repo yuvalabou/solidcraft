@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 
 use crate::model::{BedMetadata, BuildJob, GroupId, InstanceId, PartDetailImage, PartId, Transform3x4};
 use crate::report::{escape_xml, is_bounds_inside_machine, material_by_id};
+use crate::sla_analysis::SlaAnalysisReport;
+use crate::studio::ProcessStudio;
 
 /// Which instances from the build job to include on the cleaning sheet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -110,6 +112,8 @@ pub struct CleaningSheetItem {
     pub volume_cm3: f64,
     /// Post-processing & threaded insert badges (e.g. `"AMT BLAST"`, `"Dye: Black"`, `"4x M3"`).
     pub finishing_badges: Vec<String>,
+    /// High-visibility SLA warning pills (e.g. `"Delicate"`, `"Drain Holes"`, `"Internal Supports"`, `"Hollow Part"`).
+    pub warning_pills: Vec<String>,
     /// True when this part is printed enclosed inside a Sinterbox cage.
     pub inside_sinterbox: bool,
     /// Optional shop-floor instructions for cleaning/finishing operators.
@@ -123,6 +127,7 @@ pub struct CleaningSheetItem {
 /// Complete cleaning sheet ready for thumbnail population and HTML rendering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CleaningSheet {
+    pub studio: ProcessStudio,
     pub job_title: String,
     pub metadata: BedMetadata,
     pub machine_name: String,
@@ -155,7 +160,26 @@ impl CleaningSheet {
         config: CleaningSheetConfig,
         material_name: Option<&str>,
     ) -> Self {
-        let sinterbox_groups = job.sinterbox_group_summaries();
+        Self::collect_with_sla_report(job, selected, job_title, config, material_name, None)
+    }
+
+    /// Collect and sort matching parts from `job`, optionally auto-flagging SLA warning pills
+    /// (`Hollow Part`, `Internal Supports`) from `sla_report`.
+    pub fn collect_with_sla_report(
+        job: &BuildJob,
+        selected: &HashSet<InstanceId>,
+        job_title: String,
+        config: CleaningSheetConfig,
+        material_name: Option<&str>,
+        sla_report: Option<&SlaAnalysisReport>,
+    ) -> Self {
+        let caps = job.studio.capabilities();
+        let sla_metrics = sla_report.map(SlaAnalysisReport::quote_metrics_by_part);
+        let sinterbox_groups = if caps.sinterbox {
+            job.sinterbox_group_summaries()
+        } else {
+            HashMap::new()
+        };
         let group_names: HashMap<GroupId, String> = job
             .groups
             .iter()
@@ -198,7 +222,7 @@ impl CleaningSheet {
                 // Show the enclosed parts on the cleaning sheet, not the Sinterbox cage itself.
                 continue;
             }
-            let inside_sinterbox = sinterbox_entry.is_some();
+            let inside_sinterbox = caps.sinterbox && sinterbox_entry.is_some();
 
             let eff_quoting = inst.quoting.as_ref().unwrap_or(&proto.quoting);
             let wb = inst.mesh_world_bounds(&proto.mesh);
@@ -230,6 +254,22 @@ impl CleaningSheet {
                 grouped_index.entry(key).or_default().push(items.len());
             }
 
+            let mut warning_pills = if caps.sla_warning_pills {
+                eff_quoting.warning_pills()
+            } else {
+                Vec::new()
+            };
+            if caps.sla_warning_pills
+                && let Some(m) = sla_metrics.as_ref().and_then(|map| map.get(&inst.part_id.0))
+            {
+                if m.has_inside_overhangs && !warning_pills.iter().any(|p| p == "Internal Supports") {
+                    warning_pills.push("Internal Supports".to_owned());
+                }
+                if m.has_cavities && !warning_pills.iter().any(|p| p == "Hollow Part") {
+                    warning_pills.push("Hollow Part".to_owned());
+                }
+            }
+
             items.push(CleaningSheetItem {
                 part_id: inst.part_id,
                 instance_ids: vec![inst.id],
@@ -240,7 +280,8 @@ impl CleaningSheet {
                 qty: 1,
                 size_mm,
                 volume_cm3: vol_cm3,
-                finishing_badges: eff_quoting.badges(),
+                finishing_badges: eff_quoting.badges_for_studio(job.studio),
+                warning_pills,
                 inside_sinterbox,
                 shop_notes: eff_quoting.shop_notes.trim().to_owned(),
                 detail_images: proto.detail_images.clone(),
@@ -266,6 +307,7 @@ impl CleaningSheet {
         };
 
         Self {
+            studio: job.studio,
             job_title: clean_title,
             metadata: job.metadata.clone(),
             machine_name: job.machine.name().to_owned(),
@@ -353,6 +395,11 @@ impl CleaningSheet {
                 .iter()
                 .map(|b| format!("<span class=\"pill finish-pill\">{}</span>", escape_xml(b)))
                 .collect();
+            let warn_pills_html: String = item
+                .warning_pills
+                .iter()
+                .map(|p| format!("<span class=\"pill warn-pill\">&#9888; {}</span>", escape_xml(p)))
+                .collect();
             let sinterbox_html = if item.inside_sinterbox {
                 "<span class=\"pill sinterbox-pill\" title=\"Part is printed inside a Sinterbox cage\">Printed inside Sinterbox</span>"
             } else {
@@ -423,7 +470,7 @@ impl CleaningSheet {
                  <td class=\"thumb-cell{}\">{thumb_html}</td>\
                  <td class=\"name-cell\">\
                    <div class=\"part-title\">{color_dot}{name_esc} {id_hint}</div>\
-                   <div class=\"meta-row\">{group_html}{sinterbox_html}{small_part_html}{detail_pill_html}{finish_pills_html}{vol_html}</div>\
+                   <div class=\"meta-row\">{group_html}{sinterbox_html}{small_part_html}{warn_pills_html}{detail_pill_html}{finish_pills_html}{vol_html}</div>\
                    {notes_html}\
                  </td>\
                  {dims_td}\
@@ -460,7 +507,7 @@ impl CleaningSheet {
                    <div class=\"card-thumb{}\">{thumb_html}</div>\
                    <div class=\"card-body\">\
                      <div class=\"card-name\">{color_dot}{name_esc} {id_hint}</div>\
-                     <div class=\"meta-row\">{group_html}{sinterbox_html}{small_part_html}{detail_pill_html}{finish_pills_html}</div>\
+                     <div class=\"meta-row\">{group_html}{sinterbox_html}{small_part_html}{warn_pills_html}{detail_pill_html}{finish_pills_html}</div>\
                      {card_dims}\
                      {card_vol}\
                      {notes_html}\
@@ -527,6 +574,10 @@ impl CleaningSheet {
             )
         };
 
+        let sheet_heading = match self.studio {
+            ProcessStudio::Sls => "Cleaning Sheet",
+            ProcessStudio::Sla => "SLA Wash &amp; Cleaning Sheet",
+        };
         let empty_notice = if self.items.is_empty() {
             "<p class=\"empty-msg\">No parts available for the cleaning sheet.</p>"
         } else {
@@ -539,7 +590,7 @@ impl CleaningSheet {
 <head>\n\
 <meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-<title>Cleaning Sheet &mdash; {title}</title>\n\
+<title>{sheet_heading} &mdash; {title}</title>\n\
 <style id=\"page-orient-style\">{page_css}</style>\n\
 <style>\n\
   :root {{\n\
@@ -797,6 +848,12 @@ impl CleaningSheet {
     color: #92400e;\n\
     font-weight: 700;\n\
   }}\n\
+  .warn-pill {{\n\
+    border-color: #b91c1c;\n\
+    background: #fee2e2;\n\
+    color: #991b1b;\n\
+    font-weight: 700;\n\
+  }}\n\
   .shop-note {{\n\
     margin-top: 3px;\n\
     font-size: 8pt;\n\
@@ -932,7 +989,7 @@ impl CleaningSheet {
   <main class=\"sheet\">\n\
     <header class=\"sheet-header\">\n\
       <div>\n\
-        <h1 class=\"sheet-title\">Cleaning Sheet &mdash; {title}</h1>\n\
+        <h1 class=\"sheet-title\">{sheet_heading} &mdash; {title}</h1>\n\
         <div class=\"sheet-meta\">{count_summary}</div>\n\
       </div>\n\
       <div class=\"sheet-signoff\">\n\
@@ -1025,6 +1082,7 @@ impl CleaningSheet {
 </script>\n\
 </body>\n\
 </html>\n",
+            sheet_heading = sheet_heading,
             title = escape_xml(&self.job_title),
             page_css = page_css,
             initial_layout = initial_layout,

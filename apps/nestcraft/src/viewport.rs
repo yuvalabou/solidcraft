@@ -3591,7 +3591,81 @@ pub fn pick_firewall_candidate(
     best.map(|(_, id)| id)
 }
 
-/// Build a combined depth-tested highlight [`GpuScene`] for active stair, collision, interlock, split, and firewall overlays.
+/// Borrowed overlay state for rendering SLA printability overlays (sealed cavities,
+/// external & inside overhangs, and build-plate support shadow footprint).
+pub struct SlaOverlayOptions<'a> {
+    pub report: &'a nestcraft_core::sla_analysis::SlaAnalysisReport,
+    pub show_cavities: bool,
+    pub show_overhangs: bool,
+    pub show_shadow: bool,
+}
+
+/// Append translucent SLA printability overlays (cavities, overhangs, shadow quads) into `scene`.
+pub fn append_sla_overlay(scene: &mut GpuScene, ov: &SlaOverlayOptions<'_>) {
+    if ov.show_cavities && !ov.report.cavities.is_empty() {
+        let cav_col = scene.color([32, 210, 245, 165]);
+        let box_col = scene.color([0, 225, 255, 235]);
+        for cav in &ov.report.cavities {
+            draw_box_wireframe(scene, cav.bounds[0], cav.bounds[1], box_col, 1.8);
+            for &[a, b, c] in &cav.triangles {
+                let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let nx = ab[1] * ac[2] - ab[2] * ac[1];
+                let ny = ab[2] * ac[0] - ab[0] * ac[2];
+                let nz = ab[0] * ac[1] - ab[1] * ac[0];
+                let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                let n = [nx / len, ny / len, nz / len];
+                scene.tri(a, n, cav_col);
+                scene.tri(b, n, cav_col);
+                scene.tri(c, n, cav_col);
+            }
+        }
+    }
+
+    if ov.show_overhangs && !ov.report.overhang_faces.is_empty() {
+        let ext_mild = scene.color([255, 185, 45, 230]);
+        let ext_sev = scene.color([255, 105, 20, 240]);
+        let inside_col = scene.color([232, 32, 128, 245]);
+        for face in &ov.report.overhang_faces {
+            let (col, lift) = match face.kind {
+                nestcraft_core::sla_analysis::OverhangKind::External => {
+                    if face.severity > 0.5 {
+                        (ext_sev, 0.025_f32)
+                    } else {
+                        (ext_mild, 0.020_f32)
+                    }
+                }
+                nestcraft_core::sla_analysis::OverhangKind::Inside => (inside_col, 0.030_f32),
+            };
+            let n = face.normal;
+            for v in face.verts {
+                let p = [v[0] + n[0] * lift, v[1] + n[1] * lift, v[2] + n[2] * lift];
+                scene.tri(p, n, col);
+            }
+        }
+    }
+
+    if ov.show_shadow && !ov.report.shadow_quads.is_empty() {
+        let ext_shadow = scene.color([58, 148, 255, 115]);
+        let int_shadow = scene.color([224, 52, 138, 135]);
+        let up = [0.0, 0.0, 1.0];
+        for q in &ov.report.shadow_quads {
+            let col = if q.is_internal { int_shadow } else { ext_shadow };
+            let v0 = [q.min_x, q.min_y, q.z_mm];
+            let v1 = [q.max_x, q.min_y, q.z_mm];
+            let v2 = [q.max_x, q.max_y, q.z_mm];
+            let v3 = [q.min_x, q.max_y, q.z_mm];
+            scene.tri(v0, up, col);
+            scene.tri(v1, up, col);
+            scene.tri(v2, up, col);
+            scene.tri(v0, up, col);
+            scene.tri(v2, up, col);
+            scene.tri(v3, up, col);
+        }
+    }
+}
+
+/// Build a combined depth-tested highlight [`GpuScene`] for active stair, collision, interlock, split, firewall, and SLA overlays.
 pub fn build_analysis_highlight_scene(
     job: &BuildJob,
     collision_rep: Option<&nestcraft_core::collision::CollisionReport>,
@@ -3599,8 +3673,12 @@ pub fn build_analysis_highlight_scene(
     stair_rep: Option<&nestcraft_core::stair::StairReport>,
     split_preview: Option<&SplitOverlayPreview>,
     firewall_preview: Option<FirewallOverlay<'_>>,
+    sla_overlay: Option<SlaOverlayOptions<'_>>,
 ) -> GpuScene {
     let mut scene = GpuScene::with_palette(Palette::default());
+    if let Some(ov) = sla_overlay {
+        append_sla_overlay(&mut scene, &ov);
+    }
     if let Some(rep) = stair_rep {
         append_stair_highlight(&mut scene, rep);
     }

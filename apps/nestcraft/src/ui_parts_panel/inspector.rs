@@ -394,29 +394,79 @@ impl NestCraftApp {
                                 .unwrap_or(&proto.quoting);
                             let mut q = eff_q.clone();
 
-                            if checkbox_row(ui, "part_amt_blast", "AMT BLAST Vapor Smooth", q.amt_blast) {
+                            let caps = self.caps();
+                            if caps.amt_blast
+                                && checkbox_row(ui, "part_amt_blast", "AMT BLAST Vapor Smooth", q.amt_blast)
+                            {
                                 edits.push(PostProcessEdit::SetAmtBlast(!q.amt_blast));
                             }
-                            if checkbox_row(ui, "part_dye_dip", "Dye Dipping", q.dye_dipping) {
-                                edits.push(PostProcessEdit::SetDyeDipping(!q.dye_dipping));
-                            }
-                            if q.dye_dipping {
-                                row(ui, "Dye Color", |ui| {
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut q.dye_color)
-                                                    .hint_text("e.g. Black, RAL 5015")
-                                                    .desired_width(116.0),
-                                            )
-                                            .changed()
-                                        {
-                                            edits.push(PostProcessEdit::SetDyeColor(q.dye_color.clone()));
-                                        }
-                                        if let Some(rgb) = resolve_color_preview(&q.dye_color) {
-                                            draw_inline_color_swatch(ui, rgb, t);
-                                        }
+                            if caps.dye_dipping {
+                                if checkbox_row(ui, "part_dye_dip", "Dye Dipping", q.dye_dipping) {
+                                    edits.push(PostProcessEdit::SetDyeDipping(!q.dye_dipping));
+                                }
+                                if q.dye_dipping {
+                                    row(ui, "Dye Color", |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut q.dye_color)
+                                                        .hint_text("e.g. Black, RAL 5015")
+                                                        .desired_width(116.0),
+                                                )
+                                                .changed()
+                                            {
+                                                edits.push(PostProcessEdit::SetDyeColor(q.dye_color.clone()));
+                                            }
+                                            if let Some(rgb) = resolve_color_preview(&q.dye_color) {
+                                                draw_inline_color_swatch(ui, rgb, t);
+                                            }
+                                        });
                                     });
+                                }
+                            }
+                            if caps.sla_finishing {
+                                if checkbox_row(ui, "part_sla_support_rem", "Support Removal", q.support_removal) {
+                                    edits.push(PostProcessEdit::SetSupportRemoval(!q.support_removal));
+                                }
+                                if checkbox_row(ui, "part_sla_wash_cure", "IPA Wash & UV Cure", q.wash_and_cure) {
+                                    edits.push(PostProcessEdit::SetWashAndCure(!q.wash_and_cure));
+                                }
+                                if checkbox_row(ui, "part_sla_wet_sand", "Wet Sand / Polish", q.wet_sand_polish) {
+                                    edits.push(PostProcessEdit::SetWetSandPolish(!q.wet_sand_polish));
+                                }
+                                if checkbox_row(ui, "part_sla_clear_coat", "Clear Coat", q.clear_coat) {
+                                    edits.push(PostProcessEdit::SetClearCoat(!q.clear_coat));
+                                }
+                            }
+                            if caps.sla_warning_pills {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("Cleaning Sheet Warning Pills")
+                                        .small()
+                                        .strong()
+                                        .color(t.warning),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut d = q.warn_delicate;
+                                    if ui.checkbox(&mut d, "Delicate").changed() {
+                                        edits.push(PostProcessEdit::SetWarnDelicate(d));
+                                    }
+                                    let mut dh = q.warn_drain_holes;
+                                    if ui.checkbox(&mut dh, "Drain Holes").changed() {
+                                        edits.push(PostProcessEdit::SetWarnDrainHoles(dh));
+                                    }
+                                    let mut isup = q.warn_internal_supports;
+                                    if ui.checkbox(&mut isup, "Internal Supports").changed() {
+                                        edits.push(PostProcessEdit::SetWarnInternalSupports(isup));
+                                    }
+                                    let mut hp = q.warn_hollow_part;
+                                    if ui
+                                        .checkbox(&mut hp, "Hollow Part")
+                                        .on_hover_text("Warning pill only (no extra quoting fee)")
+                                        .changed()
+                                    {
+                                        edits.push(PostProcessEdit::SetWarnHollowPart(hp));
+                                    }
                                 });
                             }
 
@@ -828,6 +878,14 @@ impl NestCraftApp {
                 PostProcessEdit::SetInspections(v) => q.inspections = *v,
                 PostProcessEdit::SetInspectionDims(n) => q.inspection_dims = (*n).clamp(1, 1000),
                 PostProcessEdit::SetCutAndGlued(v) => q.cut_and_glued = *v,
+                PostProcessEdit::SetSupportRemoval(v) => q.support_removal = *v,
+                PostProcessEdit::SetWashAndCure(v) => q.wash_and_cure = *v,
+                PostProcessEdit::SetWetSandPolish(v) => q.wet_sand_polish = *v,
+                PostProcessEdit::SetClearCoat(v) => q.clear_coat = *v,
+                PostProcessEdit::SetWarnDelicate(v) => q.warn_delicate = *v,
+                PostProcessEdit::SetWarnDrainHoles(v) => q.warn_drain_holes = *v,
+                PostProcessEdit::SetWarnInternalSupports(v) => q.warn_internal_supports = *v,
+                PostProcessEdit::SetWarnHollowPart(v) => q.warn_hollow_part = *v,
                 PostProcessEdit::AddInsert(spec) => q.inserts.push(spec.clone()),
                 PostProcessEdit::UpdateInsert { index, spec } => {
                     if let Some(existing) = q.inserts.get_mut(*index) {
@@ -866,6 +924,14 @@ pub(crate) enum PostProcessEdit {
     SetInspections(bool),
     SetInspectionDims(u32),
     SetCutAndGlued(bool),
+    SetSupportRemoval(bool),
+    SetWashAndCure(bool),
+    SetWetSandPolish(bool),
+    SetClearCoat(bool),
+    SetWarnDelicate(bool),
+    SetWarnDrainHoles(bool),
+    SetWarnInternalSupports(bool),
+    SetWarnHollowPart(bool),
     AddInsert(ThreadedInsertSpec),
     UpdateInsert {
         index: usize,

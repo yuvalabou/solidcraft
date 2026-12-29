@@ -383,6 +383,7 @@ fn compute_tree_fingerprint(
 pub(super) struct TreeRenderCtx<'a> {
     pub ctx: &'a egui::Context,
     pub t: &'a Tokens,
+    pub studio: nestcraft_core::studio::ProcessStudio,
     pub selected_set: &'a HashSet<InstanceId>,
     pub part_thumbs: &'a HashMap<PartId, egui::TextureHandle>,
     pub detail_thumbs: &'a HashMap<(PartId, u32), egui::TextureHandle>,
@@ -469,9 +470,10 @@ pub(super) fn draw_parts_tree(
                                     actions.push(TreeAction::SelectGroup(*group_id));
                                     ui.close();
                                 }
-                                if ui
-                                    .add_enabled(*count > 0, egui::Button::new("Create Sinterbox for Group..."))
-                                    .clicked()
+                                if rc.studio.capabilities().sinterbox
+                                    && ui
+                                        .add_enabled(*count > 0, egui::Button::new("Create Sinterbox for Group..."))
+                                        .clicked()
                                 {
                                     actions.push(TreeAction::OpenSinterboxGroup(*group_id));
                                     ui.close();
@@ -845,6 +847,7 @@ fn draw_instance_context_menu(
     actions: &mut Vec<TreeAction>,
 ) {
     let info = InstanceContextMenuInfo {
+        studio: rc.studio,
         id: inst.id,
         part_id: inst.part_id,
         hidden: inst.hidden,

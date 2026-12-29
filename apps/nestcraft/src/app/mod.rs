@@ -3,10 +3,12 @@
 mod editing;
 mod state;
 mod storage;
+mod studio_session;
 mod tasks;
 
 pub(crate) use state::*;
 pub(crate) use storage::*;
+pub(crate) use studio_session::*;
 pub(crate) use tasks::load_external_mesh_items;
 
 use std::collections::{HashMap, HashSet};
@@ -33,6 +35,8 @@ use solidcraft_viewport_gpu::view::{GpuScene, MovingLayer, SceneSlot, SharedTris
 use crate::viewport;
 
 pub(crate) struct NestCraftApp {
+    pub(crate) active_studio: nestcraft_core::studio::ProcessStudio,
+    pub(crate) inactive_studio: StudioWorkspaceSnapshot,
     pub(crate) job: BuildJob,
     pub(crate) selected: Option<InstanceId>,
     pub(crate) selected_set: HashSet<InstanceId>,
@@ -119,6 +123,9 @@ pub(crate) struct NestCraftApp {
     pub(crate) interlock_report: Option<nestcraft_core::interlock::InterlockReport>,
     pub(crate) interlock_dirty: bool,
     pub(crate) stair: StairPanelState,
+    pub(crate) sla_analysis: SlaAnalysisPanelState,
+    pub(crate) time_store: nestcraft_core::time_model::TimeModelStore,
+    pub(crate) log_time_dlg: LogActualTimeDialogState,
     pub(crate) drag_state: Option<DragState>,
     pub(crate) rotate_gizmo_open: bool,
     pub(crate) rotate_drag: Option<RotateDragState>,
@@ -151,7 +158,7 @@ pub(crate) struct NestCraftApp {
     pub(crate) expanded_parts: HashSet<PartId>,
     pub(crate) scroll_tree_to_selection: Option<InstanceId>,
     pub(crate) active_machine_slot: usize,
-    pub(crate) machine_presets: [MachinePresetConfig; MACHINE_SLOT_COUNT],
+    pub(crate) machine_presets: Vec<MachinePresetConfig>,
     pub(crate) machine_ping: crate::machine_status::MachinePingMonitor,
     pub(crate) custom_machine: CustomMachineDialogState,
     pub(crate) orthographic_view: bool,
@@ -159,27 +166,42 @@ pub(crate) struct NestCraftApp {
     pub(crate) viewport_rect: Option<egui::Rect>,
     pub(crate) view_bar_rect: Option<egui::Rect>,
     pub(crate) repair_badge_rect: Option<egui::Rect>,
+    pub(crate) sla_badge_rect: Option<egui::Rect>,
     pub(crate) error_inspect: Option<MeshErrorInspection>,
     pub(crate) studio_prev_camera: Option<Camera>,
     pub(crate) studio_hud_rect: Option<egui::Rect>,
     pub(crate) workflow: Option<crate::workflow::WorkflowRunner>,
+    pub(crate) ribbon: RibbonUiState,
+    pub(crate) edit_revision: u64,
+    pub(crate) saved_revision: u64,
 }
 
 impl NestCraftApp {
     pub(crate) fn new_with_capturer(
         capturer: Option<Arc<solidcraft_viewport_gpu::capture::Capturer>>,
     ) -> Self {
-        let machine_presets = nestcraft_data_dir()
-            .and_then(|d| load_machine_presets_from_dir(&d))
-            .unwrap_or_else(default_machine_presets);
+        let active_studio = nestcraft_core::studio::ProcessStudio::Sls;
+        let data_dir = nestcraft_data_dir();
+        let machine_presets = data_dir
+            .as_deref()
+            .and_then(|d| load_machine_presets_for_studio(d, active_studio))
+            .unwrap_or_else(|| default_machine_presets_for_studio(active_studio));
         let p0 = &machine_presets[0];
-        let mut job = BuildJob::new(MachineProfile::custom(&p0.name, p0.size_mm));
+        let mut job = BuildJob::new_in_studio(active_studio, MachineProfile::custom(&p0.name, p0.size_mm));
         job.wall_margin_mm = p0.wall_margin_mm;
         job.min_z_mm = p0.min_z_mm;
         job.clearance_mm = p0.clearance_mm;
         job.bed_origin = p0.bed_origin;
         job.material_id = p0.material_id.clone();
-        job.no_build_zone = load_no_build_zone_for_slot(0);
+        job.no_build_zone = load_no_build_zone_for_studio_slot(active_studio, 0);
+        let inactive_studio = StudioWorkspaceSnapshot::new_empty(
+            nestcraft_core::studio::ProcessStudio::Sla,
+            data_dir.as_deref(),
+        );
+        let time_store = data_dir
+            .as_deref()
+            .map(load_time_store_from_dir)
+            .unwrap_or_default();
         let nest3d_config = nestcraft_core::nest3d::Nest3dConfig::from_job(&job);
         let mut camera = viewport::default_camera_with_origin(&job.machine, job.bed_origin);
         camera.distance *= (camera.fov * 0.5).tan() / 0.4;
@@ -214,6 +236,8 @@ impl NestCraftApp {
         let updater = crate::update::Updater::with_data_dir(nestcraft_data_dir());
         let scene_cache = viewport::SceneCache::default();
         Self {
+            active_studio,
+            inactive_studio,
             job,
             selected: None,
             selected_set: HashSet::new(),
@@ -303,6 +327,9 @@ impl NestCraftApp {
             interlock_dirty: false,
             thermal_dirty: false,
             stair: StairPanelState::default(),
+            sla_analysis: SlaAnalysisPanelState::default(),
+            time_store,
+            log_time_dlg: LogActualTimeDialogState::default(),
             drag_state: None,
             rotate_gizmo_open: false,
             rotate_drag: None,
@@ -343,10 +370,14 @@ impl NestCraftApp {
             viewport_rect: None,
             view_bar_rect: None,
             repair_badge_rect: None,
+            sla_badge_rect: None,
             error_inspect: None,
             studio_prev_camera: None,
             studio_hud_rect: None,
             workflow: None,
+            ribbon: RibbonUiState::default(),
+            edit_revision: 0,
+            saved_revision: 0,
         }
     }
 
@@ -397,10 +428,101 @@ impl NestCraftApp {
             .collect()
     }
 
+    pub(crate) fn caps(&self) -> nestcraft_core::studio::StudioCapabilities {
+        self.active_studio.capabilities()
+    }
+
+    pub(crate) fn is_bed_dirty(&self) -> bool {
+        self.edit_revision != self.saved_revision && !self.job.instances.is_empty()
+    }
+
+    pub(crate) fn custom_machine_slot(&self) -> usize {
+        self.machine_presets.len().saturating_sub(1)
+    }
+
+    pub(crate) fn active_preset(&self) -> Option<&MachinePresetConfig> {
+        let idx = self
+            .active_machine_slot
+            .min(self.machine_presets.len().saturating_sub(1));
+        self.machine_presets.get(idx)
+    }
+
+    pub(crate) fn active_layer_height_mm(&self) -> f32 {
+        self.active_preset()
+            .map(|p| p.effective_layer_height_mm(self.active_studio))
+            .unwrap_or_else(|| self.active_studio.default_layer_mm())
+    }
+
+    pub(crate) fn current_time_model_key(&self) -> nestcraft_core::time_model::TimeModelKey {
+        nestcraft_core::time_model::TimeModelKey::new(
+            self.active_studio,
+            self.job.machine.name(),
+            &self.job.material_id,
+        )
+    }
+
+    pub(crate) fn extract_current_time_features(
+        &self,
+    ) -> nestcraft_core::time_model::BuildTimeFeatures {
+        let key = self.current_time_model_key();
+        let priors = self.time_store.priors_for(&key);
+        let layer_mm = self.active_layer_height_mm();
+        nestcraft_core::time_model::BuildTimeFeatures::extract(
+            &self.job,
+            layer_mm,
+            priors,
+            self.slice_dist.cache.as_ref(),
+            if self.active_studio == nestcraft_core::studio::ProcessStudio::Sla {
+                self.sla_analysis.report.as_ref()
+            } else {
+                None
+            },
+        )
+    }
+
+    pub(crate) fn estimate_current_build_time(
+        &self,
+    ) -> nestcraft_core::time_model::TimeEstimate {
+        let key = self.current_time_model_key();
+        let feats = self.extract_current_time_features();
+        self.time_store.predict(&key, &feats)
+    }
+
+    pub(crate) fn persist_time_store(&mut self) {
+        if let Some(dir) = nestcraft_data_dir()
+            && let Err(e) = save_time_store_to_dir(&dir, &self.time_store)
+        {
+            self.status = format!("Warning: failed to save time model store: {e}");
+        }
+    }
+
+    pub(crate) fn open_log_time_dialog(&mut self) {
+        let est = self.estimate_current_build_time();
+        let total_mins = (est.hours * 60.0).round().max(1.0) as u32;
+        self.log_time_dlg.actual_hours_int = total_mins / 60;
+        self.log_time_dlg.actual_minutes_int = total_mins % 60;
+        if self.log_time_dlg.job_label.trim().is_empty() {
+            self.log_time_dlg.job_label = self.cleaning_sheet_job_title();
+        }
+        self.log_time_dlg.error_msg = None;
+        self.log_time_dlg.open = true;
+    }
+
+    pub(crate) fn mark_sla_dirty(&mut self) {
+        if self.active_studio == nestcraft_core::studio::ProcessStudio::Sla {
+            self.sla_analysis.dirty = true;
+            self.sla_analysis.dirty_since = Some(std::time::Instant::now());
+            self.sla_analysis.badges_dismissed = false;
+        }
+    }
+
     pub(crate) fn apply_machine_slot(&mut self, slot: usize) {
-        let idx = slot.min(MACHINE_SLOT_COUNT - 1);
+        if self.machine_presets.is_empty() {
+            return;
+        }
+        let idx = slot.min(self.machine_presets.len() - 1);
         self.active_machine_slot = idx;
-        let material_id = slot_fixed_material_id(idx)
+        let material_id = slot_fixed_material_id_for_studio(self.active_studio, idx)
             .map(str::to_owned)
             .unwrap_or_else(|| self.machine_presets[idx].material_id.clone());
         self.machine_presets[idx].material_id = material_id.clone();
@@ -412,8 +534,9 @@ impl NestCraftApp {
         self.job.bed_origin = p.bed_origin;
         self.job.material_id = material_id;
         self.sync_z_warning_cache();
-        self.quoting_config.apply_machine_defaults(&self.job.machine);
-        self.job.no_build_zone = load_no_build_zone_for_slot(idx);
+        self.quoting_config
+            .apply_machine_defaults_for_studio(self.active_studio, &self.job.machine);
+        self.job.no_build_zone = load_no_build_zone_for_studio_slot(self.active_studio, idx);
         self.camera = self.default_camera_for_job();
         self.mark_dirty();
         if self.report_dialog_open {
@@ -426,8 +549,12 @@ impl NestCraftApp {
     /// slot when no predefined slot matches) and update quoting machine defaults
     /// without overwriting the loaded job's saved chamber settings or NBZ.
     pub(crate) fn sync_active_machine_slot_from_job(&mut self) {
+        if self.machine_presets.is_empty() {
+            return;
+        }
+        let custom_slot = self.custom_machine_slot();
         let name = self.job.machine.name().trim();
-        let matched = self.machine_presets[..CUSTOM_MACHINE_SLOT]
+        let matched = self.machine_presets[..custom_slot]
             .iter()
             .position(|p| p.name.trim().eq_ignore_ascii_case(name))
             .or_else(|| {
@@ -435,7 +562,7 @@ impl NestCraftApp {
                 if lower.is_empty() {
                     return None;
                 }
-                self.machine_presets[..CUSTOM_MACHINE_SLOT]
+                self.machine_presets[..custom_slot]
                     .iter()
                     .position(|p| {
                         let pn = p.name.trim().to_ascii_lowercase();
@@ -446,8 +573,8 @@ impl NestCraftApp {
         if let Some(slot) = matched {
             self.active_machine_slot = slot;
         } else {
-            self.active_machine_slot = CUSTOM_MACHINE_SLOT;
-            let custom = &mut self.machine_presets[CUSTOM_MACHINE_SLOT];
+            self.active_machine_slot = custom_slot;
+            let custom = &mut self.machine_presets[custom_slot];
             if !name.is_empty() {
                 custom.name = name.to_owned();
             }
@@ -458,7 +585,8 @@ impl NestCraftApp {
             custom.bed_origin = self.job.bed_origin;
             custom.material_id = self.job.material_id.clone();
         }
-        self.quoting_config.apply_machine_defaults(&self.job.machine);
+        self.quoting_config
+            .apply_machine_defaults_for_studio(self.active_studio, &self.job.machine);
     }
 
     pub(crate) fn regenerate_report_preview(&mut self) {
@@ -474,6 +602,23 @@ impl NestCraftApp {
             }
         }
         self.report_quote_options.manifold_by_part = manifold_by_part;
+        self.report_quote_options.sla_summary_by_part =
+            if self.active_studio == nestcraft_core::studio::ProcessStudio::Sla {
+                self.sla_analysis
+                    .report
+                    .as_ref()
+                    .map(nestcraft_core::sla_analysis::SlaAnalysisReport::quote_metrics_by_part)
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+        self.report_quote_options.estimated_build_hours_override =
+            if self.log_time_dlg.use_rl_in_report {
+                let est = self.estimate_current_build_time();
+                (est.hours > 0.0).then_some(est.hours)
+            } else {
+                None
+            };
         let rep = nestcraft_core::report::BuildReport::generate_with_options(
             &self.job,
             &self.quoting_config,
@@ -489,6 +634,17 @@ impl NestCraftApp {
                 .entry(pid.0)
                 .or_insert_with(|| report.is_watertight_manifold());
         }
+        if self.active_studio == nestcraft_core::studio::ProcessStudio::Sla
+            && let Some(sla) = &self.sla_analysis.report
+        {
+            opts.sla_summary_by_part = sla.quote_metrics_by_part();
+        }
+        opts.estimated_build_hours_override = if self.log_time_dlg.use_rl_in_report {
+            let est = self.estimate_current_build_time();
+            (est.hours > 0.0).then_some(est.hours)
+        } else {
+            None
+        };
         let mut rep = nestcraft_core::report::BuildReport::generate_with_options(
             &self.job,
             &self.quoting_config,
@@ -556,17 +712,25 @@ impl NestCraftApp {
         cfg: nestcraft_core::cleaning_sheet::CleaningSheetConfig,
         save_path: Option<PathBuf>,
     ) {
-        let mat_name = self.quoting_config.material_entry_by_id(&job.material_id).name;
+        let mat_name = self
+            .quoting_config
+            .material_name_for_studio(job.studio, &job.material_id);
+        let sla_report = if job.studio == nestcraft_core::studio::ProcessStudio::Sla {
+            self.sla_analysis.report.clone()
+        } else {
+            None
+        };
         let capturer = self.capturer.clone();
         let cam_angles = (self.camera.yaw, self.camera.pitch);
         self.spawn_calc_task("Generating Cleaning Sheet", true, move |c, t| {
             let mut sheet =
-                nestcraft_core::cleaning_sheet::CleaningSheet::collect_with_material_name(
+                nestcraft_core::cleaning_sheet::CleaningSheet::collect_with_sla_report(
                     &job,
                     &selected,
                     job_title,
                     cfg,
                     Some(&mat_name),
+                    sla_report.as_ref(),
                 );
             crate::cleaning_sheet::render_cleaning_sheet_thumbnails(
                 &mut sheet,
@@ -675,7 +839,9 @@ impl NestCraftApp {
     }
 
     pub(crate) fn open_custom_platform_dialog(&mut self) {
-        let p = &self.machine_presets[self.active_machine_slot.min(MACHINE_SLOT_COUNT - 1)];
+        let Some(p) = self.active_preset().cloned() else {
+            return;
+        };
         self.custom_machine.name = p.name.clone();
         self.custom_machine.size_mm = self.job.machine.size_mm();
         self.custom_machine.wall_margin = self.job.wall_margin_mm;
@@ -690,8 +856,11 @@ impl NestCraftApp {
     }
 
     pub(crate) fn poll_machine_pings(&mut self, ctx: &egui::Context) {
-        let ips: [Option<String>; MACHINE_SLOT_COUNT] =
-            std::array::from_fn(|i| self.machine_presets[i].ip_address.clone());
+        let ips: Vec<Option<String>> = self
+            .machine_presets
+            .iter()
+            .map(|p| p.ip_address.clone())
+            .collect();
         self.machine_ping.tick(ctx, &ips);
     }
 
@@ -806,6 +975,7 @@ impl NestCraftApp {
             || self.export_stl.open
             || self.report_dialog_open
             || self.quoting_db_dialog_open
+            || self.log_time_dlg.open
             || self.quote_search.open
             || self.cleaning_sheet_dialog_open
             || self.failed_print.open
@@ -854,6 +1024,13 @@ impl NestCraftApp {
             if ctx.input(|i| !i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::Escape)) {
                 self.cancel_detail_image_capture();
             }
+            return;
+        }
+        if (self.ribbon.any_popup_open() || !self.ribbon.search_query.is_empty())
+            && ctx.input(|i| !i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::Escape))
+        {
+            self.ribbon.close_all_popups();
+            self.ribbon.clear_search();
             return;
         }
         if !ctx.text_edit_focused()
@@ -1059,6 +1236,16 @@ impl NestCraftApp {
         }
         if self.stair.open {
             self.refresh_stair_highlight();
+        }
+        if self.active_studio == nestcraft_core::studio::ProcessStudio::Sla {
+            if self.job.instances.is_empty() {
+                self.sla_analysis.report = None;
+                self.sla_analysis.dirty = false;
+                self.sla_analysis.dirty_since = None;
+                self.rebuild_analysis_overlay();
+            } else {
+                self.mark_sla_dirty();
+            }
         }
     }
 
