@@ -514,3 +514,167 @@ fn firewall_erase_brush_ignores_occluded_opposite_wall() {
         "far wall behind near wall must be occluded, got {hits:?}"
     );
 }
+
+#[test]
+fn show_edges_emits_cached_crease_edges_on_static_and_moving_scenes() {
+    let cube = Arc::new(
+        TriMesh::from_indexed(
+            vec![
+                [-10.0, -10.0, 0.0],
+                [10.0, -10.0, 0.0],
+                [10.0, 10.0, 0.0],
+                [-10.0, 10.0, 0.0],
+                [-10.0, -10.0, 20.0],
+                [10.0, -10.0, 20.0],
+                [10.0, 10.0, 20.0],
+                [-10.0, 10.0, 20.0],
+            ],
+            vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        )
+        .expect("cube"),
+    );
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("cube", cube);
+    let i1 = job.add_instance(pid, IDENTITY_TRANSFORM).expect("i1");
+    let _i2 = job.add_instance(pid, IDENTITY_TRANSFORM).expect("i2");
+
+    let mut cache = SceneCache::default();
+    let selected = HashSet::from([i1]);
+    let tokens = Tokens::get();
+
+    // Off by default: no instanced edges attached and no cache entry populated.
+    let off_scene = build_gpu_scene(&job, &selected, &tokens, &mut cache);
+    assert!(off_scene.instanced[0].edges.is_none());
+    assert!(cache.part_edges.is_empty());
+
+    // Enabled: cube has 12 sharp 90-degree edges (face diagonals omitted).
+    cache.show_edges = true;
+    let exclude = DragExclude::Instances(vec![i1]);
+    let on_scene =
+        build_gpu_scene_with_exclude(&job, &selected, &tokens, &mut cache, Some(&exclude));
+    let moving_scene = build_moving_scene(&job, &selected, &tokens, &mut cache, &exclude);
+    let static_edges = on_scene.instanced[0]
+        .edges
+        .as_ref()
+        .expect("static edges");
+    let moving_edges = moving_scene.instanced[0]
+        .edges
+        .as_ref()
+        .expect("moving edges");
+    assert_eq!(static_edges.segments(), 12);
+    assert!(Arc::ptr_eq(static_edges, moving_edges));
+}
+
+#[test]
+fn show_edges_applies_to_all_isolated_studios() {
+    let cube = Arc::new(
+        TriMesh::from_indexed(
+            vec![
+                [-10.0, -10.0, 0.0],
+                [10.0, -10.0, 0.0],
+                [10.0, 10.0, 0.0],
+                [-10.0, 10.0, 0.0],
+                [-10.0, -10.0, 20.0],
+                [10.0, -10.0, 20.0],
+                [10.0, 10.0, 20.0],
+                [-10.0, 10.0, 20.0],
+            ],
+            vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        )
+        .expect("cube"),
+    );
+    let mut job = BuildJob::new(MachineProfile::FormigaP110);
+    let pid = job.add_part("cube", cube.clone());
+    let i1 = job.add_instance(pid, IDENTITY_TRANSFORM).expect("i1");
+    let proto = job.part(pid).expect("proto").clone();
+    let tokens = Tokens::get();
+    let errors = MeshErrors::default();
+    let compare_ui = crate::ui_modals::compare::CompareUiState::default();
+    let mut measure_ui = crate::ui_modals::measure::MeasureUiState::default();
+    measure_ui.target_instance_ids = vec![i1];
+
+    for show_edges in [false, true] {
+        let mut cache = SceneCache::default();
+        cache.show_edges = show_edges;
+
+        let scenes = [
+            build_edit_mesh_studio_scene(&proto, IDENTITY_TRANSFORM, None, &tokens, &mut cache),
+            build_label_studio_scene(
+                &proto,
+                IDENTITY_TRANSFORM,
+                None,
+                Some(&cube),
+                false,
+                &tokens,
+                &mut cache,
+            ),
+            build_sprue_studio_scene(
+                &proto,
+                IDENTITY_TRANSFORM,
+                None,
+                None,
+                false,
+                &tokens,
+                &mut cache,
+            ),
+            build_hanger_studio_scene(&proto, IDENTITY_TRANSFORM, None, None, &tokens, &mut cache),
+            build_compare_studio_scene(
+                &cube,
+                pid,
+                IDENTITY_TRANSFORM,
+                &cube,
+                Some(pid),
+                IDENTITY_TRANSFORM,
+                &compare_ui,
+                &tokens,
+                &mut cache,
+            ),
+            build_measure_studio_scene(&job, &measure_ui, &tokens, &mut cache),
+            build_mesh_error_scene(&proto, IDENTITY_TRANSFORM, &errors, &tokens, &mut cache, false),
+        ];
+
+        for (idx, sc) in scenes.iter().enumerate() {
+            assert!(!sc.instanced.is_empty(), "studio {idx} has instanced mesh");
+            for mesh in &sc.instanced {
+                if show_edges {
+                    let e = mesh
+                        .edges
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("studio {idx} missing edges when enabled"));
+                    assert_eq!(e.segments(), 12, "studio {idx} expected 12 cube edges");
+                } else {
+                    assert!(
+                        mesh.edges.is_none(),
+                        "studio {idx} unexpectedly emitted edges when disabled"
+                    );
+                }
+            }
+        }
+    }
+}

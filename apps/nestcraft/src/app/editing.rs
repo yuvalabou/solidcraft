@@ -1451,6 +1451,7 @@ impl NestCraftApp {
             Arc::ptr_eq(old, &cur.mesh)
         };
         self.scene_cache.parts.retain(|pid, _| unchanged(pid));
+        self.scene_cache.part_edges.retain(|pid, _| unchanged(pid));
         self.manifold_cache.retain(|pid, _| unchanged(pid));
         self.part_thumbs.retain(|pid, _| unchanged(pid));
         self.refresh_error_inspection();
@@ -1736,6 +1737,9 @@ impl NestCraftApp {
     pub(crate) fn purge_unused_part_caches(&mut self) {
         let active: HashSet<PartId> = self.job.parts.iter().map(|p| p.id).collect();
         self.scene_cache.parts.retain(|pid, _| active.contains(pid));
+        self.scene_cache
+            .part_edges
+            .retain(|pid, _| active.contains(pid));
         self.manifold_cache.retain(|pid, _| active.contains(pid));
         self.part_thumbs.retain(|pid, _| active.contains(pid));
         self.detail_thumbs.retain(|(pid, did), _| {

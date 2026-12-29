@@ -1458,6 +1458,24 @@ fn create_sample_bracket_mesh(variant: u32) -> nestcraft_core::Result<TriMesh> {
     }
 
     #[test]
+    fn show_edges_toggle_flips_cache_and_marks_scene_dirty() {
+        let mut app = NestCraftApp::new();
+        assert!(!app.scene_cache.show_edges);
+
+        app.scene_dirty = false;
+        app.toggle_show_edges();
+        assert!(app.scene_cache.show_edges);
+        assert!(app.scene_dirty);
+        assert_eq!(app.status, "Edges: Shown");
+
+        app.scene_dirty = false;
+        app.toggle_show_edges();
+        assert!(!app.scene_cache.show_edges);
+        assert!(app.scene_dirty);
+        assert_eq!(app.status, "Edges: Hidden");
+    }
+
+    #[test]
     fn collision_check_updates_incrementally_for_single_part_moves_and_ignores_selection() {
         let mut app = NestCraftApp::new();
         app.add_sample_part();

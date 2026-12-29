@@ -739,6 +739,16 @@ impl NestCraftApp {
         }
     }
 
+    pub(crate) fn toggle_show_edges(&mut self) {
+        self.scene_cache.show_edges = !self.scene_cache.show_edges;
+        self.scene_dirty = true;
+        self.status = if self.scene_cache.show_edges {
+            "Edges: Shown".to_owned()
+        } else {
+            "Edges: Hidden".to_owned()
+        };
+    }
+
     pub(crate) fn set_standard_view(&mut self, view: StandardView) {
         self.camera.set_view(view);
         if view == StandardView::Iso {

@@ -11,7 +11,8 @@ use nestcraft_core::model::{
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::{Camera, StandardView, UpAxis};
 use solidcraft_viewport_gpu::view::{
-    GpuScene, InstanceLook, InstancedMesh, Material, Palette, PaletteIndex, SharedTris,
+    EDGE_SEG_SIZE, GpuScene, InstanceLook, InstancedMesh, Material, Palette, PaletteIndex,
+    SharedEdges, SharedTris,
 };
 
 /// Convert a pure-Rust [`TriMesh`] into GPU-ready flat-shaded [`SharedTris`].
@@ -42,10 +43,133 @@ pub fn mesh_to_shared_tris(mesh: &TriMesh) -> Arc<SharedTris> {
     })
 }
 
+/// Cosine of the 28-degree crease threshold matching Measure Studio's sharp-edge extraction.
+const FEATURE_EDGE_CREASE_COS: f32 = 0.882_947_6;
+
+fn quantize_edge_pos(p: [f32; 3]) -> Option<[i64; 3]> {
+    if !p.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    const LIMIT: f64 = 1.0e12;
+    let q = |v: f32| (f64::from(v) * 1000.0).clamp(-LIMIT, LIMIT).round() as i64;
+    Some([q(p[0]), q(p[1]), q(p[2])])
+}
+
+/// Extract sharp crease and open/non-manifold edges from a [`TriMesh`] into GPU-ready
+/// instanced [`SharedEdges`]. Returns `None` when the mesh has no feature edges.
+pub fn mesh_to_shared_edges(mesh: &TriMesh) -> Option<Arc<SharedEdges>> {
+    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+        return None;
+    }
+    let cos_thresh = FEATURE_EDGE_CREASE_COS;
+
+    let mut weld_map: HashMap<[i64; 3], usize> = HashMap::with_capacity(mesh.positions.len());
+    let mut welded_pos: Vec<[f32; 3]> = Vec::with_capacity(mesh.positions.len());
+    let mut local_to_weld: Vec<Option<usize>> = Vec::with_capacity(mesh.positions.len());
+
+    for &p in &mesh.positions {
+        let Some(key) = quantize_edge_pos(p) else {
+            local_to_weld.push(None);
+            continue;
+        };
+        let wid = *weld_map.entry(key).or_insert_with(|| {
+            let id = welded_pos.len();
+            welded_pos.push(p);
+            id
+        });
+        local_to_weld.push(Some(wid));
+    }
+
+    let mut edge_adj: HashMap<(usize, usize), ([f32; 3], Option<[f32; 3]>, u32)> =
+        HashMap::with_capacity(mesh.indices.len() * 2);
+
+    for (tri_i, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
+        let (Some(Some(w0)), Some(Some(w1)), Some(Some(w2))) = (
+            local_to_weld.get(i0 as usize).copied(),
+            local_to_weld.get(i1 as usize).copied(),
+            local_to_weld.get(i2 as usize).copied(),
+        ) else {
+            continue;
+        };
+        if w0 == w1 || w1 == w2 || w2 == w0 {
+            continue;
+        }
+        let n = mesh.tri_normals.get(tri_i).copied().unwrap_or([0.0, 0.0, 1.0]);
+        let len_sq = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        if !len_sq.is_finite() || len_sq < 1e-10 {
+            continue;
+        }
+        let inv_len = len_sq.sqrt().recip();
+        let n = [n[0] * inv_len, n[1] * inv_len, n[2] * inv_len];
+
+        for (a, b) in [(w0, w1), (w1, w2), (w2, w0)] {
+            let key = if a < b { (a, b) } else { (b, a) };
+            edge_adj
+                .entry(key)
+                .and_modify(|e| {
+                    if e.1.is_none() {
+                        e.1 = Some(n);
+                    }
+                    e.2 = e.2.saturating_add(1);
+                })
+                .or_insert((n, None, 1));
+        }
+    }
+
+    let mut records = Vec::new();
+    let mut seg_idx: u32 = 0;
+    for ((wa, wb), (n0, n1_opt, count)) in edge_adj {
+        let keep = match n1_opt {
+            None => true,
+            Some(n1) => {
+                let dot = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
+                count != 2 || dot <= cos_thresh
+            }
+        };
+        if !keep {
+            continue;
+        }
+        let (Some(&a), Some(&b)) = (welded_pos.get(wa), welded_pos.get(wb)) else {
+            continue;
+        };
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let dz = b[2] - a[2];
+        if dx * dx + dy * dy + dz * dz < 1e-8 {
+            continue;
+        }
+        let words = [
+            a[0].to_bits(),
+            a[1].to_bits(),
+            a[2].to_bits(),
+            0_u32,
+            b[0].to_bits(),
+            b[1].to_bits(),
+            b[2].to_bits(),
+            seg_idx,
+        ];
+        records.reserve(EDGE_SEG_SIZE);
+        for w in words {
+            records.extend_from_slice(&w.to_le_bytes());
+        }
+        seg_idx = seg_idx.saturating_add(1);
+    }
+
+    if records.is_empty() {
+        return None;
+    }
+
+    Some(Arc::new(SharedEdges {
+        levels: vec![(records, 0.0)],
+    }))
+}
+
 /// Cached GPU triangle meshes for parts and the optional no-build zone.
 #[derive(Default)]
 pub struct SceneCache {
     pub parts: HashMap<PartId, Arc<SharedTris>>,
+    pub part_edges: HashMap<PartId, (Arc<TriMesh>, Option<Arc<SharedEdges>>)>,
+    pub show_edges: bool,
     pub no_build_zone: Option<(Arc<TriMesh>, Arc<SharedTris>)>,
     pub unit_cube: Option<Arc<SharedTris>>,
     pub thermal_colors: Option<HashMap<InstanceId, [u8; 4]>>,
@@ -63,6 +187,18 @@ impl SceneCache {
             .entry(part_id)
             .or_insert_with(|| mesh_to_shared_tris(mesh))
             .clone()
+    }
+
+    fn part_edges(&mut self, part_id: PartId, mesh: &Arc<TriMesh>) -> Option<Arc<SharedEdges>> {
+        if let Some((cached_mesh, cached_edges)) = self.part_edges.get(&part_id)
+            && Arc::ptr_eq(cached_mesh, mesh)
+        {
+            return cached_edges.clone();
+        }
+        let edges = mesh_to_shared_edges(mesh);
+        self.part_edges
+            .insert(part_id, (mesh.clone(), edges.clone()));
+        edges
     }
 
     fn unit_cube_tris(&mut self) -> Arc<SharedTris> {
@@ -309,6 +445,35 @@ fn single_instance_mesh(
     mesh
 }
 
+#[allow(clippy::too_many_arguments)]
+fn single_instance_mesh_edged(
+    key: u64,
+    tris: Arc<SharedTris>,
+    look: InstanceLook,
+    closed: bool,
+    transform: Transform3x4,
+    color: PaletteIndex,
+    edges: Option<Arc<SharedEdges>>,
+    edge_color: PaletteIndex,
+) -> InstancedMesh {
+    let mut mesh = new_instanced_mesh(key, tris, look, closed);
+    if let Some(e) = edges {
+        mesh.edges = Some(e);
+        mesh.place_edged(transform, color, edge_color, edge_color);
+    } else {
+        mesh.place(transform, color);
+    }
+    mesh
+}
+
+fn studio_edge_colors(scene: &mut GpuScene, tokens: &Tokens) -> (PaletteIndex, PaletteIndex) {
+    let rgba = tokens.body_edge.to_array();
+    (
+        scene.color(rgba),
+        scene.color([rgba[0], rgba[1], rgba[2], 120]),
+    )
+}
+
 fn srgb_u8_to_linear(c: u8) -> f32 {
     let u = f32::from(c) / 255.0;
     if u <= 0.04045 {
@@ -349,10 +514,13 @@ struct ScenePalette {
     selected_faded: PaletteIndex,
     oob: PaletteIndex,
     oob_faded: PaletteIndex,
+    edge: PaletteIndex,
+    edge_faded: PaletteIndex,
 }
 
 impl ScenePalette {
     fn new(scene: &mut GpuScene, tokens: &Tokens) -> Self {
+        let edge_rgba = tokens.body_edge.to_array();
         Self {
             part: pbr_part_color(
                 scene,
@@ -383,6 +551,8 @@ impl ScenePalette {
                 tokens.form_error.b(),
                 128,
             ]),
+            edge: scene.color(edge_rgba),
+            edge_faded: scene.color([edge_rgba[0], edge_rgba[1], edge_rgba[2], 120]),
         }
     }
 
@@ -495,6 +665,11 @@ pub fn build_gpu_scene_with_exclude(
             continue;
         };
         let tris = cache.part_tris(proto.id, &proto.mesh);
+        let edges = if cache.show_edges {
+            cache.part_edges(proto.id, &proto.mesh)
+        } else {
+            None
+        };
         let look = if inst.transparent {
             InstanceLook::Faded
         } else {
@@ -502,7 +677,11 @@ pub fn build_gpu_scene_with_exclude(
         };
         let entry = per_part
             .entry((proto.id, inst.transparent))
-            .or_insert_with(|| new_instanced_mesh(u64::from(proto.id.0), tris, look, true));
+            .or_insert_with(|| {
+                let mut m = new_instanced_mesh(u64::from(proto.id.0), tris, look, true);
+                m.edges = edges;
+                m
+            });
 
         let wb = inst.mesh_world_bounds(&proto.mesh);
         let above_floor = job.world_bounds_above_floor(wb);
@@ -534,7 +713,16 @@ pub fn build_gpu_scene_with_exclude(
         } else {
             pal.instance_color(&mut scene, inst.color, valid, is_selected, inst.transparent)
         };
-        entry.place(inst.transform, color);
+        if cache.show_edges {
+            let edge_col = if inst.transparent {
+                pal.edge_faded
+            } else {
+                pal.edge
+            };
+            entry.place_edged(inst.transform, color, edge_col, edge_col);
+        } else {
+            entry.place(inst.transform, color);
+        }
 
         if is_selected && selected.len() == 1 {
             draw_box_wireframe(&mut scene, wb[0], wb[1], if valid { pal.selected } else { pal.oob }, 1.6);
@@ -692,6 +880,11 @@ pub fn build_moving_scene(
                     continue;
                 };
                 let tris = cache.part_tris(proto.id, &proto.mesh);
+                let edges = if cache.show_edges {
+                    cache.part_edges(proto.id, &proto.mesh)
+                } else {
+                    None
+                };
                 let look = if inst.transparent {
                     InstanceLook::Faded
                 } else {
@@ -699,12 +892,25 @@ pub fn build_moving_scene(
                 };
                 let entry = per_part
                     .entry((proto.id, inst.transparent))
-                    .or_insert_with(|| new_instanced_mesh(u64::from(proto.id.0), tris, look, true));
+                    .or_insert_with(|| {
+                        let mut m = new_instanced_mesh(u64::from(proto.id.0), tris, look, true);
+                        m.edges = edges;
+                        m
+                    });
                 let wb = inst.mesh_world_bounds(&proto.mesh);
                 let valid = job.world_bounds_above_floor(wb) && !job.instance_in_no_build_zone(inst);
                 let is_selected = selected.contains(&inst.id);
                 let color = pal.instance_color(&mut scene, inst.color, valid, is_selected, inst.transparent);
-                entry.place(inst.transform, color);
+                if cache.show_edges {
+                    let edge_col = if inst.transparent {
+                        pal.edge_faded
+                    } else {
+                        pal.edge
+                    };
+                    entry.place_edged(inst.transform, color, edge_col, edge_col);
+                } else {
+                    entry.place(inst.transform, color);
+                }
                 if is_selected && selected.len() == 1 {
                     draw_box_wireframe(&mut scene, wb[0], wb[1], if valid { pal.selected } else { pal.oob }, 1.6);
                 }
@@ -752,13 +958,20 @@ pub fn build_mesh_error_scene(
     let locator_color = scene.color([255, 96, 96, 220]);
 
     let tris = cache.part_tris(proto.id, &proto.mesh);
-    scene.instanced.push(single_instance_mesh(
+    let (_, edge_faded) = studio_edge_colors(&mut scene, tokens);
+    let edges = cache
+        .show_edges
+        .then(|| cache.part_edges(proto.id, &proto.mesh))
+        .flatten();
+    scene.instanced.push(single_instance_mesh_edged(
         u64::from(proto.id.0),
         tris,
         InstanceLook::Faded,
         false,
         transform,
         part_ghost,
+        edges,
+        edge_faded,
     ));
 
     let wb = proto.mesh.world_bounds(&transform);
@@ -866,14 +1079,21 @@ pub fn build_label_studio_scene(
         .unwrap_or([186, 196, 210, 255]);
     let part_col = pbr_part_color(&mut scene, fill_rgba);
 
+    let (edge_col, _) = studio_edge_colors(&mut scene, tokens);
     let tris = cache.part_tris(proto.id, &proto.mesh);
-    scene.instanced.push(single_instance_mesh(
+    let part_edges = cache
+        .show_edges
+        .then(|| cache.part_edges(proto.id, &proto.mesh))
+        .flatten();
+    scene.instanced.push(single_instance_mesh_edged(
         u64::from(proto.id.0),
         tris,
         InstanceLook::Pbr,
         false,
         transform,
         part_col,
+        part_edges,
+        edge_col,
     ));
 
     let wb = proto.mesh.world_bounds(&transform);
@@ -888,13 +1108,19 @@ pub fn build_label_studio_scene(
         };
         let preview_col = pbr_part_color(&mut scene, preview_rgba);
         let text_tris = mesh_to_shared_tris(text_mesh);
-        scene.instanced.push(single_instance_mesh(
+        let text_edges = cache
+            .show_edges
+            .then(|| mesh_to_shared_edges(text_mesh))
+            .flatten();
+        scene.instanced.push(single_instance_mesh_edged(
             0x4C41_4245_4C50_5256,
             text_tris,
             InstanceLook::Pbr,
             false,
             IDENTITY_TRANSFORM,
             preview_col,
+            text_edges,
+            edge_col,
         ));
     }
 
@@ -914,15 +1140,22 @@ pub fn build_edit_mesh_studio_scene(
         .map(|[r, g, b]| [r, g, b, 255])
         .unwrap_or([186, 196, 210, 255]);
     let part_col = pbr_part_color(&mut scene, fill_rgba);
+    let (edge_col, _) = studio_edge_colors(&mut scene, tokens);
 
     let tris = cache.part_tris(proto.id, &proto.mesh);
-    scene.instanced.push(single_instance_mesh(
+    let part_edges = cache
+        .show_edges
+        .then(|| cache.part_edges(proto.id, &proto.mesh))
+        .flatten();
+    scene.instanced.push(single_instance_mesh_edged(
         u64::from(proto.id.0),
         tris,
         InstanceLook::Pbr,
         false,
         transform,
         part_col,
+        part_edges,
+        edge_col,
     ));
 
     let wb = proto.mesh.world_bounds(&transform);
@@ -952,18 +1185,29 @@ pub fn build_sprue_studio_scene(
     ];
     let primary_col = pbr_part_color(&mut scene, fill_rgba);
     let copy_col = pbr_part_color(&mut scene, copy_rgba);
+    let (edge_col, _) = studio_edge_colors(&mut scene, tokens);
 
     let tris = cache.part_tris(proto.id, &proto.mesh);
     let mut part_mesh = new_instanced_mesh(u64::from(proto.id.0), tris, InstanceLook::Pbr, false);
+    if cache.show_edges {
+        part_mesh.edges = cache.part_edges(proto.id, &proto.mesh);
+    }
 
+    let place_part = |mesh: &mut InstancedMesh, tf: Transform3x4, col: PaletteIndex| {
+        if cache.show_edges {
+            mesh.place_edged(tf, col, edge_col, edge_col);
+        } else {
+            mesh.place(tf, col);
+        }
+    };
     if let Some(prev) = preview
         && show_full_cluster
     {
         for (idx, &tf) in prev.part_transforms.iter().enumerate() {
-            part_mesh.place(tf, if idx == 0 { primary_col } else { copy_col });
+            place_part(&mut part_mesh, tf, if idx == 0 { primary_col } else { copy_col });
         }
     } else {
-        part_mesh.place(primary_transform, primary_col);
+        place_part(&mut part_mesh, primary_transform, primary_col);
     }
     scene.instanced.push(part_mesh);
 
@@ -980,13 +1224,19 @@ pub fn build_sprue_studio_scene(
     if let Some(prev) = preview {
         let sprue_col = pbr_part_color(&mut scene, tokens.accent.to_array());
         let sprue_tris = mesh_to_shared_tris(&prev.sprue_mesh);
-        scene.instanced.push(single_instance_mesh(
+        let sprue_edges = cache
+            .show_edges
+            .then(|| mesh_to_shared_edges(&prev.sprue_mesh))
+            .flatten();
+        scene.instanced.push(single_instance_mesh_edged(
             0x5350_5255_4550_5256,
             sprue_tris,
             InstanceLook::Pbr,
             false,
             IDENTITY_TRANSFORM,
             sprue_col,
+            sprue_edges,
+            edge_col,
         ));
     }
 
@@ -1014,13 +1264,24 @@ pub fn build_hanger_studio_scene(
     ];
     let primary_col = pbr_part_color(&mut scene, fill_rgba);
     let copy_col = pbr_part_color(&mut scene, copy_rgba);
+    let (edge_col, _) = studio_edge_colors(&mut scene, tokens);
 
     let tris = cache.part_tris(proto.id, &proto.mesh);
     let mut part_mesh = new_instanced_mesh(u64::from(proto.id.0), tris, InstanceLook::Pbr, false);
-    part_mesh.place(primary_transform, primary_col);
-    if let Some(prev) = preview {
-        for &tf in &prev.extra_part_transforms {
-            part_mesh.place(tf, copy_col);
+    if cache.show_edges {
+        part_mesh.edges = cache.part_edges(proto.id, &proto.mesh);
+        part_mesh.place_edged(primary_transform, primary_col, edge_col, edge_col);
+        if let Some(prev) = preview {
+            for &tf in &prev.extra_part_transforms {
+                part_mesh.place_edged(tf, copy_col, edge_col, edge_col);
+            }
+        }
+    } else {
+        part_mesh.place(primary_transform, primary_col);
+        if let Some(prev) = preview {
+            for &tf in &prev.extra_part_transforms {
+                part_mesh.place(tf, copy_col);
+            }
         }
     }
     scene.instanced.push(part_mesh);
@@ -1033,13 +1294,19 @@ pub fn build_hanger_studio_scene(
     if let Some(prev) = preview {
         let hanger_col = pbr_part_color(&mut scene, tokens.accent.to_array());
         let hanger_tris = mesh_to_shared_tris(&prev.hanger_mesh);
-        scene.instanced.push(single_instance_mesh(
+        let hanger_edges = cache
+            .show_edges
+            .then(|| mesh_to_shared_edges(&prev.hanger_mesh))
+            .flatten();
+        scene.instanced.push(single_instance_mesh_edged(
             0x4841_4E47_4552_5052,
             hanger_tris,
             InstanceLook::Pbr,
             false,
             IDENTITY_TRANSFORM,
             hanger_col,
+            hanger_edges,
+            edge_col,
         ));
     }
 
@@ -1207,11 +1474,12 @@ fn emit_tri_subset_highlight(
 }
 
 /// Build an isolated 3D scene for the Compare Meshes Studio viewport.
+#[allow(clippy::too_many_arguments)]
 pub fn build_compare_studio_scene(
-    mesh_a: &TriMesh,
+    mesh_a: &Arc<TriMesh>,
     part_id_a: PartId,
     tf_a: Transform3x4,
-    mesh_b: &TriMesh,
+    mesh_b: &Arc<TriMesh>,
     part_id_b: Option<PartId>,
     tf_b: Transform3x4,
     state: &crate::ui_modals::compare::CompareUiState,
@@ -1221,46 +1489,65 @@ pub fn build_compare_studio_scene(
     use crate::ui_modals::compare::CompareViewMode;
 
     let mut scene = GpuScene::with_palette(Palette::default());
+    let (edge_col, edge_faded) = studio_edge_colors(&mut scene, tokens);
     let tris_a = cache.part_tris(part_id_a, mesh_a);
     let tris_b = match part_id_b {
         Some(pid_b) => cache.part_tris(pid_b, mesh_b),
         None => mesh_to_shared_tris(mesh_b),
+    };
+    let edges_a = cache
+        .show_edges
+        .then(|| cache.part_edges(part_id_a, mesh_a))
+        .flatten();
+    let edges_b = if cache.show_edges {
+        match part_id_b {
+            Some(pid_b) => cache.part_edges(pid_b, mesh_b),
+            None => mesh_to_shared_edges(mesh_b),
+        }
+    } else {
+        None
     };
 
     match state.view_mode {
         CompareViewMode::DeviationHeatmap => {
             if state.ref_xray {
                 let col_a = scene.color([120, 152, 198, 92]);
-                scene.instanced.push(single_instance_mesh(
+                scene.instanced.push(single_instance_mesh_edged(
                     0x434D_5041_0000_0001,
                     tris_a,
                     InstanceLook::Faded,
                     false,
                     tf_a,
                     col_a,
+                    edges_a,
+                    edge_faded,
                 ));
             } else {
                 let col_a = pbr_part_color(&mut scene, [168, 178, 192, 255]);
-                scene.instanced.push(single_instance_mesh(
+                scene.instanced.push(single_instance_mesh_edged(
                     0x434D_5041_0000_0001,
                     tris_a,
                     InstanceLook::Pbr,
                     false,
                     tf_a,
                     col_a,
+                    edges_a,
+                    edge_col,
                 ));
             }
             if let Some(rep) = &state.report {
                 append_deviation_heatmap(&mut scene, rep);
             } else {
                 let col_b = pbr_part_color(&mut scene, [242, 156, 56, 255]);
-                scene.instanced.push(single_instance_mesh(
+                scene.instanced.push(single_instance_mesh_edged(
                     0x434D_5042_0000_0002,
                     tris_b,
                     InstanceLook::Pbr,
                     false,
                     tf_b,
                     col_b,
+                    edges_b,
+                    edge_col,
                 ));
             }
         }
@@ -1271,7 +1558,7 @@ pub fn build_compare_studio_scene(
                 pbr_part_color(&mut scene, [58, 148, 240, 255])
             };
             let col_b = scene.color([248, 140, 42, 165]);
-            scene.instanced.push(single_instance_mesh(
+            scene.instanced.push(single_instance_mesh_edged(
                 0x434D_5041_0000_0001,
                 tris_a,
                 if state.ref_xray {
@@ -1282,36 +1569,44 @@ pub fn build_compare_studio_scene(
                 false,
                 tf_a,
                 col_a,
+                edges_a,
+                if state.ref_xray { edge_faded } else { edge_col },
             ));
-            scene.instanced.push(single_instance_mesh(
+            scene.instanced.push(single_instance_mesh_edged(
                 0x434D_5042_0000_0002,
                 tris_b,
                 InstanceLook::Faded,
                 false,
                 tf_b,
                 col_b,
+                edges_b,
+                edge_faded,
             ));
         }
         CompareViewMode::ReferenceOnly => {
             let col_a = pbr_part_color(&mut scene, [58, 148, 240, 255]);
-            scene.instanced.push(single_instance_mesh(
+            scene.instanced.push(single_instance_mesh_edged(
                 0x434D_5041_0000_0001,
                 tris_a,
                 InstanceLook::Pbr,
                 false,
                 tf_a,
                 col_a,
+                edges_a,
+                edge_col,
             ));
         }
         CompareViewMode::ComparedOnly => {
             let col_b = pbr_part_color(&mut scene, [248, 140, 42, 255]);
-            scene.instanced.push(single_instance_mesh(
+            scene.instanced.push(single_instance_mesh_edged(
                 0x434D_5042_0000_0002,
                 tris_b,
                 InstanceLook::Pbr,
                 false,
                 tf_b,
                 col_b,
+                edges_b,
+                edge_col,
             ));
         }
     }
@@ -1419,6 +1714,12 @@ pub fn build_measure_studio_scene(
     cache: &mut SceneCache,
 ) -> GpuScene {
     let mut scene = GpuScene::with_palette(Palette::default());
+    let (edge_col, edge_faded) = studio_edge_colors(&mut scene, tokens);
+    let part_edge_col = if state.xray_parts {
+        edge_faded
+    } else {
+        edge_col
+    };
     let look = if state.xray_parts {
         InstanceLook::Faded
     } else {
@@ -1446,13 +1747,19 @@ pub fn build_measure_studio_scene(
             pbr_part_color(&mut scene, fill_rgba)
         };
         let tris = cache.part_tris(proto.id, &proto.mesh);
-        scene.instanced.push(single_instance_mesh(
+        let part_edges = cache
+            .show_edges
+            .then(|| cache.part_edges(proto.id, &proto.mesh))
+            .flatten();
+        scene.instanced.push(single_instance_mesh_edged(
             u64::from(proto.id.0) ^ (u64::from(iid.0) << 32),
             tris,
             look,
             false,
             inst.transform,
             part_col,
+            part_edges,
+            part_edge_col,
         ));
 
         let wb = inst.mesh_world_bounds(&proto.mesh);
@@ -1472,8 +1779,9 @@ pub fn build_measure_studio_scene(
         draw_studio_bounds_and_triad(&mut scene, wb, tokens, 0.20, (5.0, 40.0), 2.2);
     let cross_r = (aabb_diag(wb).max(10.0) * 0.015).clamp(0.4, 3.0);
 
-    // Optional sharp feature edges overlay
+    // Optional sharp feature edges overlay (skip duplicate lines when global Show Edges is on)
     if state.show_sharp_edges
+        && !cache.show_edges
         && let Some(index) = &state.feature_index
     {
         let edge_col = scene.color([72, 92, 114, 195]);

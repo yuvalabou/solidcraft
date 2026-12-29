@@ -1394,7 +1394,7 @@ impl NestCraftApp {
                 ao_radius: 12.0,
                 ao_samples: 8,
                 coarse_lod_px: None,
-                edge_px: 0.0,
+                edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
                 occlusion: false,
                 ssaa: 1.0,
                 hover_tint: [0.08, 0.08, 0.08],
@@ -1683,6 +1683,7 @@ impl NestCraftApp {
                 let has_visible_parts = self.job.instances.iter().any(|i| self.job.is_instance_visible(i));
                 let has_selected = !self.selected_set.is_empty();
                 let is_ortho = self.camera.fov <= 0.0;
+                let show_edges = self.scene_cache.show_edges;
                 let bar_max_rect = egui::Rect::from_min_max(
                     rect.left_top() + egui::vec2(10.0, 10.0),
                     egui::pos2((rect.right() - 120.0).max(rect.left() + 220.0), rect.top() + 80.0),
@@ -1693,6 +1694,7 @@ impl NestCraftApp {
                 let mut do_zoom_all = false;
                 let mut do_toggle_zoom_rect = false;
                 let mut do_toggle_proj = false;
+                let mut do_toggle_edges = false;
 
                 let bar_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(bar_max_rect), |ui| {
                     egui::Frame::new()
@@ -1779,6 +1781,16 @@ impl NestCraftApp {
                                 {
                                     do_toggle_proj = true;
                                 }
+                                let edges_text = egui::RichText::new("Show Edges")
+                                    .small()
+                                    .color(if show_edges { t.accent } else { t.text_dim });
+                                if ui
+                                    .selectable_label(show_edges, edges_text)
+                                    .backing_on_hover_text("Toggle sharp feature edges on parts")
+                                    .clicked()
+                                {
+                                    do_toggle_edges = true;
+                                }
                             });
                         })
                         .response
@@ -1803,6 +1815,8 @@ impl NestCraftApp {
                     };
                 } else if do_toggle_proj {
                     self.toggle_projection();
+                } else if do_toggle_edges {
+                    self.toggle_show_edges();
                 }
             } else {
                 self.view_bar_rect = None;
@@ -1876,6 +1890,8 @@ impl NestCraftApp {
             }
 
             self.studio_hud_rect = None;
+            let show_edges_now = self.scene_cache.show_edges;
+            let mut studio_toggle_edges = false;
 
             if let Some(insp) = self.error_inspect.clone() {
                 let part_name = self
@@ -1893,13 +1909,14 @@ impl NestCraftApp {
                 let mut do_toggle_xray = false;
                 let mut do_repair = false;
 
-                let (hud_rect, do_exit) = draw_studio_hud(
+                let hud = draw_studio_hud(
                     ui,
                     rect,
                     t,
                     if has_errors { t.error } else { t.accent },
                     &format!("Mesh Errors: {part_name}"),
                     220.0,
+                    show_edges_now,
                     |ui| {
                         ui.separator();
                         if !has_errors {
@@ -1965,7 +1982,8 @@ impl NestCraftApp {
                         }
                     },
                 );
-                self.studio_hud_rect = Some(hud_rect);
+                self.studio_hud_rect = Some(hud.rect);
+                studio_toggle_edges |= hud.toggle_edges;
 
                 if do_zoom_errors {
                     self.zoom_camera_to_mesh_errors();
@@ -1986,8 +2004,99 @@ impl NestCraftApp {
                     self.push_undo();
                     self.repair_part_mesh(insp.part_id);
                 }
-                if do_exit {
+                if hud.exit {
                     self.close_error_inspection();
+                }
+            } else if self.edit_mesh_ui.open
+                && let Some(active_iid) = self.edit_mesh_ui.target_instance_id
+            {
+                let part_name = instance_part_name(&self.job, active_iid);
+                let sel_n = self.edit_mesh_ui.selected_tris.len();
+                let mut do_frame = false;
+
+                let hud = draw_studio_hud(
+                    ui,
+                    rect,
+                    t,
+                    t.accent,
+                    &format!("Edit Mesh: {part_name}"),
+                    240.0,
+                    show_edges_now,
+                    |ui| {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!("● {sel_n} tri(s) selected"))
+                                .small()
+                                .color(t.accent),
+                        );
+                    },
+                    |ui| {
+                        if ui
+                            .small_button("Frame Part")
+                            .backing_on_hover_text("Frame camera on the isolated part")
+                            .clicked()
+                        {
+                            do_frame = true;
+                        }
+                    },
+                );
+                self.studio_hud_rect = Some(hud.rect);
+                studio_toggle_edges |= hud.toggle_edges;
+
+                if do_frame
+                    && let Some(inst) = self.job.instances.iter().find(|i| i.id == active_iid)
+                    && let Some(proto) = self.job.part(inst.part_id)
+                {
+                    let wb = proto.mesh.world_bounds(&inst.transform);
+                    viewport::frame_camera_on_bounds(&mut self.camera, wb, 1.35);
+                }
+                if hud.exit {
+                    self.close_active_studio();
+                }
+            } else if self.move_face_ui.open
+                && let Some(active_iid) = self.move_face_ui.target_instance_id
+            {
+                let part_name = instance_part_name(&self.job, active_iid);
+                let mode_txt = match self.move_face_ui.mode {
+                    crate::ui_modals::move_face::MoveFaceToolMode::Cylinder => "● Bore / Boss",
+                    crate::ui_modals::move_face::MoveFaceToolMode::Planar => "● Planar Face",
+                };
+                let mut do_frame = false;
+
+                let hud = draw_studio_hud(
+                    ui,
+                    rect,
+                    t,
+                    t.accent,
+                    &format!("Move Face: {part_name}"),
+                    240.0,
+                    show_edges_now,
+                    |ui| {
+                        ui.separator();
+                        ui.label(egui::RichText::new(mode_txt).small().color(t.accent));
+                    },
+                    |ui| {
+                        if ui
+                            .small_button("Frame Part")
+                            .backing_on_hover_text("Frame camera on the isolated part")
+                            .clicked()
+                        {
+                            do_frame = true;
+                        }
+                    },
+                );
+                self.studio_hud_rect = Some(hud.rect);
+                studio_toggle_edges |= hud.toggle_edges;
+
+                if do_frame
+                    && let Some(inst) = self.job.instances.iter().find(|i| i.id == active_iid)
+                    && let Some(proto) = self.job.part(inst.part_id)
+                {
+                    let wb = proto.mesh.world_bounds(&inst.transform);
+                    viewport::frame_camera_on_bounds(&mut self.camera, wb, 1.35);
+                }
+                if hud.exit {
+                    self.close_active_studio();
                 }
             } else if self.label_ui.open
                 && let Some((active_iid, batch_idx)) = self.label_ui.active_target()
@@ -1999,13 +2108,14 @@ impl NestCraftApp {
                 let mut do_prev = false;
                 let mut do_next = false;
 
-                let (hud_rect, do_exit) = draw_studio_hud(
+                let hud = draw_studio_hud(
                     ui,
                     rect,
                     t,
                     if is_subtract { t.error } else { t.accent },
                     &format!("Part Labels: {part_name}"),
                     240.0,
+                    show_edges_now,
                     |ui| {
                         if total > 1 {
                             ui.separator();
@@ -2053,7 +2163,8 @@ impl NestCraftApp {
                         }
                     },
                 );
-                self.studio_hud_rect = Some(hud_rect);
+                self.studio_hud_rect = Some(hud.rect);
+                studio_toggle_edges |= hud.toggle_edges;
 
                 if do_frame {
                     self.frame_active_label_part();
@@ -2068,7 +2179,7 @@ impl NestCraftApp {
                     self.frame_active_label_part();
                     self.mark_dirty();
                 }
-                if do_exit {
+                if hud.exit {
                     self.close_labels_studio();
                 }
             } else if self.sprue_ui.open
@@ -2086,13 +2197,14 @@ impl NestCraftApp {
                 let mut do_frame = false;
                 let mut do_toggle_view = false;
 
-                let (hud_rect, do_exit) = draw_studio_hud(
+                let hud = draw_studio_hud(
                     ui,
                     rect,
                     t,
                     t.accent,
                     &format!("Sprue Studio: {part_name}"),
                     260.0,
+                    show_edges_now,
                     |ui| {
                         ui.separator();
                         ui.label(egui::RichText::new(&mode_txt).small().color(t.accent));
@@ -2121,7 +2233,8 @@ impl NestCraftApp {
                         }
                     },
                 );
-                self.studio_hud_rect = Some(hud_rect);
+                self.studio_hud_rect = Some(hud.rect);
+                studio_toggle_edges |= hud.toggle_edges;
 
                 if do_toggle_view {
                     self.sprue_ui.view_mode_idx = if show_full { 0 } else { 1 };
@@ -2131,7 +2244,7 @@ impl NestCraftApp {
                 if do_frame {
                     self.frame_sprue_studio();
                 }
-                if do_exit {
+                if hud.exit {
                     self.close_sprue_studio();
                 }
             } else if self.hanger_ui.open
@@ -2147,13 +2260,14 @@ impl NestCraftApp {
                     }
                 };
                 let mut do_frame = false;
-                let (hud_rect, do_exit) = draw_studio_hud(
+                let hud = draw_studio_hud(
                     ui,
                     rect,
                     t,
                     t.accent,
                     &format!("AMT Hanger Studio: {part_name}"),
                     260.0,
+                    show_edges_now,
                     |ui| {
                         ui.separator();
                         ui.label(egui::RichText::new(&style_txt).small().color(t.accent));
@@ -2168,11 +2282,12 @@ impl NestCraftApp {
                         }
                     },
                 );
-                self.studio_hud_rect = Some(hud_rect);
+                self.studio_hud_rect = Some(hud.rect);
+                studio_toggle_edges |= hud.toggle_edges;
                 if do_frame {
                     self.frame_hanger_studio();
                 }
-                if do_exit {
+                if hud.exit {
                     self.close_hanger_studio();
                 }
             } else if self.measure_ui.open && !self.measure_ui.target_instance_ids.is_empty() {
@@ -2188,13 +2303,14 @@ impl NestCraftApp {
                 let mut do_toggle_xray = false;
                 let mut do_clear = false;
 
-                let (hud_rect, do_exit) = draw_studio_hud(
+                let hud = draw_studio_hud(
                     ui,
                     rect,
                     t,
                     t.accent,
                     &format!("Measure Studio: {target_title}"),
                     280.0,
+                    show_edges_now,
                     |ui| {
                         ui.separator();
                         ui.label(
@@ -2228,7 +2344,8 @@ impl NestCraftApp {
                         }
                     },
                 );
-                self.studio_hud_rect = Some(hud_rect);
+                self.studio_hud_rect = Some(hud.rect);
+                studio_toggle_edges |= hud.toggle_edges;
 
                 if do_frame {
                     self.frame_measure_studio();
@@ -2243,7 +2360,7 @@ impl NestCraftApp {
                     self.measure_ui.selected_measurement = None;
                     self.mark_dirty();
                 }
-                if do_exit {
+                if hud.exit {
                     self.close_measure_studio();
                 }
             } else if self.compare_ui.open
@@ -2273,13 +2390,14 @@ impl NestCraftApp {
                 let mut do_toggle_pick = false;
                 let mut do_swap = false;
 
-                let (hud_rect, do_exit) = draw_studio_hud(
+                let hud = draw_studio_hud(
                     ui,
                     rect,
                     t,
                     t.accent,
                     &format!("Compare: {name_a} vs {name_b}"),
                     300.0,
+                    show_edges_now,
                     |ui| {
                         ui.separator();
                         ui.label(egui::RichText::new(&align_txt).small().color(t.accent));
@@ -2325,7 +2443,8 @@ impl NestCraftApp {
                         }
                     },
                 );
-                self.studio_hud_rect = Some(hud_rect);
+                self.studio_hud_rect = Some(hud.rect);
+                studio_toggle_edges |= hud.toggle_edges;
 
                 if do_frame {
                     self.frame_compare_studio();
@@ -2349,9 +2468,13 @@ impl NestCraftApp {
                 if do_swap {
                     self.swap_compare_meshes();
                 }
-                if do_exit {
+                if hud.exit {
                     self.close_compare_studio();
                 }
+            }
+
+            if studio_toggle_edges {
+                self.toggle_show_edges();
             }
         });
     }
@@ -2366,8 +2489,13 @@ fn instance_part_name(job: &nestcraft_core::model::BuildJob, id: InstanceId) -> 
         .unwrap_or_else(|| "Part".to_owned())
 }
 
-/// Draw a top-left floating Studio HUD overlay (Error Inspection, Label, Sprue, or Measure Studio).
-/// Returns `(hud_rect, exit_clicked)`.
+struct StudioHudResponse {
+    rect: egui::Rect,
+    toggle_edges: bool,
+    exit: bool,
+}
+
+/// Draw a top-left floating Studio HUD overlay for isolated studios.
 #[allow(clippy::too_many_arguments)]
 fn draw_studio_hud(
     ui: &mut egui::Ui,
@@ -2376,17 +2504,19 @@ fn draw_studio_hud(
     border_color: egui::Color32,
     title: &str,
     min_width: f32,
+    show_edges: bool,
     add_header_status: impl FnOnce(&mut egui::Ui),
     add_buttons: impl FnOnce(&mut egui::Ui),
-) -> (egui::Rect, bool) {
+) -> StudioHudResponse {
     let hud_max_rect = egui::Rect::from_min_max(
         egui::pos2(viewport_rect.left() + 12.0, viewport_rect.top() + 12.0),
         egui::pos2(
             (viewport_rect.right() - 120.0).max(viewport_rect.left() + min_width),
-            viewport_rect.top() + 92.0,
+            viewport_rect.top() + 112.0,
         ),
     );
-    let mut exit_clicked = false;
+    let mut toggle_edges = false;
+    let mut exit = false;
     let hud_resp = ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(hud_max_rect)
@@ -2409,14 +2539,24 @@ fn draw_studio_hud(
                             add_header_status(ui);
                         });
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             add_buttons(ui);
+                            let edges_text = egui::RichText::new("Show Edges")
+                                .small()
+                                .color(if show_edges { t.accent } else { t.text_dim });
+                            if ui
+                                .selectable_label(show_edges, edges_text)
+                                .backing_on_hover_text("Toggle sharp feature edges on parts")
+                                .clicked()
+                            {
+                                toggle_edges = true;
+                            }
                             if ui
                                 .small_button("Exit (Esc)")
                                 .backing_on_hover_text("Return to build chamber view")
                                 .clicked()
                             {
-                                exit_clicked = true;
+                                exit = true;
                             }
                         });
                     });
@@ -2424,7 +2564,11 @@ fn draw_studio_hud(
                 .response
         },
     );
-    (hud_resp.inner.rect, exit_clicked)
+    StudioHudResponse {
+        rect: hud_resp.inner.rect,
+        toggle_edges,
+        exit,
+    }
 }
 
 /// Hit-test `pos` against projected rotation gizmo rings (and axis tips) within `tol` pixels.
