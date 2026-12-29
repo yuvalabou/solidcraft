@@ -47,6 +47,23 @@ fn template_resolves_serial_padding_and_tokens() {
     };
     assert!(!plain.has_serial_token());
     assert_eq!(plain.resolve(3, "Bracket", InstanceId(1)), "REV-B");
+
+    let date_tpl = LabelTemplate {
+        pattern: "{DATE}".to_owned(),
+        ..Default::default()
+    };
+    assert!(!date_tpl.has_serial_token());
+    let resolved_date = date_tpl.resolve(0, "Bracket", InstanceId(1));
+    let b = resolved_date.as_bytes();
+    assert_eq!(b.len(), 10, "expected ISO 8601 YYYY-MM-DD, got {resolved_date}");
+    assert_eq!(b[4], b'-');
+    assert_eq!(b[7], b'-');
+    assert!(
+        b[..4].iter().all(u8::is_ascii_digit)
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[8..10].iter().all(u8::is_ascii_digit),
+        "expected ISO 8601 digits, got {resolved_date}"
+    );
 }
 
 #[test]

@@ -183,6 +183,7 @@ impl Default for LabelOperation {
 /// - `{serial:04}` or `{n:04}`: running serial with explicit zero-padding width
 /// - `{part}` or `{name}`: part prototype name
 /// - `{id}`: numeric instance ID
+/// - `{date}`: current UTC date in ISO 8601 format (`YYYY-MM-DD`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabelTemplate {
     /// Template pattern string (e.g. `"SN-{serial:03}"` or `"PART-A"`).
@@ -270,7 +271,20 @@ fn resolve_token(
     if lower == "id" {
         return Some(instance_id.0.to_string());
     }
+    if lower == "date" {
+        return Some(current_iso_date());
+    }
     None
+}
+
+fn current_iso_date() -> String {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => {
+            let ts = crate::report::format_utc_timestamp(d.as_secs());
+            ts.split_once(' ').map_or(ts.as_str(), |(date, _)| date).to_owned()
+        }
+        Err(_) => "2026-01-01".to_owned(),
+    }
 }
 
 fn format_serial(val: i64, pad: usize) -> String {

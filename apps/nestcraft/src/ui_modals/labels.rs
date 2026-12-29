@@ -368,7 +368,7 @@ impl NestCraftApp {
                                 .hint_text("Line 1\nSN-{serial:03}"),
                         )
                         .backing_on_hover_text(
-                            "Press Enter for new lines. Tokens: {serial}, {serial:03}, {n}, {part}, {id}",
+                            "Press Enter for new lines. Tokens: {serial}, {serial:03}, {n}, {part}, {id}, {date}",
                         );
                     if resp.changed() {
                         preview_changed = true;
@@ -376,12 +376,13 @@ impl NestCraftApp {
                 });
 
                 row(ui, "Insert Token", |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for (lbl, tok) in [
                             ("+ {serial:03}", "{serial:03}"),
                             ("+ {n}", "{n}"),
                             ("+ {part}", "{part}"),
                             ("+ {id}", "{id}"),
+                            ("+ {date}", "{date}"),
                         ] {
                             if button(ui, lbl, Button::Small).clicked() {
                                 self.label_ui.template_pattern.push_str(tok);

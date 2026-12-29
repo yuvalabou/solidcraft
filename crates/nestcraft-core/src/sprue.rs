@@ -489,11 +489,21 @@ pub fn compute_sprue_preview(
 
                 let tier_top_offset = (eff_tiers.saturating_sub(1)) as f32 * tier_pitch;
                 let hub_cap_pad = p.r_end.max(p.r_spine) + 0.8;
+                let tag_text = if p.label_enabled {
+                    resolve_label_text(&cfg.label_text, &proto.name, p.copies)
+                } else {
+                    String::new()
+                };
+                let min_label_anchor_a =
+                    label_anchor_offset(tier_top_offset, a_max, p.part_gap, p.r_spine);
                 let label_top_center: [f32; 3] = match hub_style {
                     WheelHubStyle::SolidPost => {
                         let post_start = (center0_v - axis_v * hub_cap_pad).to_array();
-                        let post_end =
-                            (center0_v + axis_v * (tier_top_offset + hub_cap_pad)).to_array();
+                        let mut post_top_offset = tier_top_offset + hub_cap_pad;
+                        if !tag_text.is_empty() {
+                            post_top_offset = post_top_offset.max(min_label_anchor_a);
+                        }
+                        let post_end = (center0_v + axis_v * post_top_offset).to_array();
                         append_tapered_frustum(
                             &mut positions,
                             &mut indices,
@@ -506,6 +516,7 @@ pub fn compute_sprue_preview(
                         post_end
                     }
                     WheelHubStyle::OpenRing => {
+                        let r_ring = hub_radius.max(p.r_spine * 1.4);
                         for tier in 0..eff_tiers {
                             let tc = (center0_v + axis_v * (tier as f32 * tier_pitch)).to_array();
                             append_ring(
@@ -513,7 +524,7 @@ pub fn compute_sprue_preview(
                                 &mut indices,
                                 tc,
                                 axis_dir,
-                                hub_radius.max(p.r_spine * 1.4),
+                                r_ring,
                                 p.r_spine,
                                 RING_MAJOR_SEGMENTS,
                                 RING_TUBE_SEGMENTS,
@@ -521,7 +532,6 @@ pub fn compute_sprue_preview(
                         }
                         if eff_tiers > 1 {
                             // Connect stacked rings with 3 evenly spaced vertical tie posts.
-                            let r_ring = hub_radius.max(p.r_spine * 1.4);
                             for k in 0..3 {
                                 let ang = TAU * (k as f32) / 3.0 + (PI / 3.0);
                                 let radial = Quat::from_axis_angle(axis_v, ang) * branch_v;
@@ -538,28 +548,42 @@ pub fn compute_sprue_preview(
                                 );
                             }
                         }
-                        // Place label tag on the +branch_dir side of the top ring.
-                        let r_ring = hub_radius.max(p.r_spine * 1.4);
+                        // Place label tag on the +branch_dir side of the top ring, lifted clear of all parts.
                         let top_ring_pt = center0_v + axis_v * tier_top_offset + branch_v * r_ring;
-                        (top_ring_pt + axis_v * p.r_spine).to_array()
+                        let mut label_offset = tier_top_offset + p.r_spine;
+                        if !tag_text.is_empty() {
+                            label_offset = label_offset.max(min_label_anchor_a);
+                            if label_offset > tier_top_offset + p.r_spine + 0.01 {
+                                let riser_end =
+                                    (center0_v + axis_v * label_offset + branch_v * r_ring)
+                                        .to_array();
+                                append_tapered_frustum(
+                                    &mut positions,
+                                    &mut indices,
+                                    top_ring_pt.to_array(),
+                                    riser_end,
+                                    p.r_spine,
+                                    p.r_spine,
+                                    12,
+                                );
+                            }
+                        }
+                        (center0_v + axis_v * label_offset + branch_v * r_ring).to_array()
                     }
                 };
 
-                if p.label_enabled {
-                    let tag_text = resolve_label_text(&cfg.label_text, &proto.name, p.copies);
-                    if !tag_text.is_empty() {
-                        append_label_tag(
-                            &mut positions,
-                            &mut indices,
-                            label_top_center,
-                            tangent_dir,
-                            axis_dir,
-                            p.r_spine,
-                            &tag_text,
-                            p.label_depth,
-                            font_bytes,
-                        );
-                    }
+                if !tag_text.is_empty() {
+                    append_label_tag(
+                        &mut positions,
+                        &mut indices,
+                        label_top_center,
+                        tangent_dir,
+                        axis_dir,
+                        p.r_spine,
+                        &tag_text,
+                        p.label_depth,
+                        font_bytes,
+                    );
                 }
             }
             SprueLayout::Tree { pattern } => {
@@ -622,10 +646,23 @@ pub fn compute_sprue_preview(
                 }
 
                 let spine_pad = p.r_end.max(p.r_spine) + 1.0;
+                let top_row_offset = (num_rows.saturating_sub(1)) as f32 * row_pitch;
+                let tag_text = if p.label_enabled {
+                    resolve_label_text(&cfg.label_text, &proto.name, p.copies)
+                } else {
+                    String::new()
+                };
+                let mut spine_top_offset = top_row_offset + spine_pad;
+                if !tag_text.is_empty() {
+                    spine_top_offset = spine_top_offset.max(label_anchor_offset(
+                        top_row_offset,
+                        a_max,
+                        p.part_gap,
+                        p.r_spine,
+                    ));
+                }
                 let spine_start = (center0_v - axis_v * spine_pad).to_array();
-                let spine_end = (center0_v
-                    + axis_v * ((num_rows.saturating_sub(1)) as f32 * row_pitch + spine_pad))
-                    .to_array();
+                let spine_end = (center0_v + axis_v * spine_top_offset).to_array();
                 append_tapered_frustum(
                     &mut positions,
                     &mut indices,
@@ -636,21 +673,18 @@ pub fn compute_sprue_preview(
                     SPINE_SEGMENTS,
                 );
 
-                if p.label_enabled {
-                    let tag_text = resolve_label_text(&cfg.label_text, &proto.name, p.copies);
-                    if !tag_text.is_empty() {
-                        append_label_tag(
-                            &mut positions,
-                            &mut indices,
-                            spine_end,
-                            tangent_dir,
-                            axis_dir,
-                            p.r_spine,
-                            &tag_text,
-                            p.label_depth,
-                            font_bytes,
-                        );
-                    }
+                if !tag_text.is_empty() {
+                    append_label_tag(
+                        &mut positions,
+                        &mut indices,
+                        spine_end,
+                        tangent_dir,
+                        axis_dir,
+                        p.r_spine,
+                        &tag_text,
+                        p.label_depth,
+                        font_bytes,
+                    );
                 }
             }
         }
@@ -772,6 +806,12 @@ pub fn create_sprue_cluster(
         lifted_z_mm: lift,
         metrics: preview.metrics,
     })
+}
+
+/// Minimum offset along `axis_dir` for the ID tag anchor so the bottom edge of the
+/// plate (which embeds `r_spine.min(1.0)` downward) clears all parts by at least `max(part_gap, 2.0)`.
+fn label_anchor_offset(top_offset: f32, a_max: f32, part_gap: f32, r_spine: f32) -> f32 {
+    top_offset + a_max.max(0.0) + part_gap.max(2.0) + r_spine.min(1.0)
 }
 
 fn resolve_label_text(raw: &str, part_name: &str, copies: usize) -> String {
