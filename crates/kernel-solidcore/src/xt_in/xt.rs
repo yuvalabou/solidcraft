@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 
 /// Largest XT file read (512 MiB, matching `iges_in::MAX_IGES_BYTES`).
 pub const MAX_XT_BYTES: usize = 512 << 20;
+/// Maximum bytes scanned for the `**END_OF_HEADER` marker.
+const MAX_XT_HEADER_BYTES: usize = 1 << 20;
 /// Most nodes parsed from a single XT transmit stream.
 const MAX_XT_NODES: usize = 2_000_000;
 /// Maximum declared variable-length element count on a single XT node.
@@ -107,6 +109,7 @@ pub struct Header {
     pub schema: String,
     pub modeller: String,
     pub binary: bool,
+    pub format: String,
     #[cfg(test)]
     pub partition: bool,
     /// Byte offset just past the `**END_OF_HEADER` line.
@@ -124,26 +127,77 @@ pub struct Model {
     pub error: Option<String>,
 }
 
-/// Lexer over the de-newlined XT text body (XT Format Reference 3.2).
-pub struct TextLexer {
-    buf: Vec<u8>,
+/// Zero-copy lexer over the XT text body (XT Format Reference 3.2).
+///
+/// Ignores `\r`, `\n`, and trailing spaces immediately before `\r`/`\n`/EOF
+/// while preserving leading and interior spaces.
+pub struct TextLexer<'a> {
+    buf: &'a [u8],
     p: usize,
+    /// End offset of a verified non-trailing space run so `skip_eol` stays O(N).
+    keep_spaces_until: usize,
 }
 
-impl TextLexer {
+impl<'a> TextLexer<'a> {
     pub const NULL_INT: i64 = -32764;
     pub const NULL_DOUBLE: f64 = -3.14158e13;
 
-    pub fn new(buf: Vec<u8>) -> Self {
-        Self { buf, p: 0 }
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, p: 0, keep_spaces_until: 0 }
     }
 
-    pub fn peek(&self) -> u8 {
+    fn skip_eol(&mut self) {
+        while let Some(&b) = self.buf.get(self.p) {
+            match b {
+                b'\r' | b'\n' => {
+                    self.p += 1;
+                    self.keep_spaces_until = 0;
+                }
+                b' ' if self.p >= self.keep_spaces_until => {
+                    let mut q = self.p;
+                    while matches!(self.buf.get(q), Some(b' ')) {
+                        q += 1;
+                    }
+                    if matches!(self.buf.get(q), None | Some(b'\r' | b'\n')) {
+                        self.p = q;
+                        self.keep_spaces_until = 0;
+                    } else {
+                        self.keep_spaces_until = q;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn starts_with(&mut self, prefix: &[u8]) -> bool {
+        let saved_p = self.p;
+        let saved_keep = self.keep_spaces_until;
+        let mut matched = true;
+        for &want in prefix {
+            self.skip_eol();
+            match self.buf.get(self.p) {
+                Some(&b) if b == want => self.p += 1,
+                _ => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        self.p = saved_p;
+        self.keep_spaces_until = saved_keep;
+        matched
+    }
+
+    pub fn peek(&mut self) -> u8 {
+        self.skip_eol();
         self.buf.get(self.p).copied().unwrap_or(0)
     }
 
     #[cfg(test)]
-    pub fn eof(&self) -> bool {
+    pub fn eof(&mut self) -> bool {
+        self.skip_eol();
         self.p >= self.buf.len()
     }
 
@@ -157,6 +211,7 @@ impl TextLexer {
 
     /// Reads a `'c'` field (no trailing space).
     pub fn read_char(&mut self) -> Result<u8, String> {
+        self.skip_eol();
         let Some(&b) = self.buf.get(self.p) else {
             return self.fail("unexpected end of XT stream");
         };
@@ -175,13 +230,18 @@ impl TextLexer {
     }
 
     fn skip_spaces(&mut self) {
-        while matches!(self.buf.get(self.p), Some(b' ' | b'\t')) {
-            self.p += 1;
+        loop {
+            self.skip_eol();
+            if matches!(self.buf.get(self.p), Some(b' ' | b'\t')) {
+                self.p += 1;
+            } else {
+                break;
+            }
         }
     }
 
     /// Reads a space-terminated numeric token; returns `Ok(None)` if it was `?` (null).
-    fn read_num_tok(&mut self) -> Result<Option<&[u8]>, String> {
+    fn read_num_tok(&mut self) -> Result<Option<Vec<u8>>, String> {
         self.skip_spaces();
         let Some(&first) = self.buf.get(self.p) else {
             return self.fail("unexpected end of XT stream");
@@ -190,64 +250,98 @@ impl TextLexer {
             self.p += 1;
             if matches!(self.buf.get(self.p), Some(b' ' | b'\t')) {
                 self.p += 1;
+            } else {
+                self.skip_eol();
             }
             return Ok(None);
         }
-        let start = self.p;
+        let mut tok = Vec::with_capacity(32);
         while let Some(&b) = self.buf.get(self.p) {
-            if b == b' ' || b == b'\t' {
+            if b == b'\r' || b == b'\n' {
+                self.p += 1;
+                self.keep_spaces_until = 0;
+                continue;
+            }
+            if b == b' ' {
+                let mut q = self.p;
+                while matches!(self.buf.get(q), Some(b' ')) {
+                    q += 1;
+                }
+                if matches!(self.buf.get(q), None | Some(b'\r' | b'\n')) {
+                    self.p = q;
+                    self.keep_spaces_until = 0;
+                    break;
+                }
+                self.p += 1;
                 break;
             }
+            if b == b'\t' {
+                self.p += 1;
+                break;
+            }
+            tok.push(b);
             self.p += 1;
+            if tok.len() > 256 {
+                return self.fail("numeric token exceeds maximum length");
+            }
         }
-        let end = self.p;
-        if matches!(self.buf.get(self.p), Some(b' ' | b'\t')) {
-            self.p += 1;
-        }
-        if start == end {
+        if tok.is_empty() {
             return self.fail("empty numeric token");
         }
-        let Some(slice) = self.buf.get(start..end) else {
-            return self.fail("numeric token out of bounds");
-        };
-        Ok(Some(slice))
+        Ok(Some(tok))
     }
 
-    pub fn read_int(&mut self) -> Result<i64, String> {
+    pub fn read_opt_int(&mut self) -> Result<Option<i64>, String> {
         let pos = self.p;
+        let keep = self.keep_spaces_until;
         let Some(tok) = self.read_num_tok()? else {
-            return Ok(Self::NULL_INT);
+            return Ok(None);
         };
-        let Ok(s) = std::str::from_utf8(tok) else {
+        let Ok(s) = std::str::from_utf8(&tok) else {
             self.p = pos;
+            self.keep_spaces_until = keep;
             return self.fail("non-UTF-8 integer token");
         };
         match s.parse::<i64>() {
-            Ok(v) => Ok(v),
+            Ok(v) => Ok(Some(v)),
             Err(_) => {
                 let msg = format!("bad integer '{s}'");
                 self.p = pos;
+                self.keep_spaces_until = keep;
                 self.fail(msg)
             }
         }
     }
 
+    pub fn read_int(&mut self) -> Result<i64, String> {
+        Ok(self.read_opt_int()?.unwrap_or(Self::NULL_INT))
+    }
+
     pub fn read_double(&mut self) -> Result<f64, String> {
         let pos = self.p;
+        let keep = self.keep_spaces_until;
         let Some(tok) = self.read_num_tok()? else {
             return Ok(Self::NULL_DOUBLE);
         };
-        let Ok(s) = std::str::from_utf8(tok) else {
+        let Ok(s) = std::str::from_utf8(&tok) else {
             self.p = pos;
+            self.keep_spaces_until = keep;
             return self.fail("non-UTF-8 double token");
         };
         // Parasolid writes mantissas with the point removed and exponent
         // compensated (e.g. 1224646799147348e-31); Rust's f64 parser accepts it.
         match s.parse::<f64>() {
-            Ok(v) => Ok(v),
+            Ok(v) if v.is_finite() => Ok(v),
+            Ok(_) => {
+                let msg = format!("non-finite double '{s}'");
+                self.p = pos;
+                self.keep_spaces_until = keep;
+                self.fail(msg)
+            }
             Err(_) => {
                 let msg = format!("bad double '{s}'");
                 self.p = pos;
+                self.keep_spaces_until = keep;
                 self.fail(msg)
             }
         }
@@ -263,11 +357,11 @@ impl TextLexer {
         if n > MAX_XT_SHORT_STRING {
             return self.fail(format!("short string length {n} exceeds limit {MAX_XT_SHORT_STRING}"));
         }
-        let end = self.p.checked_add(n).filter(|&e| e <= self.buf.len()).ok_or_else(|| "short string runs past end of stream".to_string())?;
-        let slice = self.buf.get(self.p..end).ok_or_else(|| "short string out of bounds".to_string())?;
-        let s = String::from_utf8_lossy(slice).into_owned();
-        self.p = end;
-        Ok(s)
+        let mut bytes = Vec::with_capacity(n);
+        for _ in 0..n {
+            bytes.push(self.read_char()?);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -311,7 +405,7 @@ fn make_schema() -> BTreeMap<i32, NodeDef> {
     add(17, "FIN", "pppppppppc", false, Ft::F);
     add(18, "VERTEX", "dpppppfp", false, Ft::F);
     add(19, "REGION", "dppppppcp", false, Ft::F);
-    add(20, "WORLD", "dpppppppp", false, Ft::F);
+    add(101, "WORLD", "ppppppplpdd", false, Ft::F);
 
     // ---- curves (XT Format Reference 5.2.1) ----
     add(29, "POINT", "dppppv", false, Ft::F);
@@ -326,6 +420,8 @@ fn make_schema() -> BTreeMap<i32, NodeDef> {
     add(137, "SP_CURVE", concat!(curve_head!(), "pppf"), false, Ft::F);
     add(136, "NURBS_CURVE", concat!("ndndu", "lll", "u", "ppp"), false, Ft::F);
     add(135, "CURVE_DATA", "up", false, Ft::F);
+    // Note: Parasolid 36.1 assigns 184=HELIX_CU_FORM and 163=HELIX_SU_FORM
+    // (swapped in the October 2006 XT Format Reference p. 114 table).
     add(184, "HELIX_CU_FORM", concat!("vvvc", "i", "ff"), false, Ft::F);
     add(141, "GEOMETRIC_OWNER", "pppp", false, Ft::F);
     add(37, "INTERSECTION", concat!(curve_head!(), "pppppp"), false, Ft::F);
@@ -362,8 +458,15 @@ fn make_schema() -> BTreeMap<i32, NodeDef> {
     add(82, "INT_VALUES", "", true, Ft::D);
     add(83, "REAL_VALUES", "", true, Ft::F);
     add(84, "CHAR_VALUES", "", true, Ft::C);
-    add(87, "VECTOR_VALUES", "", true, Ft::V);
+    add(85, "POINT_VALUES", "", true, Ft::V);
+    add(86, "VECTOR_VALUES", "", true, Ft::V);
+    // AXIS_VALUES stores two 3D vectors (6 doubles) per entry (XT Format Reference p. 108).
+    add(87, "AXIS_VALUES", "", true, Ft::B);
+    add(88, "TAG_VALUES", "", true, Ft::D);
+    add(89, "DIRECTION_VALUES", "", true, Ft::V);
     add(98, "UNICODE_VALUES", "", true, Ft::W);
+    add(99, "FIELD_NAMES", "", true, Ft::P);
+    add(102, "KEY", "", true, Ft::C);
     add(90, "FEATURE", "dpppppp", false, Ft::F);
     add(91, "MEMBER_OF_FEATURE", "ppppppp", false, Ft::F);
 
@@ -387,7 +490,8 @@ pub fn parse_header(raw: &[u8]) -> Result<Header, String> {
         return Err(format!("XT file exceeds maximum supported size ({} MiB)", MAX_XT_BYTES >> 20));
     }
     let marker = b"**END_OF_HEADER";
-    let e = find_bytes(raw, marker).ok_or_else(|| "missing **END_OF_HEADER marker (not a Parasolid XT file)".to_string())?;
+    let header_scan = raw.get(..raw.len().min(MAX_XT_HEADER_BYTES)).unwrap_or(raw);
+    let e = find_bytes(header_scan, marker).ok_or_else(|| "missing **END_OF_HEADER marker (not a Parasolid XT file)".to_string())?;
     let body_offset = raw.get(e..).and_then(|s| s.iter().position(|&b| b == b'\n')).map_or(raw.len(), |off| e.saturating_add(off).saturating_add(1));
 
     let head = raw.get(..e).unwrap_or(&[]);
@@ -418,7 +522,8 @@ pub fn parse_header(raw: &[u8]) -> Result<Header, String> {
     }
 
     let schema = kv.get("SCH").cloned().unwrap_or_default();
-    let binary = kv.get("FORMAT").is_some_and(|v| v.eq_ignore_ascii_case("binary"));
+    let format = kv.get("FORMAT").cloned().unwrap_or_default();
+    let binary = format.eq_ignore_ascii_case("binary");
     #[cfg(test)]
     let partition = kv.get("GUISE").is_some_and(|v| v.contains("partition"));
 
@@ -428,10 +533,24 @@ pub fn parse_header(raw: &[u8]) -> Result<Header, String> {
         schema,
         modeller: String::new(),
         binary,
+        format,
         #[cfg(test)]
         partition,
         body_offset,
     })
+}
+
+struct FieldSpec {
+    ptr_class: i64,
+    n_elts: i64,
+    field_type: String,
+}
+
+enum SchemaEditOp {
+    Copy,
+    Delete,
+    Insert(FieldSpec),
+    Append(FieldSpec),
 }
 
 struct EmbeddedSchema {
@@ -441,6 +560,7 @@ struct EmbeddedSchema {
     fields: Vec<Ft>,
     variable: bool,
     var_elem: Ft,
+    ops: Vec<SchemaEditOp>,
 }
 
 fn append_field(
@@ -472,20 +592,18 @@ fn append_field(
     Ok(())
 }
 
-fn read_field_descriptor(lx: &mut TextLexer) -> Result<(), String> {
+fn read_field_descriptor(lx: &mut TextLexer<'_>) -> Result<FieldSpec, String> {
     let _name = lx.read_short_string()?;
     let ptr_class = lx.read_int()?;
     let n_elts = lx.read_int()?;
-    if ptr_class == 0 {
-        let _type = lx.read_short_string()?;
-    }
+    let field_type = if ptr_class == 0 { lx.read_short_string()? } else { String::new() };
     if n_elts == 1 {
         let _xmt = lx.read_logical()?;
     }
-    Ok(())
+    Ok(FieldSpec { ptr_class, n_elts, field_type })
 }
 
-fn read_embedded_schema(lx: &mut TextLexer) -> Result<EmbeddedSchema, String> {
+fn read_embedded_schema(lx: &mut TextLexer<'_>) -> Result<EmbeddedSchema, String> {
     let n = lx.read_int()?;
     if n == 255 {
         return Ok(EmbeddedSchema {
@@ -495,6 +613,7 @@ fn read_embedded_schema(lx: &mut TextLexer) -> Result<EmbeddedSchema, String> {
             fields: Vec::new(),
             variable: false,
             var_elem: Ft::F,
+            ops: Vec::new(),
         });
     }
     if n < 0 || usize::try_from(n).map_or(true, |v| v > MAX_XT_FIELDS) {
@@ -508,6 +627,7 @@ fn read_embedded_schema(lx: &mut TextLexer) -> Result<EmbeddedSchema, String> {
         fields: Vec::new(),
         variable: false,
         var_elem: Ft::F,
+        ops: Vec::new(),
     };
 
     // 2.1.2.2: a node type absent from the base schema is written out in full;
@@ -517,14 +637,8 @@ fn read_embedded_schema(lx: &mut TextLexer) -> Result<EmbeddedSchema, String> {
         let _name = lx.read_short_string()?;
         let _desc = lx.read_short_string()?;
         for _ in 0..n {
-            let _fname = lx.read_short_string()?;
-            let ptr_class = lx.read_int()?;
-            let n_elts = lx.read_int()?;
-            let ftype = if ptr_class == 0 { lx.read_short_string()? } else { String::new() };
-            if n_elts == 1 {
-                let _xmt = lx.read_logical()?;
-            }
-            append_field(&mut es.fields, &mut es.variable, &mut es.var_elem, ptr_class, n_elts, &ftype)?;
+            let spec = read_field_descriptor(lx)?;
+            append_field(&mut es.fields, &mut es.variable, &mut es.var_elem, spec.ptr_class, spec.n_elts, &spec.field_type)?;
         }
         return Ok(es);
     }
@@ -533,20 +647,76 @@ fn read_embedded_schema(lx: &mut TextLexer) -> Result<EmbeddedSchema, String> {
         let op = lx.read_char()?;
         match op {
             b'Z' => return Ok(es),
-            b'I' | b'A' => read_field_descriptor(lx)?,
-            b'C' | b'D' => {}
+            b'I' => es.ops.push(SchemaEditOp::Insert(read_field_descriptor(lx)?)),
+            b'A' => es.ops.push(SchemaEditOp::Append(read_field_descriptor(lx)?)),
+            b'C' => es.ops.push(SchemaEditOp::Copy),
+            b'D' => es.ops.push(SchemaEditOp::Delete),
             _ => return lx.fail(format!("unexpected schema edit op '{}'", op as char)),
         }
     }
     lx.fail("embedded schema edit script exceeded limit")
 }
 
-fn read_field(lx: &mut TextLexer, ft: Ft, nd: &mut Node) -> Result<(), String> {
+/// Apply a schema edit script onto `base` only when the edit script matches
+/// `base`'s field count and produces `es.field_count` effective fields exactly.
+fn apply_edit_script(base: &NodeDef, es: &EmbeddedSchema) -> Option<NodeDef> {
+    if base.fields.contains(&Ft::R) {
+        return None;
+    }
+    let expected = usize::try_from(es.field_count).ok()?;
+    let mut base_elems: Vec<(Ft, bool)> = base.fields.iter().map(|&f| (f, false)).collect();
+    if base.variable {
+        base_elems.push((base.var_elem, true));
+    }
+
+    let mut bi = 0usize;
+    let mut fields = Vec::with_capacity(expected);
+    let mut variable = false;
+    let mut var_elem = Ft::F;
+
+    for op in &es.ops {
+        match op {
+            SchemaEditOp::Copy => {
+                let &(ft, is_var) = base_elems.get(bi)?;
+                bi += 1;
+                if is_var {
+                    variable = true;
+                    var_elem = ft;
+                } else {
+                    if fields.len() >= MAX_XT_FIELDS {
+                        return None;
+                    }
+                    fields.push(ft);
+                }
+            }
+            SchemaEditOp::Delete => {
+                if bi >= base_elems.len() {
+                    return None;
+                }
+                bi += 1;
+            }
+            SchemaEditOp::Insert(spec) | SchemaEditOp::Append(spec) => {
+                append_field(&mut fields, &mut variable, &mut var_elem, spec.ptr_class, spec.n_elts, &spec.field_type).ok()?;
+            }
+        }
+    }
+
+    let produced = fields.len().checked_add(usize::from(variable))?;
+    if bi != base_elems.len() || produced != expected {
+        return None;
+    }
+    Some(NodeDef { fields, variable, var_elem })
+}
+
+fn read_field(lx: &mut TextLexer<'_>, ft: Ft, nd: &mut Node) -> Result<(), String> {
     match ft {
         Ft::C => nd.chars.push(lx.read_char()?),
         Ft::L => nd.chars.push(if lx.read_logical()? { b'T' } else { b'F' }),
         Ft::P => {
-            let v = lx.read_int()?;
+            let v = lx.read_opt_int()?.unwrap_or(0);
+            if v < 0 {
+                return lx.fail(format!("negative XT pointer index {v}"));
+            }
             let idx = i32::try_from(v).map_err(|_| format!("XT pointer index {v} out of range"))?;
             nd.ptrs.push(idx);
         }
@@ -594,13 +764,18 @@ pub fn read_text_transmit(raw: &[u8]) -> Result<Model, String> {
     if header.binary {
         return Err("Parasolid binary transmit files (.x_b / .p_b) are not supported yet; export as text (.x_t / .p_t)".to_string());
     }
+    if header.format.eq_ignore_ascii_case("applio") {
+        return Err("Parasolid applio transmit files are not supported yet; export as text (.x_t / .p_t)".to_string());
+    }
     let mut model = Model { header, ..Model::default() };
 
     let tail = raw.get(model.header.body_offset..).unwrap_or(&[]);
-    let body: Vec<u8> = tail.iter().copied().filter(|&b| b != b'\n' && b != b'\r').collect();
-    let mut lx = TextLexer::new(body);
+    let mut lx = TextLexer::new(tail);
 
     // Flag sequence: 'T', modeller version, schema, optional max_node_types, usfld.
+    if lx.starts_with(b"PS\0\0") {
+        return Err("Parasolid binary transmit files (.x_b / .p_b) are not supported yet; export as text (.x_t / .p_t)".to_string());
+    }
     let flag = lx.read_char()?;
     if flag != b'T' {
         if flag == b'B' {
@@ -618,7 +793,13 @@ pub fn read_text_transmit(raw: &[u8]) -> Result<Model, String> {
     if sch.bytes().filter(|&b| b == b'_').count() >= 3 {
         let _max_node_types = lx.read_int()?;
     }
-    let _usfld = lx.read_int()?;
+    let usfld = lx.read_int()?;
+    if !(0..=16).contains(&usfld) {
+        return Err(format!("invalid XT user field size {usfld} (expected 0..=16)"));
+    }
+    if usfld != 0 {
+        return Err(format!("XT user fields (USFLD_SIZE = {usfld}) are not supported yet"));
+    }
 
     let mut schema = base_schema().clone();
     let mut seen = BTreeSet::new();
@@ -653,6 +834,12 @@ pub fn read_text_transmit(raw: &[u8]) -> Result<Model, String> {
                             var_elem: es.var_elem,
                         },
                     );
+                } else if !es.identical {
+                    if let Some(base_def) = schema.get(&type_id)
+                        && let Some(updated) = apply_edit_script(base_def, &es)
+                    {
+                        schema.insert(type_id, updated);
+                    }
                 }
                 let ours = match schema.get(&type_id) {
                     Some(def0) if def0.fields.contains(&Ft::R) => es.field_count,
@@ -682,6 +869,12 @@ pub fn read_text_transmit(raw: &[u8]) -> Result<Model, String> {
             };
             let index_i64 = lx.read_int()?;
             let index = i32::try_from(index_i64).map_err(|_| format!("XT node index {index_i64} out of range"))?;
+            if index <= 0 {
+                return lx.fail(format!("invalid XT node index {index} (expected >= 1)"));
+            }
+            if model.by_index.contains_key(&index) {
+                return lx.fail(format!("duplicate XT node index {index}"));
+            }
             let mut nd = Node { type_id, index, ..Node::default() };
 
             for &fc in &def.fields {
@@ -745,7 +938,7 @@ mod tests {
 
     #[test]
     fn lexer_handles_tokens_nulls_and_compact_fields() {
-        let mut lx = TextLexer::new(b"TF? 1224646799147348e-31 5 hello?".to_vec());
+        let mut lx = TextLexer::new(b"TF? 1224646799147348e-31 5 hello?");
         assert_eq!(lx.read_logical(), Ok(true));
         assert_eq!(lx.read_logical(), Ok(false));
         assert_eq!(lx.read_int(), Ok(TextLexer::NULL_INT));
@@ -758,7 +951,7 @@ mod tests {
 
     #[test]
     fn read_field_collapses_null_vec_and_consumes_logical_run() {
-        let mut lx = TextLexer::new(b"? TFFT42 ".to_vec());
+        let mut lx = TextLexer::new(b"? TFFT42 ");
         let mut nd = Node::default();
         assert!(read_field(&mut lx, Ft::V, &mut nd).is_ok());
         assert_eq!(nd.reals, vec![TextLexer::NULL_DOUBLE; 3]);
@@ -769,7 +962,7 @@ mod tests {
 
     #[test]
     fn lexer_handles_extra_spaces_without_eating_string_payload() {
-        let mut lx = TextLexer::new(b"0  0 1 d3  ab  ? ".to_vec());
+        let mut lx = TextLexer::new(b"0  0 1 d3  ab  ? ");
         assert_eq!(lx.read_int(), Ok(0));
         assert_eq!(lx.read_int(), Ok(0));
         assert_eq!(lx.read_short_string().as_deref(), Ok("d"));
@@ -780,7 +973,7 @@ mod tests {
         assert!(lx.eof());
 
         // Regression: schema edit script with double space between ptr_class and n_elts.
-        let mut lx2 = TextLexer::new(b"11 CCCDCCDI12 finger_index0  0 1 dI12 finger_block1012 0 CZ".to_vec());
+        let mut lx2 = TextLexer::new(b"11 CCCDCCDI12 finger_index0  0 1 dI12 finger_block1012 0 CZ");
         let es = read_embedded_schema(&mut lx2);
         assert!(es.is_ok(), "unexpected error: {:?}", es.err());
         assert!(lx2.eof());
@@ -805,9 +998,77 @@ mod tests {
 
     #[test]
     fn rejects_hostile_short_string_and_negative_var_len() {
-        let mut lx = TextLexer::new(b"99999999999 abc".to_vec());
+        let mut lx = TextLexer::new(b"99999999999 abc");
         assert!(lx.read_short_string().is_err());
-        let mut lx2 = TextLexer::new(b"-5 abc".to_vec());
+        let mut lx2 = TextLexer::new(b"-5 abc");
         assert!(lx2.read_short_string().is_err());
+    }
+
+    #[test]
+    fn lexer_strips_eol_trailing_spaces_and_rejects_non_finite_doubles() {
+        // Trailing space at EOL must not be consumed as a logical field.
+        let mut lx = TextLexer::new(b"42   \r\nT\n");
+        assert_eq!(lx.read_int(), Ok(42));
+        assert_eq!(lx.read_logical(), Ok(true));
+        assert!(lx.eof());
+
+        // Non-finite floats must be rejected at lex time.
+        for bad in [b"NaN ".as_slice(), b"inf ".as_slice(), b"-inf ".as_slice()] {
+            let mut l = TextLexer::new(bad);
+            assert!(l.read_double().is_err(), "expected error for {:?}", std::str::from_utf8(bad));
+        }
+
+        // Null pointer '?' maps to 0; negative pointers fail.
+        let mut l_ptr = TextLexer::new(b"? -3 ");
+        let mut nd = Node::default();
+        assert!(read_field(&mut l_ptr, Ft::P, &mut nd).is_ok());
+        assert_eq!(nd.ptrs, vec![0]);
+        assert!(read_field(&mut l_ptr, Ft::P, &mut nd).is_err());
+    }
+
+    #[test]
+    fn rejects_neutral_binary_applio_usfld_and_bad_indices() {
+        let neutral = b"**PART1;\n**END_OF_HEADER***\nPS\0\0rest";
+        let err = read_text_transmit(neutral).err().unwrap_or_default();
+        assert!(err.contains("binary"), "unexpected error: {err}");
+
+        let applio = b"**PART1;\nFORMAT=applio;\n**END_OF_HEADER***\nT1 :1 s0 1 0";
+        let err = read_text_transmit(applio).err().unwrap_or_default();
+        assert!(err.contains("applio"), "unexpected error: {err}");
+
+        let usfld = b"**PART1;\nFORMAT=text;\n**END_OF_HEADER***\nT1 :1 s2 1 0";
+        let err = read_text_transmit(usfld).err().unwrap_or_default();
+        assert!(err.contains("user fields"), "unexpected error: {err}");
+
+        let dup = b"**PART1;\nFORMAT=text;\n**END_OF_HEADER***\nT1 :1 s0 29 255 1 1 0 0 0 0 0 0 0 29 1 2 0 0 0 0 0 0 0 1 0";
+        let m = read_text_transmit(dup).ok();
+        assert!(m.is_some_and(|m| m.error.is_some_and(|e| e.contains("duplicate"))));
+
+        let zero_idx = b"**PART1;\nFORMAT=text;\n**END_OF_HEADER***\nT1 :1 s0 29 255 0 1 0 0 0 0 0 0 0 1 0";
+        let m = read_text_transmit(zero_idx).ok();
+        assert!(m.is_some_and(|m| m.error.is_some_and(|e| e.contains("invalid XT node index"))));
+    }
+
+    #[test]
+    fn schema_spec_ids_and_edit_script_application() {
+        let s = base_schema();
+        assert!(s.contains_key(&101), "WORLD must be node type 101");
+        assert!(!s.contains_key(&20), "WORLD must not be registered at 20");
+        assert_eq!(s.get(&86).map(|d| d.var_elem), Some(Ft::V));
+        assert_eq!(s.get(&87).map(|d| d.var_elem), Some(Ft::B));
+        assert_eq!(s.get(&163).map(|d| d.fields.len()), Some(7));
+        assert_eq!(s.get(&184).map(|d| d.fields.len()), Some(7));
+
+        // Edit script deletes 1 field and appends 1 scalar double on POINT (6 -> 6 fields).
+        let base = s.get(&29).cloned();
+        let mut lx = TextLexer::new(b"6 CCCCCDA5 extra0 0 1 fZ");
+        let es = read_embedded_schema(&mut lx).ok();
+        if let (Some(base), Some(es)) = (base, es) {
+            let updated = apply_edit_script(&base, &es);
+            assert!(updated.is_some(), "expected edit script to apply cleanly");
+            assert_eq!(updated.map(|u| u.fields), Some(vec![Ft::D, Ft::P, Ft::P, Ft::P, Ft::P, Ft::F]));
+        } else {
+            panic!("missing POINT base schema or failed to parse edit script");
+        }
     }
 }

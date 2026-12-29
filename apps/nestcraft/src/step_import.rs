@@ -226,6 +226,20 @@ fn tessellate_import(
         return Err(format!("{label} file produced no valid meshes{detail}"));
     }
 
+    let mut import_notes: Vec<&str> = Vec::with_capacity(imp.warnings.len() + errors.len());
+    import_notes.extend(imp.warnings.iter().map(String::as_str));
+    import_notes.extend(errors.iter().map(String::as_str));
+    if let Some(&first) = import_notes.first() {
+        let count = import_notes.len();
+        on_progress(
+            0.71,
+            format!("{label} imported with {count} warning(s): {first}"),
+        );
+        for msg in &import_notes {
+            eprintln!("[nestcraft] {label} import warning ({file_name}): {msg}");
+        }
+    }
+
     Ok(items)
 }
 

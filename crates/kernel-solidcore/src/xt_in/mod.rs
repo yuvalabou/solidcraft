@@ -159,8 +159,23 @@ fn read_vec3(r: &[f64], off: usize) -> Option<[f64; 3]> {
     finite3(p).then_some(p)
 }
 
-/// Expand XT `KNOT_MULT` (127) and `KNOT_SET` (128) into a flat knot vector.
-fn expand_knots(mult_node: &Node, knot_node: &Node) -> std::result::Result<Vec<f64>, String> {
+/// Convert a float-stored XT integer field to `i64`, rejecting non-finite, null, fractional, or out-of-range values.
+fn read_exact_int(v: f64, what: &str) -> std::result::Result<i64, String> {
+    if !v.is_finite() || v == TextLexer::NULL_INT as f64 || v.fract() != 0.0 {
+        return Err(format!("{what}: invalid integer value"));
+    }
+    if !(i32::MIN as f64..=i32::MAX as f64).contains(&v) {
+        return Err(format!("{what}: integer out of range"));
+    }
+    Ok(v as i64)
+}
+
+/// Expand XT `KNOT_MULT` (127) and `KNOT_SET` (128) into a flat non-decreasing knot vector.
+fn expand_knots(
+    mult_node: &Node,
+    knot_node: &Node,
+    expected_len: Option<usize>,
+) -> std::result::Result<Vec<f64>, String> {
     if mult_node.reals.len() != knot_node.reals.len() {
         return Err("XT B-spline knot multiplicity/value length mismatch".into());
     }
@@ -168,15 +183,25 @@ fn expand_knots(mult_node: &Node, knot_node: &Node) -> std::result::Result<Vec<f
         return Err("XT B-spline has empty knot vector".into());
     }
     let mut out = Vec::new();
+    let mut prev_k: Option<f64> = None;
     for (&m_raw, &k) in mult_node.reals.iter().zip(&knot_node.reals) {
-        if !m_raw.is_finite() || !k.is_finite() || m_raw < 1.0 || m_raw > MAX_EXPANDED_KNOTS as f64 {
+        if !m_raw.is_finite() || !k.is_finite() || m_raw.fract() != 0.0 || m_raw < 1.0 || m_raw > MAX_EXPANDED_KNOTS as f64 {
             return Err("XT B-spline invalid knot or multiplicity".into());
         }
-        let m = m_raw.round() as usize;
+        if prev_k.is_some_and(|pk| k < pk) {
+            return Err("XT B-spline knot vector is not non-decreasing".into());
+        }
+        prev_k = Some(k);
+        let m = m_raw as usize;
         if out.len().saturating_add(m) > MAX_EXPANDED_KNOTS {
             return Err("XT B-spline expanded knot vector exceeds limit".into());
         }
         out.extend(std::iter::repeat_n(k, m));
+    }
+    if let Some(want) = expected_len
+        && out.len() != want
+    {
+        return Err(format!("XT B-spline knot count {} does not match expected {want}", out.len()));
     }
     Ok(out)
 }
@@ -186,15 +211,18 @@ fn convert_bspline_surface(model: &Model, s: &Node, len_scale: f64) -> std::resu
     if n.reals.len() < 10 || n.chars.len() < 5 {
         return Err("XT NURBS_SURF record truncated".into());
     }
-    let udeg = usize::try_from(n.reals[0] as i64).map_err(|_| "XT B_SURFACE invalid u degree")?;
-    let vdeg = usize::try_from(n.reals[1] as i64).map_err(|_| "XT B_SURFACE invalid v degree")?;
-    let nu = usize::try_from(n.reals[2] as i64).map_err(|_| "XT B_SURFACE invalid u count")?;
-    let nv = usize::try_from(n.reals[3] as i64).map_err(|_| "XT B_SURFACE invalid v count")?;
-    let vdim = usize::try_from(n.reals[9] as i64).map_err(|_| "XT B_SURFACE invalid vertex dim")?;
+    let udeg = usize::try_from(read_exact_int(n.reals[0], "XT B_SURFACE u degree")?).map_err(|_| "XT B_SURFACE invalid u degree")?;
+    let vdeg = usize::try_from(read_exact_int(n.reals[1], "XT B_SURFACE v degree")?).map_err(|_| "XT B_SURFACE invalid v degree")?;
+    let nu = usize::try_from(read_exact_int(n.reals[2], "XT B_SURFACE u count")?).map_err(|_| "XT B_SURFACE invalid u count")?;
+    let nv = usize::try_from(read_exact_int(n.reals[3], "XT B_SURFACE v count")?).map_err(|_| "XT B_SURFACE invalid v count")?;
+    let vdim = usize::try_from(read_exact_int(n.reals[9], "XT B_SURFACE vertex dim")?).map_err(|_| "XT B_SURFACE invalid vertex dim")?;
     if nu == 0 || nv == 0 || vdim < 3 || nu.checked_mul(nv).is_none_or(|c| c > MAX_SPLINE_POINTS) {
         return Err("XT B_SURFACE dimensions out of range".into());
     }
     let rational = n.chars[2] == b'T';
+    if rational && vdim < 4 {
+        return Err("XT B_SURFACE rational 3D surface requires vertex_dim >= 4".into());
+    }
     let p_node = node_at(model, ptr_at(Some(n), 0)).ok_or("XT B_SURFACE missing control points")?;
     let um = node_at(model, ptr_at(Some(n), 1)).ok_or("XT B_SURFACE missing u knot multiplicities")?;
     let vm = node_at(model, ptr_at(Some(n), 2)).ok_or("XT B_SURFACE missing v knot multiplicities")?;
@@ -205,8 +233,10 @@ fn convert_bspline_surface(model: &Model, s: &Node, len_scale: f64) -> std::resu
     if p_node.reals.len() < needed {
         return Err("XT B_SURFACE control point array truncated".into());
     }
-    let u_knots = expand_knots(um, uk)?;
-    let v_knots = expand_knots(vm, vk)?;
+    let u_expected = nu.checked_add(udeg).and_then(|c| c.checked_add(1)).ok_or("XT B_SURFACE u knot count overflow")?;
+    let v_expected = nv.checked_add(vdeg).and_then(|c| c.checked_add(1)).ok_or("XT B_SURFACE v knot count overflow")?;
+    let u_knots = expand_knots(um, uk, Some(u_expected))?;
+    let v_knots = expand_knots(vm, vk, Some(v_expected))?;
 
     let mut points = Vec::with_capacity(nu);
     let mut weights = rational.then(|| Vec::with_capacity(nu));
@@ -216,10 +246,16 @@ fn convert_bspline_surface(model: &Model, s: &Node, len_scale: f64) -> std::resu
         for j in 0..nv {
             let base = (i * nv + j) * vdim;
             let p = p_node.reals.get(base..base + vdim).ok_or("XT B_SURFACE pole index out of bounds")?;
-            let w_raw = if vdim >= 4 { p[3] } else { 1.0 };
-            let w = if w_raw.is_finite() && w_raw != 0.0 { w_raw } else { 1.0 };
-            let denom = if rational { w } else { 1.0 };
-            let xyz = [p[0] / denom * len_scale, p[1] / denom * len_scale, p[2] / denom * len_scale];
+            let w = if rational {
+                let w_raw = p[3];
+                if !(w_raw.is_finite() && w_raw > 0.0) {
+                    return Err("XT B_SURFACE contains non-positive or non-finite rational weight".into());
+                }
+                w_raw
+            } else {
+                1.0
+            };
+            let xyz = [p[0] / w * len_scale, p[1] / w * len_scale, p[2] / w * len_scale];
             if !xyz.iter().all(|v| v.is_finite()) {
                 return Err("XT B_SURFACE contains non-finite pole".into());
             }
@@ -308,13 +344,16 @@ fn convert_bspline_curve(model: &Model, c: &Node, len_scale: f64) -> std::result
     if n.reals.len() < 6 || n.chars.len() < 3 {
         return Err("XT NURBS_CURVE record truncated".into());
     }
-    let deg = usize::try_from(n.reals[0] as i64).map_err(|_| "XT B_CURVE invalid degree")?;
-    let nvtx = usize::try_from(n.reals[1] as i64).map_err(|_| "XT B_CURVE invalid vertex count")?;
-    let vdim = usize::try_from(n.reals[2] as i64).map_err(|_| "XT B_CURVE invalid vertex dim")?;
+    let deg = usize::try_from(read_exact_int(n.reals[0], "XT B_CURVE degree")?).map_err(|_| "XT B_CURVE invalid degree")?;
+    let nvtx = usize::try_from(read_exact_int(n.reals[1], "XT B_CURVE vertex count")?).map_err(|_| "XT B_CURVE invalid vertex count")?;
+    let vdim = usize::try_from(read_exact_int(n.reals[2], "XT B_CURVE vertex dim")?).map_err(|_| "XT B_CURVE invalid vertex dim")?;
     if nvtx < 2 || vdim < 3 || nvtx > MAX_SPLINE_POINTS {
         return Err("XT B_CURVE dimensions out of range".into());
     }
     let rational = n.chars[2] == b'T';
+    if rational && vdim < 4 {
+        return Err("XT B_CURVE rational 3D curve requires vertex_dim >= 4".into());
+    }
     let p_node = node_at(model, ptr_at(Some(n), 0)).ok_or("XT B_CURVE missing control points")?;
     let km = node_at(model, ptr_at(Some(n), 1)).ok_or("XT B_CURVE missing knot multiplicities")?;
     let ks = node_at(model, ptr_at(Some(n), 2)).ok_or("XT B_CURVE missing knots")?;
@@ -323,17 +362,24 @@ fn convert_bspline_curve(model: &Model, c: &Node, len_scale: f64) -> std::result
     if p_node.reals.len() < needed {
         return Err("XT B_CURVE control array truncated".into());
     }
-    let knots = expand_knots(km, ks)?;
+    let expected = nvtx.checked_add(deg).and_then(|c| c.checked_add(1)).ok_or("XT B_CURVE knot count overflow")?;
+    let knots = expand_knots(km, ks, Some(expected))?;
 
     let mut points = Vec::with_capacity(nvtx);
     let mut weights = rational.then(|| Vec::with_capacity(nvtx));
     for i in 0..nvtx {
         let base = i * vdim;
         let p = p_node.reals.get(base..base + vdim).ok_or("XT B_CURVE pole index out of bounds")?;
-        let w_raw = if vdim >= 4 { p[3] } else { 1.0 };
-        let w = if w_raw.is_finite() && w_raw != 0.0 { w_raw } else { 1.0 };
-        let denom = if rational { w } else { 1.0 };
-        let xyz = [p[0] / denom * len_scale, p[1] / denom * len_scale, p[2] / denom * len_scale];
+        let w = if rational {
+            let w_raw = p[3];
+            if !(w_raw.is_finite() && w_raw > 0.0) {
+                return Err("XT B_CURVE contains non-positive or non-finite rational weight".into());
+            }
+            w_raw
+        } else {
+            1.0
+        };
+        let xyz = [p[0] / w * len_scale, p[1] / w * len_scale, p[2] / w * len_scale];
         if !xyz.iter().all(|v| v.is_finite()) {
             return Err("XT B_CURVE contains non-finite pole".into());
         }
@@ -508,7 +554,7 @@ fn eval_bspline_2d(deg: usize, knots: &[f64], poles: &[[f64; 2]], weights: Optio
         let idx = span.checked_sub(deg)?.checked_add(j)?;
         let p = *poles.get(idx)?;
         let w = weights.and_then(|ws| ws.get(idx).copied()).unwrap_or(1.0);
-        if !(w.is_finite() && w != 0.0) {
+        if !(w.is_finite() && w > 0.0) {
             return None;
         }
         d.push([p[0] * w, p[1] * w, w]);
@@ -574,17 +620,21 @@ fn convert_sp_curve(model: &Model, sp: &Node, len_scale: f64) -> std::result::Re
             if n.reals.len() < 6 || n.chars.len() < 3 {
                 return Err("XT SP_CURVE NURBS_CURVE truncated".into());
             }
-            let deg = usize::try_from(n.reals[0] as i64).map_err(|_| "XT SP_CURVE invalid degree")?;
-            let nvtx = usize::try_from(n.reals[1] as i64).map_err(|_| "XT SP_CURVE invalid pole count")?;
-            let vdim = usize::try_from(n.reals[2] as i64).map_err(|_| "XT SP_CURVE invalid vdim")?;
+            let deg = usize::try_from(read_exact_int(n.reals[0], "XT SP_CURVE degree")?).map_err(|_| "XT SP_CURVE invalid degree")?;
+            let nvtx = usize::try_from(read_exact_int(n.reals[1], "XT SP_CURVE pole count")?).map_err(|_| "XT SP_CURVE invalid pole count")?;
+            let vdim = usize::try_from(read_exact_int(n.reals[2], "XT SP_CURVE vdim")?).map_err(|_| "XT SP_CURVE invalid vdim")?;
             if nvtx < 2 || vdim < 2 || nvtx > MAX_SPLINE_POINTS {
                 return Err("XT SP_CURVE dimensions out of range".into());
             }
             let rational = n.chars[2] == b'T';
+            if rational && vdim < 3 {
+                return Err("XT SP_CURVE rational 2D pcurve requires vertex_dim >= 3".into());
+            }
             let pts_node = node_at(model, ptr_at(Some(n), 0)).ok_or("XT SP_CURVE missing poles")?;
             let km = node_at(model, ptr_at(Some(n), 1)).ok_or("XT SP_CURVE missing knot mults")?;
             let ks = node_at(model, ptr_at(Some(n), 2)).ok_or("XT SP_CURVE missing knots")?;
-            let knots = expand_knots(km, ks)?;
+            let expected = nvtx.checked_add(deg).and_then(|c| c.checked_add(1)).ok_or("XT SP_CURVE knot count overflow")?;
+            let knots = expand_knots(km, ks, Some(expected))?;
             let needed = nvtx.checked_mul(vdim).ok_or("XT SP_CURVE pole overflow")?;
             if pts_node.reals.len() < needed {
                 return Err("XT SP_CURVE pole array truncated".into());
@@ -594,10 +644,16 @@ fn convert_sp_curve(model: &Model, sp: &Node, len_scale: f64) -> std::result::Re
             for i in 0..nvtx {
                 let base = i * vdim;
                 let p = pts_node.reals.get(base..base + vdim).ok_or("XT SP_CURVE pole bounds")?;
-                let w_raw = if rational && vdim >= 3 { p[vdim - 1] } else { 1.0 };
-                let w = if w_raw.is_finite() && w_raw != 0.0 { w_raw } else { 1.0 };
-                let denom = if rational { w } else { 1.0 };
-                poles.push([p[0] / denom, p[1] / denom]);
+                let w = if rational {
+                    let w_raw = p[2];
+                    if !(w_raw.is_finite() && w_raw > 0.0) {
+                        return Err("XT SP_CURVE contains non-positive or non-finite rational weight".into());
+                    }
+                    w_raw
+                } else {
+                    1.0
+                };
+                poles.push([p[0] / w, p[1] / w]);
                 if let Some(ws) = &mut weights {
                     ws.push(w);
                 }
@@ -677,7 +733,8 @@ fn convert_blended_edge_surface(
     let raw_spine: Vec<[f64; 3]> = match spine_unwrapped.type_id {
         37 | 38 => {
             let ch = node_at(model, ptr_at(Some(spine_unwrapped), 7)).ok_or("XT BLENDED_EDGE spine missing CHART")?;
-            let n = usize::try_from(ch.reals.get(2).copied().unwrap_or(0.0) as i64).map_err(|_| "bad spine count")?;
+            let n_raw = ch.reals.get(2).copied().ok_or("XT BLENDED_EDGE spine CHART truncated")?;
+            let n = usize::try_from(read_exact_int(n_raw, "XT BLENDED_EDGE spine count")?).map_err(|_| "bad spine count")?;
             if n < 2 || ch.reals.len() < 7 + 3 * n {
                 return Err("XT BLENDED_EDGE spine CHART truncated".into());
             }
@@ -926,7 +983,7 @@ fn convert_intersection_polyline(model: &Model, c: &Node, len_scale: f64) -> std
     if ch.reals.len() < 7 {
         return Err("XT CHART node truncated".into());
     }
-    let n = usize::try_from(ch.reals[2] as i64).map_err(|_| "XT CHART invalid point count")?;
+    let n = usize::try_from(read_exact_int(ch.reals[2], "XT CHART point count")?).map_err(|_| "XT CHART invalid point count")?;
     if n < 2 || n > MAX_SPLINE_POINTS {
         return Err("XT CHART point count out of range".into());
     }
@@ -1803,6 +1860,9 @@ pub fn xt_to_records(bytes: &[u8], unit: XtUnit) -> Result<(ImportRecords, Strin
     }
 
     let mut warnings = Vec::new();
+    for (&type_id, msg) in &model.schema_mismatch {
+        warnings.push(format!("XT schema mismatch on node type {type_id}: {msg}"));
+    }
     let mut bodies = Vec::new();
     let mut body_indices = Vec::new();
 
@@ -1897,6 +1957,45 @@ mod tests {
         let bin = b"**PART1;\nFORMAT=binary;\n**END_OF_HEADER***\n";
         let err = xt_import(bin).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(err.contains("binary"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_invalid_bspline_knots_and_weights() {
+        let decreasing_k = Node { reals: vec![1.0, 0.0], ..Node::default() };
+        let mults = Node { reals: vec![1.0, 1.0], ..Node::default() };
+        assert!(expand_knots(&mults, &decreasing_k, None).is_err());
+
+        let frac_m = Node { reals: vec![1.5, 1.0], ..Node::default() };
+        let inc_k = Node { reals: vec![0.0, 1.0], ..Node::default() };
+        assert!(expand_knots(&frac_m, &inc_k, None).is_err());
+
+        assert!(expand_knots(&mults, &inc_k, Some(3)).is_err());
+        assert!(expand_knots(&mults, &inc_k, Some(2)).is_ok());
+
+        assert!(read_exact_int(f64::NAN, "t").is_err());
+        assert!(read_exact_int(1.5, "t").is_err());
+        assert!(read_exact_int(TextLexer::NULL_INT as f64, "t").is_err());
+        assert_eq!(read_exact_int(3.0, "t").ok(), Some(3));
+
+        // Rational B_CURVE with negative weight or vdim < 4 must be rejected.
+        let mut model = Model::default();
+        model.nodes.push(Node { type_id: 45, index: 1, reals: vec![0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 1.0], ..Node::default() });
+        model.by_index.insert(1, 0);
+        model.nodes.push(Node { type_id: 127, index: 2, reals: vec![2.0, 2.0], ..Node::default() });
+        model.by_index.insert(2, 1);
+        model.nodes.push(Node { type_id: 128, index: 3, reals: vec![0.0, 1.0], ..Node::default() });
+        model.by_index.insert(3, 2);
+        model.nodes.push(Node {
+            type_id: 136,
+            index: 4,
+            reals: vec![1.0, 2.0, 4.0, 2.0, 0.0, 0.0],
+            chars: vec![b'F', b'F', b'T'],
+            ptrs: vec![1, 2, 3],
+            ..Node::default()
+        });
+        model.by_index.insert(4, 3);
+        let bcurve = Node { type_id: 134, index: 5, ptrs: vec![0, 0, 0, 0, 0, 4], ..Node::default() };
+        assert!(convert_bspline_curve(&model, &bcurve, 1000.0).is_err());
     }
 
     #[test]
