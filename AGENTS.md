@@ -5,7 +5,7 @@ SolidCraft: clean-room Rust parametric CAD. Humans: CONTRIBUTING.md.
 ## Start here
 Work: ROADMAP.md, CONTRIBUTING.md, `help wanted`, `good first issue`, `needs-triage`. Architecture: `docs/architecture.md`.
 
-## NestCraft (`sls-dev` branch)
+## NestCraft (`nestcraft` branch)
 This branch hosts NestCraft (`apps/nestcraft`, `crates/nestcraft-core`).
 Docs: `docs/sls-3d-nesting-plan.md`, `docs/sls-feature-matrix.md`, `docs/sls-nesting-migration.md`, `docs/sls-nesting-plan.md`.
 Sibling `ferroform` crates are available at "C:\Users\Degamim-I9\Desktop\SLS_wiki\raw\Software\ferroform" if needed.
